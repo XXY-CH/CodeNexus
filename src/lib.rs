@@ -8,5 +8,6 @@ pub mod identity;
 pub mod judging;
 pub mod progression;
 pub mod roster;
+pub mod runtime;
 pub mod similarity;
 pub mod uoj;

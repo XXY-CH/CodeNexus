@@ -1,0 +1,281 @@
+use postgres::{Client, IsolationLevel, NoTls};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{Result, RunResult, TestCase};
+use crate::ide::{FormalSubmission, Language, MAX_PUBLIC_SAMPLE_BYTES};
+use crate::identity::Principal;
+use crate::judging::SubmissionContext;
+
+pub const MAX_TEST_CASES: usize = 16;
+
+pub struct Store {
+    client: Client,
+}
+
+pub struct Claim {
+    pub submission_id: String,
+    pub attempt: i64,
+    pub source: String,
+    pub cases: Vec<TestCase>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub submission_id: String,
+    pub problem_id: String,
+    pub revision: String,
+    pub state: String,
+    pub result: Option<RunResult>,
+    pub score_basis_points: Option<u16>,
+}
+
+impl Store {
+    pub fn connect(url: &str) -> Result<Self> {
+        Ok(Self {
+            client: Client::connect(url, NoTls)?,
+        })
+    }
+
+    pub fn init(&mut self) -> Result<()> {
+        let mut transaction = self.client.transaction()?;
+        // IF NOT EXISTS alone does not serialize concurrent DDL.
+        transaction.query_one("SELECT pg_advisory_xact_lock(1129207346::bigint)", &[])?;
+        transaction.batch_execute(include_str!("schema.sql"))?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Publish an immutable version of a public-practice problem.
+    pub fn publish(&mut self, problem: &str, revision: &str, cases: &[TestCase]) -> Result<()> {
+        if problem.trim().is_empty() || revision.trim().is_empty() {
+            return Err("problem and revision are required".into());
+        }
+        if cases.is_empty() || cases.len() > MAX_TEST_CASES {
+            return Err(format!("a revision must have 1 to {MAX_TEST_CASES} test cases").into());
+        }
+        if cases.iter().any(|case| {
+            case.input.len() > MAX_PUBLIC_SAMPLE_BYTES
+                || case.expected.len() > MAX_PUBLIC_SAMPLE_BYTES
+                || case.input.contains('\0')
+                || case.expected.contains('\0')
+        }) {
+            return Err(
+                "test case input and expected output must each fit in 64 KiB without NUL bytes"
+                    .into(),
+            );
+        }
+        let cases = serde_json::to_value(cases)?;
+        let mut transaction = self
+            .client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()?;
+        let inserted = transaction.execute(
+            "INSERT INTO public.codenexus_v2_problem_versions (problem_id, revision, cases)
+             VALUES ($1, $2, $3) ON CONFLICT (problem_id, revision) DO NOTHING",
+            &[&problem, &revision, &cases],
+        )?;
+        if inserted == 0 {
+            let identical: bool = transaction
+                .query_one(
+                    "SELECT cases = $3 FROM public.codenexus_v2_problem_versions
+                     WHERE problem_id = $1 AND revision = $2",
+                    &[&problem, &revision, &cases],
+                )?
+                .get(0);
+            if !identical {
+                return Err("problem revision already exists with different test cases".into());
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn enqueue(&mut self, formal: &FormalSubmission) -> Result<()> {
+        let submission = formal.submission();
+        if formal.language() != Language::Python3
+            || submission.context() != &SubmissionContext::PublicPractice
+        {
+            return Err("the runtime requires a Python3 public-practice submission".into());
+        }
+        let params: &[&(dyn postgres::types::ToSql + Sync)] = &[
+            &submission.id(),
+            &submission.learner_id(),
+            &submission.problem_id(),
+            &formal.problem_revision(),
+            &submission.received_at(),
+            &formal.source().as_bytes(),
+        ];
+        let mut transaction = self
+            .client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()?;
+        let inserted = transaction.execute(
+            "INSERT INTO public.codenexus_v2_submissions
+                 (id, learner_id, problem_id, revision, received_at, source)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
+            params,
+        )?;
+        if inserted == 1 {
+            transaction.execute(
+                "INSERT INTO public.codenexus_v2_tasks (submission_id) VALUES ($1)",
+                &[&submission.id()],
+            )?;
+        } else {
+            let identical: bool = transaction
+                .query_one(
+                    "SELECT learner_id = $2 AND problem_id = $3 AND revision = $4
+                            AND received_at = $5 AND source = $6
+                     FROM public.codenexus_v2_submissions
+                     WHERE id = $1",
+                    params,
+                )?
+                .get(0);
+            if !identical {
+                return Err("submission ID already exists with different data".into());
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn claim(&mut self, lease_secs: i32) -> Result<Option<Claim>> {
+        if lease_secs <= 0 {
+            return Err("lease duration must be positive".into());
+        }
+        let mut transaction = self.client.transaction()?;
+        let row = transaction.query_opt(
+            "WITH next_task AS (
+                 SELECT submission_id FROM public.codenexus_v2_tasks
+                 WHERE result IS NULL
+                   AND (lease_until IS NULL OR lease_until <= statement_timestamp())
+                 ORDER BY queued_at, submission_id
+                 LIMIT 1 FOR UPDATE SKIP LOCKED
+             )
+             UPDATE public.codenexus_v2_tasks AS task
+             SET attempt = task.attempt + 1,
+                 lease_until = clock_timestamp() + $1::integer * INTERVAL '1 second'
+             FROM next_task, public.codenexus_v2_submissions AS submission
+             JOIN public.codenexus_v2_problem_versions AS version
+                 USING (problem_id, revision)
+             WHERE task.submission_id = next_task.submission_id
+               AND task.submission_id = submission.id
+             RETURNING submission.id, task.attempt, submission.source, version.cases",
+            &[&lease_secs],
+        )?;
+        let claim = match row {
+            Some(row) => Some(Claim {
+                submission_id: row.get(0),
+                attempt: row.get(1),
+                source: String::from_utf8(row.get(2))?,
+                cases: serde_json::from_value(row.get(3))?,
+            }),
+            None => None,
+        };
+        transaction.commit()?;
+        Ok(claim)
+    }
+
+    pub fn finish(&mut self, claim: &Claim, result: RunResult) -> Result<bool> {
+        let result = serde_json::to_value(result)?;
+        let mut transaction = self.client.transaction()?;
+        // Check the database clock after acquiring the lock, so waiting cannot extend a lease.
+        let task = transaction.query_opt(
+            "SELECT attempt, result FROM public.codenexus_v2_tasks
+             WHERE submission_id = $1 FOR UPDATE",
+            &[&claim.submission_id],
+        )?;
+        let Some(task) = task else {
+            return Ok(false);
+        };
+        if task.get::<_, i64>(0) != claim.attempt {
+            return Ok(false);
+        }
+        if let Some(completed) = task.get::<_, Option<Value>>(1) {
+            return Ok(completed == result);
+        }
+        let updated = transaction.execute(
+            "UPDATE public.codenexus_v2_tasks SET result = $3, lease_until = NULL
+             WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
+               AND lease_until > clock_timestamp()",
+            &[&claim.submission_id, &claim.attempt, &result],
+        )?;
+        transaction.commit()?;
+        Ok(updated == 1)
+    }
+
+    pub fn renew(&mut self, claim: &Claim, lease_secs: i32) -> Result<bool> {
+        if lease_secs <= 0 {
+            return Err("lease duration must be positive".into());
+        }
+        let mut transaction = self.client.transaction()?;
+        let task = transaction.query_opt(
+            "SELECT submission_id FROM public.codenexus_v2_tasks
+             WHERE submission_id = $1 AND attempt = $2 AND result IS NULL FOR UPDATE",
+            &[&claim.submission_id, &claim.attempt],
+        )?;
+        if task.is_none() {
+            return Ok(false);
+        }
+        let updated = transaction.execute(
+            "UPDATE public.codenexus_v2_tasks
+             SET lease_until = GREATEST(lease_until,
+                 clock_timestamp() + $3::integer * INTERVAL '1 second')
+             WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
+               AND lease_until > clock_timestamp()",
+            &[&claim.submission_id, &claim.attempt, &lease_secs],
+        )?;
+        transaction.commit()?;
+        Ok(updated == 1)
+    }
+
+    pub fn status(&mut self, principal: &Principal, id: &str) -> Result<Option<Status>> {
+        let row = self.client.query_opt(
+            "SELECT submission.id, submission.problem_id, submission.revision,
+                    CASE WHEN task.result IS NOT NULL THEN 'finished'
+                         WHEN task.lease_until > statement_timestamp() THEN 'running'
+                         ELSE 'queued' END,
+                    task.result
+             FROM public.codenexus_v2_submissions AS submission
+             JOIN public.codenexus_v2_tasks AS task ON task.submission_id = submission.id
+             WHERE submission.id = $1 AND submission.learner_id = $2",
+            &[&id, &principal.id()],
+        )?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let result = row
+            .get::<_, Option<Value>>(4)
+            .map(serde_json::from_value)
+            .transpose()?;
+        let score_basis_points = match result {
+            Some(RunResult::Accepted) => Some(10_000),
+            None | Some(RunResult::SystemError) => None,
+            Some(_) => Some(0),
+        };
+        Ok(Some(Status {
+            submission_id: row.get(0),
+            problem_id: row.get(1),
+            revision: row.get(2),
+            state: row.get(3),
+            result,
+            score_basis_points,
+        }))
+    }
+
+    pub fn public_solved_count(&mut self, principal: &Principal) -> Result<i64> {
+        let accepted = serde_json::to_value(RunResult::Accepted)?;
+        Ok(self
+            .client
+            .query_one(
+                "SELECT COUNT(DISTINCT submission.problem_id)
+                 FROM public.codenexus_v2_submissions AS submission
+                 JOIN public.codenexus_v2_tasks AS task ON task.submission_id = submission.id
+                 WHERE submission.learner_id = $1 AND task.result = $2",
+                &[&principal.id(), &accepted],
+            )?
+            .get(0))
+    }
+}
