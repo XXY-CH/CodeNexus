@@ -1,4 +1,4 @@
-use postgres::{Client, IsolationLevel, NoTls};
+use postgres::{Client, IsolationLevel, NoTls, Transaction};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -6,6 +6,11 @@ use super::{Result, RunResult, TestCase};
 use crate::ide::{FormalSubmission, Language, MAX_PUBLIC_SAMPLE_BYTES};
 use crate::identity::Principal;
 use crate::judging::SubmissionContext;
+
+mod teaching;
+pub use teaching::{
+    AssignmentDefinition, AssignmentGrade, AssignmentReport, LearnerAssignmentReport,
+};
 
 pub const MAX_TEST_CASES: usize = 16;
 
@@ -93,12 +98,28 @@ impl Store {
     }
 
     pub fn enqueue(&mut self, formal: &FormalSubmission) -> Result<()> {
-        let submission = formal.submission();
         if formal.language() != Language::Python3
-            || submission.context() != &SubmissionContext::PublicPractice
+            || formal.submission().context() != &SubmissionContext::PublicPractice
         {
             return Err("the runtime requires a Python3 public-practice submission".into());
         }
+        let mut transaction = self
+            .client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()?;
+        Self::enqueue_in_scope(&mut transaction, formal, None, None)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn enqueue_in_scope(
+        transaction: &mut Transaction<'_>,
+        formal: &FormalSubmission,
+        class_id: Option<&str>,
+        assignment_id: Option<&str>,
+    ) -> Result<()> {
+        let submission = formal.submission();
         let params: &[&(dyn postgres::types::ToSql + Sync)] = &[
             &submission.id(),
             &submission.learner_id(),
@@ -106,16 +127,13 @@ impl Store {
             &formal.problem_revision(),
             &submission.received_at(),
             &formal.source().as_bytes(),
+            &class_id,
+            &assignment_id,
         ];
-        let mut transaction = self
-            .client
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()?;
         let inserted = transaction.execute(
             "INSERT INTO public.codenexus_v2_submissions
-                 (id, learner_id, problem_id, revision, received_at, source)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
+                 (id, learner_id, problem_id, revision, received_at, source, class_id, assignment_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
             params,
         )?;
         if inserted == 1 {
@@ -128,6 +146,8 @@ impl Store {
                 .query_one(
                     "SELECT learner_id = $2 AND problem_id = $3 AND revision = $4
                             AND received_at = $5 AND source = $6
+                            AND class_id IS NOT DISTINCT FROM $7
+                            AND assignment_id IS NOT DISTINCT FROM $8
                      FROM public.codenexus_v2_submissions
                      WHERE id = $1",
                     params,
@@ -137,7 +157,6 @@ impl Store {
                 return Err("submission ID already exists with different data".into());
             }
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -250,11 +269,7 @@ impl Store {
             .get::<_, Option<Value>>(4)
             .map(serde_json::from_value)
             .transpose()?;
-        let score_basis_points = match result {
-            Some(RunResult::Accepted) => Some(10_000),
-            None | Some(RunResult::SystemError) => None,
-            Some(_) => Some(0),
-        };
+        let score_basis_points = result.and_then(score);
         Ok(Some(Status {
             submission_id: row.get(0),
             problem_id: row.get(1),
@@ -273,9 +288,18 @@ impl Store {
                 "SELECT COUNT(DISTINCT submission.problem_id)
                  FROM public.codenexus_v2_submissions AS submission
                  JOIN public.codenexus_v2_tasks AS task ON task.submission_id = submission.id
-                 WHERE submission.learner_id = $1 AND task.result = $2",
+                 WHERE submission.learner_id = $1 AND task.result = $2
+                   AND submission.class_id IS NULL",
                 &[&principal.id(), &accepted],
             )?
             .get(0))
+    }
+}
+
+fn score(result: RunResult) -> Option<u16> {
+    match result {
+        RunResult::Accepted => Some(crate::judging::JudgeResult::FULL_SCORE),
+        RunResult::SystemError => None,
+        _ => Some(0),
     }
 }

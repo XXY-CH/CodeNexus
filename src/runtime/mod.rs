@@ -1,4 +1,4 @@
-//! Persistent Python public-practice judging for a trusted application and worker.
+//! Persistent Python practice and classroom judging for a trusted application and worker.
 pub mod runner;
 pub mod store;
 
