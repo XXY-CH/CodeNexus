@@ -1,0 +1,633 @@
+//! Structural candidate retrieval for problems with reference solutions.
+//!
+//! A candidate warrants review against the problem statements and input/output
+//! contracts. Shared implementations can solve different problems, and distinct
+//! implementations can solve the same problem.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use tree_sitter::{Node, Parser};
+
+const MAX_SOURCE_BYTES: usize = 256 * 1024;
+const MAX_AST_NODES: usize = 12_000;
+const MAX_AST_DEPTH: usize = 160;
+const MAX_FRAGMENT_NODES: usize = 180;
+const MAX_FRAGMENTS: usize = 256;
+const MIN_DISTINCT_FRAGMENTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Language {
+    Python,
+    Cpp,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReferenceSolution<'a> {
+    pub language: Language,
+    pub source: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReferenceStatus {
+    Usable,
+    InsufficientStructure,
+    InvalidSyntax,
+    LimitExceeded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SimilarityStatus {
+    StructuralCandidate,
+    WeakEvidence,
+    InsufficientEvidence,
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchEvidence {
+    pub left_index: usize,
+    pub right_index: usize,
+    /// Ordered shared fragment coverage, normalized against both references.
+    /// This is a structural overlap score and has no probabilistic interpretation.
+    pub ordered_coverage: f64,
+    /// Ordered coverage that also preserves lexically inferred identifier reuse
+    /// across the compared statements.
+    pub linked_coverage: f64,
+    pub distinct_shared_fragments: usize,
+    pub distinct_linked_fragments: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProblemSimilarity {
+    pub status: SimilarityStatus,
+    pub left_references: Vec<ReferenceStatus>,
+    pub right_references: Vec<ReferenceStatus>,
+    /// Indices address the arrays supplied to `compare_problems`.
+    pub best_match: Option<MatchEvidence>,
+    pub comparable_pairs: usize,
+}
+
+/// Compare reference approaches across two problems using same-language pairs.
+///
+/// The best qualifying pair supplies the candidate evidence. Repeated copies
+/// of a reference cannot increase the strength of the evidence.
+pub fn compare_problems(
+    left: &[ReferenceSolution<'_>],
+    right: &[ReferenceSolution<'_>],
+) -> ProblemSimilarity {
+    let left_profiles = left.iter().map(profile).collect::<Vec<_>>();
+    let right_profiles = right.iter().map(profile).collect::<Vec<_>>();
+    let mut result = ProblemSimilarity {
+        status: SimilarityStatus::InsufficientEvidence,
+        left_references: left_profiles.iter().map(|(status, _)| *status).collect(),
+        right_references: right_profiles.iter().map(|(status, _)| *status).collect(),
+        best_match: None,
+        comparable_pairs: 0,
+    };
+
+    for (left_index, (_, left_profile)) in left_profiles.iter().enumerate() {
+        let Some(left_profile) = left_profile else {
+            continue;
+        };
+        for (right_index, (_, right_profile)) in right_profiles.iter().enumerate() {
+            let Some(right_profile) = right_profile else {
+                continue;
+            };
+            if left[left_index].language != right[right_index].language {
+                continue;
+            }
+            result.comparable_pairs += 1;
+            let evidence = compare_profiles(left_profile, right_profile, left_index, right_index);
+            let status = if evidence.ordered_coverage >= 0.75
+                && evidence.linked_coverage >= 0.65
+                && evidence.distinct_shared_fragments >= MIN_DISTINCT_FRAGMENTS
+                && evidence.distinct_linked_fragments >= MIN_DISTINCT_FRAGMENTS
+            {
+                SimilarityStatus::StructuralCandidate
+            } else {
+                SimilarityStatus::WeakEvidence
+            };
+            let replace = match &result.best_match {
+                None => true,
+                Some(best) if status == result.status => {
+                    evidence.linked_coverage > best.linked_coverage
+                        || (evidence.linked_coverage == best.linked_coverage
+                            && evidence.ordered_coverage > best.ordered_coverage)
+                }
+                Some(_) => status == SimilarityStatus::StructuralCandidate,
+            };
+            if replace {
+                result.status = status;
+                result.best_match = Some(evidence);
+            }
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Fragment {
+    local: u64,
+    linked: u64,
+}
+
+#[derive(Default)]
+struct Profile {
+    fragments: Vec<Fragment>,
+    signals: u8,
+}
+
+fn profile(reference: &ReferenceSolution<'_>) -> (ReferenceStatus, Option<Profile>) {
+    if reference.source.len() > MAX_SOURCE_BYTES {
+        return (ReferenceStatus::LimitExceeded, None);
+    }
+    let mut parser = Parser::new();
+    let grammar = match reference.language {
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+    };
+    parser
+        .set_language(&grammar)
+        .expect("bundled grammar uses a supported tree-sitter ABI");
+    let Some(tree) = parser.parse(reference.source, None) else {
+        return (ReferenceStatus::LimitExceeded, None);
+    };
+    if tree.root_node().has_error() {
+        return (ReferenceStatus::InvalidSyntax, None);
+    }
+    let mut profile = Profile::default();
+    let mut symbols = HashMap::new();
+    let mut visited = 0;
+    if scan(
+        tree.root_node(),
+        reference.source,
+        0,
+        &mut visited,
+        &mut symbols,
+        &mut profile,
+    )
+    .is_none()
+    {
+        return (ReferenceStatus::LimitExceeded, None);
+    }
+
+    let distinct = profile
+        .fragments
+        .iter()
+        .map(|fragment| fragment.local)
+        .collect::<HashSet<_>>();
+    if distinct.len() < MIN_DISTINCT_FRAGMENTS || profile.signals.count_ones() < 2 {
+        return (ReferenceStatus::InsufficientStructure, None);
+    }
+    (ReferenceStatus::Usable, Some(profile))
+}
+
+fn scan<'source>(
+    node: Node<'_>,
+    source: &'source str,
+    depth: usize,
+    visited: &mut usize,
+    symbols: &mut HashMap<&'source str, usize>,
+    profile: &mut Profile,
+) -> Option<()> {
+    *visited += 1;
+    if depth > MAX_AST_DEPTH || *visited > MAX_AST_NODES {
+        return None;
+    }
+    if ignored(node, source) {
+        return Some(());
+    }
+    // Keep unrelated routines from shifting each other's identifier numbers.
+    if matches!(node.kind(), "function_definition" | "lambda") {
+        return scan_children(node, source, depth, visited, &mut HashMap::new(), profile);
+    }
+    if statement(node) {
+        let mut local = HashMap::new();
+        let mut fingerprint = Fingerprint::default();
+        if fingerprint
+            .write(node, None, source, &mut local, symbols)
+            .is_some()
+            && fingerprint.signals != 0
+        {
+            if profile.fragments.len() == MAX_FRAGMENTS {
+                return None;
+            }
+            profile.fragments.push(Fragment {
+                local: fingerprint.local.finish(),
+                linked: fingerprint.linked.finish(),
+            });
+            profile.signals |= fingerprint.signals;
+        }
+    }
+    if is_identifier(node) {
+        symbol_id(symbols, &source[node.byte_range()]);
+    }
+    scan_children(node, source, depth, visited, symbols, profile)
+}
+
+fn scan_children<'source>(
+    node: Node<'_>,
+    source: &'source str,
+    depth: usize,
+    visited: &mut usize,
+    symbols: &mut HashMap<&'source str, usize>,
+    profile: &mut Profile,
+) -> Option<()> {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        scan(child, source, depth + 1, visited, symbols, profile)?;
+    }
+    Some(())
+}
+
+fn ignored(node: Node<'_>, source: &str) -> bool {
+    if matches!(
+        node.kind(),
+        "comment"
+            | "import_statement"
+            | "import_from_statement"
+            | "future_import_statement"
+            | "using_declaration"
+            | "preproc_include"
+            | "preproc_def"
+            | "preproc_function_def"
+    ) {
+        return true;
+    }
+    if node.kind() != "expression_statement" {
+        return false;
+    }
+    let Some(expression) = node.named_child(0) else {
+        return false;
+    };
+    if matches!(expression.kind(), "call" | "call_expression") {
+        return expression
+            .child_by_field_name("function")
+            .is_some_and(|callee| {
+                matches!(
+                    &source[callee.byte_range()],
+                    "print" | "input" | "scanf" | "printf" | "std::scanf" | "std::printf"
+                )
+            });
+    }
+    let mut stream = expression;
+    while stream.kind() == "binary_expression"
+        && stream
+            .child_by_field_name("operator")
+            .is_some_and(|op| matches!(op.kind(), "<<" | ">>"))
+    {
+        let Some(left) = stream.child_by_field_name("left") else {
+            break;
+        };
+        stream = left;
+    }
+    stream != expression
+        && matches!(
+            &source[stream.byte_range()],
+            "cin" | "cout" | "cerr" | "clog" | "std::cin" | "std::cout" | "std::cerr" | "std::clog"
+        )
+}
+
+fn statement(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "expression_statement"
+            | "return_statement"
+            | "declaration"
+            | "if_statement"
+            | "for_statement"
+            | "for_range_loop"
+            | "while_statement"
+            | "do_statement"
+            | "switch_statement"
+            | "match_statement"
+    )
+}
+
+fn is_identifier(node: Node<'_>) -> bool {
+    node.kind() == "identifier"
+}
+
+fn symbol_id<'source>(symbols: &mut HashMap<&'source str, usize>, name: &'source str) -> usize {
+    let next = symbols.len();
+    *symbols.entry(name).or_insert(next)
+}
+
+#[derive(Default)]
+struct Fingerprint {
+    local: DefaultHasher,
+    linked: DefaultHasher,
+    nodes: usize,
+    signals: u8,
+}
+
+impl Fingerprint {
+    fn write<'source>(
+        &mut self,
+        node: Node<'_>,
+        field: Option<&str>,
+        source: &'source str,
+        local_symbols: &mut HashMap<&'source str, usize>,
+        linked_symbols: &mut HashMap<&'source str, usize>,
+    ) -> Option<()> {
+        if ignored(node, source) {
+            return Some(());
+        }
+        self.nodes += 1;
+        if self.nodes > MAX_FRAGMENT_NODES {
+            return None;
+        }
+        let kind = node.kind();
+        // Parentheses still affect the parsed operators and operand fields.
+        if matches!(kind, "parenthesized_expression") && node.named_child_count() == 1 {
+            return self.write(
+                node.named_child(0)?,
+                field,
+                source,
+                local_symbols,
+                linked_symbols,
+            );
+        }
+        self.emit((true, field, kind));
+        self.signals |= match kind {
+            "if_statement" | "switch_statement" | "match_statement" | "conditional_expression" => 1,
+            "for_statement" | "for_range_loop" | "while_statement" | "do_statement" => 2,
+            "binary_operator"
+            | "binary_expression"
+            | "boolean_operator"
+            | "comparison_operator"
+            | "unary_operator"
+            | "unary_expression" => 4,
+            "subscript"
+            | "subscript_expression"
+            | "list_comprehension"
+            | "dictionary_comprehension"
+            | "set_comprehension" => 8,
+            "augmented_assignment" | "update_expression" => 16,
+            _ => 0,
+        };
+        if is_identifier(node) {
+            let name = &source[node.byte_range()];
+            if matches!(field, Some("attribute" | "field" | "function"))
+                || matches!(
+                    name,
+                    "print" | "input" | "scanf" | "printf" | "cin" | "cout"
+                )
+            {
+                self.emit(name);
+            } else {
+                symbol_id(local_symbols, name).hash(&mut self.local);
+                symbol_id(linked_symbols, name).hash(&mut self.linked);
+            }
+        } else if node.child_count() == 0
+            && matches!(
+                kind,
+                "integer"
+                    | "float"
+                    | "number_literal"
+                    | "char_literal"
+                    | "string_content"
+                    | "field_identifier"
+                    | "type_identifier"
+                    | "namespace_identifier"
+                    | "primitive_type"
+            )
+        {
+            self.emit(&source[node.byte_range()]);
+        }
+        let mut cursor = node.walk();
+        for (index, child) in node.children(&mut cursor).enumerate() {
+            if child.is_named() || !matches!(child.kind(), "(" | ")" | "," | ";" | "{" | "}") {
+                self.write(
+                    child,
+                    node.field_name_for_child(index as u32),
+                    source,
+                    local_symbols,
+                    linked_symbols,
+                )?;
+            }
+        }
+        self.emit(false);
+        Some(())
+    }
+
+    fn emit(&mut self, value: impl Hash) {
+        value.hash(&mut self.local);
+        value.hash(&mut self.linked);
+    }
+}
+
+fn compare_profiles(
+    left: &Profile,
+    right: &Profile,
+    left_index: usize,
+    right_index: usize,
+) -> MatchEvidence {
+    let local_left = distinct_in_order(&left.fragments, |fragment| fragment.local);
+    let local_right = distinct_in_order(&right.fragments, |fragment| fragment.local);
+    let linked_left = distinct_in_order(&left.fragments, |fragment| {
+        (fragment.local, fragment.linked)
+    });
+    let linked_right = distinct_in_order(&right.fragments, |fragment| {
+        (fragment.local, fragment.linked)
+    });
+    let distinct_shared_fragments = ordered_overlap(&local_left, &local_right);
+    let distinct_linked_fragments = ordered_overlap(&linked_left, &linked_right);
+    MatchEvidence {
+        left_index,
+        right_index,
+        ordered_coverage: 2.0 * distinct_shared_fragments as f64
+            / (local_left.len() + local_right.len()) as f64,
+        linked_coverage: 2.0 * distinct_linked_fragments as f64
+            / (linked_left.len() + linked_right.len()) as f64,
+        distinct_shared_fragments,
+        distinct_linked_fragments,
+    }
+}
+
+fn distinct_in_order<T: Copy + Eq + Hash>(
+    fragments: &[Fragment],
+    key: impl Fn(&Fragment) -> T,
+) -> Vec<T> {
+    let mut seen = HashSet::new();
+    fragments
+        .iter()
+        .filter(|fragment| seen.insert(fragment.local))
+        .map(key)
+        .collect()
+}
+
+fn ordered_overlap<T: Eq>(left: &[T], right: &[T]) -> usize {
+    let mut lengths = vec![0; right.len() + 1];
+    for left_item in left {
+        let mut diagonal = 0;
+        for (index, right_item) in right.iter().enumerate() {
+            let previous = lengths[index + 1];
+            lengths[index + 1] = if left_item == right_item {
+                diagonal + 1
+            } else {
+                previous.max(lengths[index])
+            };
+            diagonal = previous;
+        }
+    }
+    lengths[right.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PYTHON: &str = r#"
+def score(values):
+    total = 0
+    largest = 0
+    for i in range(len(values)):
+        current = values[i] * 2
+        if current > largest:
+            largest += current
+        total += current - largest
+    return total + largest
+"#;
+
+    const CPP: &str = r#"
+int score(int* values, int n) {
+    int total = 0, largest = 0;
+    for (int i = 0; i < n; ++i) {
+        int current = values[i] * 2;
+        if (current > largest)
+            largest += current;
+        total += current - largest;
+    }
+    return total + largest;
+}
+"#;
+
+    fn python(source: &str) -> ReferenceSolution<'_> {
+        ReferenceSolution {
+            language: Language::Python,
+            source,
+        }
+    }
+
+    fn cpp(source: &str) -> ReferenceSolution<'_> {
+        ReferenceSolution {
+            language: Language::Cpp,
+            source,
+        }
+    }
+
+    #[test]
+    fn finds_renamed_python_and_cpp_implementations() {
+        let renamed = PYTHON
+            .replace("values", "items")
+            .replace("largest", "maximum")
+            .replace("current", "double_value")
+            .replace("total", "result")
+            .replace("score", "calculate")
+            .replace("    total", "    # comment\n    total");
+        let python_result = compare_problems(&[python(PYTHON)], &[python(&renamed)]);
+        assert_eq!(python_result.status, SimilarityStatus::StructuralCandidate);
+        assert_eq!(python_result.best_match.unwrap().linked_coverage, 1.0);
+
+        let renamed = CPP.replace("values", "data").replace("total", "result");
+        let cpp_result = compare_problems(&[cpp(CPP)], &[cpp(&renamed)]);
+        assert_eq!(cpp_result.status, SimilarityStatus::StructuralCandidate);
+        assert_eq!(cpp_result.best_match.unwrap().linked_coverage, 1.0);
+    }
+
+    #[test]
+    fn distinguishes_operator_control_and_identifier_reuse() {
+        let changed = PYTHON
+            .replace("* 2", "+ 2")
+            .replace("> largest", "< largest")
+            .replace("current - largest", "largest - total");
+        let result = compare_problems(&[python(PYTHON)], &[python(&changed)]);
+        assert_eq!(result.status, SimilarityStatus::WeakEvidence);
+
+        let different_flow = PYTHON
+            .replace("largest += current", "largest += total")
+            .replace("total += current - largest", "total += largest - current")
+            .replace("return total + largest", "return current + total");
+        let result = compare_problems(&[python(PYTHON)], &[python(&different_flow)]);
+        let evidence = result.best_match.unwrap();
+        assert!(evidence.linked_coverage < evidence.ordered_coverage);
+        assert_eq!(result.status, SimilarityStatus::WeakEvidence);
+    }
+
+    #[test]
+    fn sequence_comparison_uses_order_and_discounts_repeated_shapes() {
+        assert_eq!(ordered_overlap(&[1, 2, 3, 4], &[4, 3, 2, 1]), 1);
+        let repeated = [
+            Fragment {
+                local: 1,
+                linked: 3,
+            },
+            Fragment {
+                local: 1,
+                linked: 4,
+            },
+            Fragment {
+                local: 2,
+                linked: 5,
+            },
+        ];
+        assert_eq!(
+            distinct_in_order(&repeated, |fragment| fragment.linked),
+            vec![3, 5]
+        );
+    }
+
+    #[test]
+    fn ignores_invalid_cross_language_and_thin_references() {
+        let boilerplate = "n = int(input())\nfor i in range(n):\n    print(int(input()))";
+        let invalid = "def calc(:\n    return 7";
+        let result = compare_problems(
+            &[python(boilerplate), python(invalid), cpp(CPP)],
+            &[python(PYTHON), python(boilerplate)],
+        );
+        assert_eq!(result.status, SimilarityStatus::InsufficientEvidence);
+        assert_eq!(result.comparable_pairs, 0);
+        assert!(result.best_match.is_none());
+        assert_eq!(
+            result.left_references,
+            vec![
+                ReferenceStatus::InsufficientStructure,
+                ReferenceStatus::InvalidSyntax,
+                ReferenceStatus::Usable,
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_io_templates_do_not_supply_algorithm_evidence() {
+        let template = r#"
+int main() {
+    int n, a, b;
+    std::cin >> n;
+    for (int i = 0; i < n; ++i) {
+        std::cin >> a >> b;
+        std::cout << a << ',' << b << '\n';
+        std::cout << a + b << '\n';
+        std::cout << a - b << '\n';
+    }
+}
+"#;
+        let result = compare_problems(&[cpp(template)], &[cpp(template)]);
+        assert_eq!(result.status, SimilarityStatus::InsufficientEvidence);
+    }
+
+    #[test]
+    fn selects_evidence_across_reference_approaches() {
+        let different = PYTHON
+            .replace("* 2", "// 3")
+            .replace("+= current", "-= largest");
+        let result = compare_problems(
+            &[python(&different), cpp(CPP), python(PYTHON)],
+            &[python("print(1)"), python(PYTHON)],
+        );
+        assert_eq!(result.status, SimilarityStatus::StructuralCandidate);
+        assert_eq!(result.comparable_pairs, 2);
+        let best = result.best_match.unwrap();
+        assert_eq!((best.left_index, best.right_index), (2, 1));
+    }
+}

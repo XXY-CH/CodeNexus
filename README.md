@@ -1,0 +1,49 @@
+# CodeNexus V2 内核
+
+`codenexus-core` 是服务端可直接调用的 Rust 库。用 `cargo test --locked` 验证领域规则、Python/C++ 解析器和模型适配器的本地 HTTP 通信。
+
+## 年级、分班与任课老师
+
+登录仅接受已启用的学生或老师账号。服务端从账号库读取角色和 Argon2id 密码哈希，调用 `identity::login` 获得 `Principal`，教师报告和 IDE 入口使用此身份。会话签发与每次请求的认证由接入服务负责。
+
+管理员属于教师。账号库里的 `admin` 和 `teacher` 均登录为 `Role::Teacher`。服务层从可信存储按学校加载当前管理员名单到 `SchoolAdministrators`，每次写入先调用 `SchoolRosters::administer`，再执行建班、重新分班或升年级并指定任课教师。撤权后再次操作时会使用更新后的名单。教师报告始终按所选学年的任课关系读取。
+
+学校按学年和年级发布学生、班级与老师的名册。学年使用起始年份（如 2026 表示 2026–2027 学年）。高一可设 1、2、…、14 等数字班；高一升高二时按完整分班名单把每名学生分到一个选考班（A1、A2…）或学考班（B1、B2…）。新名单同时指定各班的任课老师，一位老师可教多个班，一个班可有多位老师。
+
+例如高一 1 班的甲、乙，下一学年可以分别进入 A1 和 B1，来自 2 班的丙也可加入 A1。高二升高三默认沿用 A/B 班号，新学年的任课老师单独指定。历史查询使用对应学年的名册。写入作业提交时使用名册返回的 `class_id`；教师查询报告时使用 `assignment::teacher_classroom_report` 校验该学年的任课关系。服务层负责认证身份、加载对应班级的作业题单并持久化名册。
+
+## IDE 与提交结果
+
+服务层先载入调用者有权访问的题目版本、可用语言和公开样例，随后把已验证身份交给 `ide::run_public_sample` 或 `ide::submit`。前者生成单样例任务。执行成功后，`feedback::compare_sample_output` 可对照标准文本输出并返回首个不同的行号，输入输出预览最多各 4 KiB。特殊判题题目可由执行器提供样例判定。
+
+正式提交固定源码、语言、题目版本和接收时间。结果页通过 `feedback::submission_feedback` 读取本人的判题状态、中文提示和分数。系统错误没有分数，重试沿用原提交编号。库生成任务并处理执行结果，持久队列、实际编译执行和浏览器编辑器由运行服务接入。
+
+## 分析课堂的出题偏向
+
+服务层先验证调用者有权读取该班级与作业，再传入完整题单和当前提交。出题分布包含无人尝试的题目；通过情况按学生与题目组合去重。一道题可以有多个标签，因此各标签的题数相加可能大于作业的题数。这里的学习者分母是实际有判定的学生，统计不能直接代表全班掌握率。
+
+```rust
+use codenexus_core::{assignment::classroom_report, classroom::{analyze, ClassroomProblem}};
+
+let problems = [ClassroomProblem {
+    problem_id: "p1".into(),
+    tags: vec!["dynamic_programming".into()],
+}];
+let counts = classroom_report("class-1", "week-1", &problems, [])?;
+let report = analyze(counts, None);
+assert_eq!(report.aggregate.tags[0].counts.problem_count, 1);
+assert_eq!(report.aggregate.tags[0].counts.attempt_count, 0);
+# Ok::<(), codenexus_core::classroom::AggregateError>(())
+```
+
+配置模型时，向 `OpenAiProvider::new` 传入完整的 Chat Completions 地址、模型名、可选密钥和超时，再调用 `analyze(counts, Some(&provider))`。这是阻塞式接口，异步服务应在阻塞任务中调用。服务端发送受控标签与计数，返回结果含教学建议和证据编号。其他供应商可以实现 `InsightProvider`。调用失败时，报告中包含原始统计和错误状态。
+
+## 比较题目的参考解
+
+`similarity::compare_problems` 接受两道题各自的一组参考解，使用 Tree-sitter 解析同语言的 Python 或 C++ 代码，比较有序语句片段、运算符和变量复用。结果提供最佳参考解对的下标、匹配片段数、覆盖率及解析状态。没有同语言有效参考解或只有简单模板时可返回证据不足。分值用于筛选需要核对题面、输入输出约束的候选；阈值尚未用真实题库标注集校准。
+
+## 提交和旧数据
+
+`judging` 负责内存中的判题租约、终态、重判和作业截止计分。`progression` 根据去重的公开练习通过数生成用户等级，并提供独立的题目难度标签。调用方负责持久化提交并原子更新租约。
+
+`uoj` 接收已解码的旧库提交行，保留来源编号、原始判定及未知值的诊断。随库的明文判定解码器适用于合成样本。实际 UOJ 文件、SQL 导入以及比赛对账属于迁移工具的职责。

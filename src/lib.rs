@@ -1,0 +1,12 @@
+#![doc = include_str!("../README.md")]
+pub mod administration;
+pub mod assignment;
+pub mod classroom;
+pub mod feedback;
+pub mod ide;
+pub mod identity;
+pub mod judging;
+pub mod progression;
+pub mod roster;
+pub mod similarity;
+pub mod uoj;
