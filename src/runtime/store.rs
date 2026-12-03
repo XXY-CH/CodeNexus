@@ -7,7 +7,10 @@ use crate::ide::{FormalSubmission, Language, MAX_PUBLIC_SAMPLE_BYTES};
 use crate::identity::Principal;
 use crate::judging::SubmissionContext;
 
+mod contest;
+mod standings;
 mod teaching;
+pub use contest::{ContestDefinition, ContestProblem, ContestScoreboard, ContestScoreboardRow};
 pub use teaching::{
     AssignmentDefinition, AssignmentGrade, AssignmentReport, LearnerAssignmentReport,
 };
@@ -16,6 +19,7 @@ pub const MAX_TEST_CASES: usize = 16;
 
 pub struct Store {
     client: Client,
+    standings: standings::StandingsCache,
 }
 
 pub struct Claim {
@@ -39,6 +43,7 @@ impl Store {
     pub fn connect(url: &str) -> Result<Self> {
         Ok(Self {
             client: Client::connect(url, NoTls)?,
+            standings: standings::StandingsCache::default(),
         })
     }
 
@@ -47,6 +52,7 @@ impl Store {
         // IF NOT EXISTS alone does not serialize concurrent DDL.
         transaction.query_one("SELECT pg_advisory_xact_lock(1129207346::bigint)", &[])?;
         transaction.batch_execute(include_str!("schema.sql"))?;
+        transaction.batch_execute(include_str!("contest_scoreboard.sql"))?;
         transaction.commit()?;
         Ok(())
     }
@@ -108,7 +114,7 @@ impl Store {
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
-        Self::enqueue_in_scope(&mut transaction, formal, None, None)?;
+        Self::enqueue_in_scope(&mut transaction, formal, None, None, None)?;
         transaction.commit()?;
         Ok(())
     }
@@ -118,22 +124,33 @@ impl Store {
         formal: &FormalSubmission,
         class_id: Option<&str>,
         assignment_id: Option<&str>,
+        contest: Option<contest::ContestReceipt<'_>>,
     ) -> Result<()> {
         let submission = formal.submission();
+        let received_at = contest.map_or(submission.received_at(), |receipt| {
+            receipt.received_at_us / 1_000_000
+        });
+        let contest_id = contest.map(|receipt| receipt.contest_id);
+        let contest_official = contest.map(|receipt| receipt.official);
+        let contest_received_at_us = contest.map(|receipt| receipt.received_at_us);
         let params: &[&(dyn postgres::types::ToSql + Sync)] = &[
             &submission.id(),
             &submission.learner_id(),
             &submission.problem_id(),
             &formal.problem_revision(),
-            &submission.received_at(),
+            &received_at,
             &formal.source().as_bytes(),
             &class_id,
             &assignment_id,
+            &contest_id,
+            &contest_official,
+            &contest_received_at_us,
         ];
         let inserted = transaction.execute(
             "INSERT INTO public.codenexus_v2_submissions
-                 (id, learner_id, problem_id, revision, received_at, source, class_id, assignment_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
+                 (id, learner_id, problem_id, revision, received_at, source, class_id, assignment_id,
+                  contest_id, contest_official, contest_received_at_us)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (id) DO NOTHING",
             params,
         )?;
         if inserted == 1 {
@@ -145,12 +162,13 @@ impl Store {
             let identical: bool = transaction
                 .query_one(
                     "SELECT learner_id = $2 AND problem_id = $3 AND revision = $4
-                            AND received_at = $5 AND source = $6
+                            AND ($9::text IS NOT NULL OR received_at = $5) AND source = $6
                             AND class_id IS NOT DISTINCT FROM $7
                             AND assignment_id IS NOT DISTINCT FROM $8
+                            AND contest_id IS NOT DISTINCT FROM $9
                      FROM public.codenexus_v2_submissions
                      WHERE id = $1",
-                    params,
+                    &params[..9],
                 )?
                 .get(0);
             if !identical {
@@ -289,7 +307,7 @@ impl Store {
                  FROM public.codenexus_v2_submissions AS submission
                  JOIN public.codenexus_v2_tasks AS task ON task.submission_id = submission.id
                  WHERE submission.learner_id = $1 AND task.result = $2
-                   AND submission.class_id IS NULL",
+                   AND submission.class_id IS NULL AND submission.contest_id IS NULL",
                 &[&principal.id(), &accepted],
             )?
             .get(0))

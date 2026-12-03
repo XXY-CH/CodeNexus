@@ -22,7 +22,7 @@
 
 运行环境需要 PostgreSQL、Docker daemon 和本机已拉取的可信 Python 3.12 Alpine 镜像。服务端以 `Store::init` 建表，以 `Store::publish` 固定题号、版本和测试数据，再把 `ide::submit` 返回的正式提交传给 `Store::enqueue`。数据库用一个事务保存提交和任务。题目版本一经发布即不可更换用例。本阶段支持公开练习与课堂作业的 Python 判题、标准文本比对、固定的 2 秒用例执行预算，以及满分或零分；系统错误无分数。
 
-向 Worker 提供本地 PostgreSQL 的 `CODENEXUS_DATABASE_URL` 和可信的 `CODENEXUS_PYTHON_IMAGE`（可指定已拉取的镜像摘要）。运行 `cargo run --locked --bin codenexus-worker` 持续领取任务；附加 `-- --once` 最多处理一份提交，`-- --drain` 处理当前可领取的任务后退出。环境变量 `CODENEXUS_WORKER_CONCURRENCY` 指定并发数（1–16，默认 1）；持续运行和 drain 模式下每路使用独立数据库连接，同一提交内的用例顺序执行。Worker 需要操作 Docker daemon 的权限，学生代码则在无网络、无宿主挂载、非 root、限制内存和输出的独立 Linux 容器中执行。预期答案在 Worker 侧比较。数据库连接当前使用本地明文传输。
+向 Worker 提供本地 PostgreSQL 的 `CODENEXUS_DATABASE_URL` 和可信的 `CODENEXUS_PYTHON_IMAGE`（可指定已拉取的镜像摘要）。运行 `cargo run --locked --bin codenexus-worker` 持续领取任务；附加 `-- --once` 最多处理一份提交，`-- --drain` 处理当前可领取的任务后退出。环境变量 `CODENEXUS_WORKER_CONCURRENCY` 指定并发数（1–64，默认 1）；持续运行和 drain 模式下每路使用独立数据库连接，同一提交内的用例顺序执行。Worker 需要操作 Docker daemon 的权限，学生代码则在无网络、无宿主挂载、非 root、限制内存和输出的独立 Linux 容器中执行。预期答案在 Worker 侧比较。数据库连接当前使用本地明文传输。
 
 要复现集成验收，准备一个独立的空测试库，通过 `CODENEXUS_TEST_DATABASE_URL` 指向它，配置上述镜像变量，然后运行：
 
@@ -39,6 +39,14 @@ cargo test --locked --test python_runtime python_runtime_postgres_docker -- --ig
 任课老师通过 `Store::assignment_report` 获取全班成绩，包括未交、待判、系统错误，以及按时和迟交两组中的最佳有效提交。以服务端收件时间判定截止，恰好在截止时收到也算按时。重新连接数据库后仍可查询。成绩报告使用发布时的名册，账号目录、授权更新和校级完整名册的存储由服务层提供。
 
 在另一独立空测试库中运行 `cargo test --locked --test classroom_runtime classroom_runtime_postgres_docker -- --ignored --exact`，可验证从发布、并发交题到 Worker 判分和教师查分的流程。
+
+## ACM 比赛
+
+老师通过 `Store::publish_contest` 发布起止时间、可选封榜时间及固定题目版本。学生通过 `register_contest` 报名；`enqueue_contest` 按数据库收件时间区分赛时提交与赛后补题。比赛提交复用持久判题队列，单独计分。
+
+`contest_scoreboard` 供组织老师和已报名学生查询。按解题数降序、总罚时升序排名，同分并列。每题只取首次通过，罚时为开赛至该次收件的整分钟数加此前每次有效失败的 20 分钟；系统异常和待判不计入罚时。冻结期间，学生榜只统计封榜前收到的提交，老师可查全榜。比赛结束后由组织老师调用 `unfreeze_contest` 解榜。补题保留提交结果，不改正式排名。
+
+比赛集成验收使用独立空 PostgreSQL 数据库和本地 Python 镜像，运行 `cargo test --locked --test contest_runtime -- --ignored`。吞吐对照工具见 `scripts/bench_worker.py --help`。
 
 ## 分析课堂的出题偏向
 

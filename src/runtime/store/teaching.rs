@@ -154,6 +154,7 @@ impl Store {
             formal,
             Some(class_id),
             Some(assignment_id),
+            None,
         )?;
         transaction.commit()?;
         Ok(())

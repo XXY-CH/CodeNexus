@@ -71,3 +71,60 @@ $$;
 CREATE INDEX IF NOT EXISTS codenexus_v2_assignment_submissions
     ON public.codenexus_v2_submissions (class_id, assignment_id, learner_id)
     WHERE class_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS public.codenexus_v2_contests (
+    contest_id text PRIMARY KEY,
+    organizer_id text NOT NULL,
+    starts_at bigint NOT NULL CHECK (starts_at >= 0),
+    ends_at bigint NOT NULL CHECK (ends_at > starts_at),
+    freeze_at bigint CHECK (freeze_at >= starts_at AND freeze_at < ends_at),
+    unfrozen boolean NOT NULL DEFAULT false
+);
+
+CREATE TABLE IF NOT EXISTS public.codenexus_v2_contest_problems (
+    contest_id text NOT NULL REFERENCES public.codenexus_v2_contests (contest_id),
+    problem_id text NOT NULL,
+    revision text NOT NULL,
+    PRIMARY KEY (contest_id, problem_id),
+    UNIQUE (contest_id, problem_id, revision),
+    FOREIGN KEY (problem_id, revision)
+        REFERENCES public.codenexus_v2_problem_versions (problem_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS public.codenexus_v2_contest_registrations (
+    contest_id text NOT NULL REFERENCES public.codenexus_v2_contests (contest_id),
+    learner_id text NOT NULL,
+    PRIMARY KEY (contest_id, learner_id)
+);
+
+ALTER TABLE public.codenexus_v2_submissions
+    ADD COLUMN IF NOT EXISTS contest_id text,
+    ADD COLUMN IF NOT EXISTS contest_official boolean,
+    ADD COLUMN IF NOT EXISTS contest_received_at_us bigint;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_constraint
+        WHERE conrelid = 'public.codenexus_v2_submissions'::regclass
+            AND conname = 'codenexus_v2_submission_contest'
+    ) THEN
+        ALTER TABLE public.codenexus_v2_submissions
+            ADD CONSTRAINT codenexus_v2_submission_contest
+            FOREIGN KEY (contest_id, problem_id, revision)
+            REFERENCES public.codenexus_v2_contest_problems (contest_id, problem_id, revision),
+            ADD FOREIGN KEY (contest_id, learner_id)
+            REFERENCES public.codenexus_v2_contest_registrations (contest_id, learner_id),
+            ADD CHECK (
+                (contest_id IS NULL AND contest_official IS NULL AND contest_received_at_us IS NULL)
+                OR (contest_id IS NOT NULL AND class_id IS NULL
+                    AND contest_official IS NOT NULL AND contest_received_at_us IS NOT NULL)
+            );
+    END IF;
+END;
+$$;
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_contest_standings
+    ON public.codenexus_v2_submissions
+        (contest_id, learner_id, problem_id, contest_received_at_us, id)
+    WHERE contest_official;

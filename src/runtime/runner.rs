@@ -87,10 +87,9 @@ fn run_case(image: &str, stdin: Vec<u8>, expected: &str) -> Result<RunResult> {
     let mut random = [0; 16];
     OsRng.try_fill_bytes(&mut random)?;
     let name = format!("codenexus-python-{:032x}", u128::from_be_bytes(random));
-    let mut create = Command::new("docker");
-    create.args([
-        "create",
-        "--quiet",
+    let mut run = Command::new("docker");
+    run.args([
+        "run",
         "--rm",
         "--interactive",
         "--pull=never",
@@ -127,39 +126,35 @@ fn run_case(image: &str, stdin: Vec<u8>, expected: &str) -> Result<RunResult> {
         "all_proxy",
         "no_proxy",
     ] {
-        create.args(["--env", &format!("{proxy}=")]);
+        run.args(["--env", &format!("{proxy}=")]);
     }
-    create.args(["--", image, "-I", "-B", "-u", "-c", SUPERVISOR]);
-    let result = (|| {
-        if !matches!(
-            run_command(&mut create, None)?,
-            CommandResult::Exited(status, _) if status.success()
-        ) {
-            return Err(io::Error::other("Docker could not create the Python container").into());
+    run.args(["--", image, "-I", "-B", "-u", "-c", SUPERVISOR]);
+    let result = run_command(&mut run, Some(stdin));
+    if let Ok(CommandResult::Exited(status, stdout)) = &result {
+        match status.code() {
+            Some(0) if output_matches(stdout, expected) => return Ok(RunResult::Accepted),
+            Some(0) => return Ok(RunResult::WrongAnswer),
+            Some(42 | 137) => return Ok(RunResult::RuntimeError),
+            Some(43) => return Ok(RunResult::CompilationError),
+            Some(124) => return Ok(RunResult::TimeLimitExceeded),
+            _ => {}
         }
-        let mut start = Command::new("docker");
-        start.args(["start", "--attach", "--interactive", &name]);
-        match run_command(&mut start, Some(stdin))? {
-            CommandResult::Exited(status, stdout) => match status.code() {
-                Some(0) if output_matches(&stdout, expected) => Ok(RunResult::Accepted),
-                Some(0) => Ok(RunResult::WrongAnswer),
-                Some(42 | 137) => Ok(RunResult::RuntimeError),
-                Some(43) => Ok(RunResult::CompilationError),
-                Some(124) => Ok(RunResult::TimeLimitExceeded),
-                _ => Err(io::Error::other("Docker could not run the Python container").into()),
-            },
-            CommandResult::Overflow => Ok(RunResult::OutputLimitExceeded),
-            CommandResult::Timeout => {
-                Err(io::Error::other("Docker did not finish within the worker deadline").into())
-            }
-        }
-    })();
+    }
 
-    // This also handles a create/start failure or an interrupted attachment.
+    // --rm handles completed runs. Interrupted Docker clients can leave a
+    // container running, so clean up by its unpredictable per-case name.
     let mut remove = Command::new("docker");
     remove.args(["rm", "--force", &name]);
     let _ = run_command(&mut remove, None);
-    result
+    match result? {
+        CommandResult::Overflow => Ok(RunResult::OutputLimitExceeded),
+        CommandResult::Timeout => {
+            Err(io::Error::other("Docker exceeded the worker deadline").into())
+        }
+        CommandResult::Exited(_, _) => {
+            Err(io::Error::other("Docker could not run the Python container").into())
+        }
+    }
 }
 
 fn output_matches(actual: &[u8], expected: &str) -> bool {

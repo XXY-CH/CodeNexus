@@ -1,0 +1,226 @@
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+
+use super::{Result, Store};
+use crate::ide::{FormalSubmission, Language};
+use crate::identity::{Principal, Role};
+use crate::judging::SubmissionContext;
+
+pub(super) const MICROS_PER_SECOND: i64 = 1_000_000;
+
+pub struct ContestDefinition<'a> {
+    pub contest_id: &'a str,
+    pub starts_at: i64,
+    pub ends_at: i64,
+    pub freeze_at: Option<i64>,
+    pub problems: &'a [ContestProblem<'a>],
+}
+
+pub struct ContestProblem<'a> {
+    pub problem_id: &'a str,
+    pub revision: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContestScoreboard {
+    pub contest_id: String,
+    pub frozen: bool,
+    pub rows: Vec<ContestScoreboardRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContestScoreboardRow {
+    pub learner_id: String,
+    pub rank: i64,
+    pub solved: i64,
+    pub penalty_minutes: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ContestReceipt<'a> {
+    pub contest_id: &'a str,
+    pub received_at_us: i64,
+    pub official: bool,
+}
+
+impl Store {
+    pub fn publish_contest(
+        &mut self,
+        principal: &Principal,
+        contest: ContestDefinition<'_>,
+    ) -> Result<()> {
+        if principal.role() != Role::Teacher {
+            return Err("contest publication requires an authenticated teacher".into());
+        }
+        if contest.contest_id.trim().is_empty()
+            || contest.starts_at < 0
+            || contest.ends_at <= contest.starts_at
+            || contest.ends_at > i64::MAX / MICROS_PER_SECOND
+            || contest.freeze_at.is_some_and(|freeze_at| {
+                freeze_at < contest.starts_at || freeze_at >= contest.ends_at
+            })
+            || contest.problems.is_empty()
+        {
+            return Err("invalid contest definition".into());
+        }
+
+        let mut requested_problems = BTreeSet::new();
+        for problem in contest.problems {
+            if problem.problem_id.trim().is_empty()
+                || problem.revision.trim().is_empty()
+                || !requested_problems.insert(problem.problem_id)
+            {
+                return Err("contest problem IDs must be unique and include revisions".into());
+            }
+        }
+
+        let mut transaction = self.client.transaction()?;
+        let params: &[&(dyn postgres::types::ToSql + Sync)] = &[
+            &contest.contest_id,
+            &principal.id(),
+            &contest.starts_at,
+            &contest.ends_at,
+            &contest.freeze_at,
+        ];
+        let inserted = transaction.execute(
+            "INSERT INTO public.codenexus_v2_contests
+                 (contest_id, organizer_id, starts_at, ends_at, freeze_at)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (contest_id) DO NOTHING",
+            params,
+        )?;
+        if inserted == 1 {
+            for problem in contest.problems {
+                transaction.execute(
+                    "INSERT INTO public.codenexus_v2_contest_problems
+                         (contest_id, problem_id, revision) VALUES ($1, $2, $3)",
+                    &[&contest.contest_id, &problem.problem_id, &problem.revision],
+                )?;
+            }
+        } else {
+            let identical: bool = transaction
+                .query_one(
+                    "SELECT organizer_id = $2 AND starts_at = $3 AND ends_at = $4
+                            AND freeze_at IS NOT DISTINCT FROM $5
+                     FROM public.codenexus_v2_contests WHERE contest_id = $1",
+                    params,
+                )?
+                .get(0);
+            if !identical {
+                return Err("contest already exists with different data".into());
+            }
+            let rows = transaction.query(
+                "SELECT problem_id, revision FROM public.codenexus_v2_contest_problems
+                 WHERE contest_id = $1",
+                &[&contest.contest_id],
+            )?;
+            let existing: BTreeSet<(&str, &str)> =
+                rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+            let requested = contest
+                .problems
+                .iter()
+                .map(|problem| (problem.problem_id, problem.revision))
+                .collect();
+            if existing != requested {
+                return Err("contest already exists with different problem versions".into());
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn register_contest(&mut self, principal: &Principal, contest_id: &str) -> Result<()> {
+        if principal.role() != Role::Student {
+            return Err("contest registration requires an authenticated student".into());
+        }
+        let mut transaction = self.client.transaction()?;
+        transaction.execute(
+            "INSERT INTO public.codenexus_v2_contest_registrations (contest_id, learner_id)
+             SELECT contest_id, $2 FROM public.codenexus_v2_contests
+             WHERE contest_id = $1 AND EXTRACT(EPOCH FROM statement_timestamp()) < ends_at
+             ON CONFLICT (contest_id, learner_id) DO NOTHING",
+            &[&contest_id, &principal.id()],
+        )?;
+        if transaction
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_contest_registrations
+                 WHERE contest_id = $1 AND learner_id = $2",
+                &[&contest_id, &principal.id()],
+            )?
+            .is_none()
+        {
+            return Err("contest registration is unavailable".into());
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn enqueue_contest(
+        &mut self,
+        principal: &Principal,
+        formal: &FormalSubmission,
+    ) -> Result<()> {
+        let submission = formal.submission();
+        let SubmissionContext::Contest { contest_id } = submission.context() else {
+            return Err("contest context required".into());
+        };
+        if principal.role() != Role::Student
+            || principal.id() != submission.learner_id()
+            || formal.language() != Language::Python3
+        {
+            return Err("contest submissions require an authenticated Python3 student".into());
+        }
+
+        let mut transaction = self.client.transaction()?;
+        let receipt = transaction.query_opt(
+            "SELECT (EXTRACT(EPOCH FROM statement_timestamp()) * 1000000)::bigint,
+                    EXTRACT(EPOCH FROM statement_timestamp()) < contest.ends_at
+             FROM public.codenexus_v2_contests AS contest
+             JOIN public.codenexus_v2_contest_registrations AS registration USING (contest_id)
+             JOIN public.codenexus_v2_contest_problems AS problem USING (contest_id)
+             WHERE contest_id = $1 AND registration.learner_id = $2 AND problem.problem_id = $3
+               AND problem.revision = $4
+               AND EXTRACT(EPOCH FROM statement_timestamp()) >= contest.starts_at",
+            &[
+                contest_id,
+                &principal.id(),
+                &submission.problem_id(),
+                &formal.problem_revision(),
+            ],
+        )?;
+        let Some(receipt) = receipt else {
+            return Err("submission does not match a started contest and registration".into());
+        };
+        Self::enqueue_in_scope(
+            &mut transaction,
+            formal,
+            None,
+            None,
+            Some(ContestReceipt {
+                contest_id,
+                received_at_us: receipt.get(0),
+                official: receipt.get(1),
+            }),
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn unfreeze_contest(&mut self, principal: &Principal, contest_id: &str) -> Result<()> {
+        if principal.role() != Role::Teacher {
+            return Err("only the contest organizer can unfreeze the scoreboard".into());
+        }
+        let updated = self.client.execute(
+            "UPDATE public.codenexus_v2_contests SET unfrozen = true
+             WHERE contest_id = $1 AND organizer_id = $2
+               AND EXTRACT(EPOCH FROM statement_timestamp()) >= ends_at",
+            &[&contest_id, &principal.id()],
+        )?;
+        if updated == 0 {
+            return Err(
+                "only the organizer of an ended contest can unfreeze its scoreboard".into(),
+            );
+        }
+        Ok(())
+    }
+}

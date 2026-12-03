@@ -60,8 +60,8 @@ fn main() -> Result<()> {
     let count: usize = env::var("CODENEXUS_WORKER_CONCURRENCY")
         .unwrap_or_else(|_| "1".to_owned())
         .parse()?;
-    if !(1..=16).contains(&count) {
-        return Err("CODENEXUS_WORKER_CONCURRENCY must be between 1 and 16".into());
+    if !(1..=64).contains(&count) {
+        return Err("CODENEXUS_WORKER_CONCURRENCY must be between 1 and 64".into());
     }
     let url = env::var("CODENEXUS_DATABASE_URL")?;
     let image = env::var("CODENEXUS_PYTHON_IMAGE")?;
