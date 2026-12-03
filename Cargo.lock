@@ -153,11 +153,13 @@ name = "codenexus-core"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "base64 0.22.1",
  "postgres",
  "rand_core 0.6.4",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tree-sitter",
  "tree-sitter-cpp",
  "tree-sitter-python",

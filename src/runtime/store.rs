@@ -7,7 +7,10 @@ use crate::ide::{FormalSubmission, Language, MAX_PUBLIC_SAMPLE_BYTES};
 use crate::identity::Principal;
 use crate::judging::SubmissionContext;
 
+mod accounts;
 mod contest;
+mod school;
+pub use accounts::Session;
 mod standings;
 mod teaching;
 pub use contest::{ContestDefinition, ContestProblem, ContestScoreboard, ContestScoreboardRow};
@@ -25,6 +28,7 @@ pub struct Store {
 pub struct Claim {
     pub submission_id: String,
     pub attempt: i64,
+    pub language: Language,
     pub source: String,
     pub cases: Vec<TestCase>,
 }
@@ -37,6 +41,20 @@ pub struct Status {
     pub state: String,
     pub result: Option<RunResult>,
     pub score_basis_points: Option<u16>,
+}
+
+fn task_table(language: Language) -> &'static str {
+    match language {
+        Language::Python3 => "public.codenexus_v2_tasks",
+        Language::Cpp => "public.codenexus_v2_cpp_tasks",
+    }
+}
+
+fn language_id(language: Language) -> &'static str {
+    match language {
+        Language::Python3 => "python3",
+        Language::Cpp => "cpp",
+    }
 }
 
 impl Store {
@@ -53,6 +71,8 @@ impl Store {
         transaction.query_one("SELECT pg_advisory_xact_lock(1129207346::bigint)", &[])?;
         transaction.batch_execute(include_str!("schema.sql"))?;
         transaction.batch_execute(include_str!("contest_scoreboard.sql"))?;
+        transaction.batch_execute(include_str!("accounts.sql"))?;
+        transaction.batch_execute(include_str!("school.sql"))?;
         transaction.commit()?;
         Ok(())
     }
@@ -104,10 +124,8 @@ impl Store {
     }
 
     pub fn enqueue(&mut self, formal: &FormalSubmission) -> Result<()> {
-        if formal.language() != Language::Python3
-            || formal.submission().context() != &SubmissionContext::PublicPractice
-        {
-            return Err("the runtime requires a Python3 public-practice submission".into());
+        if formal.submission().context() != &SubmissionContext::PublicPractice {
+            return Err("the runtime requires a public-practice submission".into());
         }
         let mut transaction = self
             .client
@@ -130,6 +148,7 @@ impl Store {
         let received_at = contest.map_or(submission.received_at(), |receipt| {
             receipt.received_at_us / 1_000_000
         });
+        let language = formal.language();
         let contest_id = contest.map(|receipt| receipt.contest_id);
         let contest_official = contest.map(|receipt| receipt.official);
         let contest_received_at_us = contest.map(|receipt| receipt.received_at_us);
@@ -145,17 +164,21 @@ impl Store {
             &contest_id,
             &contest_official,
             &contest_received_at_us,
+            &language_id(language),
         ];
         let inserted = transaction.execute(
             "INSERT INTO public.codenexus_v2_submissions
                  (id, learner_id, problem_id, revision, received_at, source, class_id, assignment_id,
-                  contest_id, contest_official, contest_received_at_us)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (id) DO NOTHING",
+                  contest_id, contest_official, contest_received_at_us, language)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (id) DO NOTHING",
             params,
         )?;
         if inserted == 1 {
             transaction.execute(
-                "INSERT INTO public.codenexus_v2_tasks (submission_id) VALUES ($1)",
+                &format!(
+                    "INSERT INTO {} (submission_id) VALUES ($1)",
+                    task_table(language)
+                ),
                 &[&submission.id()],
             )?;
         } else {
@@ -165,10 +188,10 @@ impl Store {
                             AND ($9::text IS NOT NULL OR received_at = $5) AND source = $6
                             AND class_id IS NOT DISTINCT FROM $7
                             AND assignment_id IS NOT DISTINCT FROM $8
-                            AND contest_id IS NOT DISTINCT FROM $9
+                            AND contest_id IS NOT DISTINCT FROM $9 AND language = $10
                      FROM public.codenexus_v2_submissions
                      WHERE id = $1",
-                    &params[..9],
+                    &[&params[..9], &params[11..]].concat(),
                 )?
                 .get(0);
             if !identical {
@@ -179,19 +202,25 @@ impl Store {
     }
 
     pub fn claim(&mut self, lease_secs: i32) -> Result<Option<Claim>> {
+        self.claim_for(Language::Python3, lease_secs)
+    }
+
+    pub fn claim_for(&mut self, language: Language, lease_secs: i32) -> Result<Option<Claim>> {
         if lease_secs <= 0 {
             return Err("lease duration must be positive".into());
         }
         let mut transaction = self.client.transaction()?;
+        let table = task_table(language);
         let row = transaction.query_opt(
-            "WITH next_task AS (
-                 SELECT submission_id FROM public.codenexus_v2_tasks
+            &format!(
+                "WITH next_task AS (
+                 SELECT submission_id FROM {table}
                  WHERE result IS NULL
                    AND (lease_until IS NULL OR lease_until <= statement_timestamp())
                  ORDER BY queued_at, submission_id
                  LIMIT 1 FOR UPDATE SKIP LOCKED
              )
-             UPDATE public.codenexus_v2_tasks AS task
+             UPDATE {table} AS task
              SET attempt = task.attempt + 1,
                  lease_until = clock_timestamp() + $1::integer * INTERVAL '1 second'
              FROM next_task, public.codenexus_v2_submissions AS submission
@@ -199,13 +228,15 @@ impl Store {
                  USING (problem_id, revision)
              WHERE task.submission_id = next_task.submission_id
                AND task.submission_id = submission.id
-             RETURNING submission.id, task.attempt, submission.source, version.cases",
+             RETURNING submission.id, task.attempt, submission.source, version.cases"
+            ),
             &[&lease_secs],
         )?;
         let claim = match row {
             Some(row) => Some(Claim {
                 submission_id: row.get(0),
                 attempt: row.get(1),
+                language,
                 source: String::from_utf8(row.get(2))?,
                 cases: serde_json::from_value(row.get(3))?,
             }),
@@ -218,10 +249,13 @@ impl Store {
     pub fn finish(&mut self, claim: &Claim, result: RunResult) -> Result<bool> {
         let result = serde_json::to_value(result)?;
         let mut transaction = self.client.transaction()?;
+        let table = task_table(claim.language);
         // Check the database clock after acquiring the lock, so waiting cannot extend a lease.
         let task = transaction.query_opt(
-            "SELECT attempt, result FROM public.codenexus_v2_tasks
-             WHERE submission_id = $1 FOR UPDATE",
+            &format!(
+                "SELECT attempt, result FROM {table}
+             WHERE submission_id = $1 FOR UPDATE"
+            ),
             &[&claim.submission_id],
         )?;
         let Some(task) = task else {
@@ -234,9 +268,11 @@ impl Store {
             return Ok(completed == result);
         }
         let updated = transaction.execute(
-            "UPDATE public.codenexus_v2_tasks SET result = $3, lease_until = NULL
+            &format!(
+                "UPDATE {table} SET result = $3, lease_until = NULL
              WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
-               AND lease_until > clock_timestamp()",
+               AND lease_until > clock_timestamp()"
+            ),
             &[&claim.submission_id, &claim.attempt, &result],
         )?;
         transaction.commit()?;
@@ -248,20 +284,25 @@ impl Store {
             return Err("lease duration must be positive".into());
         }
         let mut transaction = self.client.transaction()?;
+        let table = task_table(claim.language);
         let task = transaction.query_opt(
-            "SELECT submission_id FROM public.codenexus_v2_tasks
-             WHERE submission_id = $1 AND attempt = $2 AND result IS NULL FOR UPDATE",
+            &format!(
+                "SELECT submission_id FROM {table}
+             WHERE submission_id = $1 AND attempt = $2 AND result IS NULL FOR UPDATE"
+            ),
             &[&claim.submission_id, &claim.attempt],
         )?;
         if task.is_none() {
             return Ok(false);
         }
         let updated = transaction.execute(
-            "UPDATE public.codenexus_v2_tasks
+            &format!(
+                "UPDATE {table}
              SET lease_until = GREATEST(lease_until,
                  clock_timestamp() + $3::integer * INTERVAL '1 second')
              WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
-               AND lease_until > clock_timestamp()",
+               AND lease_until > clock_timestamp()"
+            ),
             &[&claim.submission_id, &claim.attempt, &lease_secs],
         )?;
         transaction.commit()?;
@@ -276,7 +317,7 @@ impl Store {
                          ELSE 'queued' END,
                     task.result
              FROM public.codenexus_v2_submissions AS submission
-             JOIN public.codenexus_v2_tasks AS task ON task.submission_id = submission.id
+             JOIN public.codenexus_v2_all_tasks AS task ON task.submission_id = submission.id
              WHERE submission.id = $1 AND submission.learner_id = $2",
             &[&id, &principal.id()],
         )?;
@@ -305,7 +346,7 @@ impl Store {
             .query_one(
                 "SELECT COUNT(DISTINCT submission.problem_id)
                  FROM public.codenexus_v2_submissions AS submission
-                 JOIN public.codenexus_v2_tasks AS task ON task.submission_id = submission.id
+                 JOIN public.codenexus_v2_all_tasks AS task ON task.submission_id = submission.id
                  WHERE submission.learner_id = $1 AND task.result = $2
                    AND submission.class_id IS NULL AND submission.contest_id IS NULL",
                 &[&principal.id(), &accepted],

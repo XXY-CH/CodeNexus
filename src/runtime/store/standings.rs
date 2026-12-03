@@ -119,7 +119,7 @@ fn calculate(
                         submission.problem_id, submission.contest_received_at_us AS received_at_us,
                         task.result
                  FROM public.codenexus_v2_submissions AS submission
-                 JOIN public.codenexus_v2_tasks AS task ON task.submission_id = submission.id
+                 JOIN public.codenexus_v2_all_tasks AS task ON task.submission_id = submission.id
                  WHERE submission.contest_id = $1 AND submission.contest_official
                    AND ($3::bigint IS NULL OR submission.contest_received_at_us < $3)
                    AND task.result IS NOT NULL AND task.result <> $5

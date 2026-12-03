@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use super::{Result, Store};
-use crate::ide::{FormalSubmission, Language};
+use crate::ide::FormalSubmission;
 use crate::identity::{Principal, Role};
 use crate::judging::SubmissionContext;
 
@@ -164,11 +164,8 @@ impl Store {
         let SubmissionContext::Contest { contest_id } = submission.context() else {
             return Err("contest context required".into());
         };
-        if principal.role() != Role::Student
-            || principal.id() != submission.learner_id()
-            || formal.language() != Language::Python3
-        {
-            return Err("contest submissions require an authenticated Python3 student".into());
+        if principal.role() != Role::Student || principal.id() != submission.learner_id() {
+            return Err("contest submissions require an authenticated student".into());
         }
 
         let mut transaction = self.client.transaction()?;

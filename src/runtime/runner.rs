@@ -10,6 +10,7 @@ use rand_core::{OsRng, RngCore};
 use super::{Result, RunResult, TestCase};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+const CPP_ARTIFACT_LIMIT: usize = 8 * 1024 * 1024;
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(8);
 
 // Python runs as PID 1 so the kernel stops the container's remaining processes
@@ -84,9 +85,153 @@ pub fn evaluate(image: &str, source: &str, cases: &[TestCase]) -> Result<RunResu
 }
 
 fn run_case(image: &str, stdin: Vec<u8>, expected: &str) -> Result<RunResult> {
+    let (mut run, name) = docker_container(&[
+        "--memory=128m",
+        "--memory-swap=128m",
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
+        "--entrypoint=/usr/local/bin/python3",
+    ])?;
+    run.args(["--", image, "-I", "-B", "-u", "-c", SUPERVISOR]);
+    let result = run_container(&mut run, &name, stdin, OUTPUT_LIMIT)?;
+    if let CommandResult::Exited(status, stdout) = &result {
+        match status.code() {
+            Some(0) if output_matches(stdout, expected) => return Ok(RunResult::Accepted),
+            Some(0) => return Ok(RunResult::WrongAnswer),
+            Some(42 | 137) => return Ok(RunResult::RuntimeError),
+            Some(43) => return Ok(RunResult::CompilationError),
+            Some(124) => return Ok(RunResult::TimeLimitExceeded),
+            _ => {}
+        }
+    }
+
+    match result {
+        CommandResult::Overflow => Ok(RunResult::OutputLimitExceeded),
+        CommandResult::Timeout => {
+            Err(io::Error::other("Docker exceeded the worker deadline").into())
+        }
+        CommandResult::Exited(_, _) => {
+            Err(io::Error::other("Docker could not run the Python container").into())
+        }
+    }
+}
+
+pub struct CppProgram(Vec<u8>);
+
+// Keep judge-controlled exit codes separate from compiler and program exits.
+const CPP_COMPILE: &str = r#"
+test -x /usr/local/bin/g++ || exit 125
+cat > submission.cpp || exit 125
+timeout --signal=KILL 5s /usr/local/bin/g++ -O2 -std=c++17 -pipe submission.cpp -o submission >&2
+status=$?
+case "$status" in
+    0) cat submission || exit 125 ;;
+    124|137) exit 124 ;;
+    125|126|127) exit 125 ;;
+    *) exit 43 ;;
+esac
+"#;
+
+const CPP_RUN: &str = r#"
+dd of=/tmp/submission bs="$1" count=1 iflag=fullblock status=none || exit 125
+test "$(stat -c %s /tmp/submission)" = "$1" || exit 125
+chmod 500 /tmp/submission || exit 125
+timeout --kill-after=0.1s 2s /bin/bash -c '/tmp/submission || exit 42'
+status=$?
+case "$status" in
+    0|42|124) exit "$status" ;;
+    137) exit 124 ;;
+    *) exit 125 ;;
+esac
+"#;
+
+pub fn validate_cpp_image(image: &str) -> Result<()> {
+    let digest = image
+        .strip_prefix("sha256:")
+        .or_else(|| image.rsplit_once("@sha256:").map(|(_, digest)| digest));
+    if !digest.is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(
+            "CODENEXUS_CPP_IMAGE must be a digest-pinned Docker reference or image ID".into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn compile_cpp(
+    image: &str,
+    source: &str,
+) -> Result<std::result::Result<CppProgram, RunResult>> {
+    validate_cpp_image(image)?;
+    let (mut run, name) = docker_container(&[
+        "--memory=512m",
+        "--memory-swap=512m",
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
+        "--entrypoint=/bin/bash",
+    ])?;
+    run.args(["--", image, "--noprofile", "--norc", "-c", CPP_COMPILE]);
+    match run_container(
+        &mut run,
+        &name,
+        source.as_bytes().to_vec(),
+        CPP_ARTIFACT_LIMIT,
+    )? {
+        CommandResult::Exited(status, artifact) => match status.code() {
+            Some(0) if !artifact.is_empty() => Ok(Ok(CppProgram(artifact))),
+            Some(43) => Ok(Err(RunResult::CompilationError)),
+            Some(124) => Ok(Err(RunResult::TimeLimitExceeded)),
+            _ => Err(io::Error::other("Docker could not compile the C++ submission").into()),
+        },
+        CommandResult::Overflow => Ok(Err(RunResult::CompilationError)),
+        CommandResult::Timeout => {
+            Err(io::Error::other("Docker exceeded the compiler deadline").into())
+        }
+    }
+}
+
+pub fn evaluate_cpp_case(image: &str, program: &CppProgram, case: &TestCase) -> Result<RunResult> {
+    validate_cpp_image(image)?;
+    let (mut run, name) = docker_container(&[
+        "--memory=128m",
+        "--memory-swap=128m",
+        "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=16m",
+        "--entrypoint=/bin/bash",
+    ])?;
+    run.args([
+        "--",
+        image,
+        "--noprofile",
+        "--norc",
+        "-c",
+        CPP_RUN,
+        "codenexus-cpp",
+        &program.0.len().to_string(),
+    ]);
+    let mut stdin = Vec::with_capacity(program.0.len() + case.input.len());
+    stdin.extend(&program.0);
+    stdin.extend(case.input.as_bytes());
+    match run_container(&mut run, &name, stdin, OUTPUT_LIMIT)? {
+        CommandResult::Exited(status, stdout) => match status.code() {
+            Some(0) if output_matches(&stdout, &case.expected) => Ok(RunResult::Accepted),
+            Some(0) => Ok(RunResult::WrongAnswer),
+            Some(42 | 137) => Ok(RunResult::RuntimeError),
+            Some(124) => Ok(RunResult::TimeLimitExceeded),
+            _ => Err(io::Error::other("Docker could not run the C++ container").into()),
+        },
+        CommandResult::Overflow => Ok(RunResult::OutputLimitExceeded),
+        CommandResult::Timeout => {
+            Err(io::Error::other("Docker exceeded the worker deadline").into())
+        }
+    }
+}
+
+fn docker_container(resources: &[&str]) -> Result<(Command, String)> {
     let mut random = [0; 16];
     OsRng.try_fill_bytes(&mut random)?;
-    let name = format!("codenexus-python-{:032x}", u128::from_be_bytes(random));
+    let name = format!("codenexus-judge-{:032x}", u128::from_be_bytes(random));
     let mut run = Command::new("docker");
     run.args([
         "run",
@@ -102,17 +247,14 @@ fn run_case(image: &str, stdin: Vec<u8>, expected: &str) -> Result<RunResult> {
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--pids-limit=32",
-        "--memory=128m",
-        "--memory-swap=128m",
         "--cpus=1",
         "--ulimit=nofile=64:64",
         "--ulimit=core=0:0",
         "--log-driver=none",
         "--no-healthcheck",
-        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
         "--workdir=/tmp",
-        "--entrypoint=/usr/local/bin/python3",
     ]);
+    run.args(resources);
     // Docker can inject proxy settings (including credentials) from CLI config.
     for proxy in [
         "HTTP_PROXY",
@@ -128,33 +270,25 @@ fn run_case(image: &str, stdin: Vec<u8>, expected: &str) -> Result<RunResult> {
     ] {
         run.args(["--env", &format!("{proxy}=")]);
     }
-    run.args(["--", image, "-I", "-B", "-u", "-c", SUPERVISOR]);
-    let result = run_command(&mut run, Some(stdin));
-    if let Ok(CommandResult::Exited(status, stdout)) = &result {
-        match status.code() {
-            Some(0) if output_matches(stdout, expected) => return Ok(RunResult::Accepted),
-            Some(0) => return Ok(RunResult::WrongAnswer),
-            Some(42 | 137) => return Ok(RunResult::RuntimeError),
-            Some(43) => return Ok(RunResult::CompilationError),
-            Some(124) => return Ok(RunResult::TimeLimitExceeded),
-            _ => {}
-        }
-    }
+    Ok((run, name))
+}
 
-    // --rm handles completed runs. Interrupted Docker clients can leave a
-    // container running, so clean up by its unpredictable per-case name.
-    let mut remove = Command::new("docker");
-    remove.args(["rm", "--force", &name]);
-    let _ = run_command(&mut remove, None);
-    match result? {
-        CommandResult::Overflow => Ok(RunResult::OutputLimitExceeded),
-        CommandResult::Timeout => {
-            Err(io::Error::other("Docker exceeded the worker deadline").into())
-        }
-        CommandResult::Exited(_, _) => {
-            Err(io::Error::other("Docker could not run the Python container").into())
-        }
+fn run_container(
+    run: &mut Command,
+    name: &str,
+    stdin: Vec<u8>,
+    stdout_limit: usize,
+) -> io::Result<CommandResult> {
+    let result = run_command(run, Some(stdin), stdout_limit);
+    if !matches!(&result, Ok(CommandResult::Exited(status, _)) if matches!(status.code(), Some(0 | 42 | 43 | 124 | 137)))
+    {
+        // --rm handles completed runs. Interrupted Docker clients can leave a
+        // container running, so clean up by its unpredictable per-case name.
+        let mut remove = Command::new("docker");
+        remove.args(["rm", "--force", name]);
+        let _ = run_command(&mut remove, None, OUTPUT_LIMIT);
     }
+    result
 }
 
 fn output_matches(actual: &[u8], expected: &str) -> bool {
@@ -170,7 +304,11 @@ enum CommandResult {
     Overflow,
 }
 
-fn run_command(command: &mut Command, stdin: Option<Vec<u8>>) -> io::Result<CommandResult> {
+fn run_command(
+    command: &mut Command,
+    stdin: Option<Vec<u8>>,
+    stdout_limit: usize,
+) -> io::Result<CommandResult> {
     let mut child = command
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -186,8 +324,16 @@ fn run_command(command: &mut Command, stdin: Option<Vec<u8>>) -> io::Result<Comm
         });
     }
     let overflow = Arc::new(AtomicBool::new(false));
-    let stdout = read_bounded(child.stdout.take().unwrap(), Arc::clone(&overflow));
-    let stderr = read_bounded(child.stderr.take().unwrap(), Arc::clone(&overflow));
+    let stdout = read_bounded(
+        child.stdout.take().unwrap(),
+        stdout_limit,
+        Arc::clone(&overflow),
+    );
+    let stderr = read_bounded(
+        child.stderr.take().unwrap(),
+        OUTPUT_LIMIT,
+        Arc::clone(&overflow),
+    );
     let deadline = Instant::now() + DOCKER_TIMEOUT;
     loop {
         if overflow.load(Ordering::Acquire) {
@@ -218,13 +364,13 @@ fn run_command(command: &mut Command, stdin: Option<Vec<u8>>) -> io::Result<Comm
 
 fn read_bounded(
     pipe: impl Read + Send + 'static,
+    limit: usize,
     overflow: Arc<AtomicBool>,
 ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        pipe.take((OUTPUT_LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > OUTPUT_LIMIT {
+        pipe.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
             overflow.store(true, Ordering::Release);
         }
         Ok(bytes)

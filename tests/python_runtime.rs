@@ -150,10 +150,6 @@ fn python_runtime_postgres_docker() {
         assert!(store.enqueue(&restricted).is_err());
         assert!(store.status(&owner, id).unwrap().is_none());
     }
-    let cpp = formal(&public, "runtime-cpp", Language::Cpp, "int main() {}");
-    assert!(store.enqueue(&cpp).is_err());
-    assert!(store.status(&owner, "runtime-cpp").unwrap().is_none());
-
     store.enqueue(&accepted).unwrap();
     store.enqueue(&accepted).unwrap();
     assert!(store.enqueue(&python("runtime-ac", "print(0)")).is_err());
@@ -278,6 +274,7 @@ fn python_runtime_postgres_docker() {
     let stale = Claim {
         submission_id: RECOVERY_ID.into(),
         attempt,
+        language: Language::Python3,
         source: SUM.into(),
         cases: cases.to_vec(),
     };

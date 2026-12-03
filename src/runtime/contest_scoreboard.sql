@@ -24,6 +24,8 @@ END;
 $$;
 
 DO $$
+DECLARE
+    task_table regclass;
 BEGIN
     IF NOT EXISTS (
         SELECT FROM pg_trigger
@@ -34,25 +36,31 @@ BEGIN
         AFTER INSERT ON public.codenexus_v2_contest_registrations
         FOR EACH ROW EXECUTE FUNCTION public.codenexus_v2_registration_standings_changed();
     END IF;
-    IF NOT EXISTS (
-        SELECT FROM pg_trigger
-        WHERE tgrelid = 'public.codenexus_v2_tasks'::regclass
-          AND tgname = 'codenexus_v2_completed_task_standings_changed'
-    ) THEN
-        CREATE TRIGGER codenexus_v2_completed_task_standings_changed
-        AFTER INSERT ON public.codenexus_v2_tasks
-        FOR EACH ROW WHEN (NEW.result IS NOT NULL)
-        EXECUTE FUNCTION public.codenexus_v2_result_standings_changed();
-    END IF;
-    IF NOT EXISTS (
-        SELECT FROM pg_trigger
-        WHERE tgrelid = 'public.codenexus_v2_tasks'::regclass
-          AND tgname = 'codenexus_v2_result_standings_changed'
-    ) THEN
-        CREATE TRIGGER codenexus_v2_result_standings_changed
-        AFTER UPDATE OF result ON public.codenexus_v2_tasks
-        FOR EACH ROW WHEN (OLD.result IS DISTINCT FROM NEW.result)
-        EXECUTE FUNCTION public.codenexus_v2_result_standings_changed();
-    END IF;
+    FOREACH task_table IN ARRAY ARRAY[
+        'public.codenexus_v2_tasks'::regclass, 'public.codenexus_v2_cpp_tasks'::regclass
+    ] LOOP
+        IF NOT EXISTS (
+            SELECT FROM pg_trigger
+            WHERE tgrelid = task_table
+              AND tgname = 'codenexus_v2_completed_task_standings_changed'
+        ) THEN
+            EXECUTE format(
+                'CREATE TRIGGER codenexus_v2_completed_task_standings_changed
+                AFTER INSERT ON %s
+                FOR EACH ROW WHEN (NEW.result IS NOT NULL)
+                EXECUTE FUNCTION public.codenexus_v2_result_standings_changed()', task_table);
+        END IF;
+        IF NOT EXISTS (
+            SELECT FROM pg_trigger
+            WHERE tgrelid = task_table
+              AND tgname = 'codenexus_v2_result_standings_changed'
+        ) THEN
+            EXECUTE format(
+                'CREATE TRIGGER codenexus_v2_result_standings_changed
+                AFTER UPDATE OF result ON %s
+                FOR EACH ROW WHEN (OLD.result IS DISTINCT FROM NEW.result)
+                EXECUTE FUNCTION public.codenexus_v2_result_standings_changed()', task_table);
+        END IF;
+    END LOOP;
 END;
 $$;

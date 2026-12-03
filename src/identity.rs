@@ -30,6 +30,10 @@ pub struct Principal {
 }
 
 impl Principal {
+    pub(crate) fn from_active_session(id: String, role: Role) -> Self {
+        Self { id, role }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

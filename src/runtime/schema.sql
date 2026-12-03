@@ -128,3 +128,32 @@ CREATE INDEX IF NOT EXISTS codenexus_v2_contest_standings
     ON public.codenexus_v2_submissions
         (contest_id, learner_id, problem_id, contest_received_at_us, id)
     WHERE contest_official;
+
+-- Keep C++ tasks outside the table used by Python-only workers. Existing
+-- submissions get the Python3 default, including inserts from older processes.
+ALTER TABLE public.codenexus_v2_submissions
+    ADD COLUMN IF NOT EXISTS language text NOT NULL DEFAULT 'python3'
+        CHECK (language IN ('python3', 'cpp'));
+
+CREATE TABLE IF NOT EXISTS public.codenexus_v2_cpp_tasks (
+    submission_id text PRIMARY KEY REFERENCES public.codenexus_v2_submissions (id),
+    queued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    attempt bigint NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    lease_until timestamptz,
+    result jsonb,
+    CHECK (
+        (attempt = 0 AND lease_until IS NULL AND result IS NULL)
+        OR (attempt > 0 AND ((lease_until IS NULL) <> (result IS NULL)))
+    )
+);
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_pending_cpp_tasks
+    ON public.codenexus_v2_cpp_tasks (queued_at, submission_id)
+    WHERE result IS NULL;
+
+CREATE OR REPLACE VIEW public.codenexus_v2_all_tasks AS
+    SELECT submission_id, queued_at, attempt, lease_until, result
+    FROM public.codenexus_v2_tasks
+    UNION ALL
+    SELECT submission_id, queued_at, attempt, lease_until, result
+    FROM public.codenexus_v2_cpp_tasks;

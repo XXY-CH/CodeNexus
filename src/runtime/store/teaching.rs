@@ -3,7 +3,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{score, Result, RunResult, Store};
-use crate::ide::{FormalSubmission, Language};
+use crate::ide::FormalSubmission;
 use crate::identity::{Principal, Role};
 use crate::judging::SubmissionContext;
 use crate::roster::{ClassLabel, RosterSnapshot};
@@ -120,13 +120,8 @@ impl Store {
         else {
             return Err("class-assignment context required".into());
         };
-        if principal.role() != Role::Student
-            || principal.id() != submission.learner_id()
-            || formal.language() != Language::Python3
-        {
-            return Err(
-                "class-assignment submissions require an authenticated Python3 learner".into(),
-            );
+        if principal.role() != Role::Student || principal.id() != submission.learner_id() {
+            return Err("class-assignment submissions require an authenticated learner".into());
         }
 
         let mut transaction = self
@@ -195,7 +190,7 @@ impl Store {
                  SELECT submission.id, submission.learner_id, submission.received_at,
                         task.result, submission.received_at <= $3 AS on_time
                  FROM public.codenexus_v2_submissions AS submission
-                 JOIN public.codenexus_v2_tasks AS task ON task.submission_id = submission.id
+                 JOIN public.codenexus_v2_all_tasks AS task ON task.submission_id = submission.id
                  WHERE submission.class_id = $1 AND submission.assignment_id = $2
              ), activity AS (
                  SELECT learner_id, bool_or(result IS NULL) AS has_pending,

@@ -4,25 +4,27 @@
 
 ## 年级、分班与任课老师
 
-登录仅接受已启用的学生或老师账号。服务端从账号库读取角色和 Argon2id 密码哈希，调用 `identity::login` 获得 `Principal`，教师报告和 IDE 入口使用此身份。会话签发与每次请求的认证由接入服务负责。
+登录仅接受已启用的学生或老师账号。可信配置端调用 `Store::create_account` 建立账号。登录调用 `open_session` 校验 Argon2id 密码并签发有效期 12 小时的令牌。数据库仅保存令牌摘要；接入服务每次请求用 `session_principal` 得到当前身份，通过 `close_session` 注销。禁用账号或重设密码会撤销所有旧会话。
 
-管理员属于教师。账号库里的 `admin` 和 `teacher` 均登录为 `Role::Teacher`。服务层从可信存储按学校加载当前管理员名单到 `SchoolAdministrators`，每次写入先调用 `SchoolRosters::administer`，再执行建班、重新分班或升年级并指定任课教师。撤权后再次操作时会使用更新后的名单。教师报告始终按所选学年的任课关系读取。
+管理员属于教师。账号库里的 `admin` 和 `teacher` 均登录为 `Role::Teacher`。可信配置端通过 `Store::set_school_admins` 保存本校管理员名单。管理端调用 `initialize_roster`、`regroup_roster`、`promote_roster` 创建数据库名册、重新分班和升年级，事务内核验学校授权、账号角色和启用状态。撤权后再次操作时会使用更新后的名单。教师报告始终按所选学年的任课关系读取。
 
 学校按学年和年级发布学生、班级与老师的名册。学年使用起始年份（如 2026 表示 2026–2027 学年）。高一可设 1、2、…、14 等数字班；高一升高二时按完整分班名单把每名学生分到一个选考班（A1、A2…）或学考班（B1、B2…）。新名单同时指定各班的任课老师，一位老师可教多个班，一个班可有多位老师。
 
-例如高一 1 班的甲、乙，下一学年可以分别进入 A1 和 B1，来自 2 班的丙也可加入 A1。高二升高三默认沿用 A/B 班号，新学年的任课老师单独指定。历史查询使用对应学年的名册。写入作业提交时使用名册返回的 `class_id`；教师查询报告时使用 `assignment::teacher_classroom_report` 校验该学年的任课关系。服务层负责认证身份、加载对应班级的作业题单并持久化名册。
+例如高一 1 班的甲、乙，下一学年可以分别进入 A1 和 B1，来自 2 班的丙也可加入 A1。高二升高三默认沿用 A/B 班号，新学年的任课老师单独指定。历史查询使用对应学年的名册。写入作业提交时使用名册返回的 `class_id`；教师查询报告时使用 `assignment::teacher_classroom_report` 校验该学年的任课关系。名册按学年持久保存，数据库重连后可重新加载。
 
 ## IDE 与提交结果
 
 服务层先载入调用者有权访问的题目版本、可用语言和公开样例，随后把已验证身份交给 `ide::run_public_sample` 或 `ide::submit`。前者生成单样例任务。执行成功后，`feedback::compare_sample_output` 可对照标准文本输出并返回首个不同的行号，输入输出预览最多各 4 KiB。特殊判题题目可由执行器提供样例判定。
 
-正式提交固定源码、语言、题目版本和接收时间。内存接口 `feedback::submission_feedback` 提供本人的中文状态提示。公开练习和班级作业的 Python 正式提交可送入下面的持久队列，调用 `Store::status` 查询自己的状态与分数。浏览器编辑器和 HTTP 服务待接入。
+正式提交固定源码、语言、题目版本和接收时间。内存接口 `feedback::submission_feedback` 提供本人的中文状态提示。公开练习、班级作业与比赛的 Python 和 C++ 正式提交可送入下面的持久队列，调用 `Store::status` 查询自己的状态与分数。浏览器编辑器和 HTTP 服务待接入。
 
-## 本地 Python 判题
+## 本地 Python 与 C++ 判题
 
-运行环境需要 PostgreSQL、Docker daemon 和本机已拉取的可信 Python 3.12 Alpine 镜像。服务端以 `Store::init` 建表，以 `Store::publish` 固定题号、版本和测试数据，再把 `ide::submit` 返回的正式提交传给 `Store::enqueue`。数据库用一个事务保存提交和任务。题目版本一经发布即不可更换用例。本阶段支持公开练习与课堂作业的 Python 判题、标准文本比对、固定的 2 秒用例执行预算，以及满分或零分；系统错误无分数。
+运行环境需要 PostgreSQL、Docker daemon 和本机已拉取的可信 Python 3.12 Alpine 镜像。服务端以 `Store::init` 建表，以 `Store::publish` 固定题号、版本和测试数据，再把 `ide::submit` 返回的正式提交传给 `Store::enqueue`。数据库用一个事务保存提交和任务。题目版本一经发布即不可更换用例。Worker 按标准文本比对结果，每个执行用例限时 2 秒；通过获满分，系统错误无分数。
 
 向 Worker 提供本地 PostgreSQL 的 `CODENEXUS_DATABASE_URL` 和可信的 `CODENEXUS_PYTHON_IMAGE`（可指定已拉取的镜像摘要）。运行 `cargo run --locked --bin codenexus-worker` 持续领取任务；附加 `-- --once` 最多处理一份提交，`-- --drain` 处理当前可领取的任务后退出。环境变量 `CODENEXUS_WORKER_CONCURRENCY` 指定并发数（1–64，默认 1）；持续运行和 drain 模式下每路使用独立数据库连接，同一提交内的用例顺序执行。Worker 需要操作 Docker daemon 的权限，学生代码则在无网络、无宿主挂载、非 root、限制内存和输出的独立 Linux 容器中执行。预期答案在 Worker 侧比较。数据库连接当前使用本地明文传输。
+
+C++ 使用 GNU C++17。在具备编译器的 Worker 上设置 `CODENEXUS_CPP_IMAGE`，值须为已拉取 GCC 镜像的完整摘要引用或本地镜像 ID。本轮在 GCC 14 镜像摘要 `sha256:6afe6f6b109bb84ff37dd4dc3ceee69cb617a2a99083cafff96d1efd62fb0b6d` 上完成验收。每次领取任务编译一次，每个用例以独立容器运行；只配置 Python 的 Worker 只领取 Python 任务。API 应只为学生开放部署中有对应 Worker 的语言。C++ 验收使用同样的数据库和镜像变量，执行 `cargo test --locked --test cpp_runtime -- --ignored`。
 
 要复现集成验收，准备一个独立的空测试库，通过 `CODENEXUS_TEST_DATABASE_URL` 指向它，配置上述镜像变量，然后运行：
 
@@ -34,9 +36,9 @@ cargo test --locked --test python_runtime python_runtime_postgres_docker -- --ig
 
 ## 班级作业判题和成绩单
 
-任课老师用 `Store::publish_assignment` 将已发布的题目版本布置给班级，同时保存截止时间和当学年的师生名册快照。学生通过 `Store::enqueue_assignment` 提交，服务端校验作者、班级成员身份、作业和题目版本。公开练习与作业共用判题队列，各自核算成绩。
+任课老师用 `Store::publish_roster_assignment` 按学校、年级、学年和班号从持久名册发布作业，同时保存截止时间和当学年的师生名册快照。学生通过 `Store::enqueue_assignment` 提交，服务端校验作者、班级成员身份、作业和题目版本。公开练习与作业共用判题队列，各自核算成绩。
 
-任课老师通过 `Store::assignment_report` 获取全班成绩，包括未交、待判、系统错误，以及按时和迟交两组中的最佳有效提交。以服务端收件时间判定截止，恰好在截止时收到也算按时。重新连接数据库后仍可查询。成绩报告使用发布时的名册，账号目录、授权更新和校级完整名册的存储由服务层提供。
+任课老师通过 `Store::assignment_report` 获取全班成绩，包括未交、待判、系统错误，以及按时和迟交两组中的最佳有效提交。以服务端收件时间判定截止，恰好在截止时收到也算按时。重新连接数据库后仍可查询。成绩报告使用发布时的名册，后续分班不改变历史作业的归属。
 
 在另一独立空测试库中运行 `cargo test --locked --test classroom_runtime classroom_runtime_postgres_docker -- --ignored --exact`，可验证从发布、并发交题到 Worker 判分和教师查分的流程。
 
@@ -77,3 +79,7 @@ assert_eq!(report.aggregate.tags[0].counts.attempt_count, 0);
 `judging` 负责内存中的判题租约、终态、重判和作业截止计分。`progression` 根据去重的公开练习通过数生成用户等级，并提供独立的题目难度标签。调用方负责持久化提交并原子更新租约。
 
 `uoj` 接收已解码的旧库提交行，保留来源编号、原始判定及未知值的诊断。随库的明文判定解码器适用于合成样本。实际 UOJ 文件、SQL 导入以及比赛对账属于迁移工具的职责。
+
+## UOJ 历史迁移
+
+旧库到 PostgreSQL 的快照导入、对账、重跑及未映射数据的处理见[迁移文档](docs/uoj-import.md)。可按显式清单激活在线账号，以及有题包的公开练习题版本。历史成绩保留来源，不计入在线刷题等级。
