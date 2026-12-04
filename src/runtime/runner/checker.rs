@@ -84,7 +84,12 @@ except BaseException:
     os._exit(125)
 "#;
 
-fn check_output(image: &str, checker: &str, case: &TestCase, actual: &[u8]) -> Result<RunResult> {
+pub(super) fn check_output(
+    image: &str,
+    checker: &str,
+    case: &TestCase,
+    actual: &[u8],
+) -> Result<RunResult> {
     let payload = serde_json::to_vec(&(checker, &case.input, &case.expected, actual))?;
     let (mut command, name) = docker_container(&[
         "--memory=128m",

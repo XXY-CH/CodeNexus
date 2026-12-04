@@ -4,9 +4,11 @@
 //! contracts. Shared implementations can solve different problems, and distinct
 //! implementations can solve the same problem.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use tree_sitter::{Node, Parser};
+use std::time::{Duration, Instant};
+use tree_sitter::{Node, ParseOptions, ParseState, Parser};
 
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_AST_NODES: usize = 12_000;
@@ -14,10 +16,13 @@ const MAX_AST_DEPTH: usize = 160;
 const MAX_FRAGMENT_NODES: usize = 180;
 const MAX_FRAGMENTS: usize = 256;
 const MIN_DISTINCT_FRAGMENTS: usize = 4;
+const MAX_PARSE_TIME: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Language {
+    #[serde(rename = "python3")]
     Python,
+    #[serde(rename = "cpp")]
     Cpp,
 }
 
@@ -27,7 +32,8 @@ pub struct ReferenceSolution<'a> {
     pub source: &'a str,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReferenceStatus {
     Usable,
     InsufficientStructure,
@@ -35,14 +41,15 @@ pub enum ReferenceStatus {
     LimitExceeded,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SimilarityStatus {
     StructuralCandidate,
     WeakEvidence,
     InsufficientEvidence,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct MatchEvidence {
     pub left_index: usize,
     pub right_index: usize,
@@ -56,7 +63,7 @@ pub struct MatchEvidence {
     pub distinct_linked_fragments: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ProblemSimilarity {
     pub status: SimilarityStatus,
     pub left_references: Vec<ReferenceStatus>,
@@ -148,7 +155,14 @@ fn profile(reference: &ReferenceSolution<'_>) -> (ReferenceStatus, Option<Profil
     parser
         .set_language(&grammar)
         .expect("bundled grammar uses a supported tree-sitter ABI");
-    let Some(tree) = parser.parse(reference.source, None) else {
+    let start = Instant::now();
+    let mut exhausted = |_: &ParseState| start.elapsed() >= MAX_PARSE_TIME;
+    let options = ParseOptions::new().progress_callback(&mut exhausted);
+    let Some(tree) = parser.parse_with_options(
+        &mut |offset, _| &reference.source.as_bytes()[offset..],
+        None,
+        Some(options),
+    ) else {
         return (ReferenceStatus::LimitExceeded, None);
     };
     if tree.root_node().has_error() {

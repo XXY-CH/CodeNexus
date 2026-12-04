@@ -11,6 +11,7 @@ pub enum AssignmentReceipt {
     Conflict,
     Invalid,
     LanguageDisabled,
+    DeadlinePassed,
 }
 
 impl Store {
@@ -48,14 +49,19 @@ impl Store {
             &id,
         ];
         let inserted = self.client.query_one(
-            "WITH inserted AS (
+            "WITH eligible AS (
+                SELECT class_id, assignment_id, problem_id, revision,
+                       floor(extract(epoch FROM statement_timestamp()))::bigint AS received_at,
+                       allow_late, deadline
+                FROM public.codenexus_v2_assignments
+                WHERE class_id = $1 AND assignment_id = $2 AND $3 = ANY(students)
+             ), inserted AS (
                 INSERT INTO public.codenexus_v2_submissions
                     (class_id, assignment_id, learner_id, assignment_request_key, language,
                      source, id, problem_id, revision, received_at)
-                SELECT class_id, assignment_id, $3, $4, $5, $6, $7, problem_id, revision,
-                       floor(extract(epoch FROM statement_timestamp()))::bigint
-                FROM public.codenexus_v2_assignments
-                WHERE class_id = $1 AND assignment_id = $2 AND $3 = ANY(students)
+                SELECT class_id, assignment_id, $3, $4, $5, $6, $7, problem_id, revision, received_at
+                FROM eligible
+                WHERE (allow_late OR received_at <= deadline)
                   AND public.codenexus_v2_language_enabled($5)
                 ON CONFLICT (class_id, assignment_id, learner_id, assignment_request_key)
                     WHERE assignment_request_key IS NOT NULL DO NOTHING
@@ -66,7 +72,8 @@ impl Store {
              ), cpp_tasks AS (
                  INSERT INTO public.codenexus_v2_cpp_tasks (submission_id)
                  SELECT id FROM inserted WHERE language = 'cpp'
-             ) SELECT EXISTS (SELECT FROM inserted)",
+             ) SELECT EXISTS (SELECT FROM inserted),
+                      EXISTS (SELECT FROM eligible WHERE NOT allow_late AND received_at > deadline)",
             params,
         )?;
         if inserted.get(0) {
@@ -87,6 +94,7 @@ impl Store {
         Ok(match existing {
             None => AssignmentReceipt::NotFound,
             Some(row) => match row.get::<_, Option<String>>(0) {
+                None if inserted.get(1) => AssignmentReceipt::DeadlinePassed,
                 None => AssignmentReceipt::LanguageDisabled,
                 Some(id) if row.get(1) => AssignmentReceipt::Queued(id),
                 Some(_) => AssignmentReceipt::Conflict,

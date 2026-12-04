@@ -241,7 +241,7 @@ fn parse_query<T: DeserializeOwned>(uri: &Uri) -> HttpResult<T> {
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-async fn parse_body<T: DeserializeOwned>(
+pub(super) async fn parse_body<T: DeserializeOwned>(
     state: &WebState,
     request: Request,
 ) -> HttpResult<Json<T>> {
@@ -313,7 +313,7 @@ enum AssignmentAction {
     Source(String),
 }
 
-fn found<T: Serialize>(value: Option<T>) -> Response {
+pub(super) fn found<T: Serialize>(value: Option<T>) -> Response {
     match value {
         Some(value) => Json(value).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -414,6 +414,13 @@ impl AssignmentAction {
                     AssignmentReceipt::Conflict => StatusCode::CONFLICT.into_response(),
                     AssignmentReceipt::Invalid => StatusCode::BAD_REQUEST.into_response(),
                     AssignmentReceipt::LanguageDisabled => language_disabled(),
+                    AssignmentReceipt::DeadlinePassed => {
+                        let mut response = StatusCode::CONFLICT.into_response();
+                        response
+                            .extensions_mut()
+                            .insert(ErrorCode("deadline_passed"));
+                        response
+                    }
                 }
             }
             Self::Grade => found(store.my_assignment_grade(actor, &class, &id)?),

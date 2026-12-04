@@ -8,6 +8,8 @@ use crate::runtime::runner::ExecutionLimits;
 use crate::runtime::store::{validate_judge_cases, Store};
 use crate::runtime::{Result, Subtask, TestCase};
 
+pub mod problem_similarity;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProblemPublication {
     Scoped,
@@ -244,6 +246,44 @@ impl Store {
             &[&problem, &revision, &principal.id()],
         )?;
         row.as_ref().map(author_detail).transpose()
+    }
+
+    /// Replace the draft's judge mode in a single owner-locked transaction.
+    pub fn set_draft_judge(
+        &mut self,
+        principal: &Principal,
+        problem: &str,
+        revision: &str,
+        checker: Option<&str>,
+        interactor: Option<&str>,
+    ) -> Result<()> {
+        if (checker.is_some() && interactor.is_some())
+            || checker.or(interactor).is_some_and(|source| {
+                source.trim().is_empty()
+                    || source.len() > crate::ide::MAX_SOURCE_BYTES
+                    || source.contains('\0')
+            })
+        {
+            return Err(AuthoringError::Invalid("invalid judge configuration").into());
+        }
+        let mut tx = self.client.transaction()?;
+        lock_owner(&mut tx, principal, problem)?;
+        let changed = tx.execute(
+            "UPDATE public.codenexus_v2_problem_drafts
+             SET checker_source=$3, interactor_source=$4 WHERE problem_id=$1 AND revision=$2",
+            &[&problem, &revision, &checker, &interactor],
+        )?;
+        if changed != 1 {
+            if tx.query_opt(
+                "SELECT 1 FROM public.codenexus_v2_problem_versions WHERE problem_id=$1 AND revision=$2",
+                &[&problem, &revision],
+            )?.is_some() {
+                return Err(AuthoringError::Conflict("revision already published").into());
+            }
+            return Err(AuthoringError::Missing("editable draft not found").into());
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Attach a trusted Python checker to this draft. `None` restores text judging.

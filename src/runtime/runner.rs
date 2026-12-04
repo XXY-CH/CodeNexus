@@ -16,6 +16,7 @@ pub use diagnostics::{compilation_diagnostic, CompilationDiagnostic};
 mod interactive;
 pub use interactive::{judge_interactive_case, judge_interactive_case_measured};
 mod sample;
+pub(crate) use sample::{execute_judged_sample, SampleJudge};
 pub use sample::{execute_public_sample, SampleExecution, TextPreview};
 
 /// Limits on one execution of learner code. Compiler resources are independent.

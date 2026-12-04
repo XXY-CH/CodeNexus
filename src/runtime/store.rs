@@ -34,8 +34,10 @@ pub use operations::{
 mod poll;
 mod practice;
 mod practice_batch;
+mod practice_rankings;
 pub use practice::PracticeReceipt;
 pub use practice_batch::{PracticeInput, MAX_PRACTICE_BATCH};
+pub use practice_rankings::{PracticeRankingEntry, PracticeRankingPage, RankingPreferences};
 mod sample;
 pub use sample::{CompletedSample, PreparedSample, SampleRequest};
 mod submission_source;
@@ -43,6 +45,7 @@ pub use submission_source::SubmissionSource;
 mod school;
 pub use accounts::{Registration, Session};
 pub use school::{MyClass, SchoolRosterError};
+mod homework;
 mod standings;
 mod teaching;
 pub use contest::{
@@ -50,6 +53,7 @@ pub use contest::{
     ContestListing, ContestOptions, ContestProblem, ContestProblemVersion, ContestRosterAudience,
     ContestRules, ContestScoreboard, ContestScoreboardRow,
 };
+pub use homework::{Homework, HomeworkDefinition, HomeworkProblem, HomeworkQuestion};
 pub use teaching::{
     AssignmentDefinition, AssignmentDetail, AssignmentGrade, AssignmentPage,
     AssignmentPublishError, AssignmentReport, AssignmentSubmissionSource, LearnerAssignmentReport,
@@ -158,12 +162,15 @@ impl Store {
         transaction.batch_execute(include_str!("contest_scoreboard.sql"))?;
         transaction.batch_execute(include_str!("accounts.sql"))?;
         transaction.batch_execute(include_str!("school.sql"))?;
+        transaction.batch_execute(include_str!("store/homework.sql"))?;
         transaction.batch_execute(include_str!("store/contest/eligibility.sql"))?;
         transaction.batch_execute(include_str!("store/catalog/authoring.sql"))?;
+        transaction.batch_execute(include_str!("store/catalog/problem_similarity.sql"))?;
         transaction.batch_execute(include_str!("store/legacy_history.sql"))?;
         transaction.batch_execute(include_str!("operations.sql"))?;
         transaction.batch_execute(include_str!("store/collections.sql"))?;
         transaction.batch_execute(include_str!("store/practice_evidence.sql"))?;
+        transaction.batch_execute(include_str!("store/practice_rankings.sql"))?;
         transaction.commit()?;
         Ok(())
     }

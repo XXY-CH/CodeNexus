@@ -1,6 +1,6 @@
 use super::{
-    compile_cpp_output, run_cpp, run_python, CaseOutput, ExecutionLimits, Result, RunResult,
-    OUTPUT_LIMIT,
+    checker::check_output, compile_cpp_output, judge_interactive_case, run_cpp, run_python,
+    CaseOutput, ExecutionLimits, LearnerProgram, Result, RunResult, TestCase, OUTPUT_LIMIT,
 };
 use crate::ide::{Language, PublicSampleJob, MAX_PREVIEW_BYTES};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,29 @@ pub struct SampleExecution {
     /// A one-based line number computed before display truncation.
     pub first_different_line: Option<usize>,
     pub diagnostic: Option<TextPreview>,
+    #[serde(default)]
+    pub judge_mode: SampleJudgeMode,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleJudgeMode {
+    #[default]
+    Text,
+    Checker,
+    Interactive,
+}
+
+pub(crate) enum SampleJudge<'a> {
+    Text,
+    Checker {
+        python_image: &'a str,
+        source: &'a str,
+    },
+    Interactive {
+        python_image: &'a str,
+        source: &'a str,
+    },
 }
 
 /// Blocking worker entry point. The caller supplies its configured image for the
@@ -45,7 +68,46 @@ pub fn execute_public_sample(
     job: &PublicSampleJob,
     limits: ExecutionLimits,
 ) -> Result<SampleExecution> {
+    execute_judged_sample(image, job, limits, SampleJudge::Text)
+}
+
+pub(crate) fn execute_judged_sample(
+    image: &str,
+    job: &PublicSampleJob,
+    limits: ExecutionLimits,
+    judge: SampleJudge<'_>,
+) -> Result<SampleExecution> {
     let sample = job.sample();
+    let case = TestCase {
+        input: sample.input().to_owned(),
+        expected: sample.expected().to_owned(),
+    };
+    if let SampleJudge::Interactive {
+        python_image,
+        source,
+    } = judge
+    {
+        let compiled = match job.language() {
+            Language::Python3 => None,
+            Language::Cpp => match compile_cpp_output(image, job.source())? {
+                Ok(program) => Some(program),
+                Err((result, stderr)) => {
+                    return Ok(interactive_feedback(
+                        job,
+                        result,
+                        (!stderr.is_empty())
+                            .then(|| TextPreview::new(&String::from_utf8_lossy(&stderr))),
+                    ))
+                }
+            },
+        };
+        let program = compiled
+            .as_ref()
+            .map_or_else(|| LearnerProgram::Python(job.source()), LearnerProgram::Cpp);
+        let result = judge_interactive_case(image, program, &case, limits, python_image, source)
+            .map_err(|(_, error)| error)?;
+        return Ok(interactive_feedback(job, result, None));
+    }
     let output = match job.language() {
         Language::Python3 => run_python(image, job.source(), sample.input(), limits, OUTPUT_LIMIT)?,
         Language::Cpp => match compile_cpp_output(image, job.source())? {
@@ -58,25 +120,38 @@ pub fn execute_public_sample(
             },
         },
     };
-    let result = output.verdict(sample.expected());
-    let actual = String::from_utf8_lossy(&output.stdout);
-    let first_different_line = if result == RunResult::WrongAnswer {
-        // An invalid byte and a literal replacement character are distinct even
-        // when they have the same browser preview.
-        let bad_utf8 = std::str::from_utf8(&output.stdout).err().map(|error| {
-            1 + output.stdout[..error.valid_up_to()]
-                .iter()
-                .filter(|b| **b == b'\n')
-                .count()
-        });
-        crate::feedback::compare_sample_output(job, &actual)
-            .first_different_line
-            .into_iter()
-            .chain(bad_utf8)
-            .min()
-    } else {
-        None
+    let (result, judge_mode) = match judge {
+        SampleJudge::Checker {
+            python_image,
+            source,
+        } => (
+            match output.failure {
+                Some(failure) => failure,
+                None => check_output(python_image, source, &case, &output.stdout)?,
+            },
+            SampleJudgeMode::Checker,
+        ),
+        _ => (output.verdict(sample.expected()), SampleJudgeMode::Text),
     };
+    let actual = String::from_utf8_lossy(&output.stdout);
+    let first_different_line =
+        if matches!(judge_mode, SampleJudgeMode::Text) && result == RunResult::WrongAnswer {
+            // An invalid byte and a literal replacement character are distinct even
+            // when they have the same browser preview.
+            let bad_utf8 = std::str::from_utf8(&output.stdout).err().map(|error| {
+                1 + output.stdout[..error.valid_up_to()]
+                    .iter()
+                    .filter(|b| **b == b'\n')
+                    .count()
+            });
+            crate::feedback::compare_sample_output(job, &actual)
+                .first_different_line
+                .into_iter()
+                .chain(bad_utf8)
+                .min()
+        } else {
+            None
+        };
     Ok(SampleExecution {
         job_id: job.id().to_owned(),
         sample_id: sample.id().to_owned(),
@@ -92,5 +167,24 @@ pub fn execute_public_sample(
                 RunResult::CompilationError | RunResult::RuntimeError
             ))
         .then(|| TextPreview::new(&String::from_utf8_lossy(&output.stderr))),
+        judge_mode,
     })
+}
+
+fn interactive_feedback(
+    job: &PublicSampleJob,
+    result: RunResult,
+    diagnostic: Option<TextPreview>,
+) -> SampleExecution {
+    SampleExecution {
+        job_id: job.id().to_owned(),
+        sample_id: job.sample().id().to_owned(),
+        result,
+        input: TextPreview::new(job.sample().input()),
+        expected: TextPreview::new(job.sample().expected()),
+        actual: None,
+        first_different_line: None,
+        diagnostic,
+        judge_mode: SampleJudgeMode::Interactive,
+    }
 }

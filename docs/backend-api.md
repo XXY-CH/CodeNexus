@@ -107,7 +107,7 @@ const firstStatus = await api(statusUrl);
 
 通过网关调用 `POST /v2/sample-runs`，登录身份须为学生。请求包含 `problem_id`、`revision`、`sample_id`、`language`、`source` 和 `scope`。公开练习使用 `{"kind":"practice"}`。课堂使用 `{"kind":"assignment","class_id":"…","assignment_id":"…"}`，比赛使用 `{"kind":"contest","contest_id":"…"}`。服务按当前会话和场景资格选择授权版本、公开样例和题目限额。
 
-成功时同步返回 `200`，字段为 `job_id`、`sample_id`、`result`、`input`、`expected`、`actual`、`first_different_line`、`diagnostic`。结果已持久化，可用同一账号调用 `GET /v2/sample-runs/{job_id}` 回查。文本预览为 `{text,truncated}`，最多 4096 UTF-8 字节。`actual`、`first_different_line` 和 `diagnostic` 可为 `null`。首个差异行从 1 起算，在截断预览前计算。编译错误、运行时错误和超时属于执行反馈，前端应读取 `result`。样例比较使用文本输出，正式交题可按题目的评测规则判定。试跑独立于正式队列、通过数、课堂成绩和比赛榜单。
+成功时同步返回 `200`，字段为 `job_id`、`sample_id`、`result`、`judge_mode`、`input`、`expected`、`actual`、`first_different_line`、`diagnostic`。结果已持久化，可用同一账号调用 `GET /v2/sample-runs/{job_id}` 回查。文本预览为 `{text,truncated}`，最多 4096 UTF-8 字节。`actual`、`first_different_line` 和 `diagnostic` 可为 `null`。文本模式的首个差异行从 1 起算，在截断预览前计算。样例按绑定版本的文本比较、checker 或交互模式执行。前端读取 `result` 判断编译错误、运行时错误和超时。试跑独立于正式队列、通过数、课堂成绩和比赛榜单。
 
 请求体上限 400 KiB，源码和执行输出上限各为 64 KiB。请求体读取限时 5 秒，网关等待执行服务响应最多 40 秒。单个账号同时执行一个试跑。失败或断线后可以再次发起请求，每次试跑使用新的服务端编号。网关未配置执行服务时返回 `404`。
 
@@ -347,7 +347,7 @@ const { model } = await api(analysisUrl, { method: "POST" });
 | `404` | `not_found` | 题目、绑定版本、公开样例或本人记录不可见，或详情及诊断尚不可用。 |
 | `405` | `method_not_allowed` | 请求方法与路由不匹配。 |
 | `408` / `413` | `request_timeout` / `payload_too_large` | 读请求体超时，或请求体或试跑源码过大。 |
-| `409` | `conflict` | 请求内容与原幂等请求或已存业务对象冲突。 |
+| `409` | `conflict` / `deadline_passed` | 请求内容与原幂等请求或已存业务对象冲突，或作业已过截止时间且禁止补交。 |
 | `415` | `unsupported_media_type` | 要求 JSON 的请求缺少对应媒体类型。 |
 | `422` | `unprocessable` / `language_disabled` | 语言未启用。课堂和赛事交题返回 `language_disabled` 和请求 ID，公开练习交题返回 `{"error":"language_disabled"}`。 |
 | `429` | `rate_limited` | 网关流量达到配额时按 `Retry-After` 的秒数重试。账号已有试跑正在执行时，也可等当前试跑结束再发起。 |
@@ -361,4 +361,11 @@ API 响应使用 `Cache-Control: no-store`。若入口按真实客户端地址�
 
 ## 当前 HTTP 范围
 
-浏览器 HTTP 已覆盖公开刷题、教师出题、校级名册、单题课堂作业、单条提交重判、赛事和教学分析。历史导入及校正重判通过 Rust 内核操作。个人提交历史可包含课堂或比赛场景的记录，已导入的历史成绩通过独立路由读取。相关内核能力见 [Rust 后端集成](backend-integration.md#可调用入口)。
+浏览器 HTTP 已覆盖公开刷题、教师出题、校级名册、单题课堂作业、提交重判、赛事和教学分析。以下接口补充这些入口。
+
+- 公开练习榜及已登录学生的班级榜见[排行榜](rankings.md)。
+- 多题作业的草稿、发布、补交规则和成绩汇总见[多题作业](multi-assignments.md)。
+- 教师提交参考解和复核结构相似候选见[相似题接口](similarity-api.md)。
+- 草稿判题模式、checker 与交互样例行为及按范围校正重判见[判题配置与校正重判](judge-admin-api.md)。
+
+历史导入由 Rust 内核和迁移脚本处理。个人提交历史可包含课堂或比赛场景的记录，导入的历史成绩通过独立路由读取。相关内核能力见 [Rust 后端集成](backend-integration.md#可调用入口)。

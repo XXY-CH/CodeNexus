@@ -44,8 +44,12 @@ func submission(index int) string {
 	return fmt.Sprintf("bench-sub-%d", index)
 }
 
-func request(address, id, token string) string {
-	return fmt.Sprintf("GET /v2/submissions/%s/status HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n\r\n", id, address, token)
+func request(address, id, token string, cookie bool) string {
+	auth := "Authorization: Bearer "
+	if cookie {
+		auth = "Cookie: __Host-codenexus_session="
+	}
+	return fmt.Sprintf("GET /v2/submissions/%s/status HTTP/1.1\r\nHost: %s\r\n%s%s\r\n\r\n", id, address, auth, token)
 }
 
 func token(index int) string {
@@ -54,7 +58,7 @@ func token(index int) string {
 	return base64.RawURLEncoding.EncodeToString(raw[:])
 }
 
-func open(address string, index int, sourcePort *atomic.Int32) (*client, error) {
+func open(address string, index int, sourcePort *atomic.Int32, cookie bool) (*client, error) {
 	dialer := net.Dialer{Timeout: 15 * time.Second}
 	var conn net.Conn
 	for {
@@ -91,7 +95,7 @@ func open(address string, index int, sourcePort *atomic.Int32) (*client, error) 
 		result, score := "accepted", 10000
 		want.State, want.Result, want.Score = "finished", &result, &score
 	}
-	return &client{conn, bufio.NewReaderSize(conn, 1024), request(address, id, token(index)), want}, nil
+	return &client{conn, bufio.NewReaderSize(conn, 1024), request(address, id, token(index), cookie), want}, nil
 }
 
 func (c *client) read(request string, code int) error {
@@ -251,7 +255,7 @@ func measure(clients []*client, phase string, round, reads int, interval time.Du
 	return result.Errors == 0
 }
 
-func run(addresses []string, count, rounds, sustained, pollRounds int) error {
+func run(addresses []string, count, rounds, sustained, pollRounds int, cookie bool) error {
 	clients := make([]*client, count)
 	defer func() {
 		for _, c := range clients {
@@ -273,7 +277,7 @@ func run(addresses []string, count, rounds, sustained, pollRounds int) error {
 	for range min(count, 128) {
 		setup.Go(func() {
 			for index := range jobs {
-				c, err := open(addresses[index%len(addresses)], index+1, sourcePort)
+				c, err := open(addresses[index%len(addresses)], index+1, sourcePort, cookie)
 				if err == nil {
 					clients[index] = c
 					err = c.read(c.request, http.StatusOK)
@@ -293,10 +297,10 @@ func run(addresses []string, count, rounds, sustained, pollRounds int) error {
 		}
 	}
 	emit(map[string]any{"phase": "connected_and_warmed", "connections": count, "seconds": time.Since(begin).Seconds()})
-	if err := clients[0].read(request(addresses[0], submission(2), token(1)), http.StatusNotFound); err != nil {
+	if err := clients[0].read(request(addresses[0], submission(2), token(1), cookie), http.StatusNotFound); err != nil {
 		return fmt.Errorf("ownership probe: %w", err)
 	}
-	if err := clients[0].read(request(addresses[0], submission(1), "invalid"), http.StatusUnauthorized); err != nil {
+	if err := clients[0].read(request(addresses[0], submission(1), token(0), cookie), http.StatusUnauthorized); err != nil {
 		return fmt.Errorf("authentication probe: %w", err)
 	}
 	emit(map[string]any{"phase": "access_probes", "cross_owner_status": 404, "invalid_token_status": 401})
@@ -330,6 +334,7 @@ func main() {
 	rounds := flag.Int("rounds", 3, "synchronized GET rounds")
 	sustained := flag.Int("sustained", 0, "back-to-back GETs per client after synchronized rounds")
 	pollRounds := flag.Int("poll-rounds", 0, "staggered GETs per client at 2.5-second intervals")
+	cookie := flag.Bool("cookie", false, "send browser session cookie instead of bearer authorization")
 	flag.Parse()
 	addresses := strings.Split(*binds, ",")
 	for _, address := range addresses {
@@ -339,11 +344,12 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	if *count < 2 || *rounds < 1 || *sustained < 0 || *pollRounds < 0 {
+	if *count < 2 || *rounds < 0 || *sustained < 0 || *pollRounds < 0 ||
+		(*rounds == 0 && *sustained == 0 && *pollRounds == 0) {
 		fmt.Fprintln(os.Stderr, "invalid benchmark counts")
 		os.Exit(2)
 	}
-	if err := run(addresses, *count, *rounds, *sustained, *pollRounds); err != nil {
+	if err := run(addresses, *count, *rounds, *sustained, *pollRounds, *cookie); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

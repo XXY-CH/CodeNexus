@@ -32,14 +32,20 @@ mod authoring;
 mod browser;
 #[path = "web/contests.rs"]
 mod contests;
+#[path = "web/homework.rs"]
+mod homework;
 #[path = "web/legacy.rs"]
 mod legacy;
 #[path = "web/operations.rs"]
 mod operations;
 #[path = "web/personal.rs"]
 mod personal;
+#[path = "web/problem_similarity.rs"]
+mod problem_similarity;
 #[path = "web/proxy.rs"]
 mod proxy;
+#[path = "web/rankings.rs"]
+mod rankings;
 #[path = "web/rosters.rs"]
 mod rosters;
 #[path = "web/teaching.rs"]
@@ -349,6 +355,9 @@ async fn main() -> Result<()> {
     )?;
     let samples = sample_proxy()?;
     let mut router = personal::router()
+        .merge(rankings::router())
+        .merge(homework::router())
+        .merge(problem_similarity::router())
         .merge(authoring::router())
         .merge(rosters::router())
         .merge(teaching::router())

@@ -1,4 +1,6 @@
-use super::{authorize, validate_rejudge_key, OperationScope, Principal, Result, Store};
+use super::{
+    authorize, validate_rejudge_key, OperationError, OperationScope, Principal, Result, Store,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub enum CorrectionContext<'a> {
@@ -96,7 +98,7 @@ impl Store {
             params,
         )? {
             if !row.get::<_, bool>(1) {
-                return Err("correction request key already used with different parameters".into());
+                return Err(OperationError::CorrectionKeyConflict.into());
             }
             return Ok(CorrectionOutcome::AlreadyRequested { submissions: row.get(0) });
         }
@@ -123,7 +125,7 @@ impl Store {
             return Ok(CorrectionOutcome::RevisionChanged);
         }
         if effective == request.judge_revision {
-            return Err("correction requires a different judge revision".into());
+            return Err(OperationError::SameCorrectionRevision.into());
         }
         if tx.query_opt(
             "SELECT 1 FROM public.codenexus_v2_problem_versions WHERE problem_id=$1 AND revision=$2

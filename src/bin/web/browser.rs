@@ -144,7 +144,7 @@ impl BrowserService {
         Ok(Self { jobs })
     }
 
-    async fn dispatch<T: Send + 'static>(
+    pub(super) async fn dispatch<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> std::result::Result<T, StatusCode> {

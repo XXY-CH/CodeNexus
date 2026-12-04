@@ -38,6 +38,10 @@ pub(super) fn router() -> Router<WebState> {
         .route("/v2/teacher/problems", get(problems))
         .route("/v2/teacher/problems/{id}/revisions", get(revisions))
         .route(
+            "/v2/teacher/problems/{id}/draft/judge",
+            put(save_judge).layer(DefaultBodyLimit::max(400 * 1024)),
+        )
+        .route(
             "/v2/teacher/problems/{id}/revisions/{revision}",
             get(released),
         )
@@ -56,11 +60,11 @@ pub(super) fn router() -> Router<WebState> {
         .route_layer(middleware::from_fn(browser::no_store))
 }
 
-fn token<'a>(state: &WebState, request: &'a Request) -> HttpResult<&'a str> {
+pub(super) fn token<'a>(state: &WebState, request: &'a Request) -> HttpResult<&'a str> {
     browser::authenticated_token(request.headers(), &state.origin, request.method())
 }
 
-async fn teacher(
+pub(super) async fn teacher(
     state: &WebState,
     token: &str,
     action: impl FnOnce(&mut Store, &Principal) -> Result<Response> + Send + 'static,
@@ -76,11 +80,11 @@ async fn teacher(
         .await
 }
 
-fn identifier(value: &str) -> bool {
+pub(super) fn identifier(value: &str) -> bool {
     value.len() <= 256 && !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
-fn valid_escapes(text: &str) -> bool {
+pub(super) fn valid_escapes(text: &str) -> bool {
     text.bytes().enumerate().all(|(index, byte)| {
         byte != b'%'
             || text
@@ -117,7 +121,7 @@ fn query<T: DeserializeOwned>(uri: &Uri) -> HttpResult<T> {
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-async fn body<T: DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
+pub(super) async fn body<T: DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
     Json::<T>::from_request(request, state)
         .await
         .map(|Json(value)| value)
@@ -219,6 +223,8 @@ struct AuthorDetail {
     problem: ProblemDetail,
     hidden_cases: Vec<TestCase>,
     subtasks: Vec<Subtask>,
+    checker_source: Option<String>,
+    interactor_source: Option<String>,
 }
 
 fn found(detail: Option<DraftDetail>) -> Response {
@@ -227,10 +233,42 @@ fn found(detail: Option<DraftDetail>) -> Response {
             problem: detail.problem,
             hidden_cases: detail.hidden_cases,
             subtasks: detail.subtasks,
+            checker_source: detail.checker_source,
+            interactor_source: detail.interactor_source,
         })
         .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum JudgeInput {
+    Text {},
+    Checker { source: String },
+    Interactive { source: String },
+}
+
+async fn save_judge(
+    State(state): State<WebState>,
+    path: std::result::Result<Path<String>, PathRejection>,
+    request: Request,
+) -> HttpResult<Response> {
+    let token = token(&state, &request)?.to_owned();
+    let id = parameter(path, request.uri())?;
+    let revision = revision(request.uri())?;
+    let input = timeout(Duration::from_secs(5), body(&state, request))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
+    teacher(&state, &token, move |store, viewer| {
+        let (checker, interactor) = match &input {
+            JudgeInput::Text {} => (None, None),
+            JudgeInput::Checker { source } => (Some(source.as_str()), None),
+            JudgeInput::Interactive { source } => (None, Some(source.as_str())),
+        };
+        changed(store.set_draft_judge(viewer, &id, &revision, checker, interactor))
+    })
+    .await
 }
 
 async fn draft(

@@ -151,7 +151,8 @@ def assert_student_problem(problem):
     assert problem["revision"] == REVISION
     assert problem["samples"] == [SAMPLE]
     serialized = json.dumps(problem)
-    for value in ("hidden_cases", HIDDEN["input"].strip(), HIDDEN["expected"].strip()):
+    for value in ("hidden_cases", "checker_source", "interactor_source",
+                  HIDDEN["input"].strip(), HIDDEN["expected"].strip()):
         assert value not in serialized, value
 
 

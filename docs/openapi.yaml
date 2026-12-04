@@ -925,7 +925,12 @@ paths:
         '401': { $ref: '#/components/responses/GatewayUnauthorized' }
         '403': { $ref: '#/components/responses/GatewayForbidden' }
         '404': { $ref: '#/components/responses/GatewayNotFound' }
-        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '409':
+          description: The idempotency key conflicts with a prior request, or the homework deadline has passed and late submissions are disabled (`deadline_passed`).
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GatewayError' }
         '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
         '415': { $ref: '#/components/responses/GatewayJsonRequired' }
         '422': { $ref: '#/components/responses/ClassroomLanguageDisabled' }
@@ -1303,6 +1308,490 @@ paths:
         '415': { $ref: '#/components/responses/GatewayJsonRequired' }
         '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
         '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/homework:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }]
+    get:
+      operationId: listHomework
+      description: Lists class homework visible to the caller. Drafts are visible to their creators.
+      security: [{ BrowserSession: [] }]
+      responses:
+        '200':
+          description: The caller's visible homework.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [homework]
+                properties:
+                  homework:
+                    type: array
+                    items: &homeworkDetail
+                      type: object
+                      required: [class_id, homework_id, definition, published, questions]
+                      properties:
+                        class_id: { type: string }
+                        homework_id: { type: string }
+                        definition: &homeworkDefinition
+                          type: object
+                          required: [title, deadline, allow_late, problems]
+                          additionalProperties: false
+                          properties:
+                            title: { type: string, minLength: 1, maxLength: 256 }
+                            deadline: { type: integer, format: int64, description: Deadline in Unix seconds. }
+                            allow_late: { type: boolean }
+                            problems:
+                              type: array
+                              maxItems: 100
+                              items:
+                                type: object
+                                required: [problem_id, revision]
+                                additionalProperties: false
+                                properties:
+                                  problem_id: { type: string, minLength: 1, maxLength: 256 }
+                                  revision: { type: string, minLength: 1, maxLength: 256 }
+                        published: { type: boolean }
+                        questions:
+                          type: array
+                          items:
+                            type: object
+                            required: [position, assignment_id]
+                            properties:
+                              position: { type: integer, minimum: 1 }
+                              assignment_id: { type: string }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/homework/{homework}:
+    parameters: &homeworkPath
+      - { $ref: '#/components/parameters/ClassId' }
+      - name: homework
+        in: path
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 128 }
+    get:
+      operationId: getHomework
+      security: [{ BrowserSession: [] }]
+      responses:
+        '200': &homeworkSuccess
+          description: The homework and its ordered published questions.
+          content:
+            application/json:
+              schema: *homeworkDetail
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    put:
+      operationId: saveHomeworkDraft
+      description: Creates or replaces a homework draft as an assigned teacher.
+      security: [{ BrowserSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: *homeworkDefinition
+      responses:
+        '200': *homeworkSuccess
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/homework/{homework}/publish:
+    parameters: *homeworkPath
+    post:
+      operationId: publishHomework
+      description: Publishes a homework draft with at least one pinned problem revision.
+      security: [{ BrowserSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '200': *homeworkSuccess
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/homework/{homework}/grade:
+    parameters: *homeworkPath
+    get:
+      operationId: getMyHomeworkGrade
+      description: Reads the enrolled learner's per-question grades in publication order and separate totals for on-time and late submissions.
+      security: [{ BrowserSession: [] }]
+      responses:
+        '200':
+          description: The learner's homework grades.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [questions, totals]
+                properties:
+                  questions:
+                    type: array
+                    items: { $ref: '#/components/schemas/LearnerAssignmentReport' }
+                  totals: &homeworkTotals
+                    type: object
+                    required: [on_time_basis_points, late_basis_points, max_basis_points]
+                    properties:
+                      on_time_basis_points: { type: integer, minimum: 0 }
+                      late_basis_points: { type: integer, minimum: 0 }
+                      max_basis_points: { type: integer, minimum: 0 }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/homework/{homework}/report:
+    parameters: *homeworkPath
+    get:
+      operationId: getHomeworkReport
+      description: Reads per-question class reports and totals for every enrolled learner as an assigned teacher.
+      security: [{ BrowserSession: [] }]
+      responses:
+        '200':
+          description: Reports in publication order and class-wide grade totals.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [questions, learners]
+                properties:
+                  questions:
+                    type: array
+                    items: { $ref: '#/components/schemas/AssignmentReport' }
+                  learners:
+                    type: array
+                    items:
+                      type: object
+                      required: [learner_id, totals]
+                      properties:
+                        learner_id: { type: string }
+                        totals: *homeworkTotals
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/rankings/practice:
+    get:
+      operationId: listPracticeRankings
+      summary: List public practice rankings
+      description: Ranks use distinct currently visible problem IDs with a current practice AC or a confirmed historical public AC. Equal scores share a rank. Pages reflect current committed data.
+      security: []
+      parameters:
+        - name: offset
+          in: query
+          schema: { type: integer, format: int64, minimum: 0, maximum: 9223372036854775707, default: 0 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Page of opted-in accounts with at least one solve
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries, next_offset]
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      required: [rank, display_name, solved]
+                      properties:
+                        rank: { type: integer, format: int64, minimum: 1 }
+                        display_name: { type: string }
+                        solved: { type: integer, format: int64, minimum: 1 }
+                  next_offset: { type: [integer, 'null'], format: int64, minimum: 0 }
+        '400': { description: Invalid pagination }
+        '503': { description: Database unavailable or busy }
+  /v2/me/ranking-preferences:
+    get:
+      operationId: getRankingPreferences
+      summary: Read the current account's practice ranking preference
+      security:
+        - Bearer: []
+        - BrowserSession: []
+      responses:
+        '200':
+          description: Public nickname or null when hidden
+          content:
+            application/json:
+              schema: &rankingPreferences
+                type: object
+                additionalProperties: false
+                required: [display_name]
+                properties:
+                  display_name:
+                    type: [string, 'null']
+                    maxLength: 128
+                    description: Public nickname trimmed to 1 to 128 UTF-8 bytes with no control characters. Null hides the account.
+        '401': { description: Session required }
+        '503': { description: Database unavailable or busy }
+    put:
+      operationId: putRankingPreferences
+      summary: Set or clear the current account's public practice nickname
+      description: With a browser session cookie, the request must include the same-origin Origin header.
+      security:
+        - Bearer: []
+        - BrowserSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: *rankingPreferences
+      responses:
+        '200':
+          description: Updated preference
+          content:
+            application/json:
+              schema: *rankingPreferences
+        '400': { description: Invalid preference }
+        '401': { description: Session required }
+        '403': { description: Browser session write failed origin verification }
+        '413': { description: Request body too large }
+        '415': { description: JSON content type required }
+        '503': { description: Database unavailable or busy }
+  /v2/teacher/problems/{id}/revisions/{revision}/reference-solutions:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 256 } }
+      - { name: revision, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 256 } }
+    get:
+      operationId: readProblemReferenceSolutions
+      description: Read private reference solutions for a revision authored by the requesting teacher.
+      security: [{ BrowserSession: [] }, { Bearer: [] }]
+      responses:
+        '200':
+          description: Private reference solutions in saved order.
+          content:
+            application/json:
+              schema: &referencesBody
+                type: object
+                required: [references]
+                additionalProperties: false
+                properties:
+                  references: &referenceList
+                    type: array
+                    maxItems: 4
+                    items:
+                      type: object
+                      required: [language, source]
+                      additionalProperties: false
+                      properties:
+                        language: { type: string, enum: [python3, cpp] }
+                        source: { type: string, minLength: 1, description: Nonblank UTF-8 source up to 65536 bytes without NUL. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: The session must belong to a teacher. }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    put:
+      operationId: replaceProblemReferenceSolutions
+      description: Replace an authored revision's private reference solutions. An empty list clears them.
+      security: [{ BrowserSession: [] }, { Bearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Origin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: *referencesBody
+      responses:
+        '204': { description: References replaced. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Teacher access or a valid browser Origin is required. }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/ReadTimeout' }
+        '413': { $ref: '#/components/responses/BodyTooLarge' }
+        '415': { description: Content-Type must be JSON. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/teacher/problems/similarity:
+    post:
+      operationId: compareProblemRevisions
+      description: Compare two accessible revisions. Only the author can use saved references and only the requesting teacher's temporary references are used.
+      security: [{ BrowserSession: [] }, { Bearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Origin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [left, right]
+              additionalProperties: false
+              properties:
+                left: &revisionKey
+                  type: object
+                  required: [problem_id, revision]
+                  additionalProperties: false
+                  properties:
+                    problem_id: { type: string, minLength: 1, maxLength: 256 }
+                    revision: { type: string, minLength: 1, maxLength: 256 }
+                right: *revisionKey
+                left_references: *referenceList
+                right_references: *referenceList
+      responses:
+        '200':
+          description: Structural comparison evidence.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, left_references, right_references, best_match, comparable_pairs]
+                properties:
+                  status: { type: string, enum: [structural_candidate, weak_evidence, insufficient_evidence] }
+                  left_references: &referenceStatuses
+                    type: array
+                    items: { type: string, enum: [usable, insufficient_structure, invalid_syntax, limit_exceeded] }
+                  right_references: *referenceStatuses
+                  comparable_pairs: { type: integer, minimum: 0, maximum: 16 }
+                  best_match:
+                    type: [object, 'null']
+                    required: [left_index, right_index, ordered_coverage, linked_coverage, distinct_shared_fragments, distinct_linked_fragments]
+                    properties:
+                      left_index: { type: integer, minimum: 0, maximum: 3 }
+                      right_index: { type: integer, minimum: 0, maximum: 3 }
+                      ordered_coverage: { type: number, minimum: 0, maximum: 1 }
+                      linked_coverage: { type: number, minimum: 0, maximum: 1 }
+                      distinct_shared_fragments: { type: integer, minimum: 0 }
+                      distinct_linked_fragments: { type: integer, minimum: 0 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Teacher access or a valid browser Origin is required. }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/ReadTimeout' }
+        '413': { $ref: '#/components/responses/BodyTooLarge' }
+        '415': { description: Content-Type must be JSON. }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/teacher/problems/{id}/draft/judge:
+    put:
+      operationId: setDraftJudgeMode
+      summary: Replace the judge mode of an owned draft
+      security: *requiredAuth
+      parameters:
+        - { $ref: '#/components/parameters/ProblemId' }
+        - { $ref: '#/components/parameters/AuthorRevision' }
+        - { $ref: '#/components/parameters/CookieWriteOrigin' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [mode]
+                  properties:
+                    mode: { const: text }
+                - type: object
+                  additionalProperties: false
+                  required: [mode, source]
+                  properties:
+                    mode: { type: string, enum: [checker, interactive] }
+                    source: { type: string, minLength: 1, description: Python source up to 65536 UTF-8 bytes. }
+      responses:
+        '204': { description: Draft judge configuration replaced. }
+        '400': { description: Invalid path or configuration. }
+        '401': { description: An authenticated session is required. }
+        '403': { description: Teacher access and a same-origin request are required. }
+        '404': { description: The draft is unavailable to this teacher. }
+        '409': { description: The revision has already been published. }
+        '413': { description: Request body too large. }
+  /v2/ops/corrections:
+    post:
+      operationId: correctJudgeRevision
+      summary: Correct the judge revision and requeue the affected submissions
+      security: *requiredAuth
+      parameters:
+        - { $ref: '#/components/parameters/CookieWriteOrigin' }
+        - name: school_id
+          in: query
+          schema: { type: string }
+          description: Use school administrator authority for assignments in this school. Omit for site operator authority.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [context, problem_id, original_revision, expected_judge_revision, judge_revision, request_id]
+              properties:
+                context:
+                  oneOf:
+                    - type: object
+                      additionalProperties: false
+                      required: [kind]
+                      properties:
+                        kind: { const: practice }
+                    - type: object
+                      additionalProperties: false
+                      required: [kind, class_id, assignment_id]
+                      properties:
+                        kind: { const: assignment }
+                        class_id: { type: string }
+                        assignment_id: { type: string }
+                    - type: object
+                      additionalProperties: false
+                      required: [kind, contest_id]
+                      properties:
+                        kind: { const: contest }
+                        contest_id: { type: string }
+                problem_id: { type: string }
+                original_revision: { type: string }
+                expected_judge_revision: { type: string }
+                judge_revision: { type: string }
+                request_id: { type: string, pattern: '^[A-Za-z0-9._-]{1,128}$' }
+      responses:
+        '202':
+          description: Correction recorded and matching submissions requeued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outcome, submissions]
+                properties:
+                  outcome: { const: requeued }
+                  submissions: { type: integer, minimum: 0 }
+        '200':
+          description: An identical correction was previously accepted for this operator and key.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outcome, submissions]
+                properties:
+                  outcome: { const: already_requested }
+                  submissions: { type: integer, minimum: 0 }
+        '400': { description: Invalid request or target already in effect. }
+        '401': { description: An authenticated session is required. }
+        '403': { description: Operator authority and a same-origin request are required. }
+        '404': { description: The correction scope or revision is unavailable. }
+        '409':
+          description: The expected judge revision changed or the request key was reused with different parameters.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  outcome: { const: revision_changed }
+        '413': { description: Request body too large. }
 components:
   securitySchemes:
     BrowserSession:
@@ -2017,11 +2506,13 @@ components:
         score_basis_points: { type: integer, minimum: 1, maximum: 10000 }
     AuthoredProblemDetail:
       type: object
-      required: [problem, hidden_cases, subtasks]
+      required: [problem, hidden_cases, subtasks, checker_source, interactor_source]
       properties:
         problem: { $ref: '#/components/schemas/ProblemDetail' }
         hidden_cases: &hiddenCases { type: array, maxItems: 256, items: { $ref: '#/components/schemas/TestCase' } }
         subtasks: &subtasks { type: array, items: { $ref: '#/components/schemas/Subtask' } }
+        checker_source: { type: [string, 'null'] }
+        interactor_source: { type: [string, 'null'] }
     ProblemDraftInput:
       type: object
       additionalProperties: false
@@ -2228,7 +2719,7 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unauthorized, forbidden, not_found, conflict, method_not_allowed, payload_too_large, request_timeout, unsupported_media_type, unprocessable, language_disabled, rate_limited, unavailable, request_failed]
+          enum: [invalid_request, unauthorized, forbidden, not_found, conflict, deadline_passed, method_not_allowed, payload_too_large, request_timeout, unsupported_media_type, unprocessable, language_disabled, rate_limited, unavailable, request_failed]
         request_id:
           $ref: '#/components/schemas/GatewayRequestId'
           description: Same value as the x-request-id response header.
@@ -2305,7 +2796,7 @@ components:
         - type: 'null'
     SampleExecution:
       type: object
-      required: [job_id, sample_id, result, input, expected, actual, first_different_line, diagnostic]
+      required: [job_id, sample_id, result, input, expected, actual, first_different_line, diagnostic, judge_mode]
       properties:
         job_id: { type: string }
         sample_id: { type: string }
@@ -2314,6 +2805,7 @@ components:
         expected: { $ref: '#/components/schemas/TextPreview' }
         actual: { $ref: '#/components/schemas/NullableTextPreview' }
         first_different_line: { type: [integer, 'null'], minimum: 1, description: One-based line number before preview truncation. }
+        judge_mode: { type: string, enum: [text, checker, interactive] }
         diagnostic: { $ref: '#/components/schemas/NullableTextPreview' }
     Credentials:
       type: object

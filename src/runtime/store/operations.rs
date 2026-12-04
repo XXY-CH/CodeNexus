@@ -226,6 +226,8 @@ impl Store {
 pub enum OperationError {
     InvalidKey,
     AccessDenied,
+    SameCorrectionRevision,
+    CorrectionKeyConflict,
 }
 
 impl std::fmt::Display for OperationError {
@@ -233,6 +235,10 @@ impl std::fmt::Display for OperationError {
         formatter.write_str(match self {
             Self::InvalidKey => "invalid rejudge request key",
             Self::AccessDenied => "operations access denied",
+            Self::SameCorrectionRevision => "correction requires a different judge revision",
+            Self::CorrectionKeyConflict => {
+                "correction request key already used with different parameters"
+            }
         })
     }
 }

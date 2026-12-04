@@ -90,9 +90,9 @@ def wait_server(process, binds):
             time.sleep(0.1)
 
 
-def loopback_binds():
+def loopback_binds(count=8):
     with ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(8)]
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
         for sock in sockets:
             sock.bind(("127.0.0.1", 0))
         return [f"127.0.0.1:{sock.getsockname()[1]}" for sock in sockets]
@@ -121,15 +121,25 @@ def main():
     parser.add_argument("--batch", type=int, default=256)
     parser.add_argument("--queue", type=int, default=40_000)
     parser.add_argument("--mixed", action="store_true", help="run concurrent classroom, contest and Python judging workload during the polling interval")
+    parser.add_argument("--web", action="store_true",
+                        help="poll through eight local codenexus-web gateways using browser session cookies")
     parser.add_argument("--python-image", default="public.ecr.aws/docker/library/python:3.12-alpine")
     parser.add_argument("--judge-workers", type=int, default=4, choices=range(1, 65), metavar="1..64")
     args = parser.parse_args()
     if args.mixed and (len(args.connections) != 1 or args.poll_rounds < 1):
         parser.error("mixed load needs one connection count and positive poll rounds")
-    if min(args.connections) < 2 or min(args.rounds, args.workers, args.batch, args.queue) < 1:
-        parser.error("use at least two connections and positive rounds, workers, batch, and queue")
-    if min(args.sustained_reads, args.poll_rounds) < 0:
-        parser.error("sustained reads and poll rounds must be nonnegative")
+    if args.mixed and args.web:
+        parser.error("web and mixed modes are measured separately")
+    if min(args.connections) < 2 or min(args.workers, args.batch, args.queue) < 1:
+        parser.error("use at least two connections and positive workers, batch, and queue")
+    if min(args.rounds, args.sustained_reads, args.poll_rounds) < 0:
+        parser.error("rounds, sustained reads, and poll rounds must be nonnegative")
+    if args.rounds == 0 and any(
+        not ((count <= 300 and args.sustained_reads) or
+             (count == max(args.connections) and args.poll_rounds))
+        for count in args.connections
+    ):
+        parser.error("each cohort needs at least one measured phase")
     binary = args.binary.resolve(strict=True)
     if shutil.which("go") is None:
         parser.error("Go is required to build the HTTP client")
@@ -152,7 +162,8 @@ def main():
         subprocess.run([ROOT / "target/release/codenexus-init"], check=True,
                        env=os.environ | {"CODENEXUS_DATABASE_URL": f"postgres://postgres:{password}@127.0.0.1:{port}/bench"})
         seed(container, max(args.connections), mixed=args.mixed)
-        binds = loopback_binds()
+        addresses = loopback_binds(16 if args.web else 8)
+        binds, web_binds = addresses[:8], addresses[8:]
         env = os.environ | {
             "CODENEXUS_DATABASE_URL": f"postgres://postgres:{password}@127.0.0.1:{port}/bench",
             "CODENEXUS_STATUS_BIND": ",".join(binds),
@@ -163,6 +174,24 @@ def main():
         with subprocess.Popen([binary], env=env) as server:
             try:
                 wait_server(server, binds)
+                if args.web:
+                    web_env = {key: value for key, value in env.items()
+                               if not key.startswith("CODENEXUS_WEB_")}
+                    web_env.update({
+                        "CODENEXUS_WEB_STATIC_DIR": str(ROOT / "prototype"),
+                        "CODENEXUS_WEB_POLL_RATE": "24000",
+                        "CODENEXUS_WEB_POLL_BURST": "32000",
+                        "CODENEXUS_WEB_POLL_UPSTREAM": "4096",
+                    })
+                    for address, upstream in zip(web_binds, binds, strict=True):
+                        gateway = subprocess.Popen([ROOT / "target/release/codenexus-web"], cwd=ROOT,
+                            env=web_env | {
+                                "CODENEXUS_WEB_BIND": address,
+                                "CODENEXUS_WEB_ORIGIN": f"http://{address}",
+                                "CODENEXUS_WEB_UPSTREAM": upstream,
+                            })
+                        stack.callback(stop_process, gateway)
+                        wait_server(gateway, [address])
                 if args.mixed:
                     env.update({
                         "CODENEXUS_TEST_DATABASE_URL": env["CODENEXUS_DATABASE_URL"],
@@ -192,13 +221,17 @@ def main():
                                   "docker_cpus": int(docker("info", "--format", "{{.NCPU}}")),
                                   "listeners": len(binds), "workers": args.workers,
                                   "batch": args.batch, "queue": args.queue,
+                                  "gateway_processes": len(web_binds),
+                                  "gateway_poll_rate_per_source": 24_000 if args.web else None,
+                                  "gateway_poll_burst_per_source": 32_000 if args.web else None,
+                                  "gateway_poll_upstream_per_process": 4096 if args.web else None,
                                   "judge_workers": args.judge_workers if args.mixed else 0}), flush=True)
                 for count in args.connections:
                     sustained = args.sustained_reads if count <= 300 else 0
                     poll_rounds = args.poll_rounds if count == max(args.connections) else 0
-                    subprocess.run([client, "--binds", ",".join(binds), "--connections", str(count),
+                    subprocess.run([client, "--binds", ",".join(web_binds or binds), "--connections", str(count),
                                     "--rounds", str(args.rounds), "--sustained", str(sustained),
-                                    "--poll-rounds", str(poll_rounds)],
+                                    "--poll-rounds", str(poll_rounds), *(["--cookie"] if args.web else [])],
                                    check=True, timeout=300 + 2.5 * poll_rounds, env=env)
                 if args.mixed and (workload.wait(timeout=180) != 0 or worker.poll() is not None):
                     raise RuntimeError("mixed workload failed")

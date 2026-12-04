@@ -177,7 +177,7 @@ impl Store {
             let identical: bool = transaction
                 .query_one(
                     "SELECT problem_id = $3 AND revision = $4 AND deadline = $5
-                            AND students = $6 AND teachers = $7
+                            AND students = $6 AND teachers = $7 AND homework_id IS NULL
                      FROM public.codenexus_v2_assignments
                      WHERE class_id = $1 AND assignment_id = $2",
                     params,
@@ -216,7 +216,7 @@ impl Store {
         let authorized = transaction.query_opt(
             "SELECT 1 FROM public.codenexus_v2_assignments
              WHERE class_id = $1 AND assignment_id = $2 AND problem_id = $3
-               AND revision = $4 AND $5 = ANY(students)",
+               AND revision = $4 AND $5 = ANY(students) AND homework_id IS NULL",
             &[
                 class_id,
                 assignment_id,
@@ -253,6 +253,7 @@ impl Store {
         let sql = format!(
             "SELECT class_id, assignment_id, problem_id, revision, deadline
             FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY({})
+              AND homework_id IS NULL
               AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
             ORDER BY assignment_id COLLATE \"C\" LIMIT $4",
             member_column(principal)
@@ -404,7 +405,7 @@ fn member_column(principal: &Principal) -> &'static str {
     }
 }
 
-fn assignment_grades(
+pub(super) fn assignment_grades(
     client: &mut impl postgres::GenericClient,
     class_id: &str,
     assignment_id: &str,

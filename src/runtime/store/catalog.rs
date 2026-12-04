@@ -4,6 +4,8 @@ use super::{Result, Store};
 use crate::runtime::runner::ExecutionLimits;
 use crate::{ide::PublicSample, progression::Difficulty};
 
+pub use authoring::problem_similarity;
+
 pub struct PublicProblem<'a> {
     pub problem_id: &'a str,
     pub revision: &'a str,

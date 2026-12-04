@@ -21,7 +21,7 @@ def check(problem_input, expected, actual):
 
 Worker 使用 `CODENEXUS_PYTHON_IMAGE` 为每个检查启动单独的只读、断网容器，限时 2 秒，内存限额 128 MiB。C++ 选手程序使用 `CODENEXUS_CPP_IMAGE`。选手程序收到该用例的输入。checker 源码、参考答案与故障详情只在 Worker 的判题流程中使用。学生状态接口返回判定与分数。
 
-IDE 的公开样例试跑按样例文本显示输出差异。正式判定使用提交时固定的题目版本。用以下命令复跑从教师发布、正式提交到读取结果的 PostgreSQL 与 Docker 验收。
+IDE 的公开样例试跑使用对应版本的判题模式和公开样例。正式判定使用提交时固定的题目版本。教师 HTTP 配置和样例反馈见 [判题配置与校正重判](judge-admin-api.md)。用以下命令复跑从教师发布、正式提交到读取结果的 PostgreSQL 与 Docker 验收。
 
 ```sh
 python3 scripts/verify_core.py --only special_judge

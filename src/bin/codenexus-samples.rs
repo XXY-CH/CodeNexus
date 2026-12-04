@@ -298,7 +298,7 @@ async fn run(
     let receipt = new_receipt().map_err(backend_error)?;
     let prepare_service = service.clone();
     let result = timeout(REQUEST_TIMEOUT, async {
-        let (prepared, image, admission) = service
+        let (prepared, image, python_image, admission) = service
             .database(false, move |store| {
                 let principal = student(store, &token)?;
                 let image = prepare_service
@@ -326,17 +326,23 @@ async fn run(
                     )
                     .map_err(preparation_error)?
                     .ok_or(StatusCode::NOT_FOUND)?;
-                Ok((prepared, image.to_owned(), admission))
+                let python_image = prepare_service.python.clone();
+                if prepared.requires_python_judge() && python_image.is_none() {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Ok((prepared, image.to_owned(), python_image, admission))
             })
             .await?;
         // Keep ownership of the execution slot through cleanup and persistence,
         // even if the gateway stops waiting for the result.
         let service = service.clone();
         task::spawn(async move {
-            let completed = task::spawn_blocking(move || prepared.execute(&image))
-                .await
-                .map_err(backend_error)?
-                .map_err(backend_error)?;
+            let completed = task::spawn_blocking(move || {
+                prepared.execute_with_python(&image, python_image.as_deref())
+            })
+            .await
+            .map_err(backend_error)?
+            .map_err(backend_error)?;
             service
                 .database(true, move |store| {
                     let _admission = admission;

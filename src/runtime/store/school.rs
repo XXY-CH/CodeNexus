@@ -159,6 +159,33 @@ impl Store {
         })
     }
 
+    pub(super) fn roster_class(
+        client: &mut impl GenericClient,
+        actor: &Principal,
+        class: &MyClass,
+    ) -> Result<ClassRoster> {
+        let label = parse_label(&class.label)?;
+        let row = client.query_opt(
+            "SELECT classes FROM public.codenexus_v2_school_rosters
+             WHERE school_id = $1 AND academic_year = $2 AND grade = $3
+             FOR SHARE",
+            &[
+                &class.school_id,
+                &i64::from(class.academic_year),
+                &i16::from(class.grade),
+            ],
+        )?;
+        let members = row
+            .map(|row| decode_classes(row.get(0)))
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .find(|roster| {
+                roster.label == label && roster.teachers.iter().any(|id| id == actor.id())
+            });
+        Ok(members.ok_or(super::AssignmentPublishError::ClassNotFound)?)
+    }
+
     /// Trusted provisioning entry point. An empty list revokes the school's grants.
     pub fn set_school_admins(&mut self, school_id: &str, teacher_ids: &[String]) -> Result<()> {
         let mut tx = self

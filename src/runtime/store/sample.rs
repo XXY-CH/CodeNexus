@@ -15,6 +15,8 @@ pub struct SampleRequest<'a> {
 pub struct PreparedSample {
     pub job: PublicSampleJob,
     pub limits: ExecutionLimits,
+    checker: Option<String>,
+    interactor: Option<String>,
 }
 
 impl Store {
@@ -58,9 +60,16 @@ impl Store {
             request.source,
             request.sample_id,
         )?;
+        let row = self.client.query_one(
+            "SELECT checker_source,interactor_source FROM public.codenexus_v2_problem_versions
+             WHERE problem_id=$1 AND revision=$2",
+            &[&request.problem_id, &request.revision],
+        )?;
         Ok(Some(PreparedSample {
             job,
             limits: detail.limits,
+            checker: row.get(0),
+            interactor: row.get(1),
         }))
     }
 }
@@ -81,8 +90,38 @@ impl CompletedSample {
 impl PreparedSample {
     /// Call on the worker pool, after releasing the preparation DB connection.
     pub fn execute(self, image: &str) -> Result<CompletedSample> {
+        let python_image = (self.job.language() == Language::Python3).then_some(image);
+        self.execute_with_python(image, python_image)
+    }
+
+    pub fn requires_python_judge(&self) -> bool {
+        self.checker.is_some() || self.interactor.is_some()
+    }
+
+    pub fn execute_with_python(
+        self,
+        image: &str,
+        python_image: Option<&str>,
+    ) -> Result<CompletedSample> {
+        use crate::runtime::runner::{execute_judged_sample, SampleJudge};
+        let judge = match (
+            self.checker.as_deref(),
+            self.interactor.as_deref(),
+            python_image,
+        ) {
+            (None, None, _) => SampleJudge::Text,
+            (Some(source), None, Some(python_image)) => SampleJudge::Checker {
+                python_image,
+                source,
+            },
+            (None, Some(source), Some(python_image)) => SampleJudge::Interactive {
+                python_image,
+                source,
+            },
+            _ => return Err("public sample judge is unavailable".into()),
+        };
         Ok(CompletedSample {
-            feedback: crate::runtime::runner::execute_public_sample(image, &self.job, self.limits)?,
+            feedback: execute_judged_sample(image, &self.job, self.limits, judge)?,
             owner: self.job.author_id().to_owned(),
         })
     }

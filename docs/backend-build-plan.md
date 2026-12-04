@@ -38,7 +38,7 @@
 | 教师出题 | 新增 `/v2/teacher/problems/{id}/draft` 的读写及 `/publish`、`/publication`；由 Core 草稿、发布和公开规则处理题面、难度、标签、限额及固定版本。`teacher_problem_revisions` 供教师选择版本。上传隐藏用例适用 [题包限额](judge-operations.md#题包大小)，返回面向学生的 DTO 只含题面和公开样例。 |
 | 班级、布置作业、核分及名册 | 新增 `GET /v2/me/classes`、`GET/POST /v2/classes/{class}/assignments`，作业详情下提供 `POST /submissions` 和 `GET /grade`、`/report`、`/report.csv`、`/submissions/{id}/source`。调用 `my_classes`、`my_assignments`、`assignment_detail`、`publish_roster_assignment`、`enqueue_assignment`、`my_assignment_grade`、`assignment_report`、`export_assignment_grades_csv` 和教师查提交方法。学校名册入口按学校与学年调用 `roster_snapshot`、`initialize_roster`、`promote_roster`、`regroup_roster`。 |
 | 比赛目录、创建、报名、成绩 | 新增 `GET/POST /v2/contests`、`GET /v2/contests/{contest}`，以及比赛详情下的 `POST /registration`、`/submissions`、`/unfreeze` 和 `GET /scoreboard`。使用 `contests`、`contest_info`、`publish_contest_with_options` 或 `publish_contest_with_eligibility`、`register_contest`、`enqueue_contest`、`contest_scoreboard` 或 `spectator_scoreboard`、`unfreeze_contest`。 |
-| 公开练习全站排名、全站搜索与多题作业 | 全站排名和搜索待定。现有个人公开通过数和赛事榜单另有用途，均无全站分页、排名或隐私契约。首版表单限定单题，按人报告显示一道题。多题、作业草稿和可配置补交开关需单独定义存储与发布行为。 |
+| 排名、相似题与多题作业 | HTTP 已提供[公开练习和班级排名](rankings.md)、[教师结构相似题复核](similarity-api.md)及[多题作业](multi-assignments.md)。多题作业支持草稿、固定题版、可配置补交及按题和按人成绩。全站搜索待定。 |
 
 ### 提交收件与错误
 
@@ -56,7 +56,7 @@
 
 首版同步等待一次有界试跑，成功时返回已保存的编号和结果。源码沿用 64 KiB，样例输出沿用 Core 的 64 KiB 上限。执行进程使用本地固定镜像，沿用无网络、CPU、内存、进程数和运行时约束，给 C++ 编译及 Docker 调用设单独预算。上线前用压测确定全局执行位和每用户限额。每个用户仅允许一个并发试跑，首版满载立即返回 429 或 503，且保留正式 Worker 容量。试跑超时或断线允许主动再跑，首版无需跨断线恢复排队；提交回执的持久化和幂等按正式交题契约验收。
 
-验证已知正确输出、首个差异、C++ 编译错误、超时及沙箱故障。传入任意样例 ID、伪造版本或访问他人编号时不能得到他人数据或隐藏用例。多解和交互题的公开样例仅有文本试跑保证，结果页面以正式判题为准。浏览器联调覆盖继续改码、视图切换保留草稿、刷新可查和按题收藏。停止正式 Worker 后恢复，验证已收件任务用原编号出分。部署 C++ 时用 `--enable-cpp` 和 `--check-languages` 验证本地镜像配置，再发真实 C++ 提交。
+验证已知正确输出、首个差异、C++ 编译错误、超时及沙箱故障。传入任意样例 ID、伪造版本或访问他人编号时不能得到他人数据或隐藏用例。公开样例按指定版本执行文本比较、checker 或交互协议。正式成绩仍由正式题包判定。浏览器联调覆盖继续改码、视图切换保留草稿、刷新可查和按题收藏。停止正式 Worker 后恢复，验证已收件任务用原编号出分。部署 C++ 时用 `--enable-cpp` 和 `--check-languages` 验证本地镜像配置，再发真实 C++ 提交。
 
 ### 第三阶段 · 教师出题与班级首发
 
@@ -66,7 +66,7 @@
 
 用两所学校演示越权失败、校级授权撤销、旧作业任课教师报告仍可见。用三个学生验收截止前最好成绩、迟交及未交，另验收待判、系统故障、同分按服务端收件时间及旧题版。CSV 对账报告行数和分值，考虑表格公式字段转义。发布修订后，旧提交和课堂仍可解释。完成浏览器操作并用真实 Worker 出分后交付班级试用。
 
-同阶段提供最小运维入口，供获授权教师按编号查询 `operational_submission` 并调用 `rejudge_submission`，批量校正后续接 `rejudge_with_correction`。校级只覆盖本校课堂，站点运维权限单独授权。验证旧租约收回、同键重试、待判期间的计分和原编号追踪。记录每路由错误率与延迟、队列长度和最老任务、租约超时、Worker 系统故障、重判次数及数据库连接占用。健康检查分别覆盖进程、数据库可读和 Worker 真正消费任务。
+运维接口提供按编号查询和重判，并提供[按范围校正判题版本](judge-admin-api.md)。校级只覆盖本校课堂，站点运维权限单独授权。验证旧租约收回、同键重试、待判期间的计分和原编号追踪。记录每路由错误率与延迟、队列长度和最老任务、租约超时、Worker 系统故障、重判次数及数据库连接占用。健康检查分别覆盖进程、数据库可读和 Worker 真正消费任务。
 
 ### 第四阶段 · 赛事与教学分析
 
