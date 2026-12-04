@@ -96,16 +96,14 @@ impl Store {
         Ok(matched)
     }
 
-    /// Compute evidence in PostgreSQL before calling the optional provider.
     /// Tags come from the assigned revision. Only judged outcomes contribute
     /// to attempt/pass counts. All enrolled learners contribute to participation.
-    pub fn assignment_analysis(
+    pub fn assignment_aggregate(
         &mut self,
         principal: &Principal,
         class_id: &str,
         assignment_id: &str,
-        provider: Option<&dyn InsightProvider>,
-    ) -> Result<Option<ClassroomAnalysis>> {
+    ) -> Result<Option<ClassroomAggregate>> {
         if principal.role() != Role::Teacher {
             return Ok(None);
         }
@@ -146,7 +144,20 @@ impl Store {
                     .ok_or("invalid enrolled learner count")?,
             },
         )?;
-        Ok(Some(analyze(summary, provider)))
+        Ok(Some(summary))
+    }
+
+    /// Synchronous convenience API for callers that own their Store.
+    pub fn assignment_analysis(
+        &mut self,
+        principal: &Principal,
+        class_id: &str,
+        assignment_id: &str,
+        provider: Option<&dyn InsightProvider>,
+    ) -> Result<Option<ClassroomAnalysis>> {
+        Ok(self
+            .assignment_aggregate(principal, class_id, assignment_id)?
+            .map(|aggregate| analyze(aggregate, provider)))
     }
 }
 

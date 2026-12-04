@@ -15,6 +15,8 @@ pub use catalog::{CatalogEntry, CatalogPage, ProblemDetail, PublicProblem};
 mod collections;
 pub use collections::{PersonalList, PersonalListsPage, ProblemShelf};
 mod contest;
+mod contest_submission;
+pub use contest_submission::ContestSubmissionReceipt;
 mod discovery;
 pub use discovery::{CatalogFilter, PracticeProgress};
 mod enqueue_batch;
@@ -23,7 +25,7 @@ mod judge_details;
 pub use judge_details::{CaseState, JudgeAttemptDetails, JudgeCaseRecord, JudgeGroupRecord};
 mod legacy_history;
 pub use history::{HistoryCursor, HistoryEntry, HistoryPage};
-pub use legacy_history::LegacyReceipt;
+pub use legacy_history::{LegacyHistoryPage, LegacyReceipt};
 mod operations;
 pub use operations::{
     CorrectionContext, CorrectionOutcome, CorrectionRequest, JudgeFault, JudgeFaultRecord,
@@ -44,9 +46,9 @@ pub use school::{MyClass, SchoolRosterError};
 mod standings;
 mod teaching;
 pub use contest::{
-    ContestDefinition, ContestEligibility, ContestFormat, ContestInfo, ContestListing,
-    ContestOptions, ContestProblem, ContestProblemVersion, ContestRosterAudience, ContestRules,
-    ContestScoreboard, ContestScoreboardRow,
+    ContestDefinition, ContestEligibility, ContestError, ContestFormat, ContestInfo,
+    ContestListing, ContestOptions, ContestProblem, ContestProblemVersion, ContestRosterAudience,
+    ContestRules, ContestScoreboard, ContestScoreboardRow,
 };
 pub use teaching::{
     AssignmentDefinition, AssignmentDetail, AssignmentGrade, AssignmentPage,

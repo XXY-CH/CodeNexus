@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use postgres::Transaction;
 use serde_json::{json, Value};
 
+use super::ContestError;
 use super::{Principal, Result, Role, Store};
 use crate::roster::{ClassLabel, RosterScope};
 use crate::runtime::store::school::{grade_number, lock_school};
@@ -74,7 +75,10 @@ impl<'a> ContestRosterAudience<'a> {
             )?
             .get::<_, bool>(0);
         if !allowed {
-            return Err("contest roster audience is unavailable to this teacher".into());
+            return Err(ContestError::AccessDenied(
+                "contest roster audience is unavailable to this teacher",
+            )
+            .into());
         }
         tx.execute(
             &format!(
@@ -105,7 +109,7 @@ impl ContestEligibility<'_> {
                 .iter()
                 .any(|id| id.trim().is_empty() || id.contains('\0'))
         {
-            return Err("invalid contest eligibility".into());
+            return Err(ContestError::Invalid("invalid contest eligibility").into());
         }
         let invitations: BTreeSet<_> = invited_students.iter().copied().collect();
         Ok(Some(json!({
@@ -137,7 +141,10 @@ impl ContestEligibility<'_> {
                 &[&invitations],
             )?;
             if accounts.len() != invitations.len() {
-                return Err("contest invitations require existing enabled student accounts".into());
+                return Err(ContestError::Invalid(
+                    "contest invitations require existing enabled student accounts",
+                )
+                .into());
             }
             if let Some(audience) = roster {
                 audience.snapshot(tx, organizer, contest_id)?;
@@ -184,7 +191,10 @@ impl Store {
         learner_id: &str,
     ) -> Result<()> {
         if organizer.role() != Role::Teacher || learner_id.contains('\0') {
-            return Err("contest invitation confirmation is unavailable".into());
+            return Err(ContestError::AccessDenied(
+                "contest invitation confirmation is unavailable",
+            )
+            .into());
         }
         let mut tx = self.client.transaction()?;
         let accounts = tx.query(
@@ -194,7 +204,10 @@ impl Store {
             &[&organizer.id(), &learner_id],
         )?;
         if accounts.len() != 2 {
-            return Err("contest invitation confirmation is unavailable".into());
+            return Err(ContestError::AccessDenied(
+                "contest invitation confirmation is unavailable",
+            )
+            .into());
         }
         let invitation = tx
             .query_opt(
@@ -205,7 +218,9 @@ impl Store {
              FOR UPDATE OF s",
                 &[&contest_id, &organizer.id(), &learner_id],
             )?
-            .ok_or("contest invitation confirmation is unavailable")?;
+            .ok_or(ContestError::AccessDenied(
+                "contest invitation confirmation is unavailable",
+            ))?;
         if invitation.get::<_, bool>(0) {
             tx.execute(
                 "UPDATE public.codenexus_v2_contest_eligible_students SET invitation_pending = false

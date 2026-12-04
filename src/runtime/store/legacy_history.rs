@@ -12,6 +12,12 @@ pub struct LegacyReceipt {
     pub source_score: Option<i32>,
 }
 
+#[derive(Serialize)]
+pub struct LegacyHistoryPage {
+    pub entries: Vec<LegacyReceipt>,
+    pub next: Option<i64>,
+}
+
 impl Store {
     /// Descending source IDs within one import. Use the last returned ID as `before`.
     pub fn legacy_history(
@@ -21,6 +27,18 @@ impl Store {
         before: Option<i64>,
         limit: u16,
     ) -> Result<Vec<LegacyReceipt>> {
+        Ok(self
+            .legacy_history_page(principal, instance, before, limit)?
+            .entries)
+    }
+
+    pub fn legacy_history_page(
+        &mut self,
+        principal: &Principal,
+        instance: &str,
+        before: Option<i64>,
+        limit: u16,
+    ) -> Result<LegacyHistoryPage> {
         if !(1..=100).contains(&limit) {
             return Err("history limit must be 1..100".into());
         }
@@ -30,10 +48,12 @@ impl Store {
              JOIN public.codenexus_v2_visible_catalog c ON c.problem_id=h.problem_id
              WHERE h.owner=$1 AND h.instance=$2 AND ($3::bigint IS NULL OR h.source_id<$3)
              ORDER BY h.source_id DESC LIMIT $4",
-            &[&principal.id(), &instance, &before, &i64::from(limit)],
+            &[&principal.id(), &instance, &before, &(i64::from(limit) + 1)],
         )?;
-        Ok(rows
+        let more = rows.len() > usize::from(limit);
+        let entries: Vec<_> = rows
             .into_iter()
+            .take(usize::from(limit))
             .map(|r| LegacyReceipt {
                 source_id: r.get(0),
                 problem_id: r.get(1),
@@ -42,6 +62,8 @@ impl Store {
                 status: r.get(4),
                 source_score: r.get(5),
             })
-            .collect())
+            .collect();
+        let next = entries.last().filter(|_| more).map(|row| row.source_id);
+        Ok(LegacyHistoryPage { entries, next })
     }
 }

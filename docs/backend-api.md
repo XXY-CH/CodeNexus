@@ -19,14 +19,14 @@ cargo run --locked --bin codenexus-web
 
 | 请求 | 成功响应 |
 |---|---|
-| `GET /v2/browser/bootstrap` | `200`，`{"viewer":null,"entries":["practice"]}` 或 `{"viewer":{"id":"demo-student","role":"student"},"entries":["practice","classroom"]}`。无效 Cookie 会被清除。 |
+| `GET /v2/browser/bootstrap` | `200`，`{"viewer":null,"entries":["practice"]}` 或 `{"viewer":{"id":"demo-student","role":"student"},"entries":["practice","classroom","contests"]}`。无效 Cookie 会被清除。 |
 | `POST /v2/browser/students` | 发送 `{"id":"demo-student","password":"demo-password"}`，返回 `201 {}`。随后调用登录。 |
 | `POST /v2/browser/session` | 发送相同结构的凭据，返回 `204`，设置会话 Cookie。再读取 bootstrap 获取身份。 |
 | `DELETE /v2/browser/session` | 返回 `204`，撤销当前 Cookie 对应会话并清除 Cookie。重复注销仍可成功。 |
 
 浏览器使用相对 URL 和同源凭据。登录设置 `__Host-codenexus_session`，属性为 `Secure; HttpOnly; SameSite=Lax; Path=/`。数据库中的会话有效期为 12 小时。浏览器会话写请求以及使用 Cookie 鉴权的交题、试跑、收藏和题单写请求，均要求浏览器自动附带的 `Origin` 与配置完全匹配。前端直接使用浏览器管理的 Cookie。对网关发送显式 `Authorization` 时，`/v2/browser/*` 以外的路由优先使用该请求头，即使其值无效。
 
-`viewer.role` 取 `student` 或 `teacher`。学生可自助注册，教师账号由可信配置流程创建。游客可读公开题面和语言配置。个人状态、详情、历史和进度以当前账号为准，教师身份自身不授予读取别人的提交的权限。站点运维与校级权限由服务端另行判定。导航入口向游客提供 `practice`，对已登录账号增加 `classroom`，对教师再增加 `authoring`。各接口独立校验权限。
+`viewer.role` 取 `student` 或 `teacher`。学生可自助注册，教师账号由可信配置流程创建。游客可读公开题面和语言配置。个人状态、详情、历史和进度以当前账号为准，教师身份自身不授予读取别人的提交的权限。站点运维与校级权限由服务端另行判定。导航入口向游客提供 `practice`，对已登录账号增加 `classroom` 和 `contests`，对教师再增加 `authoring`。各接口独立校验权限。
 
 直接接入 `codenexus-status` 的客户端向 `POST /v2/sessions` 发送同样的登录 JSON，读取 `200 {"token":"…"}`，再以 `Authorization: Bearer <token>` 调用个人接口。`POST /v2/students` 提供相同的注册操作。旧路由也可经网关使用，浏览器登录和注销使用上表的会话路由。
 
@@ -261,6 +261,69 @@ const status = await api(`/v2/submissions/${encodeURIComponent(submission_id)}/s
 
 使用 Cookie 写入草稿、发布范围、名册、作业和课堂提交时，浏览器自动附带的 `Origin` 必须匹配网关配置。
 
+## 赛事
+
+赛事接口需要登录。目录和详情返回时间、规则及当前账号的 `registration_open`、`registration_eligible`、`registered`、`organizer`。前端结合这些字段决定报名、选题和组织者操作的入口，接口独立校验权限。所有路径 ID 按单个路径段编码。
+
+| 请求 | 请求体与成功响应 |
+|---|---|
+| `GET /v2/contests` | `200 {contests,next}`，使用 `after` 和 `limit` 翻页，`limit` 取 1–100，默认 20。 |
+| `POST /v2/contests` | 教师发布赛事，返回 `200` 赛事详情。一致重试可成功。 |
+| `GET /v2/contests/{contest_id}` | `200` 赛事详情。以下路径追加到该 URL。 |
+| `GET /rules` | `200`，规则对象含 `format`、`penalty_minutes_per_wrong_before_first_ac`、`ranking`、`timing`、`freeze`。 |
+| `POST /register` | 有效学生报名，成功返回 `204`。当前仍具资格的已报名学生可重试。现有赛事的报名窗口关闭或学生无资格时返回 `409`。 |
+| `GET /invitations` | 组织者读取数据库升级后待确认的邀请，返回 `200 {invitations}`，数组元素为学生 ID。 |
+| `POST /invitations/{learner_id}/confirm` | 组织者确认已启用的受邀学生账号，成功返回 `204`。 |
+| `GET /problems` | `200 {problems}`，每项含 `problem_id`、`revision`。组织者可在赛前预览，已报名选手从开赛起可读。 |
+| `GET /problems/{problem_id}` | `200`，固定版本的题面，结构与公开题面相同。 |
+| `POST /problems/{problem_id}/submissions` | 已报名学生发送 `{revision,language,source}` 和 `Idempotency-Key`，返回 `202 {submission_id,received_at_us,official}`。 |
+| `GET /scoreboard` | `200 {contest_id,frozen,rows}`，每行包含 `learner_id`、`rank`、`solved`、`penalty_minutes`。IOI 行额外包含 `total_basis_points`、`problem_basis_points`。 |
+| `POST /unfreeze` | 组织者在比赛结束后解榜，成功返回 `204`。 |
+
+发布请求至少需要 `contest_id`、`starts_at`、`ends_at`、`problems`，赛题项为 `{problem_id,revision}`。可选 `title`、`freeze_at`、`format`（默认 `ACM`，也可用 `IOI`）、`registration_opens_at`（默认 0）、`registration_closes_at`（默认比赛结束）、`spectator_scoreboard`（默认 `false`）。默认开放资格，相当于 `eligibility: {"kind":"open"}`。受限资格使用 `{"kind":"restricted","invited_students":["demo-student"]}`，也可设置同对象内的 `roster`，其 `kind` 为 `school`、`grade` 或 `class`，带 `school_id`、`academic_year`，年级范围另带 `grade`，班级范围另带 `grade` 和 `class_label`。授权与名册取发布时的快照。
+
+赛程和报名时间为 Unix 秒，开始含边界，结束排除边界。收件返回数据库确定的 Unix 微秒。比赛结束时刻起的提交标为 `official: false`，可照常查分，但不计入排名。相同账号在同场赛事内重试同一次提交时，用相同键和原请求内容，收件编号、时间及正式标记均返回原值。同键改题、改版、改语言或改源码返回 `409`。
+
+配置 `freeze_at` 后，从该时刻起到组织者解榜，选手和已获旁观权限的登录者只能在榜单中看到封榜前收到的正式提交。组织者可查看实时榜。选手的评测详情和编译诊断在比赛结束后才可读取，配置了封榜时还须等组织者解榜。角色不符返回 `403`，资源不可访问返回 `404`，写入与当前业务状态冲突时返回 `409`。Cookie 写请求要求匹配的 `Origin`。ACM 罚时、IOI 得分和历史邀请语义见[赛事规则](contest-core.md)。
+
+```js
+const contestUrl = `/v2/contests/${encodeURIComponent(contestId)}`;
+await api(`${contestUrl}/register`, { method: "POST" });
+const problemUrl = `${contestUrl}/problems/${encodeURIComponent(problemId)}`;
+const problem = await api(problemUrl);
+const attempt = {
+  method: "POST",
+  headers: { "Idempotency-Key": crypto.randomUUID() },
+  json: { revision: problem.revision, language: "python3", source },
+};
+const receipt = await api(`${problemUrl}/submissions`, attempt);
+const status = await api(`/v2/submissions/${encodeURIComponent(receipt.submission_id)}/status`);
+const scoreboard = await api(`${contestUrl}/scoreboard`);
+```
+
+## 课堂教学分析
+
+在作业 URL 后追加 `/analysis`。`GET` 读取确定性统计，`POST` 在教师主动请求建议时调用，留空请求体。两者沿用报告的教师授权和作业发布快照。角色不符返回 `403`，找不到可访问的作业返回 `404`。使用 Cookie 调用 `POST` 时要求匹配的 `Origin`。
+
+成功响应是 `200 {aggregate,model}`。`aggregate.enrollment` 提供 `enrolled`、`submitted`、`unsubmitted`，包括已交但待判或评测系统故障的学生。整体及各标签的 `problem_count`、`attempt_count`、`learner_count`、`learner_problem_count`、`passed_learner_problem_count` 来自确定性汇总，成绩相关计数只使用有效评测结果。各标签另有 `tag` 和 `evidence_id`。
+
+| `model.status` | 含义 |
+|---|---|
+| `not_requested` | 读取统计时未请求建议。 |
+| `disabled` | 服务端未配置模型。 |
+| `no_evidence` | 缺少可发送给模型的标签证据。 |
+| `available` | `insights` 每项含 `observation`、`teaching_action` 和 `evidence_ids`，可以按证据 ID 关联本次统计。建议供教师参考。 |
+| `failed` | `error` 取 `invalid_configuration`、`busy`、`timeout`、`transport`、`invalid_response` 或 `{http_status}`，统计仍可用。 |
+
+通过 `CODENEXUS_WEB_ANALYSIS_ENDPOINT` 配置 OpenAI 兼容的完整 Chat Completions URL，`CODENEXUS_WEB_ANALYSIS_MODEL` 指定模型，`CODENEXUS_WEB_ANALYSIS_API_KEY` 按供应商要求提供。每个网关进程最多同时调用两次模型，调用超时为 10 秒。模型只接收汇总和获准的标签证据。学生标识、源码和隐藏数据保留在服务端。
+
+```js
+const analysisUrl = `${assignmentUrl}/analysis`;
+const { aggregate } = await api(analysisUrl);
+// On a teacher's explicit request for suggestions:
+const { model } = await api(analysisUrl, { method: "POST" });
+```
+
 ## 判题运维
 
 获授权的运维教师可调用下表接口。追加 `?school_id=...` 时仅操作指定学校的课堂提交，省略该参数时使用站点运维授权。
@@ -274,7 +337,7 @@ const status = await api(`/v2/submissions/${encodeURIComponent(submission_id)}/s
 
 ## 错误处理
 
-客户端先检查 HTTP 状态。`204` 成功响应为空。试跑、源码回访、编译诊断、收藏、题单、教师出题、校级名册、课堂和判题运维路由在网关处理后返回 `x-request-id`。这些路由的错误体为 `{"error":"not_found","request_id":"0123456789abcdef-0000000000000001"}` 一类 JSON，`request_id` 与响应头一致。进入路由前的网关限流、容量拒绝、可信代理头校验失败，以及试跑服务未配置时的 `404` 可返回空体。旧接口的大多数错误响应为空。
+客户端先检查 HTTP 状态。`204` 成功响应为空。试跑、源码回访、编译诊断、收藏、题单、教师出题、校级名册、课堂、判题运维、赛事及历史提交路由在网关处理后返回 `x-request-id`。这些路由的错误体为 `{"error":"not_found","request_id":"0123456789abcdef-0000000000000001"}` 一类 JSON，`request_id` 与响应头一致。进入路由前的网关限流、容量拒绝、可信代理头校验失败，以及试跑服务未配置时的 `404` 可返回空体。旧接口的大多数错误响应为空。
 
 | 状态 | 新路由错误码 | 含义 |
 |---|---|---|
@@ -286,12 +349,16 @@ const status = await api(`/v2/submissions/${encodeURIComponent(submission_id)}/s
 | `408` / `413` | `request_timeout` / `payload_too_large` | 读请求体超时，或请求体或试跑源码过大。 |
 | `409` | `conflict` | 请求内容与原幂等请求或已存业务对象冲突。 |
 | `415` | `unsupported_media_type` | 要求 JSON 的请求缺少对应媒体类型。 |
-| `422` | `unprocessable` / `language_disabled` | 语言未启用。课堂交题返回 `language_disabled` 和请求 ID，公开练习交题返回 `{"error":"language_disabled"}`。 |
+| `422` | `unprocessable` / `language_disabled` | 语言未启用。课堂和赛事交题返回 `language_disabled` 和请求 ID，公开练习交题返回 `{"error":"language_disabled"}`。 |
 | `429` | `rate_limited` | 网关流量达到配额时按 `Retry-After` 的秒数重试。账号已有试跑正在执行时，也可等当前试跑结束再发起。 |
 | `502` / `503` | `request_failed` / `unavailable` | 网关收到了不符合登录协议的上游成功响应，或队列、数据库、上游服务暂不可用。 |
 
 API 响应使用 `Cache-Control: no-store`。若入口按真实客户端地址执行认证限流，网关只在 TCP 对端匹配 `CODENEXUS_WEB_TRUSTED_PROXY` 时信任 `X-CodeNexus-Client-IP`，该代理应覆盖客户端传入的同名请求头。
 
+## 历史提交
+
+`GET /v2/me/legacy-submissions?instance=…` 读取当前账号关联到导入实例、且题目仍公开的历史记录。响应为 `200 {entries,next}`，每项包含 `source_id`、`problem_id`、`submitted_at`、`language`、`status`、`source_score`。时间文本、判定和可空分数沿用来源站点的数据含义。每页按 `source_id` 倒序，`limit` 取 1–100，默认 25。继续翻页时保留 `instance`，将 `next` 作为 `before`，直到 `next` 为 `null`。
+
 ## 当前 HTTP 范围
 
-浏览器 HTTP 已覆盖公开刷题、教师出题、校级名册、单题课堂作业和单条提交重判。比赛管理和正式交题、教学分析、校正重判及历史导入通过 Rust 内核提供。个人提交历史可包含课堂或比赛场景的记录。相关内核能力见 [Rust 后端集成](backend-integration.md#可调用入口)。
+浏览器 HTTP 已覆盖公开刷题、教师出题、校级名册、单题课堂作业、单条提交重判、赛事和教学分析。历史导入及校正重判通过 Rust 内核操作。个人提交历史可包含课堂或比赛场景的记录，已导入的历史成绩通过独立路由读取。相关内核能力见 [Rust 后端集成](backend-integration.md#可调用入口)。

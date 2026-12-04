@@ -142,7 +142,8 @@ fn scoped_submit(
 | `assignment_submission_history(actor, class_id, assignment_id, learner_id, before: Option<&HistoryCursor>, limit: u16)`、`assignment_submission_source(actor, class_id, assignment_id, submission_id)` | `Option<HistoryPage>`、`Option<AssignmentSubmissionSource>`。作业教师查询该范围的历史和原始源码，学生可查本人的作业历史。 |
 | `assignment_judge_history(actor, class_id, assignment_id, submission_id)` | `Vec<JudgeAttemptDetails>`。作业教师查询该提交已记录的判题尝试。 |
 | `export_assignment_grades_csv(actor, class_id, assignment_id: Option<&str>)` | `Option<String>`，教师导出一个作业或本人有权访问的该班作业 CSV。 |
-| `assignment_analysis(actor, class_id, assignment_id, provider: Option<&dyn InsightProvider>)` | `Option<ClassroomAnalysis>`。`classroom` 提供确定性聚合、可选 `InsightProvider` 和阻塞的 `OpenAiProvider`；外部建议的缺失或失败由结果枚举表达。 |
+| `assignment_aggregate(actor, class_id, assignment_id)` | `Option<ClassroomAggregate>`。按作业发布快照授权，读取参与、有效评测和标签统计。调用结束后可归还数据库连接，再调用 `classroom::analyze`。 |
+| `assignment_analysis(actor, class_id, assignment_id, provider: Option<&dyn InsightProvider>)` | `Option<ClassroomAnalysis>`。同步便捷入口。`classroom` 提供可选 `InsightProvider` 和阻塞的 `OpenAiProvider`。外部建议的缺失或失败由结果枚举表达。 |
 
 作业发布在事务内创建绑定，同一班级及作业 ID 的一致重试返回相同班级。新绑定允许当前公开版本、教师本人已发布版本或获授权的无作者旧版本。旧版本的可信授权入口为 `set_legacy_problem_grant(problem, revision, teacher, granted)`，撤销保留既有作业和赛事绑定。`similarity::compare_problems` 可比较同语言参考解的语法结构，入参中的 `similarity::Language` 属于相似度模块。
 
@@ -154,6 +155,7 @@ fn scoped_submit(
 | `contests(viewer, after: Option<&str>, limit: u16)`、`contest_info(viewer, contest_id)` | `ContestListing`、`Option<ContestInfo>`。含资格、报名状态、报名时段和规则。 |
 | `register_contest(principal, contest_id)` | `()`。符合资格的学生在报名期内报名，已报名且资格仍有效可以重试。 |
 | `contest_problems(viewer, contest_id)` | `Vec<ContestProblemVersion>`。按赛事权限列出绑定题目，再用 `scoped_problem` 取具体题面。 |
+| `submit_contest(principal, contest_id, problem_id, revision, key, language, source)` | `ContestSubmissionReceipt`。要求当前有效报名、比赛已开始、题目及版本符合绑定。成功返回 `Queued { id, received_at_us, official }`，收件时间为数据库 Unix 微秒。键在当前账号和赛事内唯一。一致重试返回原收件，内容不同返回 `Conflict`。 |
 | `contest_scoreboard(viewer, contest_id)`、`contest_scoreboard_batch(contest_id, viewers: &[&Principal])` | `Option<ContestScoreboard>`、`Vec<Option<Arc<ContestScoreboard>>>`。按当前查看者权限和冻结状态投影。批量结果与查看者顺序一致。 |
 | `unfreeze_contest(actor, contest_id)`、`contest_judge_history(actor, contest_id, submission_id)` | 组织者赛后解榜，或查询该提交的 `Vec<JudgeAttemptDetails>`。 |
 | `pending_contest_invitations(actor, contest_id)`、`confirm_contest_invitation(actor, contest_id, learner_id)` | 组织者读取升级后待确认的邀请 ID，或确认对应已启用学生账号。 |
@@ -167,7 +169,7 @@ fn scoped_submit(
 | `operational_submission(actor, scope: OperationScope, id)`、`operational_judge_history(actor, scope, id)` | `Option<OperationalSubmission>` 或 `Vec<JudgeAttemptDetails>`，含原绑定和实际判题版本及尝试记录。范围为 `School(school_id)` 或 `Site`。校级仅限本校课堂，站点覆盖公开练习、课堂和比赛。 |
 | `rejudge_submission(actor, scope, id, key)` | `RejudgeOutcome::{Requeued, AlreadyRequested, NotFound}`。使用当前实际判题版本，键作用域为同一操作人及提交编号。 |
 | `rejudge_with_correction(actor, scope, request: CorrectionRequest)` | `CorrectionOutcome`。指定 `context, problem_id, original_revision, expected_judge_revision, judge_revision, key`。同参数重试返回首次操作的数量，过期的预期版本返回 `RevisionChanged`，同键改参返回错误。 |
-| `legacy_history(principal, instance, before: Option<i64>, limit: u16)` | `Vec<LegacyReceipt>`。只读本人映射到当前公开题的历史记录，传原始提交 ID 翻页。[UOJ 导入及证据语义](uoj-import.md) |
+| `legacy_history(principal, instance, before: Option<i64>, limit: u16)`、`legacy_history_page(principal, instance, before, limit)` | 分别返回 `Vec<LegacyReceipt>` 和 `LegacyHistoryPage { entries, next }`。只读本人映射到当前公开题的历史记录，按原始提交 ID 倒序。还有记录时将 `next` 传给 `before`。[UOJ 导入及证据语义](uoj-import.md) |
 | `claim(lease_secs: i32)`、`claim_for(language, lease_secs)`、`claim_case(&Claim, index: usize)` | Worker 领取 `Option<Claim>`，按用例索引取 `TestCase`。默认 `claim` 面向 Python。领取含源码、有效版本、子任务和判题程序。 |
 | `renew(&Claim, lease_secs)`、`finish(&Claim, result)`、`finish_scored(&Claim, result, points)`、`finish_system_error(&Claim, fault)`、`finish_judged(&Claim, details, fault, diagnostic)`、`finish_compilation_error(&Claim, diagnostic)` | Worker 延长领取或写回结果，返回是否应用。判题结果与逐点记录原子提交，过期或已收回的领取不能覆盖新结果。 |
 

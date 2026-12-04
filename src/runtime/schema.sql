@@ -109,7 +109,14 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_contest_registrations (
 ALTER TABLE public.codenexus_v2_submissions
     ADD COLUMN IF NOT EXISTS contest_id text,
     ADD COLUMN IF NOT EXISTS contest_official boolean,
-    ADD COLUMN IF NOT EXISTS contest_received_at_us bigint;
+    ADD COLUMN IF NOT EXISTS contest_received_at_us bigint,
+    ADD COLUMN IF NOT EXISTS contest_request_key text CHECK (
+        contest_request_key IS NULL OR contest_id IS NOT NULL
+    );
+
+CREATE UNIQUE INDEX IF NOT EXISTS codenexus_v2_contest_request_key
+    ON public.codenexus_v2_submissions (contest_id, learner_id, contest_request_key)
+    WHERE contest_request_key IS NOT NULL;
 
 DO $$
 BEGIN

@@ -22,12 +22,18 @@ use url::{Host, Url};
 
 #[path = "shared/admission.rs"]
 mod admission;
+#[path = "web/analysis.rs"]
+mod analysis;
 #[path = "web/api_errors.rs"]
 mod api_errors;
 #[path = "web/authoring.rs"]
 mod authoring;
 #[path = "web/browser.rs"]
 mod browser;
+#[path = "web/contests.rs"]
+mod contests;
+#[path = "web/legacy.rs"]
+mod legacy;
 #[path = "web/operations.rs"]
 mod operations;
 #[path = "web/personal.rs"]
@@ -48,6 +54,7 @@ const CLIENT_IP_HEADER: &str = "x-codenexus-client-ip";
 #[derive(Clone)]
 struct WebState {
     browser: BrowserService,
+    analysis: analysis::Model,
     proxy: Proxy,
     samples: Option<SampleProxy>,
     origin: HeaderValue,
@@ -345,6 +352,9 @@ async fn main() -> Result<()> {
         .merge(authoring::router())
         .merge(rosters::router())
         .merge(teaching::router())
+        .merge(contests::router())
+        .merge(legacy::router())
+        .merge(analysis::router())
         .merge(operations::router());
     if samples.is_some() {
         router = router.merge(
@@ -361,6 +371,7 @@ async fn main() -> Result<()> {
         .layer(middleware::from_fn_with_state(limits, admit))
         .with_state(WebState {
             browser,
+            analysis: analysis::Model::from_env(),
             proxy,
             samples,
             origin,

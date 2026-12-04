@@ -28,7 +28,7 @@ use super::{api_errors::ErrorCode, browser, WebState};
 
 const ASSIGNMENTS: &str = "/v2/classes/{class}/assignments";
 const ASSIGNMENT: &str = "/v2/classes/{class}/assignments/{assignment}";
-const MAX_ID_BYTES: usize = 4096;
+pub(super) const MAX_ID_BYTES: usize = 4096;
 const MAX_PUBLISH_ID_BYTES: usize = 256;
 const MAX_JSON_BYTES: usize = MAX_SOURCE_BYTES * 6 + 4096;
 
@@ -213,7 +213,7 @@ async fn serve(
         .await
 }
 
-fn valid_escapes(value: &str) -> bool {
+pub(super) fn valid_escapes(value: &str) -> bool {
     value.bytes().enumerate().all(|(index, byte)| {
         byte != b'%'
             || value
@@ -223,7 +223,7 @@ fn valid_escapes(value: &str) -> bool {
     }) && percent_decode_str(value).decode_utf8().is_ok()
 }
 
-fn valid_id(value: &str, max: usize) -> bool {
+pub(super) fn valid_id(value: &str, max: usize) -> bool {
     value.len() <= max && !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
@@ -320,7 +320,7 @@ fn found<T: Serialize>(value: Option<T>) -> Response {
     }
 }
 
-fn language_disabled() -> Response {
+pub(super) fn language_disabled() -> Response {
     let mut response = StatusCode::UNPROCESSABLE_ENTITY.into_response();
     response
         .extensions_mut()

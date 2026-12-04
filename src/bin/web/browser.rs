@@ -182,11 +182,11 @@ impl BrowserService {
             .await
     }
 
-    pub(super) async fn dispatch_authenticated(
+    pub(super) async fn dispatch_authenticated<T: Send + 'static>(
         &self,
         token: &str,
-        action: impl FnOnce(&mut Store, &Principal) -> Result<Response> + Send + 'static,
-    ) -> std::result::Result<Response, StatusCode> {
+        action: impl FnOnce(&mut Store, &Principal) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<T, StatusCode> {
         let token = token.to_owned();
         self.dispatch(move |store| {
             store
@@ -298,8 +298,8 @@ async fn bootstrap(State(state): State<WebState>, headers: HeaderMap) -> Respons
         }
     };
     let entries: &[&str] = match principal.as_ref().map(Principal::role) {
-        Some(Role::Teacher) => &["practice", "classroom", "authoring"],
-        Some(Role::Student) => &["practice", "classroom"],
+        Some(Role::Teacher) => &["practice", "classroom", "authoring", "contests"],
+        Some(Role::Student) => &["practice", "classroom", "contests"],
         None => &["practice"],
     };
     let viewer = principal.map(|viewer| {

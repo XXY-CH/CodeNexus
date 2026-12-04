@@ -17,6 +17,26 @@ pub use eligibility::{ContestEligibility, ContestRosterAudience};
 
 pub(super) const MICROS_PER_SECOND: i64 = 1_000_000;
 
+#[derive(Debug)]
+pub enum ContestError {
+    Invalid(&'static str),
+    AccessDenied(&'static str),
+    Conflict(&'static str),
+}
+
+impl std::fmt::Display for ContestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Invalid(message) | Self::AccessDenied(message) | Self::Conflict(message) => {
+                message
+            }
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for ContestError {}
+
 pub struct ContestDefinition<'a> {
     pub contest_id: &'a str,
     pub starts_at: i64,
@@ -106,7 +126,7 @@ impl Store {
                 .is_some_and(|t| t > contest.ends_at)
             || contest.problems.is_empty()
         {
-            return Err("invalid contest definition".into());
+            return Err(ContestError::Invalid("invalid contest definition").into());
         }
 
         let mut requested_problems = BTreeSet::new();
@@ -115,7 +135,10 @@ impl Store {
                 || problem.revision.trim().is_empty()
                 || !requested_problems.insert(problem.problem_id)
             {
-                return Err("contest problem IDs must be unique and include revisions".into());
+                return Err(ContestError::Invalid(
+                    "contest problem IDs must be unique and include revisions",
+                )
+                .into());
             }
         }
 
@@ -150,7 +173,17 @@ impl Store {
                     principal,
                     problem.problem_id,
                     problem.revision,
-                )?;
+                )
+                .map_err(|error| {
+                    if error.is::<super::catalog::ProblemBindingUnavailable>() {
+                        ContestError::AccessDenied(
+                            "problem revision is unavailable for publication",
+                        )
+                        .into()
+                    } else {
+                        error
+                    }
+                })?;
                 transaction.execute(
                     "INSERT INTO public.codenexus_v2_contest_problems
                          (contest_id, problem_id, revision) VALUES ($1, $2, $3)",
@@ -170,7 +203,9 @@ impl Store {
                 )?
                 .get(0);
             if !identical {
-                return Err("contest already exists with different data".into());
+                return Err(
+                    ContestError::Conflict("contest already exists with different data").into(),
+                );
             }
             let rows = transaction.query(
                 "SELECT problem_id, revision FROM public.codenexus_v2_contest_problems
@@ -185,7 +220,10 @@ impl Store {
                 .map(|problem| (problem.problem_id, problem.revision))
                 .collect();
             if existing != requested {
-                return Err("contest already exists with different problem versions".into());
+                return Err(ContestError::Conflict(
+                    "contest already exists with different problem versions",
+                )
+                .into());
             }
         }
         transaction.commit()?;
@@ -214,7 +252,7 @@ impl Store {
             )?
             .is_none()
         {
-            return Err("contest registration is unavailable".into());
+            return Err(ContestError::Conflict("contest registration is unavailable").into());
         }
         transaction.commit()?;
         Ok(())
@@ -279,9 +317,10 @@ impl Store {
             &[&contest_id, &principal.id()],
         )?;
         if updated == 0 {
-            return Err(
-                "only the organizer of an ended contest can unfreeze its scoreboard".into(),
-            );
+            return Err(ContestError::Conflict(
+                "only the organizer of an ended contest can unfreeze its scoreboard",
+            )
+            .into());
         }
         Ok(())
     }

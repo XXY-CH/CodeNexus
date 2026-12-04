@@ -157,8 +157,19 @@ def verify(address, origin, database_url, sql):
     request("POST", SESSION, 401, payload=ALICE | {"password": "incorrect"}, headers=same_origin)
     alice = login(ALICE)
     bob = login(BOB)
-    viewer = {"viewer": {"id": ALICE["id"], "role": "student"}, "entries": ["practice", "classroom"]}
+    viewer = {"viewer": {"id": ALICE["id"], "role": "student"}, "entries": ["practice", "classroom", "contests"]}
     assert get(BOOTSTRAP, alice) == viewer
+    sql("""INSERT INTO codenexus_v2_legacy_receipts
+        (instance,source_id,owner,problem_id,submitted_at,language,status,source_score)
+        SELECT 'fixture',n,'web-alice',problem_id,'legacy time','Python3','Judged',100
+        FROM codenexus_v2_public_catalog CROSS JOIN generate_series(1,2) n;
+    """)
+    legacy = "/v2/me/legacy-submissions?instance=fixture&limit=1"
+    first_page = get(legacy, alice)
+    assert first_page["entries"][0]["source_id"] == 2 and first_page["next"] == 2
+    second_page = get(legacy + "&before=2", alice)
+    assert second_page["entries"][0]["source_id"] == 1 and second_page["next"] is None
+    assert get(legacy, bob) == {"entries": [], "next": None}
 
     wrong = {
         "problem_id": PROBLEM, "revision": "v1", "language": "python3",

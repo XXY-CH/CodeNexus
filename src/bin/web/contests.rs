@@ -1,0 +1,560 @@
+use std::collections::HashMap;
+
+use axum::{
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    http::{Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{on, MethodFilter, MethodRouter},
+    Json, Router,
+};
+use codenexus_core::{
+    ide::{Language, MAX_SOURCE_BYTES},
+    identity::{Principal, Role},
+    judging::SubmissionContext,
+    roster::{ClassLabel, Grade, RosterScope},
+    runtime::{
+        store::{
+            ContestDefinition, ContestEligibility, ContestError, ContestFormat, ContestInfo,
+            ContestOptions, ContestProblem, ContestRosterAudience, ContestSubmissionReceipt, Store,
+        },
+        Result,
+    },
+};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::json;
+
+use super::{
+    browser,
+    teaching::{language_disabled, valid_escapes, valid_id, MAX_ID_BYTES},
+    WebState,
+};
+
+type HttpResult<T> = std::result::Result<T, StatusCode>;
+
+#[derive(Clone, Copy)]
+enum Resource {
+    Directory,
+    Contest,
+    Rules,
+    Register,
+    Invitations,
+    Confirm,
+    Problems,
+    Problem,
+    Submit,
+    Scoreboard,
+    Unfreeze,
+}
+
+pub(super) fn router() -> Router<WebState> {
+    use MethodFilter as M;
+    use Resource::*;
+    const CONTEST: &str = "/v2/contests/{contest_id}";
+    Router::new()
+        .route("/v2/contests", route(M::GET.or(M::POST), Directory))
+        .route(CONTEST, route(M::GET, Contest))
+        .route(&format!("{CONTEST}/rules"), route(M::GET, Rules))
+        .route(&format!("{CONTEST}/register"), route(M::POST, Register))
+        .route(
+            &format!("{CONTEST}/invitations"),
+            route(M::GET, Invitations),
+        )
+        .route(
+            &format!("{CONTEST}/invitations/{{learner_id}}/confirm"),
+            route(M::POST, Confirm),
+        )
+        .route(&format!("{CONTEST}/problems"), route(M::GET, Problems))
+        .route(
+            &format!("{CONTEST}/problems/{{problem_id}}"),
+            route(M::GET, Problem),
+        )
+        .route(
+            &format!("{CONTEST}/problems/{{problem_id}}/submissions"),
+            route(M::POST, Submit),
+        )
+        .route(&format!("{CONTEST}/scoreboard"), route(M::GET, Scoreboard))
+        .route(&format!("{CONTEST}/unfreeze"), route(M::POST, Unfreeze))
+        .layer(DefaultBodyLimit::max(MAX_SOURCE_BYTES * 6 + 32768))
+}
+
+fn route(methods: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
+    on(
+        methods,
+        move |State(state): State<WebState>,
+              path: Path<HashMap<String, String>>,
+              request: Request| async move {
+            serve(state, resource, path.0, request)
+                .await
+                .into_response()
+        },
+    )
+}
+
+async fn serve(
+    state: WebState,
+    resource: Resource,
+    mut path: HashMap<String, String>,
+    request: Request,
+) -> HttpResult<Response> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let uri = request.uri();
+    let invalid = StatusCode::BAD_REQUEST;
+    if !valid_escapes(uri.path()) || uri.query().is_some_and(|query| !valid_escapes(query)) {
+        return Err(invalid);
+    }
+    let action = match resource {
+        Resource::Directory if request.method() != Method::POST => {
+            let Query(page) = Query::<DirectoryQuery>::try_from_uri(uri).map_err(|_| invalid)?;
+            let limit = page.limit.unwrap_or(20);
+            if !(1..=100).contains(&limit)
+                || page
+                    .after
+                    .as_deref()
+                    .is_some_and(|after| !valid_id(after, MAX_ID_BYTES))
+            {
+                return Err(invalid);
+            }
+            Action::List(page.after, limit)
+        }
+        _ if uri.query().is_some() => return Err(invalid),
+        Resource::Directory => Action::Publish(body::<PublishInput>(&state, request).await?),
+        _ => {
+            let mut take = |key| {
+                path.remove(key)
+                    .filter(|id| valid_id(id, MAX_ID_BYTES))
+                    .ok_or(invalid)
+            };
+            let contest = take("contest_id")?;
+            let action = match resource {
+                Resource::Contest => ContestAction::Info,
+                Resource::Rules => ContestAction::Rules,
+                Resource::Register => ContestAction::Register,
+                Resource::Invitations => ContestAction::Invitations,
+                Resource::Confirm => ContestAction::Confirm(take("learner_id")?),
+                Resource::Problems => ContestAction::Problems,
+                Resource::Problem => ContestAction::Problem(take("problem_id")?),
+                Resource::Submit => {
+                    let problem = take("problem_id")?;
+                    let mut keys = request.headers().get_all("idempotency-key").iter();
+                    let key = keys
+                        .next()
+                        .and_then(|value| value.to_str().ok())
+                        .filter(|value| {
+                            keys.next().is_none()
+                                && (1..=128).contains(&value.len())
+                                && value
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                        })
+                        .ok_or(invalid)?
+                        .to_owned();
+                    let input = body::<SubmissionInput>(&state, request).await?;
+                    if input.source.len() > MAX_SOURCE_BYTES {
+                        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    if input.source.trim().is_empty() || !valid_id(&input.revision, MAX_ID_BYTES) {
+                        return Err(invalid);
+                    }
+                    ContestAction::Submit(problem, key, input)
+                }
+                Resource::Scoreboard => ContestAction::Scoreboard,
+                Resource::Unfreeze => ContestAction::Unfreeze,
+                Resource::Directory => unreachable!(),
+            };
+            Action::Contest(contest, action)
+        }
+    };
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| action.run(store, actor))
+        .await
+}
+
+async fn body<T: DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
+    Json::<T>::from_request(request, state)
+        .await
+        .map(|Json(value)| value)
+        .map_err(|error| match error.status() {
+            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+            status => status,
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryQuery {
+    after: Option<String>,
+    limit: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishInput {
+    contest_id: String,
+    title: Option<String>,
+    starts_at: i64,
+    ends_at: i64,
+    freeze_at: Option<i64>,
+    #[serde(default)]
+    format: FormatInput,
+    #[serde(default)]
+    registration_opens_at: i64,
+    registration_closes_at: Option<i64>,
+    #[serde(default)]
+    spectator_scoreboard: bool,
+    problems: Vec<ProblemInput>,
+    #[serde(default)]
+    eligibility: EligibilityInput,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+enum FormatInput {
+    #[default]
+    Acm,
+    Ioi,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProblemInput {
+    problem_id: String,
+    revision: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum EligibilityInput {
+    #[default]
+    Open,
+    Restricted {
+        roster: Option<RosterInput>,
+        #[serde(default)]
+        invited_students: Vec<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RosterInput {
+    School {
+        school_id: String,
+        academic_year: u32,
+    },
+    Grade {
+        school_id: String,
+        academic_year: u32,
+        grade: u8,
+    },
+    Class {
+        school_id: String,
+        academic_year: u32,
+        grade: u8,
+        class_label: String,
+    },
+}
+
+enum Audience {
+    School(String, u32),
+    Grade(RosterScope),
+    Class(RosterScope, ClassLabel),
+}
+
+impl TryFrom<RosterInput> for Audience {
+    type Error = ContestError;
+
+    fn try_from(input: RosterInput) -> std::result::Result<Self, Self::Error> {
+        let invalid = ContestError::Invalid("invalid contest roster");
+        let (school_id, academic_year, grade, class) = match input {
+            RosterInput::School {
+                school_id,
+                academic_year,
+            } => (school_id, academic_year, None, None),
+            RosterInput::Grade {
+                school_id,
+                academic_year,
+                grade,
+            } => (school_id, academic_year, Some(grade), None),
+            RosterInput::Class {
+                school_id,
+                academic_year,
+                grade,
+                class_label,
+            } => (school_id, academic_year, Some(grade), Some(class_label)),
+        };
+        if !valid_id(&school_id, MAX_ID_BYTES) || academic_year == 0 {
+            return Err(invalid);
+        }
+        let Some(grade) = grade else {
+            return Ok(Self::School(school_id, academic_year));
+        };
+        let scope = RosterScope {
+            school_id,
+            academic_year,
+            grade: Grade::try_from(grade)
+                .map_err(|_| ContestError::Invalid("invalid contest roster grade"))?,
+        };
+        Ok(match class {
+            Some(label) => Self::Class(scope, label.parse().map_err(|_| invalid)?),
+            None => Self::Grade(scope),
+        })
+    }
+}
+
+impl Audience {
+    fn borrow(&self) -> ContestRosterAudience<'_> {
+        match self {
+            Self::School(school_id, academic_year) => ContestRosterAudience::School {
+                school_id,
+                academic_year: *academic_year,
+            },
+            Self::Grade(scope) => ContestRosterAudience::Grade(scope),
+            Self::Class(scope, label) => ContestRosterAudience::Class(scope, *label),
+        }
+    }
+}
+
+impl PublishInput {
+    fn publish(self, store: &mut Store, actor: &Principal) -> Result<Option<ContestInfo>> {
+        if !valid_id(&self.contest_id, MAX_ID_BYTES)
+            || self
+                .title
+                .as_deref()
+                .is_some_and(|title| !valid_id(title, 256))
+            || self.problems.iter().any(|problem| {
+                !valid_id(&problem.problem_id, MAX_ID_BYTES)
+                    || !valid_id(&problem.revision, MAX_ID_BYTES)
+            })
+        {
+            return Err(ContestError::Invalid("invalid contest publication").into());
+        }
+        let problems: Vec<_> = self
+            .problems
+            .iter()
+            .map(|problem| ContestProblem {
+                problem_id: &problem.problem_id,
+                revision: &problem.revision,
+            })
+            .collect();
+        let (eligible, audience, invited) = match self.eligibility {
+            EligibilityInput::Open => (false, None, Vec::new()),
+            EligibilityInput::Restricted {
+                roster,
+                invited_students,
+            } => {
+                if invited_students
+                    .iter()
+                    .any(|id| !valid_id(id, MAX_ID_BYTES))
+                {
+                    return Err(ContestError::Invalid("invalid contest invitation").into());
+                }
+                (
+                    true,
+                    roster.map(Audience::try_from).transpose()?,
+                    invited_students,
+                )
+            }
+        };
+        let invited: Vec<_> = invited.iter().map(String::as_str).collect();
+        let eligibility = if eligible {
+            ContestEligibility::Restricted {
+                roster: audience.as_ref().map(Audience::borrow),
+                invited_students: &invited,
+            }
+        } else {
+            ContestEligibility::Open
+        };
+        store.publish_contest_with_eligibility(
+            actor,
+            ContestDefinition {
+                contest_id: &self.contest_id,
+                starts_at: self.starts_at,
+                ends_at: self.ends_at,
+                freeze_at: self.freeze_at,
+                problems: &problems,
+            },
+            ContestOptions {
+                title: self.title.as_deref(),
+                format: match self.format {
+                    FormatInput::Acm => ContestFormat::Acm,
+                    FormatInput::Ioi => ContestFormat::Ioi,
+                },
+                registration_opens_at: self.registration_opens_at,
+                registration_closes_at: self.registration_closes_at,
+                spectator_scoreboard: self.spectator_scoreboard,
+            },
+            eligibility,
+        )?;
+        store.contest_info(actor, &self.contest_id)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmissionInput {
+    revision: String,
+    language: String,
+    source: String,
+}
+
+enum Action {
+    List(Option<String>, u16),
+    Publish(PublishInput),
+    Contest(String, ContestAction),
+}
+
+enum ContestAction {
+    Info,
+    Rules,
+    Register,
+    Invitations,
+    Confirm(String),
+    Problems,
+    Problem(String),
+    Submit(String, String, SubmissionInput),
+    Scoreboard,
+    Unfreeze,
+}
+
+impl Action {
+    fn run(self, store: &mut Store, actor: &Principal) -> Result<Response> {
+        let result = match self {
+            Self::List(after, limit) => {
+                Ok(Json(store.contests(actor, after.as_deref(), limit)?).into_response())
+            }
+            Self::Publish(input) if actor.role() == Role::Teacher => {
+                input.publish(store, actor).map(found)
+            }
+            Self::Publish(_) => Ok(StatusCode::FORBIDDEN.into_response()),
+            Self::Contest(contest, action) => action.run(store, actor, &contest),
+        };
+        match result {
+            Err(error) => {
+                let status = match error.downcast_ref::<ContestError>() {
+                    Some(ContestError::Invalid(_)) => StatusCode::BAD_REQUEST,
+                    Some(ContestError::AccessDenied(_)) => StatusCode::NOT_FOUND,
+                    Some(ContestError::Conflict(_)) => StatusCode::CONFLICT,
+                    None => return Err(error),
+                };
+                Ok(status.into_response())
+            }
+            result => result,
+        }
+    }
+}
+
+impl ContestAction {
+    fn run(self, store: &mut Store, actor: &Principal, contest: &str) -> Result<Response> {
+        match &self {
+            Self::Invitations | Self::Confirm(_) | Self::Unfreeze => {
+                if actor.role() != Role::Teacher {
+                    return Ok(StatusCode::FORBIDDEN.into_response());
+                }
+                if !store
+                    .contest_info(actor, contest)?
+                    .is_some_and(|info| info.organizer)
+                {
+                    return Ok(StatusCode::NOT_FOUND.into_response());
+                }
+            }
+            Self::Register | Self::Submit(_, _, _) if actor.role() != Role::Student => {
+                return Ok(StatusCode::FORBIDDEN.into_response());
+            }
+            _ => {}
+        }
+        Ok(match self {
+            Self::Info => found(store.contest_info(actor, contest)?),
+            Self::Rules => found(store.contest_info(actor, contest)?.map(|info| info.rules)),
+            Self::Register => match store.contest_info(actor, contest)? {
+                Some(_) => {
+                    store.register_contest(actor, contest)?;
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            },
+            Self::Invitations => {
+                Json(json!({ "invitations": store.pending_contest_invitations(actor, contest)? }))
+                    .into_response()
+            }
+            Self::Confirm(learner) => {
+                store.confirm_contest_invitation(actor, contest, &learner)?;
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Self::Problems => {
+                let problems = store.contest_problems(actor, contest)?;
+                if problems.is_empty() {
+                    StatusCode::NOT_FOUND.into_response()
+                } else {
+                    Json(json!({ "problems": problems })).into_response()
+                }
+            }
+            Self::Problem(problem) => found(store.scoped_problem(
+                actor,
+                &SubmissionContext::Contest {
+                    contest_id: contest.to_owned(),
+                },
+                &problem,
+            )?),
+            Self::Submit(problem, key, input) => {
+                submit(store, actor, contest, &problem, &key, input)?
+            }
+            Self::Scoreboard => found(store.contest_scoreboard(actor, contest)?),
+            Self::Unfreeze => {
+                store.unfreeze_contest(actor, contest)?;
+                StatusCode::NO_CONTENT.into_response()
+            }
+        })
+    }
+}
+
+fn submit(
+    store: &mut Store,
+    actor: &Principal,
+    contest: &str,
+    problem: &str,
+    key: &str,
+    input: SubmissionInput,
+) -> Result<Response> {
+    let language = match input.language.as_str() {
+        "python3" => Language::Python3,
+        "cpp" => Language::Cpp,
+        _ => return Ok(language_disabled()),
+    };
+    Ok(
+        match store.submit_contest(
+            actor,
+            contest,
+            problem,
+            &input.revision,
+            key,
+            language,
+            &input.source,
+        )? {
+            ContestSubmissionReceipt::Queued {
+                id,
+                received_at_us,
+                official,
+            } => (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "submission_id": id,
+                    "received_at_us": received_at_us,
+                    "official": official,
+                })),
+            )
+                .into_response(),
+            ContestSubmissionReceipt::NotFound => StatusCode::NOT_FOUND.into_response(),
+            ContestSubmissionReceipt::Conflict => StatusCode::CONFLICT.into_response(),
+            ContestSubmissionReceipt::Invalid => StatusCode::BAD_REQUEST.into_response(),
+            ContestSubmissionReceipt::LanguageDisabled => language_disabled(),
+        },
+    )
+}
+
+fn found<T: serde::Serialize>(result: Option<T>) -> Response {
+    match result {
+        Some(value) => Json(value).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
