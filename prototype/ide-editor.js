@@ -614,8 +614,8 @@ export function mountCodeEditor(container, options = {}) {
       </div>
       <div class="cn-editor__status-right">
         <span class="cn-editor__shortcut"><kbd class="cn-editor__kbd">⌘↵</kbd><span>提交</span></span>
-        <button class="cn-editor__btn cn-editor__btn--copy" type="button" data-editor-action="copy">复制代码</button>
-        <button class="cn-editor__btn" type="button" data-editor-action="reset">重置模板</button>
+        <button class="cn-editor__btn cn-editor__btn--copy" type="button" data-editor-action="copy">复制</button>
+        <button class="cn-editor__btn" type="button" data-editor-action="reset">重置</button>
       </div>
     </div>
   `;
@@ -642,7 +642,7 @@ export function mountCodeEditor(container, options = {}) {
 
   function getLineMetrics() {
     const cs = window.getComputedStyle(textarea);
-    const lineHeight = parseFloat(cs.lineHeight) || 22;
+    const lineHeight = parseFloat(cs.lineHeight) || 23;
     const padTop = (parseFloat(cs.paddingTop) || 16) + (parseFloat(cs.borderTopWidth) || 0);
     return { lineHeight, padTop };
   }
@@ -858,7 +858,7 @@ export function mountCodeEditor(container, options = {}) {
       if (copyTimer) window.clearTimeout(copyTimer);
       copyTimer = window.setTimeout(() => {
         if (destroyed) return;
-        copyBtn.textContent = "复制代码";
+        copyBtn.textContent = "复制";
         copyBtn.classList.remove("is-copied");
         copyTimer = null;
       }, 1500);

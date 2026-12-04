@@ -13,9 +13,8 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="preconnect" href="https://api.fontshare.com" crossorigin>
+  <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -24,7 +23,7 @@
   <div class="app-shell" id="app-shell">
     <aside class="sidebar" aria-label="主导航">
       <div class="sidebar__head">
-        <a class="brand" href="#view=problems" data-nav="problems" aria-label="CodeNexus 返回公开题库">
+        <a class="brand" href="#view=home" data-nav="home" aria-label="CodeNexus 返回首页">
           <svg class="brand__logo" viewBox="0 0 120 80" fill="none" aria-hidden="true">
             <path fill="currentColor" d="M30 20V30.2L20.2 40L30 49.8V60L11.8 41.8A2.55 2.55 0 0 1 11.8 38.2Z"/>
             <path fill="currentColor" d="M90 20V30.2L99.8 40L90 49.8V60L108.2 41.8A2.55 2.55 0 0 0 108.2 38.2Z"/>
@@ -55,14 +54,17 @@
       <nav class="sidebar__nav" id="sidebar-nav" aria-label="功能分组">
         <div class="nav-group">
           <div class="nav-group__label">公开练习</div>
-          <button class="nav-item" type="button" data-nav="problems" aria-current="page">
-            <span class="nav-item__label">公开题库</span>
+          <button class="nav-item" type="button" data-nav="home" aria-current="page">
+            <span class="nav-item__label">首页</span>
+          </button>
+          <button class="nav-item" type="button" data-nav="problems">
+            <span class="nav-item__label">题库</span>
           </button>
           <button class="nav-item" type="button" data-nav="ide">
-            <span class="nav-item__label">做题与判题</span>
+            <span class="nav-item__label">做题</span>
           </button>
           <button class="nav-item" type="button" data-nav="profile">
-            <span class="nav-item__label">个人主页</span>
+            <span class="nav-item__label">个人</span>
           </button>
         </div>
         <div class="nav-group">
@@ -95,7 +97,7 @@
             </svg>
           </button>
           <div class="breadcrumb" aria-label="当前位置">
-            <span class="breadcrumb__current" id="topbar-crumb">公开练习 / 公开题库</span>
+            <span class="breadcrumb__current" id="topbar-crumb">概览 / 首页</span>
           </div>
         </div>
 
@@ -119,7 +121,7 @@
       <main class="workspace" id="app-main" tabindex="-1">
         <header class="page-head">
           <div class="page-head__title">
-            <h1>公开题库</h1>
+            <h1>首页</h1>
           </div>
         </header>
       </main>
