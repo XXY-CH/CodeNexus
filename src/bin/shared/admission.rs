@@ -5,8 +5,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::Semaphore;
-
 struct Bucket {
     tokens: f64,
     updated: Instant,
@@ -23,16 +21,15 @@ pub(super) enum Admission {
     AtCapacity,
 }
 
-pub(super) struct AuthAdmission {
+pub(super) struct IpAdmission {
     peers: Mutex<Peers>,
     rate: f64,
     burst: f64,
     capacity: usize,
-    pub(super) uploads: Semaphore,
 }
 
-impl AuthAdmission {
-    pub(super) fn new(rate: usize, burst: usize, capacity: usize, uploads: usize) -> Self {
+impl IpAdmission {
+    pub(super) fn new(rate: usize, burst: usize, capacity: usize) -> Self {
         Self {
             peers: Mutex::new(Peers {
                 buckets: HashMap::new(),
@@ -41,7 +38,6 @@ impl AuthAdmission {
             rate: rate as f64,
             burst: burst as f64,
             capacity,
-            uploads: Semaphore::new(uploads),
         }
     }
 

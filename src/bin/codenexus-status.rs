@@ -7,11 +7,11 @@ use std::{
     time::Duration,
 };
 
-#[path = "status/auth.rs"]
-mod auth;
+#[path = "shared/admission.rs"]
+mod admission;
 #[path = "status/practice.rs"]
 mod practice;
-use auth::{Admission, AuthAdmission};
+use admission::{Admission, IpAdmission};
 use bytes::Bytes;
 use codenexus_core::runtime::{
     poll::{PollConfig, PollDispatcher, PollOutcome},
@@ -46,7 +46,8 @@ async fn route(
     pool: &PollDispatcher,
     personal: &PracticeService,
     uploads: &Semaphore,
-    auth: &AuthAdmission,
+    auth: &IpAdmission,
+    auth_uploads: &Semaphore,
     peer: IpAddr,
 ) -> Response<Full<Bytes>> {
     let empty = |status| reply(status, Bytes::new());
@@ -84,7 +85,7 @@ async fn route(
                 }
                 Admission::AtCapacity => return empty(StatusCode::SERVICE_UNAVAILABLE),
             }
-            let Ok(permit) = auth.uploads.try_acquire() else {
+            let Ok(permit) = auth_uploads.try_acquire() else {
                 return empty(StatusCode::SERVICE_UNAVAILABLE);
             };
             permit
@@ -240,12 +241,16 @@ async fn main() -> Result<()> {
         auth_setting("CODENEXUS_AUTH_WORKERS", 2, 32)?,
         auth_setting("CODENEXUS_AUTH_QUEUE", 64, 4096)?,
     )?;
-    let auth = Arc::new(AuthAdmission::new(
+    let auth = Arc::new(IpAdmission::new(
         auth_setting("CODENEXUS_AUTH_RATE", 16, 10_000)?,
         auth_setting("CODENEXUS_AUTH_BURST", 64, 100_000)?,
         auth_setting("CODENEXUS_AUTH_PEERS", 16_384, 100_000)?,
-        auth_setting("CODENEXUS_AUTH_UPLOADS", 16, 4096)?,
     ));
+    let auth_uploads = Arc::new(Semaphore::new(auth_setting(
+        "CODENEXUS_AUTH_UPLOADS",
+        16,
+        4096,
+    )?));
     let pool =
         Arc::new(tokio::task::spawn_blocking(move || PollDispatcher::new(&url, config)).await??);
     let limit = setting("CODENEXUS_STATUS_CONNECTIONS", 40000)?;
@@ -263,6 +268,7 @@ async fn main() -> Result<()> {
         let personal = personal.clone();
         let uploads = uploads.clone();
         let auth = auth.clone();
+        let auth_uploads = auth_uploads.clone();
         listeners.spawn(async move {
             loop {
                 let (stream, peer) = listener.accept().await?;
@@ -274,12 +280,22 @@ async fn main() -> Result<()> {
                 let personal = personal.clone();
                 let uploads = uploads.clone();
                 let auth = auth.clone();
+                let auth_uploads = auth_uploads.clone();
                 let peer = peer.ip().to_canonical();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let service = service_fn(|request| async {
                         Ok::<_, Infallible>(
-                            route(request, &pool, &personal, &uploads, &auth, peer).await,
+                            route(
+                                request,
+                                &pool,
+                                &personal,
+                                &uploads,
+                                &auth,
+                                &auth_uploads,
+                                peer,
+                            )
+                            .await,
                         )
                     });
                     let _ = http1::Builder::new()

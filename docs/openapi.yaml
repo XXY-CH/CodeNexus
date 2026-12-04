@@ -1,0 +1,521 @@
+openapi: 3.1.0
+info:
+  title: CodeNexus HTTP API
+  version: 2.0.0
+  description: Browser clients use the same-origin HTTPS gateway. The legacy operations also work directly on codenexus-status with Bearer authentication.
+servers:
+  - url: /
+paths:
+  /healthz:
+    get:
+      operationId: checkHealth
+      description: HTTP process liveness.
+      responses:
+        '200': { $ref: '#/components/responses/EmptyObject' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/browser/bootstrap:
+    get:
+      operationId: getBrowserBootstrap
+      security: [{}, { BrowserSession: [] }]
+      responses:
+        '200':
+          description: Current browser identity or guest. An invalid cookie is cleared.
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Bootstrap' }
+              example: { viewer: null, entries: [practice] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/browser/students:
+    post:
+      operationId: registerBrowserStudent
+      parameters: [{ $ref: '#/components/parameters/Origin' }]
+      requestBody: { $ref: '#/components/requestBodies/Credentials' }
+      responses:
+        '201': { $ref: '#/components/responses/StudentCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/OriginRejected' }
+        '408': { $ref: '#/components/responses/ReadTimeout' }
+        '409': { $ref: '#/components/responses/IdUnavailable' }
+        '413': { $ref: '#/components/responses/BodyTooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/browser/session:
+    post:
+      operationId: createBrowserSession
+      parameters: [{ $ref: '#/components/parameters/Origin' }]
+      requestBody: { $ref: '#/components/requestBodies/Credentials' }
+      responses:
+        '204':
+          description: Session created. The response has no body.
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OriginRejected' }
+        '408': { $ref: '#/components/responses/ReadTimeout' }
+        '413': { $ref: '#/components/responses/BodyTooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502':
+          description: The upstream returned an unusable login success response. Empty body.
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      operationId: closeBrowserSession
+      security: [{}, { BrowserSession: [] }]
+      parameters: [{ $ref: '#/components/parameters/Origin' }]
+      responses:
+        '204':
+          description: Session revoked and cookie expired. Also returned for a missing or expired session.
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SessionCookie' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/OriginRejected' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/students:
+    post:
+      operationId: registerStudent
+      description: Prefer the browser registration operation in a cookie-backed frontend. A gateway request carrying the session cookie and no Authorization header requires the configured Origin.
+      requestBody: { $ref: '#/components/requestBodies/Credentials' }
+      responses:
+        '201': { $ref: '#/components/responses/StudentCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/OriginRejected' }
+        '408': { $ref: '#/components/responses/ReadTimeout' }
+        '409': { $ref: '#/components/responses/IdUnavailable' }
+        '413': { $ref: '#/components/responses/BodyTooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/sessions:
+    post:
+      operationId: createBearerSession
+      description: A gateway request carrying the session cookie and no Authorization header requires the configured Origin.
+      requestBody: { $ref: '#/components/requestBodies/Credentials' }
+      responses:
+        '200':
+          description: Session created. Protect the opaque token as a credential.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token]
+                properties:
+                  token: { type: string, minLength: 43, maxLength: 43 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OriginRejected' }
+        '408': { $ref: '#/components/responses/ReadTimeout' }
+        '413': { $ref: '#/components/responses/BodyTooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/problems:
+    get:
+      operationId: listPublicProblems
+      description: Ascending by problem ID. Guests can browse the public catalog. Personal filters require authentication. Supply at most one of progress and solved.
+      security: &optionalAuth [{}, { Bearer: [] }, { BrowserSession: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - { name: id, in: query, schema: { type: string }, description: Exact problem ID. }
+        - { name: title, in: query, schema: { type: string }, description: Case-insensitive literal title substring. }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: difficulty, in: query, schema: { $ref: '#/components/schemas/Difficulty' } }
+        - { name: progress, in: query, schema: { type: string, enum: [unattempted, attempted, solved] } }
+        - { name: solved, in: query, schema: { type: boolean }, description: Legacy personal filter. }
+        - { name: after, in: query, schema: { type: string }, description: Previous page next value. }
+      responses:
+        '200':
+          description: Public catalog page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CatalogPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/problems/{id}:
+    get:
+      operationId: getPublicProblem
+      security: *optionalAuth
+      parameters: [{ $ref: '#/components/parameters/ProblemId' }]
+      responses:
+        '200':
+          description: Current public problem revision and public examples.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/judge/languages:
+    get:
+      operationId: listJudgeLanguages
+      security: *optionalAuth
+      responses:
+        '200':
+          description: Languages currently enabled for new submissions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [languages]
+                properties:
+                  languages: { type: array, items: { $ref: '#/components/schemas/Language' } }
+              example: { languages: [python3] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/practice/submissions:
+    post:
+      operationId: submitPractice
+      description: Submit the current public revision. Reuse the same request_id and payload when retrying the same submission.
+      security: &requiredAuth [{ Bearer: [] }, { BrowserSession: [] }]
+      parameters:
+        - name: Origin
+          in: header
+          description: Required and matched exactly when the gateway authenticates with the browser cookie.
+          schema: { type: string }
+      requestBody:
+        required: true
+        description: UTF-8 JSON. The body limit is 400 KiB and source has a 64 KiB limit.
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PracticeInput' }
+            example: { problem_id: sum, revision: r1, language: python3, request_id: demo-01, source: "print(sum(map(int, input().split())))\n" }
+      responses:
+        '202':
+          description: Submission and job persisted. An identical retry returns the original receipt.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [submission_id]
+                properties:
+                  submission_id: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OriginRejected' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/ReadTimeout' }
+        '409':
+          description: The request ID was already used with different submission content. Empty body.
+        '413': { $ref: '#/components/responses/BodyTooLarge' }
+        '422':
+          description: The requested language is disabled for new submissions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { const: language_disabled }
+              example: { error: language_disabled }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/submissions/{id}/status:
+    get:
+      operationId: getOwnSubmissionStatus
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/SubmissionId' }]
+      responses:
+        '200':
+          description: Owner-visible submission state. Contest visibility restrictions apply.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmissionStatus' }
+              example: { submission_id: example-id, problem_id: sum, revision: r1, state: queued, result: null, score_basis_points: null }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500':
+          description: Status serialization failed. Empty body.
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/submissions/{id}/details:
+    get:
+      operationId: getOwnJudgeDetails
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/SubmissionId' }]
+      responses:
+        '200':
+          description: Current attempt details visible to the submission owner.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JudgeDetails' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404':
+          description: Submission is inaccessible or current details are unavailable. Empty body.
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/me/submissions:
+    get:
+      operationId: listOwnSubmissions
+      security: *requiredAuth
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - name: before
+          in: query
+          description: Opaque next value from the previous history page.
+          schema: { type: string }
+      responses:
+        '200':
+          description: Newest first by received_at, then by submission_id descending.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HistoryPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/me/profile:
+    get:
+      operationId: getOwnProfile
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Progress on currently public practice problems.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Profile' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+components:
+  securitySchemes:
+    BrowserSession:
+      type: apiKey
+      in: cookie
+      name: __Host-codenexus_session
+      description: Available through the browser gateway on HTTPS.
+    Bearer:
+      type: http
+      scheme: bearer
+  parameters:
+    Origin:
+      name: Origin
+      in: header
+      required: true
+      description: Exact configured origin. Use HTTPS or loopback HTTP for local development. User agents supply the header.
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+    ProblemId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
+    SubmissionId:
+      name: id
+      in: path
+      required: true
+      description: A submission_id returned by the API, encoded as a single URL path segment.
+      schema: { type: string, minLength: 1 }
+  headers:
+    SessionCookie:
+      description: The __Host-codenexus_session cookie uses Secure, HttpOnly, SameSite=Lax and Path=/. Clearing it uses Max-Age=0.
+      schema: { type: string }
+  requestBodies:
+    Credentials:
+      required: true
+      description: UTF-8 JSON up to 8 KiB.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Credentials' }
+          example: { id: demo-student, password: demo-password }
+  responses:
+    EmptyObject:
+      description: Success.
+      content:
+        application/json:
+          schema: { type: object, maxProperties: 0 }
+          example: {}
+    StudentCreated:
+      description: Student account created.
+      content:
+        application/json:
+          schema: { type: object, maxProperties: 0 }
+          example: {}
+    BadRequest: { description: 'Invalid JSON, parameter, input or trusted proxy client IP header. Empty body.' }
+    Unauthorized: { description: Missing or invalid session or login credentials. Empty body. }
+    OriginRejected: { description: Missing or mismatched Origin. Empty body. }
+    NotFound: { description: The requested resource does not exist or is inaccessible. Empty body. }
+    ReadTimeout: { description: Request body read timed out. Empty body. }
+    IdUnavailable: { description: Account ID is already in use or reserved. Empty body. }
+    BodyTooLarge: { description: Request body exceeds the allowed size. Empty body. }
+    RateLimited:
+      description: Request rate limit reached. Empty body.
+      headers:
+        Retry-After:
+          description: Seconds until retry.
+          schema: { type: integer, minimum: 0 }
+    Unavailable: { description: Temporarily unavailable or overloaded. Empty body. }
+  schemas:
+    Credentials:
+      type: object
+      additionalProperties: false
+      required: [id, password]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 256, description: Registration allows up to 256 UTF-8 bytes with no surrounding whitespace or control characters. }
+        password: { type: string, format: password, minLength: 1, maxLength: 1024, description: Up to 1024 UTF-8 bytes. }
+    Bootstrap:
+      type: object
+      required: [viewer, entries]
+      properties:
+        viewer:
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [id, role]
+              properties:
+                id: { type: string }
+                role: { type: string, enum: [student, teacher] }
+        entries:
+          type: array
+          items: { const: practice }
+    Language:
+      type: string
+      enum: [python3, cpp]
+    PracticeInput:
+      type: object
+      additionalProperties: false
+      required: [problem_id, revision, request_id, language, source]
+      properties:
+        problem_id: { type: string, minLength: 1, maxLength: 256, description: Up to 256 UTF-8 bytes with no NUL. }
+        revision: { type: string, minLength: 1, maxLength: 256, description: Up to 256 UTF-8 bytes with no NUL. }
+        request_id: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._-]+$' }
+        language: { $ref: '#/components/schemas/Language' }
+        source: { type: string, minLength: 1, description: Nonblank source with a maximum of 64 KiB in UTF-8. }
+    Difficulty:
+      type: string
+      enum: [unrated, introductory, basic, intermediate, advanced, challenge, elite, extreme]
+    Color:
+      type: string
+      enum: [gray, green, blue, purple, orange, red, yellow, dark_gray]
+    CatalogEntry:
+      type: object
+      required: [problem_id, revision, title, difficulty, color, tags]
+      properties:
+        problem_id: { type: string }
+        revision: { type: string }
+        title: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        color: { $ref: '#/components/schemas/Color' }
+        tags: { type: array, items: { type: string } }
+    CatalogPage:
+      type: object
+      required: [problems, next]
+      properties:
+        problems: { type: array, items: { $ref: '#/components/schemas/CatalogEntry' } }
+        next: { type: [string, 'null'] }
+    ProblemDetail:
+      allOf:
+        - $ref: '#/components/schemas/CatalogEntry'
+        - type: object
+          required: [statement, samples, limits]
+          properties:
+            statement: { type: string }
+            samples:
+              type: array
+              items:
+                type: object
+                required: [id, input, expected]
+                properties:
+                  id: { type: string }
+                  input: { type: string }
+                  expected: { type: string }
+            limits:
+              type: object
+              required: [time_ms, memory_mib]
+              properties:
+                time_ms: { type: integer, minimum: 50, maximum: 10000 }
+                memory_mib: { type: integer, minimum: 16, maximum: 512 }
+    RunResult:
+      type: string
+      enum: [accepted, wrong_answer, time_limit_exceeded, memory_limit_exceeded, runtime_error, compilation_error, output_limit_exceeded, system_error]
+    NullableResult:
+      oneOf:
+        - $ref: '#/components/schemas/RunResult'
+        - type: 'null'
+    NullableScore:
+      type: [integer, 'null']
+      minimum: 0
+      maximum: 10000
+    SubmissionStatus:
+      type: object
+      required: [submission_id, problem_id, revision, state, result, score_basis_points]
+      properties:
+        submission_id: { type: string }
+        problem_id: { type: string }
+        revision: { type: string }
+        state: { type: string, enum: [queued, running, finished] }
+        result: { $ref: '#/components/schemas/NullableResult' }
+        score_basis_points: { $ref: '#/components/schemas/NullableScore' }
+    JudgeDetails:
+      type: object
+      required: [attempt, revision, verdict, score_basis_points, groups, cases]
+      properties:
+        attempt: { type: integer, format: int64 }
+        revision: { type: string }
+        verdict: { $ref: '#/components/schemas/RunResult' }
+        score_basis_points: { $ref: '#/components/schemas/NullableScore' }
+        groups:
+          type: array
+          items:
+            type: object
+            required: [group_index, possible_basis_points, earned_basis_points]
+            properties:
+              group_index: { type: integer, minimum: 0 }
+              possible_basis_points: { type: integer, minimum: 0, maximum: 10000 }
+              earned_basis_points: { $ref: '#/components/schemas/NullableScore' }
+        cases:
+          type: array
+          items:
+            type: object
+            required: [case_index, group_index, state, verdict, elapsed_ms, peak_memory_bytes]
+            properties:
+              case_index: { type: integer, minimum: 0 }
+              group_index: { type: integer, minimum: 0 }
+              state: { type: string, enum: [judged, skipped] }
+              verdict: { $ref: '#/components/schemas/NullableResult' }
+              elapsed_ms: { type: [integer, 'null'], minimum: 0 }
+              peak_memory_bytes: { type: [integer, 'null'], minimum: 0 }
+    HistoryPage:
+      type: object
+      required: [entries, next]
+      properties:
+        entries:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/SubmissionStatus'
+              - type: object
+                required: [received_at, language, context]
+                properties:
+                  received_at: { type: integer, format: int64, description: Unix epoch seconds. }
+                  language: { $ref: '#/components/schemas/Language' }
+                  context: { type: string, enum: [public, assignment, contest] }
+        next: { type: [string, 'null'] }
+    Profile:
+      type: object
+      required: [user_id, public_solved, level, color, remaining_to_next, solved_by_difficulty]
+      properties:
+        user_id: { type: string }
+        public_solved: { type: integer, minimum: 0 }
+        level: { type: string }
+        color: { $ref: '#/components/schemas/Color' }
+        remaining_to_next: { type: [integer, 'null'], minimum: 0 }
+        solved_by_difficulty:
+          type: object
+          propertyNames: { $ref: '#/components/schemas/Difficulty' }
+          additionalProperties: { type: integer, minimum: 0 }

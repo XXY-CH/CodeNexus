@@ -4,6 +4,8 @@ CodeNexus V2 Core 提供 Rust 领域库、PostgreSQL 初始化工具、判题 Wo
 
 首个后端 PR 的路由、Gemini 原型页面与 API 的对应关系、后续依赖和验收条件见[后端构建计划](docs/backend-build-plan.md)。
 
+Gemini 接前端时，以[浏览器 API](docs/backend-api.md)和 [OpenAPI 3.1](docs/openapi.yaml) 为准；补后端路由时查 [Rust Core API](docs/core-api.md)。安装[启动指南](docs/backend-integration.md#本地启动与验收)中的 PostgreSQL 和 Python 镜像，执行 `cargo build --locked --release --bins`、`python3 scripts/dev_web.py`，再打开 `http://127.0.0.1:8080`。此联调环境自带题目 `plus-one`（版本 `v1`）和 Python Worker，Ctrl+C 后删除临时数据。使用 `--port` 可选择其他端口。端到端 API 流程可用 `python3 scripts/verify_web.py` 复验。
+
 学生可通过 HTTP 登录、筛选公开题库、阅读题面、交题、查分和翻看个人记录。接口参数、复跑命令和各项 100 倍目标的实测进度见[公开刷题验收](docs/practice-acceptance.md)。
 
 ## 提交状态与容量
