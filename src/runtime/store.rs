@@ -8,9 +8,15 @@ use crate::identity::Principal;
 use crate::judging::SubmissionContext;
 
 mod accounts;
+mod catalog;
+pub use catalog::{CatalogEntry, CatalogFilter, CatalogPage, ProblemDetail, PublicProblem};
 mod contest;
 mod enqueue_batch;
+mod history;
+pub use history::{HistoryCursor, HistoryEntry, HistoryPage};
 mod poll;
+mod practice;
+pub use practice::PracticeReceipt;
 mod school;
 pub use accounts::Session;
 mod standings;
@@ -25,6 +31,7 @@ pub const MAX_TEST_CASES: usize = 16;
 pub struct Store {
     client: Client,
     standings: standings::StandingsCache,
+    practice_insert: Option<postgres::Statement>,
 }
 
 pub struct Claim {
@@ -64,6 +71,7 @@ impl Store {
         Ok(Self {
             client: Client::connect(url, NoTls)?,
             standings: standings::StandingsCache::default(),
+            practice_insert: None,
         })
     }
 

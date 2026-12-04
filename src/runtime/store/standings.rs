@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use postgres::{GenericClient, IsolationLevel, Statement};
 
 use super::contest::MICROS_PER_SECOND;
@@ -14,7 +16,7 @@ const ACCESS_SQL: &str = "SELECT starts_at, standings_revision,
               SELECT 1 FROM public.codenexus_v2_contest_registrations
               WHERE contest_id = $1 AND learner_id = $2)))";
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Version {
     starts_at_us: i64,
     revision: i64,
@@ -24,8 +26,9 @@ struct Version {
 #[derive(Default)]
 pub(super) struct StandingsCache {
     access: Option<Statement>,
-    full: Option<(Version, ContestScoreboard)>,
-    frozen: Option<(Version, ContestScoreboard)>,
+    batch_access: Option<Statement>,
+    full: Option<(Version, Arc<ContestScoreboard>)>,
+    frozen: Option<(Version, Arc<ContestScoreboard>)>,
 }
 
 fn authorize(
@@ -75,7 +78,7 @@ impl Store {
         };
         if let Some((cached_version, board)) = cached {
             if *cached_version == version && board.contest_id == contest_id {
-                return Ok(Some(board.clone()));
+                return Ok(Some(board.as_ref().clone()));
             }
         }
 
@@ -96,8 +99,117 @@ impl Store {
         } else {
             &mut self.standings.full
         };
-        *cache = Some((version, board.clone()));
+        *cache = Some((version, Arc::new(board.clone())));
         Ok(Some(board))
+    }
+}
+
+/// Resolve up to 300 simultaneous viewers of one contest. The ordered rows from
+/// this statement bind membership, freeze time and score revision to one snapshot.
+const BATCH_ACCESS_SQL: &str = "SELECT c.starts_at, c.standings_revision,
+    CASE WHEN NOT v.teacher AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.freeze_at
+         THEN c.freeze_at END
+    FROM unnest($2::text[], $3::boolean[]) WITH ORDINALITY AS v(id, teacher, ord)
+    LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=$1 AND (
+        (v.teacher AND c.organizer_id=v.id) OR (NOT v.teacher AND EXISTS (
+            SELECT 1 FROM public.codenexus_v2_contest_registrations r
+            WHERE r.contest_id=c.contest_id AND r.learner_id=v.id)))
+    ORDER BY v.ord";
+
+fn viewer_versions(
+    client: &mut impl GenericClient,
+    statement: &Statement,
+    contest: &str,
+    ids: &[&str],
+    teachers: &[bool],
+) -> Result<Vec<Option<Version>>> {
+    Ok(client
+        .query(statement, &[&contest, &ids, &teachers])?
+        .iter()
+        .map(|row| {
+            row.get::<_, Option<i64>>(0).map(|start| Version {
+                starts_at_us: start * MICROS_PER_SECOND,
+                revision: row.get(1),
+                cutoff_us: row.get::<_, Option<i64>>(2).map(|v| v * MICROS_PER_SECOND),
+            })
+        })
+        .collect())
+}
+
+impl StandingsCache {
+    fn cached(&self, contest: &str, version: Version) -> Option<Arc<ContestScoreboard>> {
+        let slot = if version.cutoff_us.is_some() {
+            &self.frozen
+        } else {
+            &self.full
+        };
+        slot.as_ref()
+            .filter(|(key, board)| *key == version && board.contest_id == contest)
+            .map(|(_, board)| Arc::clone(board))
+    }
+}
+
+impl Store {
+    /// Callers supply authenticated principals. Every read rechecks contest access.
+    pub fn contest_scoreboard_batch(
+        &mut self,
+        contest: &str,
+        viewers: &[&Principal],
+    ) -> Result<Vec<Option<Arc<ContestScoreboard>>>> {
+        if viewers.len() > 300 {
+            return Err("scoreboard batch exceeds 300 viewers".into());
+        }
+        if viewers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (ids, teachers): (Vec<_>, Vec<_>) = viewers
+            .iter()
+            .map(|p| (p.id(), p.role() == Role::Teacher))
+            .unzip();
+        let statement = match &self.standings.batch_access {
+            Some(s) => s.clone(),
+            None => {
+                let s = self.client.prepare(BATCH_ACCESS_SQL)?;
+                self.standings.batch_access = Some(s.clone());
+                s
+            }
+        };
+        let versions = viewer_versions(&mut self.client, &statement, contest, &ids, &teachers)?;
+        if let Some(hits) = versions
+            .iter()
+            .map(|v| match v {
+                None => Some(None),
+                Some(version) => self.standings.cached(contest, *version).map(Some),
+            })
+            .collect::<Option<Vec<_>>>()
+        {
+            return Ok(hits);
+        }
+
+        let mut tx = self
+            .client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()?;
+        let versions = viewer_versions(&mut tx, &statement, contest, &ids, &teachers)?;
+        // A single contest has at most two different views in the snapshot.
+        for version in versions.iter().flatten() {
+            if self.standings.cached(contest, *version).is_none() {
+                let board = Arc::new(calculate(&mut tx, contest, version)?);
+                let slot = if version.cutoff_us.is_some() {
+                    &mut self.standings.frozen
+                } else {
+                    &mut self.standings.full
+                };
+                *slot = Some((*version, board));
+            }
+        }
+        tx.commit()?;
+        Ok(versions
+            .into_iter()
+            .map(|v| v.and_then(|version| self.standings.cached(contest, version)))
+            .collect())
     }
 }
 

@@ -1,7 +1,8 @@
 //! Display classifications from the V2 product specification. Permission checks
 //! belong to the calling service and do not depend on these classifications.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Color {
     Gray,
     Green,
@@ -13,7 +14,8 @@ pub enum Color {
     DarkGray,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Difficulty {
     Unrated,
     Introductory,

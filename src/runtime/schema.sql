@@ -157,3 +157,19 @@ CREATE OR REPLACE VIEW public.codenexus_v2_all_tasks AS
     UNION ALL
     SELECT submission_id, queued_at, attempt, lease_until, result
     FROM public.codenexus_v2_cpp_tasks;
+
+-- Seek directly to a learner's newest submissions, including stable ties.
+CREATE INDEX IF NOT EXISTS codenexus_v2_owner_history
+    ON public.codenexus_v2_submissions (learner_id, received_at DESC, id COLLATE "C" DESC);
+
+-- Only explicit catalog publication exposes a problem to public practice.
+CREATE TABLE IF NOT EXISTS public.codenexus_v2_public_catalog (
+    problem_id text PRIMARY KEY,
+    revision text NOT NULL,
+    title text NOT NULL,
+    statement text NOT NULL,
+    difficulty text NOT NULL CHECK (difficulty IN ('unrated','introductory','basic','intermediate','advanced','challenge','elite','extreme')),
+    tags text[] NOT NULL,
+    samples jsonb NOT NULL CHECK (jsonb_typeof(samples)='array'),
+    FOREIGN KEY (problem_id, revision) REFERENCES public.codenexus_v2_problem_versions (problem_id, revision)
+);

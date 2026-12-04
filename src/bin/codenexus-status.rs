@@ -1,18 +1,21 @@
-//! HTTP/1.1 endpoint for authenticated owner status polling behind a TLS proxy.
+//! HTTP/1.1 practice and owner status API behind a TLS proxy.
 use std::{convert::Infallible, env, net::SocketAddr, sync::Arc, time::Duration};
 
+#[path = "status/practice.rs"]
+mod practice;
 use bytes::Bytes;
 use codenexus_core::runtime::{
     poll::{PollConfig, PollDispatcher, PollOutcome},
     Result,
 };
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::Incoming, header, server::conn::http1, service::service_fn, Method, Request, Response,
     StatusCode,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use percent_encoding::percent_decode_str;
+use practice::{Action, PracticeService};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 
 fn reply(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
@@ -29,14 +32,98 @@ fn reply(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
     res
 }
 
-async fn route(request: Request<Incoming>, pool: &PollDispatcher) -> Response<Full<Bytes>> {
+async fn route(
+    request: Request<Incoming>,
+    pool: &PollDispatcher,
+    personal: &PracticeService,
+    uploads: &Semaphore,
+) -> Response<Full<Bytes>> {
     let empty = |status| reply(status, Bytes::new());
+    let path = request.uri().path();
+    let bearer = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    if request.method() == Method::POST
+        && matches!(path, "/v2/sessions" | "/v2/practice/submissions")
+    {
+        if request.uri().query().is_some() {
+            return empty(StatusCode::BAD_REQUEST);
+        }
+        let login = path == "/v2/sessions";
+        let token = match (login, bearer) {
+            (true, _) => String::new(),
+            (false, Some(token)) if token.len() == 43 => token.to_owned(),
+            _ => return empty(StatusCode::UNAUTHORIZED),
+        };
+        let Ok(Ok(permit)) = tokio::time::timeout(Duration::from_secs(2), uploads.acquire()).await
+        else {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let max_bytes = if login { 8192 } else { 400 * 1024 };
+        let body = match tokio::time::timeout(
+            Duration::from_secs(10),
+            Limited::new(request.into_body(), max_bytes).collect(),
+        )
+        .await
+        {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
+            Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
+        };
+        let read = if login {
+            serde_json::from_slice(&body).map(Action::Login)
+        } else {
+            serde_json::from_slice(&body).map(Action::Submit)
+        };
+        drop(body);
+        drop(permit);
+        let Ok(read) = read else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        let (code, body) = personal.dispatch(&token, read).await;
+        return reply(code, body);
+    }
     if request.method() != Method::GET {
         return empty(StatusCode::METHOD_NOT_ALLOWED);
     }
-    let path = request.uri().path();
     if path == "/healthz" {
         return reply(StatusCode::OK, Bytes::from_static(b"{}"));
+    }
+    let read = match path {
+        "/v2/me/profile" if request.uri().query().is_none() => Some(Action::Profile),
+        "/v2/me/profile" => return empty(StatusCode::BAD_REQUEST),
+        "/v2/me/submissions" => match Action::history_query(request.uri().query()) {
+            Some(read) => Some(read),
+            None => return empty(StatusCode::BAD_REQUEST),
+        },
+        "/v2/problems" => match Action::catalog_query(request.uri().query()) {
+            Some(read) => Some(read),
+            None => return empty(StatusCode::BAD_REQUEST),
+        },
+        _ if path.starts_with("/v2/problems/") => {
+            let raw = &path["/v2/problems/".len()..];
+            let Ok(id) = percent_decode_str(raw).decode_utf8() else {
+                return empty(StatusCode::BAD_REQUEST);
+            };
+            if raw.contains('/')
+                || id.is_empty()
+                || id.contains('\0')
+                || request.uri().query().is_some()
+            {
+                return empty(StatusCode::BAD_REQUEST);
+            }
+            Some(Action::Problem(id.into_owned()))
+        }
+        _ => None,
+    };
+    if let Some(read) = read {
+        let Some(token) = bearer else {
+            return empty(StatusCode::UNAUTHORIZED);
+        };
+        let (code, body) = personal.dispatch(token, read).await;
+        return reply(code, body);
     }
     let Some(segment) = path
         .strip_prefix("/v2/submissions/")
@@ -53,12 +140,7 @@ async fn route(request: Request<Incoming>, pool: &PollDispatcher) -> Response<Fu
     if id.contains('\0') {
         return empty(StatusCode::BAD_REQUEST);
     }
-    let Some(token) = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-    else {
+    let Some(token) = bearer else {
         return empty(StatusCode::UNAUTHORIZED);
     };
     let Ok(pending) = pool.submit(token, &id) else {
@@ -92,6 +174,7 @@ async fn main() -> Result<()> {
         ..PollConfig::default()
     };
     let url = env::var("CODENEXUS_DATABASE_URL")?;
+    let personal = PracticeService::new(&url)?;
     let pool =
         Arc::new(tokio::task::spawn_blocking(move || PollDispatcher::new(&url, config)).await??);
     let limit = setting("CODENEXUS_STATUS_CONNECTIONS", 40000)?;
@@ -99,12 +182,15 @@ async fn main() -> Result<()> {
         return Err("invalid connection limit".into());
     }
     let slots = Arc::new(Semaphore::new(limit));
+    let uploads = Arc::new(Semaphore::new(64));
     let addresses = env::var("CODENEXUS_STATUS_BIND").unwrap_or_else(|_| "127.0.0.1:8081".into());
     let mut listeners = JoinSet::new();
     for address in addresses.split(',') {
         let listener = TcpListener::bind(address.trim().parse::<SocketAddr>()?).await?;
         let pool = Arc::clone(&pool);
         let slots = Arc::clone(&slots);
+        let personal = personal.clone();
+        let uploads = uploads.clone();
         listeners.spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await?;
@@ -113,10 +199,12 @@ async fn main() -> Result<()> {
                 };
                 stream.set_nodelay(true)?;
                 let pool = Arc::clone(&pool);
+                let personal = personal.clone();
+                let uploads = uploads.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let service = service_fn(|request| async {
-                        Ok::<_, Infallible>(route(request, &pool).await)
+                        Ok::<_, Infallible>(route(request, &pool, &personal, &uploads).await)
                     });
                     let _ = http1::Builder::new()
                         .timer(TokioTimer::new())

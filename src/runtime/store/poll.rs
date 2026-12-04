@@ -71,7 +71,8 @@ impl Store {
         self.client.is_closed()
     }
 
-    pub(in crate::runtime) fn connect_for_poll(url: &str) -> Result<Self> {
+    /// Open a bounded-timeout connection for interactive read services.
+    pub fn connect_for_reads(url: &str) -> Result<Self> {
         let mut config: postgres::Config = url.parse()?;
         config.connect_timeout(std::time::Duration::from_secs(5));
         let mut client = config.connect(postgres::NoTls)?;
@@ -79,6 +80,7 @@ impl Store {
         Ok(Self {
             client,
             standings: super::standings::StandingsCache::default(),
+            practice_insert: None,
         })
     }
 }

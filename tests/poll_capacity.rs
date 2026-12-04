@@ -249,6 +249,18 @@ fn owner_status_poll_capacity() {
                 );
             }
         }
+    } else if std::env::var("CODENEXUS_BENCH_POLL_300").as_deref() == Ok("1") {
+        compare(
+            &url,
+            &runtime,
+            PollConfig {
+                workers: 2,
+                queue_capacity: QUEUE_CAPACITY,
+                batch_size: 512,
+                coalesce_for: Duration::ZERO,
+            },
+            false,
+        );
     } else {
         compare(
             &url,

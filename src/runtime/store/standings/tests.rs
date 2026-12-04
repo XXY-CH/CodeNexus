@@ -124,6 +124,7 @@ fn scoreboard_postgres() {
     // Compare the live authorized path with the same authorization and ranking
     // SQL on the same connection, issuing the rank query on every baseline read.
     if std::env::var_os("CODENEXUS_BENCH_SCOREBOARD").is_some() {
+        benchmark_viewer_batch(&mut reader, &expected);
         let access = reader.client.prepare(ACCESS_SQL).unwrap();
         let uncached = |reader: &mut Store| {
             let mut transaction = reader
@@ -265,6 +266,27 @@ fn scoreboard_postgres() {
             .unwrap(),
         frozen
     );
+    let outsider = principal("outsider", "teacher");
+    let mut batch_reader = Store::connect(&url).unwrap();
+    for _ in 0..2 {
+        let boards = batch_reader
+            .contest_scoreboard_batch(CONTEST, &[&newcomer, &outsider, &owner, &newcomer])
+            .unwrap();
+        assert_eq!(boards[0].as_deref(), Some(&frozen));
+        assert!(boards[1].is_none());
+        assert_eq!(boards[2].as_deref(), Some(&after));
+        assert!(Arc::ptr_eq(
+            boards[0].as_ref().unwrap(),
+            boards[3].as_ref().unwrap()
+        ));
+    }
+    assert!(batch_reader
+        .contest_scoreboard_batch(CONTEST, &[&learner; 301])
+        .is_err());
+    assert!(batch_reader
+        .contest_scoreboard_batch("missing", &[&owner])
+        .unwrap()[0]
+        .is_none());
     std::thread::sleep(Duration::from_secs(1));
     writer
         .client
@@ -289,5 +311,58 @@ fn scoreboard_postgres() {
             .unwrap()
             .unwrap(),
         after
+    );
+    assert_eq!(
+        batch_reader
+            .contest_scoreboard_batch(CONTEST, &[&newcomer])
+            .unwrap()[0]
+            .as_deref(),
+        Some(&after)
+    );
+}
+
+fn benchmark_viewer_batch(reader: &mut Store, expected: &ContestScoreboard) {
+    let viewers: Vec<_> = (1..=300)
+        .map(|id| Principal::from_active_session(format!("entrant-{id}"), Role::Student))
+        .collect();
+    let refs: Vec<_> = viewers.iter().collect();
+    let mut individual = Vec::new();
+    let mut grouped = Vec::new();
+    for round in 0..=5 {
+        for batch in [round % 2 == 0, round % 2 != 0] {
+            let start = Instant::now();
+            // Callers can retain their result after the store serves the next viewer.
+            if batch {
+                let boards = reader.contest_scoreboard_batch(CONTEST, &refs).unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(boards.len(), refs.len());
+                for board in boards {
+                    assert_eq!(board.as_deref(), Some(expected));
+                }
+                if round > 0 {
+                    grouped.push(elapsed);
+                }
+            } else {
+                let boards: Vec<_> = refs
+                    .iter()
+                    .map(|viewer| reader.contest_scoreboard(viewer, CONTEST).unwrap())
+                    .collect();
+                let elapsed = start.elapsed();
+                assert_eq!(boards.len(), refs.len());
+                for board in boards {
+                    assert_eq!(board.as_ref(), Some(expected));
+                }
+                if round > 0 {
+                    individual.push(elapsed);
+                }
+            }
+        }
+    }
+    individual.sort();
+    grouped.sort();
+    println!(
+        "board cohort=300 sequential_hot_ms={:.4} batch_hot_ms={:.4}",
+        individual[2].as_secs_f64() * 1000.0,
+        grouped[2].as_secs_f64() * 1000.0
     );
 }

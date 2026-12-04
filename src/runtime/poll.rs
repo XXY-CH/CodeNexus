@@ -244,7 +244,7 @@ impl Drop for PollDispatcher {
 }
 
 fn open_connection(url: &str) -> Result<(Store, Statement)> {
-    let mut store = Store::connect_for_poll(url)?;
+    let mut store = Store::connect_for_reads(url)?;
     let statement = store.prepare_status_batch()?;
     Ok((store, statement))
 }

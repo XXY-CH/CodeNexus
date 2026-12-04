@@ -25,7 +25,7 @@ pub enum IdeError {
     SourceTooLarge,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PublicSample {
     id: String,
     input: String,

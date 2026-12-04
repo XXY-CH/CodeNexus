@@ -1,10 +1,12 @@
 # CodeNexus V2 内核
 
+学生可通过 HTTP 登录、筛选公开题库、阅读题面、交题、查分和翻看个人记录。接口参数、复跑命令和各项 100 倍目标的实测进度见[公开刷题验收](docs/practice-acceptance.md)。
+
 ## 提交状态与容量
 
 对初始化好的数据库设置 `CODENEXUS_DATABASE_URL`，运行 `cargo run --release --locked --bin codenexus-status`。默认监听 `127.0.0.1:8081`。使用 `GET /v2/submissions/{id}/status` 并提供 `Authorization: Bearer <session-token>`。服务按当前会话和提交所有者查库，成功时返回状态与分数；无效会话返回 401，找不到本人提交返回 404，队列满或数据库暂不可用返回 503。健康探针 `/healthz` 仅检查进程可响应。面向外部使用时，TLS 由入口代理提供。
 
-多名学生同时轮询时，`PollDispatcher` 用有界队列将独立请求合并为一次批量查询。默认 HTTP 服务使用 4 个数据库连接、最多 256 条一批、40,000 个请求队列槽位，另有连接和在途字节限制。对已验证并构造好的公开练习交题，可通过 `Store::enqueue_public_batch` 一次原子写入最多 300 份；课堂、比赛及单份提交仍用各自原有入口。
+多名学生同时轮询时，`PollDispatcher` 用有界队列将独立请求合并为一次批量查询。默认查分服务使用 4 个数据库连接、最多 256 条一批、40,000 个请求队列槽位，另有连接和在途字节限制。对已验证并构造好的公开练习交题，可通过 `Store::enqueue_public_batch` 一次原子写入最多 300 份；课堂、比赛及单份提交仍用各自原有入口。
 
 实测条件与验收范围见[HTTP 连接压测](docs/status-http-benchmark.md)、[内核性能对照](docs/performance.md)和[用户场景缺口](docs/oj-scenario-audit.md)。
 
@@ -26,7 +28,7 @@
 
 服务层先载入调用者有权访问的题目版本、可用语言和公开样例，随后把已验证身份交给 `ide::run_public_sample` 或 `ide::submit`。前者生成单样例任务。执行成功后，`feedback::compare_sample_output` 可对照标准文本输出并返回首个不同的行号，输入输出预览最多各 4 KiB。特殊判题题目可由执行器提供样例判定。
 
-正式提交固定源码、语言、题目版本和接收时间。内存接口 `feedback::submission_feedback` 提供本人的中文状态提示。公开练习、班级作业与比赛的 Python 和 C++ 正式提交可送入下面的持久队列，调用 `Store::status` 查询自己的状态与分数。浏览器编辑器和 HTTP 服务待接入。
+正式提交固定源码、语言、题目版本和接收时间。内存接口 `feedback::submission_feedback` 提供本人的中文状态提示。公开练习、班级作业与比赛的 Python 和 C++ 正式提交可送入下面的持久队列，调用 `Store::status` 查询自己的状态与分数。公开练习 HTTP 已接入，浏览器联调和样例试运行待验收。
 
 ## 本地 Python 与 C++ 判题
 
