@@ -195,6 +195,28 @@ fn practice_http_to_real_result() {
     assert_eq!(get(&path)["state"], "queued");
     run_worker();
     assert_eq!(get(&path)["result"], "accepted");
+    let details_path = format!("/v2/submissions/{id}/details");
+    let details = get(&details_path);
+    assert_eq!(details["verdict"], "accepted");
+    assert_eq!(details["cases"][0]["verdict"], "accepted");
+    let teacher_session = store
+        .open_session("protected-teacher", "teacher-original")
+        .unwrap();
+    assert_eq!(
+        http.get(format!("{base}{details_path}"))
+            .bearer_auth(teacher_session.token)
+            .send()
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("{base}{details_path}"))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
     let history = get("/v2/me/submissions");
     let history = history["entries"].as_array().unwrap();
     assert_eq!(history.len(), 2);
@@ -221,6 +243,27 @@ fn practice_http_to_real_result() {
         json!({"introductory":1})
     );
     verify_mixed_batch(&mut store, &token, &id);
+    let languages = || guest("/v2/judge/languages").json::<Value>().unwrap();
+    assert_eq!(languages(), json!({"languages":["python3"]}));
+    let mut cpp = input.clone();
+    cpp["language"] = json!("cpp");
+    cpp["source"] = json!("int main() {}");
+    cpp["request_id"] = json!("http-cpp");
+    let disabled = post(&cpp);
+    assert_eq!(disabled.status(), 422);
+    assert_eq!(
+        disabled.json::<Value>().unwrap(),
+        json!({"error":"language_disabled"})
+    );
+    store.set_cpp_enabled(true).unwrap();
+    assert_eq!(languages(), json!({"languages":["python3","cpp"]}));
+    let queued = post(&cpp);
+    assert_eq!(queued.status(), 202);
+    let receipt = queued.json::<Value>().unwrap();
+    store.set_cpp_enabled(false).unwrap();
+    let replayed = post(&cpp);
+    assert_eq!(replayed.status(), 202);
+    assert_eq!(replayed.json::<Value>().unwrap(), receipt);
     store.close_session(&token).unwrap();
     let next_login = login("practice-example").json::<Value>().unwrap();
     let revisited = http
@@ -268,6 +311,27 @@ fn verify_mixed_batch(store: &mut Store, token: &str, old_id: &str) {
         )
         .unwrap();
     assert!(matches!(old,Queued(ref id) if id==old_id));
+    assert!(matches!(
+        store
+            .submit_public_practice(
+                &principal,
+                "plus-one",
+                "v1",
+                &cpp.request_id,
+                Language::Cpp,
+                &cpp.source
+            )
+            .unwrap(),
+        LanguageDisabled
+    ));
+    assert!(matches!(
+        store
+            .submit_practice_batch(&[(token, &cpp)])
+            .unwrap()
+            .as_slice(),
+        [Some(LanguageDisabled)]
+    ));
+    store.set_cpp_enabled(true).unwrap();
     let results = store
         .submit_practice_batch(&[
             (token, &cpp),
@@ -282,6 +346,15 @@ fn verify_mixed_batch(store: &mut Store, token: &str, old_id: &str) {
     assert!(
         matches!(results.as_slice(), [Some(Queued(first)),Some(Queued(second)),Some(Conflict),Some(Queued(retry)),None,Some(Invalid),Some(Unpublished)] if first==second && retry==old_id)
     );
+    store.set_cpp_enabled(false).unwrap();
+    assert!(matches!(
+        store.submit_public_practice(&principal, "plus-one", "v1", &cpp.request_id, Language::Cpp, &cpp.source).unwrap(),
+        Queued(ref id) if matches!(&results[0], Some(Queued(first)) if first == id)
+    ));
+    assert!(matches!(
+        store.submit_practice_batch(&[(token, &cpp), (token, &missing)]).unwrap().as_slice(),
+        [Some(Queued(id)), Some(LanguageDisabled)] if matches!(&results[0], Some(Queued(first)) if first == id)
+    ));
     let claim = store.claim_for(Language::Cpp, 30).unwrap().unwrap();
     assert!(matches!(&results[0],Some(Queued(id)) if id==&claim.submission_id));
     assert_eq!(claim.source, cpp.source);

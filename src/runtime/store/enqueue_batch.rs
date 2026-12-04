@@ -76,7 +76,9 @@ impl Store {
                      INSERT INTO public.codenexus_v2_submissions
                          (id, learner_id, problem_id, revision, received_at, source, language)
                      SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[],
-                                          $5::bigint[], $6::bytea[], $7::text[]) AS input(id)
+                                          $5::bigint[], $6::bytea[], $7::text[])
+                         AS input(id, learner, problem, revision, received_at, source, language)
+                     WHERE public.codenexus_v2_language_enabled(language)
                      ORDER BY id COLLATE \"C\"
                      ON CONFLICT (id) DO NOTHING
                      RETURNING id, language
@@ -93,15 +95,11 @@ impl Store {
             .get(0);
         if inserted != size as i64 {
             // A new snapshot sees conflicting rows committed while INSERT was waiting.
-            let conflict: bool = transaction
+            let result = transaction
                 .query_one(
-                    "SELECT EXISTS (
-                         SELECT 1 FROM unnest($1::text[], $2::text[], $3::text[], $4::text[],
-                                              $5::bigint[], $6::bytea[], $7::text[])
-                             AS input(id, learner_id, problem_id, revision, received_at, source, language)
-                         LEFT JOIN public.codenexus_v2_submissions AS stored USING (id)
-                         WHERE stored.id IS NULL
-                            OR stored.learner_id <> input.learner_id
+                    "WITH checked AS (
+                         SELECT stored.id IS NULL AS missing,
+                            stored.learner_id <> input.learner_id
                             OR stored.problem_id <> input.problem_id
                             OR stored.revision <> input.revision
                             OR stored.received_at <> input.received_at
@@ -109,13 +107,21 @@ impl Store {
                             OR stored.language <> input.language
                             OR stored.class_id IS NOT NULL
                             OR stored.assignment_id IS NOT NULL
-                            OR stored.contest_id IS NOT NULL
-                     )",
+                            OR stored.contest_id IS NOT NULL AS conflict
+                         FROM unnest($1::text[], $2::text[], $3::text[], $4::text[],
+                                              $5::bigint[], $6::bytea[], $7::text[])
+                             AS input(id, learner_id, problem_id, revision, received_at, source, language)
+                         LEFT JOIN public.codenexus_v2_submissions AS stored USING (id)
+                     )
+                     SELECT EXISTS(SELECT 1 FROM checked WHERE conflict),
+                            EXISTS(SELECT 1 FROM checked WHERE missing)",
                     params,
-                )?
-                .get(0);
-            if conflict {
+                )?;
+            if result.get::<_, bool>(0) {
                 return Err(SUBMISSION_CONFLICT.into());
+            }
+            if result.get::<_, bool>(1) {
+                return Err(crate::ide::IdeError::LanguageDisabled.into());
             }
         }
 

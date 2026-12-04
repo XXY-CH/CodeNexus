@@ -1,5 +1,6 @@
 use super::{
     compile_cpp_output, run_cpp, run_python, CaseOutput, ExecutionLimits, Result, RunResult,
+    OUTPUT_LIMIT,
 };
 use crate::ide::{Language, PublicSampleJob, MAX_PREVIEW_BYTES};
 use serde::{Deserialize, Serialize};
@@ -46,10 +47,11 @@ pub fn execute_public_sample(
 ) -> Result<SampleExecution> {
     let sample = job.sample();
     let output = match job.language() {
-        Language::Python3 => run_python(image, job.source(), sample.input(), limits)?,
+        Language::Python3 => run_python(image, job.source(), sample.input(), limits, OUTPUT_LIMIT)?,
         Language::Cpp => match compile_cpp_output(image, job.source())? {
-            Ok(program) => run_cpp(image, &program, sample.input(), limits)?,
+            Ok(program) => run_cpp(image, &program, sample.input(), limits, OUTPUT_LIMIT)?,
             Err((result, stderr)) => CaseOutput {
+                peak_memory_bytes: None,
                 failure: Some(result),
                 stdout: Vec::new(),
                 stderr,

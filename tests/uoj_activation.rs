@@ -67,11 +67,11 @@ fn uoj_activation_online_practice() {
     let dir = env::temp_dir().join(format!("codenexus-uoj-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let files = TestFiles(dir);
-    fs::write(files.0.join("input.txt"), "1\n2\n").unwrap();
-    fs::write(files.0.join("expected.txt"), "7\n8\n").unwrap();
+    let large_text = "1234567890\n".repeat(8192);
+    fs::write(files.0.join("input.txt"), &large_text).unwrap();
+    fs::write(files.0.join("expected.txt"), &large_text).unwrap();
     let mapping = files.0.join("activation.json");
-    fs::write(
-        &mapping,
+    let mut activation: serde_json::Value = serde_json::from_str(
         r#"{
       "instance": "fixture",
       "accounts": [{"source": "fixture_ada", "id": "uoj-ada", "role": "student"},
@@ -83,6 +83,9 @@ fn uoj_activation_online_practice() {
     }"#,
     )
     .unwrap();
+    activation["problems"][0]["cases"] =
+        serde_json::Value::Array(vec![activation["problems"][0]["cases"][0].clone(); 17]);
+    fs::write(&mapping, serde_json::to_vec(&activation).unwrap()).unwrap();
     let activate = || python("scripts/uoj_activate.py", &[mapping.to_str().unwrap()]);
     activate();
     assert!(store
@@ -200,7 +203,7 @@ fn uoj_activation_online_practice() {
         &problem,
         JobReceipt::new("uoj-new-ac".into(), 42).unwrap(),
         Language::Python3,
-        "print(int(input()) + 6)\nprint(int(input()) + 6)".into(),
+        "import sys\nsys.stdout.write(sys.stdin.read())".into(),
     )
     .unwrap();
     store.enqueue(&formal).unwrap();

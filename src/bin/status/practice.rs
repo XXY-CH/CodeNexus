@@ -34,6 +34,8 @@ pub(super) enum Action {
     Login(LoginInput),
     Register(LoginInput),
     Profile,
+    Languages,
+    JudgeDetails(String),
     Catalog {
         filter: CatalogFilter,
         limit: u16,
@@ -150,6 +152,7 @@ impl Action {
         let value = match self {
             Self::Login(_) | Self::Register(_) => unreachable!(),
             Self::Submit(_) => unreachable!("submissions use the batch path"),
+            Self::Languages => json!({"languages": store.enabled_judge_languages()?}),
             Self::Catalog { filter, limit } => {
                 let page = match &principal {
                     Some(viewer) => store.public_catalog(viewer, &filter, limit)?,
@@ -163,6 +166,15 @@ impl Action {
                     return Ok((StatusCode::NOT_FOUND, Bytes::new()));
                 };
                 serde_json::to_value(problem)?
+            }
+            Self::JudgeDetails(id) => {
+                let Some(viewer) = principal else {
+                    return Ok((StatusCode::UNAUTHORIZED, Bytes::new()));
+                };
+                let Some(details) = store.own_judge_details(&viewer, &id)? else {
+                    return Ok((StatusCode::NOT_FOUND, Bytes::new()));
+                };
+                serde_json::to_value(details)?
             }
             Self::Profile => {
                 let Some(viewer) = principal else {
@@ -261,7 +273,7 @@ impl PracticeService {
 
     pub(super) async fn dispatch(&self, token: &str, read: Action) -> (StatusCode, Bytes) {
         let public = match &read {
-            Action::Login(_) | Action::Register(_) | Action::Problem(_) => true,
+            Action::Login(_) | Action::Register(_) | Action::Problem(_) | Action::Languages => true,
             Action::Catalog { filter, .. } => !filter.personal(),
             _ => false,
         };
@@ -309,6 +321,10 @@ fn submit_jobs(store: &mut Store, jobs: Vec<Job>) -> bool {
             Some(PracticeReceipt::Unpublished) => (StatusCode::NOT_FOUND, Bytes::new()),
             Some(PracticeReceipt::Conflict) => (StatusCode::CONFLICT, Bytes::new()),
             Some(PracticeReceipt::Invalid) => (StatusCode::BAD_REQUEST, Bytes::new()),
+            Some(PracticeReceipt::LanguageDisabled) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Bytes::from_static(br#"{"error":"language_disabled"}"#),
+            ),
         };
         let _ = job.reply.send(Ok(result));
     }

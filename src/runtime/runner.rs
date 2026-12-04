@@ -10,11 +10,11 @@ use rand_core::{OsRng, RngCore};
 use super::{Result, RunResult, TestCase};
 
 mod checker;
-pub use checker::{judge_case, LearnerProgram};
+pub use checker::{judge_case, judge_case_measured, LearnerProgram};
 mod diagnostics;
 pub use diagnostics::{compilation_diagnostic, CompilationDiagnostic};
 mod interactive;
-pub use interactive::judge_interactive_case;
+pub use interactive::{judge_interactive_case, judge_interactive_case_measured};
 mod sample;
 pub use sample::{execute_public_sample, SampleExecution, TextPreview};
 
@@ -57,14 +57,35 @@ impl Default for ExecutionLimits {
 }
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
+const BATCH_STDOUT_LIMIT: usize = super::store::MAX_CASE_BYTES;
 const CPP_ARTIFACT_LIMIT: usize = 8 * 1024 * 1024;
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(8);
 
+#[derive(Default)]
+pub struct CaseMetrics {
+    pub elapsed_ms: Option<u32>,
+    pub peak_memory_bytes: Option<u64>,
+}
+
+fn elapsed_ms(start: Instant) -> u32 {
+    start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32
+}
+
+fn take_peak(stderr: &mut Vec<u8>) -> Option<u64> {
+    let tail = stderr.strip_suffix(b"\n")?;
+    let start = tail.iter().rposition(|b| *b == b'\n')?;
+    let value = tail[start + 1..].strip_prefix(b"CODENEXUS_PEAK_BYTES=")?;
+    let bytes = std::str::from_utf8(value).ok()?.parse().ok();
+    stderr.truncate(start);
+    bytes
+}
+
 // Python runs as PID 1 so the kernel stops the container's remaining processes
 // when the supervisor exits, including when the worker or Docker client dies.
-const SUPERVISOR: &str = r#"
+const LEARNER_SUPERVISOR: &str = r#"
 import ctypes
 import os
+import selectors
 import signal
 import sys
 import time
@@ -86,21 +107,29 @@ seconds = int(sys.argv[1]) / 1000
 deadline = time.monotonic() + seconds
 signal.signal(signal.SIGALRM, lambda *_: os._exit(124))
 signal.setitimer(signal.ITIMER_REAL, seconds)
-source = read_exact(int.from_bytes(read_exact(4), "big"))
-try:
-    code = compile(source.decode("utf-8"), "submission.py", "exec")
-except SyntaxError as error:
-    print(f"submission.py:{error.lineno}:{error.offset}: SyntaxError: {error.msg}", file=sys.stderr)
-    os._exit(43)
-if len(sys.argv) > 2:
+cpp = len(sys.argv) > 3 and sys.argv[3] == 'cpp'
+if not cpp:
+    source = read_exact(int.from_bytes(read_exact(4), "big"))
+    try:
+        code = compile(source.decode("utf-8"), "submission.py", "exec")
+    except SyntaxError as error:
+        print(f"submission.py:{error.lineno}:{error.offset}: SyntaxError: {error.msg}", file=sys.stderr)
+        os._exit(43)
+if len(sys.argv) > 2 and sys.argv[2] == 'interactive':
     os.write(1, b'R')
     if read_exact(1) != b'G': os._exit(125)
     deadline = time.monotonic() + seconds
 signal.setitimer(signal.ITIMER_REAL, 0)
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 
+stderr_read, stderr_write = os.pipe()
 child = os.fork()
 if child == 0:
+    os.close(stderr_read)
+    os.dup2(stderr_write, 2)
+    os.close(stderr_write)
+    if cpp:
+        os.execv("/tmp/submission", ["/tmp/submission"])
     signal.signal(signal.SIGINT, signal.default_int_handler)
     sys.argv = ["submission.py"]
     try:
@@ -111,18 +140,53 @@ if child == 0:
         os._exit(1)
     os._exit(0)
 
+os.close(stderr_write)
+os.set_blocking(stderr_read, False)
+selector = selectors.DefaultSelector()
+selector.register(stderr_read, selectors.EVENT_READ)
+stderr_bytes = 0
+
+def forward_stderr():
+    global stderr_bytes
+    if not selector.select(0):
+        return
+    data = os.read(stderr_read, 8192)
+    if data:
+        os.write(2, data)
+        stderr_bytes += len(data)
+    else:
+        selector.unregister(stderr_read)
+
+def finish(status):
+    try:
+        with open("/sys/fs/cgroup/memory.peak", encoding="ascii") as peak:
+            value = int(peak.read())
+    except (OSError, ValueError):
+        value = 0
+    # Forwarding stops before this trusted trailer. The child never inherits the
+    # supervisor's stderr. Mark its presence in the supervisor's exit code.
+    if value > 0:
+        trailer = f"\nCODENEXUS_PEAK_BYTES={value}\n".encode("ascii")
+        if stderr_bytes + len(trailer) <= 65536:
+            os.write(2, trailer)
+            os._exit(status + 90)
+    os._exit(status)
+
 while time.monotonic() < deadline:
+    forward_stderr()
     pid, status = os.waitpid(child, os.WNOHANG)
     if pid != 0:
+        for _ in range(9):
+            forward_stderr()
         try:
             with open("/sys/fs/cgroup/memory.events", encoding="ascii") as events:
                 if any(line.startswith("oom_kill ") and int(line.split()[1]) > 0 for line in events):
-                    os._exit(44)
+                    finish(44)
         except OSError:
             pass
-        os._exit(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 42)
+        finish(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 42)
     time.sleep(0.005)
-os._exit(124)
+finish(124)
 "#;
 
 pub fn evaluate(image: &str, source: &str, cases: &[TestCase]) -> Result<RunResult> {
@@ -139,7 +203,7 @@ pub fn evaluate_with_limits(
         return Err(io::Error::other("Python judging requires at least one test case").into());
     }
     for case in cases {
-        let output = run_python(image, source, &case.input, limits)?;
+        let output = run_python(image, source, &case.input, limits, BATCH_STDOUT_LIMIT)?;
         let verdict = output.verdict(&case.expected);
         if verdict != RunResult::Accepted {
             return Ok(verdict);
@@ -153,10 +217,11 @@ fn run_python(
     source: &str,
     input: &str,
     limits: ExecutionLimits,
+    stdout_limit: usize,
 ) -> Result<CaseOutput> {
     let (mut run, name, mut stdin) = python_command(image, source, limits, false)?;
     stdin.extend(input.as_bytes());
-    run_learner(&mut run, &name, stdin, limits)
+    run_learner(&mut run, &name, stdin, limits, stdout_limit)
 }
 
 fn python_command(
@@ -181,7 +246,7 @@ fn python_command(
         "-B",
         "-u",
         "-c",
-        SUPERVISOR,
+        LEARNER_SUPERVISOR,
         &limits.time_ms.to_string(),
     ]);
     if interactive {
@@ -194,6 +259,7 @@ struct CaseOutput {
     failure: Option<RunResult>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    peak_memory_bytes: Option<u64>,
 }
 
 impl CaseOutput {
@@ -213,16 +279,18 @@ fn run_learner(
     name: &str,
     stdin: Vec<u8>,
     limits: ExecutionLimits,
+    stdout_limit: usize,
 ) -> Result<CaseOutput> {
     match run_container(
         run,
         name,
         stdin,
-        OUTPUT_LIMIT,
+        stdout_limit,
         DOCKER_TIMEOUT + limits.duration(),
     )? {
-        CommandResult::Exited(status, stdout, stderr) => {
-            let failure = match status.code() {
+        CommandResult::Exited(status, stdout, mut stderr) => {
+            let (code, has_peak) = learner_exit(status.code());
+            let failure = match code {
                 Some(0) => None,
                 Some(42 | 137) => Some(RunResult::RuntimeError),
                 Some(43) => Some(RunResult::CompilationError),
@@ -233,6 +301,7 @@ fn run_learner(
             Ok(CaseOutput {
                 failure,
                 stdout,
+                peak_memory_bytes: has_peak.then(|| take_peak(&mut stderr)).flatten(),
                 stderr,
             })
         }
@@ -240,6 +309,7 @@ fn run_learner(
             failure: Some(RunResult::OutputLimitExceeded),
             stdout: Vec::new(),
             stderr: Vec::new(),
+            peak_memory_bytes: None,
         }),
         CommandResult::Timeout => {
             Err(io::Error::other("Docker exceeded the worker deadline").into())
@@ -248,6 +318,13 @@ fn run_learner(
 }
 
 pub struct CppProgram(Vec<u8>);
+
+fn learner_exit(code: Option<i32>) -> (Option<i32>, bool) {
+    match code {
+        Some(code @ (90 | 132 | 134 | 214)) => (Some(code - 90), true),
+        code => (code, false),
+    }
+}
 
 // Keep judge-controlled exit codes separate from compiler and program exits.
 const CPP_COMPILE: &str = r#"
@@ -267,6 +344,9 @@ const CPP_RUN: &str = r#"
 dd of=/tmp/submission bs="$1" count=1 iflag=fullblock status=none || exit 125
 test "$(stat -c %s /tmp/submission)" = "$1" || exit 125
 chmod 500 /tmp/submission || exit 125
+if test -x /usr/bin/python3; then
+    exec /usr/bin/python3 -I -B -u -c "$4" "$5" "$3" cpp
+fi
 if [ "$3" = interactive ]; then
     printf R && read -r -t 10 -N 1 marker && [ "$marker" = G ] || exit 125
 fi
@@ -348,7 +428,7 @@ pub fn evaluate_cpp_case_with_limits(
     case: &TestCase,
     limits: ExecutionLimits,
 ) -> Result<RunResult> {
-    Ok(run_cpp(image, program, &case.input, limits)?.verdict(&case.expected))
+    Ok(run_cpp(image, program, &case.input, limits, BATCH_STDOUT_LIMIT)?.verdict(&case.expected))
 }
 
 fn run_cpp(
@@ -356,10 +436,11 @@ fn run_cpp(
     program: &CppProgram,
     input: &str,
     limits: ExecutionLimits,
+    stdout_limit: usize,
 ) -> Result<CaseOutput> {
     let (mut run, name, mut stdin) = cpp_command(image, program, limits, false)?;
     stdin.extend(input.as_bytes());
-    run_learner(&mut run, &name, stdin, limits)
+    run_learner(&mut run, &name, stdin, limits, stdout_limit)
 }
 
 fn cpp_command(
@@ -385,10 +466,10 @@ fn cpp_command(
         "codenexus-cpp",
         &program.0.len().to_string(),
         &format!("{}.{:03}s", limits.time_ms / 1000, limits.time_ms % 1000),
+        if interactive { "interactive" } else { "batch" },
+        LEARNER_SUPERVISOR,
+        &limits.time_ms.to_string(),
     ]);
-    if interactive {
-        run.arg("interactive");
-    }
     Ok((run, name, program.0.clone()))
 }
 
@@ -445,7 +526,7 @@ fn run_container(
     timeout: Duration,
 ) -> io::Result<CommandResult> {
     let result = run_command(run, Some(stdin), stdout_limit, timeout);
-    if !matches!(&result, Ok(CommandResult::Exited(status, _, _)) if matches!(status.code(), Some(0 | 42 | 43 | 44 | 124 | 137)))
+    if !matches!(&result, Ok(CommandResult::Exited(status, _, _)) if matches!(status.code(), Some(0 | 42 | 43 | 44 | 90 | 124 | 132 | 134 | 137 | 214)))
     {
         // --rm handles completed runs. Interrupted Docker clients can leave a
         // container running, so clean up by its unpredictable per-case name.

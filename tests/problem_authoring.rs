@@ -47,10 +47,17 @@ fn authored_drafts_public_release_and_scoped_revision_pins() {
         samples: &samples,
     };
     let limits = codenexus_core::runtime::runner::ExecutionLimits::new(900, 64).unwrap();
-    let cases = [TestCase {
-        input: "hidden input".into(),
-        expected: "hidden result".into(),
-    }];
+    let mut cases = vec![
+        TestCase {
+            input: "hidden input".into(),
+            expected: "hidden result".into(),
+        };
+        16
+    ];
+    cases.push(TestCase {
+        input: "大".repeat(32_768),
+        expected: "x".repeat(98_304),
+    });
     let id = "author-test";
     assert!(store
         .save_problem_draft(&reader, problem("one", "old"), &cases)

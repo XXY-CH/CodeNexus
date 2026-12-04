@@ -98,6 +98,8 @@ async fn route(
         return reply(StatusCode::OK, Bytes::from_static(b"{}"));
     }
     let read = match path {
+        "/v2/judge/languages" if request.uri().query().is_none() => Some(Action::Languages),
+        "/v2/judge/languages" => return empty(StatusCode::BAD_REQUEST),
         "/v2/me/profile" if request.uri().query().is_none() => Some(Action::Profile),
         "/v2/me/profile" => return empty(StatusCode::BAD_REQUEST),
         "/v2/me/submissions" => match Action::history_query(request.uri().query()) {
@@ -133,12 +135,15 @@ async fn route(
         let (code, body) = personal.dispatch(token, read).await;
         return reply(code, body);
     }
-    let Some(segment) = path
+    let Some((segment, resource)) = path
         .strip_prefix("/v2/submissions/")
-        .and_then(|s| s.strip_suffix("/status"))
+        .and_then(|s| s.rsplit_once('/'))
     else {
         return empty(StatusCode::NOT_FOUND);
     };
+    if !matches!(resource, "status" | "details") {
+        return empty(StatusCode::NOT_FOUND);
+    }
     if segment.is_empty() || segment.len() > 4096 || segment.contains('/') {
         return empty(StatusCode::BAD_REQUEST);
     }
@@ -151,6 +156,15 @@ async fn route(
     let Some(token) = bearer else {
         return empty(StatusCode::UNAUTHORIZED);
     };
+    if resource == "details" {
+        if request.uri().query().is_some() {
+            return empty(StatusCode::BAD_REQUEST);
+        }
+        let (code, body) = personal
+            .dispatch(token, Action::JudgeDetails(id.into_owned()))
+            .await;
+        return reply(code, body);
+    }
     let Ok(pending) = pool.submit(token, &id) else {
         return empty(StatusCode::SERVICE_UNAVAILABLE);
     };

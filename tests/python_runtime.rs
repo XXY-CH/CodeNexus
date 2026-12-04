@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use codenexus_core::ide::{submit, AuthorizedProblem, JobReceipt, Language};
 use codenexus_core::identity::{hash_password, login, AccountRecord, Principal};
 use codenexus_core::judging::SubmissionContext;
-use codenexus_core::runtime::store::{Claim, Store};
+use codenexus_core::runtime::store::Store;
 use codenexus_core::runtime::{RunResult, TestCase};
 
 const DATABASE: &str = "CODENEXUS_TEST_DATABASE_URL";
@@ -199,6 +199,11 @@ fn python_runtime_postgres_docker() {
             "while True:\n    pass",
             RunResult::TimeLimitExceeded,
         ),
+        (
+            "runtime-ole",
+            "print('x' * 1048576)",
+            RunResult::OutputLimitExceeded,
+        ),
     ] {
         store.enqueue(&python(id, source)).unwrap();
         run_worker(&url, &image);
@@ -237,7 +242,10 @@ fn python_runtime_postgres_docker() {
     });
     assert_eq!(claim.submission_id, "runtime-race");
     assert_eq!(claim.attempt, 1);
-    assert_eq!(claim.cases, cases);
+    assert_eq!(claim.case_count, cases.len());
+    for (index, case) in cases.iter().enumerate() {
+        assert_eq!(&store.claim_case(&claim, index).unwrap(), case);
+    }
     assert_eq!(status(&mut store, "runtime-race").state, "running");
     assert!(store.finish(&claim, RunResult::Accepted).unwrap());
     assert!(store.finish(&claim, RunResult::Accepted).unwrap());
@@ -282,17 +290,9 @@ fn python_runtime_postgres_docker() {
         || status(&mut store, RECOVERY_ID).state == "queued",
     );
 
-    let stale = Claim {
-        submission_id: RECOVERY_ID.into(),
-        attempt,
-        language: Language::Python3,
-        source: SUM.into(),
-        cases: cases.to_vec(),
-        subtasks: vec![],
-        checker_source: None,
-        interactor_source: None,
-        limits: Default::default(),
-    };
+    let mut stale = claim;
+    stale.submission_id = RECOVERY_ID.into();
+    stale.attempt = attempt;
     assert!(!store.finish(&stale, RunResult::Accepted).unwrap());
     run_worker(&url, &image);
     assert!(!store.finish(&stale, RunResult::Accepted).unwrap());

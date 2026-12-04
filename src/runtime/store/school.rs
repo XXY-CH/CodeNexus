@@ -277,7 +277,7 @@ impl Store {
     }
 }
 
-fn lock_school(tx: &mut Transaction<'_>, school_id: &str) -> Result<()> {
+pub(super) fn lock_school(tx: &mut Transaction<'_>, school_id: &str) -> Result<()> {
     if school_id.trim().is_empty() || school_id.contains('\0') {
         return Err("invalid school ID".into());
     }
@@ -381,7 +381,7 @@ fn prior_scope(destination: &RosterScope, grade: Grade) -> Result<RosterScope> {
     })
 }
 
-fn grade_number(grade: Grade) -> i16 {
+pub(super) fn grade_number(grade: Grade) -> i16 {
     match grade {
         Grade::G10 => 10,
         Grade::G11 => 11,

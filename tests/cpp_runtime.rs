@@ -32,6 +32,7 @@ fn cpp_runtime_postgres_docker() {
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
     store.init().unwrap();
+    assert_eq!(store.enabled_judge_languages().unwrap(), ["python3"]);
 
     let learner = login(
         &AccountRecord {
@@ -77,6 +78,14 @@ fn cpp_runtime_postgres_docker() {
         )
         .unwrap();
     let public = |id, source| formal(SubmissionContext::PublicPractice, id, Language::Cpp, source);
+    assert!(matches!(
+        store
+            .enqueue(&public("disabled-public", SUM))
+            .unwrap_err()
+            .downcast_ref(),
+        Some(codenexus_core::ide::IdeError::LanguageDisabled)
+    ));
+    store.set_cpp_enabled(true).unwrap();
     for (id, source) in [
         ("ac", SUM),
         ("ce", "int main( }"),
@@ -125,6 +134,44 @@ fn cpp_runtime_postgres_docker() {
         SUM,
     );
     store.enqueue_contest(&learner, &contest).unwrap();
+    store.set_cpp_enabled(false).unwrap();
+    store.init().unwrap();
+    assert_eq!(store.enabled_judge_languages().unwrap(), ["python3"]);
+    assert!(store
+        .enqueue_assignment(
+            &learner,
+            &formal(
+                assignment.submission().context().clone(),
+                "disabled-assignment",
+                Language::Cpp,
+                SUM
+            )
+        )
+        .is_err());
+    assert!(store
+        .enqueue_contest(
+            &learner,
+            &formal(
+                contest.submission().context().clone(),
+                "disabled-contest",
+                Language::Cpp,
+                SUM
+            )
+        )
+        .is_err());
+    store.enqueue_assignment(&learner, &assignment).unwrap();
+    store.enqueue_contest(&learner, &contest).unwrap();
+    store.enqueue_public_batch(&[&public("ac", SUM)]).unwrap();
+    let python = formal(
+        SubmissionContext::PublicPractice,
+        "rolled-back-python",
+        Language::Python3,
+        "print(6)",
+    );
+    assert!(store
+        .enqueue_public_batch(&[&python, &public("disabled-batch", SUM)])
+        .is_err());
+    assert!(db.query_opt("SELECT id FROM public.codenexus_v2_submissions WHERE id IN ('rolled-back-python','disabled-batch','disabled-assignment','disabled-contest')", &[]).unwrap().is_none());
 
     let run_worker = |cpp: bool| {
         let mut worker = Command::new(env!("CARGO_BIN_EXE_codenexus-worker"));

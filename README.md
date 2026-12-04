@@ -38,7 +38,7 @@
 
 向 Worker 提供本地 PostgreSQL 的 `CODENEXUS_DATABASE_URL` 和可信的 `CODENEXUS_PYTHON_IMAGE`（可指定已拉取的镜像摘要）。运行 `cargo run --locked --bin codenexus-worker` 持续领取任务；附加 `-- --once` 最多处理一份提交，`-- --drain` 处理当前可领取的任务后退出。环境变量 `CODENEXUS_WORKER_CONCURRENCY` 指定并发数（1–64，默认 1）；持续运行和 drain 模式下每路使用独立数据库连接，同一提交内的用例顺序执行。Worker 需要操作 Docker daemon 的权限，学生代码则在无网络、无宿主挂载、非 root、限制内存和输出的独立 Linux 容器中执行。预期答案在 Worker 侧比较。数据库连接当前使用本地明文传输。
 
-C++ 使用 GNU C++17。在具备编译器的 Worker 上设置 `CODENEXUS_CPP_IMAGE`，值须为已拉取 GCC 镜像的完整摘要引用或本地镜像 ID。本轮在 GCC 14 镜像摘要 `sha256:6afe6f6b109bb84ff37dd4dc3ceee69cb617a2a99083cafff96d1efd62fb0b6d` 上完成验收。成功编译的程序供同一任务的各用例复用，每个用例以独立容器运行；只配置 Python 的 Worker 只领取 Python 任务。API 应只为学生开放部署中有对应 Worker 的语言。C++ 验收使用同样的数据库和镜像变量，执行 `cargo test --locked --test cpp_runtime -- --ignored`。
+C++ 使用 GNU C++17。数据库初次初始化或升级到语言配置版本后默认只接受 Python。部署具备 GCC 镜像的 Worker 后，运行 `codenexus-init --enable-cpp` 为目标数据库开放 C++ 提交。Worker 的 `CODENEXUS_CPP_IMAGE` 须为已拉取 GCC 镜像的完整摘要引用或本地镜像 ID。只配置 Python 的 Worker 只领取 Python 任务。成功编译的程序供同一任务的各用例复用，每个用例以独立容器运行。启用与停用流程见[后端集成](docs/backend-integration.md)。C++ 验收使用同样的数据库和镜像变量，执行 `cargo test --locked --test cpp_runtime -- --ignored`。
 
 要复现集成验收，准备一个独立的空测试库，通过 `CODENEXUS_TEST_DATABASE_URL` 指向它，配置上述镜像变量，然后运行：
 

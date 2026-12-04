@@ -4,7 +4,7 @@ use codenexus_core::{
     identity::Role,
     runtime::{
         poll::PollOutcome,
-        store::{OperationScope, Store},
+        store::{CaseState, JudgeFault, OperationScope, Store},
         RunResult, Subtask, TestCase,
     },
 };
@@ -126,6 +126,76 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
         );
     };
     worker();
+    for (id, verdicts) in [
+        (
+            "public",
+            [
+                Some(RunResult::Accepted),
+                Some(RunResult::WrongAnswer),
+                Some(RunResult::Accepted),
+            ],
+        ),
+        (
+            "legacy",
+            [
+                Some(RunResult::Accepted),
+                Some(RunResult::WrongAnswer),
+                None,
+            ],
+        ),
+        (
+            "high",
+            [
+                Some(RunResult::Accepted),
+                Some(RunResult::Accepted),
+                Some(RunResult::WrongAnswer),
+            ],
+        ),
+    ] {
+        let details = store
+            .own_judge_details(&student.principal, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(details.attempt, 1);
+        assert_eq!(
+            details.revision,
+            if id == "legacy" { "legacy" } else { "v" }
+        );
+        assert_eq!(details.cases.len(), verdicts.len());
+        for (index, (case, verdict)) in details.cases.iter().zip(verdicts).enumerate() {
+            assert_eq!(case.case_index, index);
+            assert_eq!(case.verdict, verdict);
+            if verdict.is_some() {
+                assert_eq!(case.state, CaseState::Judged);
+                assert!(case.elapsed_ms.is_some());
+                if std::env::var("CODENEXUS_VERIFY_CASE_MEMORY").is_ok() {
+                    assert!(
+                        case.peak_memory_bytes.is_some_and(|bytes| bytes > 0),
+                        "{id} {index}"
+                    );
+                }
+            } else {
+                assert_eq!(case.state, CaseState::Skipped);
+                assert_eq!(case.elapsed_ms, None);
+                assert_eq!(case.peak_memory_bytes, None);
+            }
+        }
+    }
+    assert!(store.own_judge_details(&teacher, "high").unwrap().is_none());
+    assert!(store
+        .assignment_judge_history(&student.principal, "class", "a", "high")
+        .unwrap()
+        .is_empty());
+    let first = store
+        .assignment_judge_history(&teacher, "class", "a", "high")
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].groups[0].earned_basis_points, Some(6000));
+    assert_eq!(first[0].groups[1].earned_basis_points, Some(0));
+    assert!(store
+        .assignment_judge_history(&teacher, "class", "other", "high")
+        .unwrap()
+        .is_empty());
     let lookup =
         |store: &mut Store, id: &str| store.status(&student.principal, id).unwrap().unwrap();
     for (id, points) in [
@@ -173,6 +243,37 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
         .rejudge_submission(&teacher, OperationScope::Site, "high", "appeal")
         .unwrap();
     assert!(lookup(&mut store, "high").score_basis_points.is_none());
+    assert!(store
+        .own_judge_details(&student.principal, "high")
+        .unwrap()
+        .is_none());
+    worker();
+    let history = store
+        .operational_judge_history(&teacher, OperationScope::Site, "high")
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|details| details.attempt)
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+    assert_eq!(history[1], first[0]);
+    store
+        .rejudge_submission(&teacher, OperationScope::Site, "high", "manual")
+        .unwrap();
+    let claim = store
+        .claim_for(codenexus_core::ide::Language::Cpp, 60)
+        .unwrap()
+        .unwrap();
+    store
+        .rejudge_submission(&teacher, OperationScope::Site, "high", "superseding")
+        .unwrap();
+    let mut stale_details = first[0].clone();
+    stale_details.attempt = claim.attempt;
+    assert!(!store
+        .finish_judged(&claim, &stale_details, JudgeFault::Unspecified, None)
+        .unwrap());
     let claim = store
         .claim_for(codenexus_core::ide::Language::Cpp, 60)
         .unwrap()
@@ -183,6 +284,10 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
     assert!(store
         .finish_scored(&claim, RunResult::WrongAnswer, 6000)
         .unwrap());
+    assert!(store
+        .own_judge_details(&student.principal, "high")
+        .unwrap()
+        .is_none());
     assert!(store
         .finish_scored(&claim, RunResult::WrongAnswer, 6000)
         .unwrap());

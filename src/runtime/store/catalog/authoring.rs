@@ -2,11 +2,10 @@ use postgres::Transaction;
 use serde::Serialize;
 
 use super::{detail, validate_metadata, ProblemDetail, PublicProblem};
-use crate::ide::MAX_PUBLIC_SAMPLE_BYTES;
 use crate::identity::{Principal, Role};
 use crate::judging::SubmissionContext;
 use crate::runtime::runner::ExecutionLimits;
-use crate::runtime::store::{Store, MAX_TEST_CASES};
+use crate::runtime::store::{validate_judge_cases, Store};
 use crate::runtime::{Result, Subtask, TestCase};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,15 +111,7 @@ impl Store {
         require_teacher(principal)?;
         crate::runtime::subtasks::validate_subtasks(subtasks, cases.len())?;
         validate_metadata(&problem, true)?;
-        if cases.len() > MAX_TEST_CASES
-            || cases.iter().any(|c| {
-                [c.input.as_str(), c.expected.as_str()]
-                    .iter()
-                    .any(|s| s.len() > MAX_PUBLIC_SAMPLE_BYTES || s.contains('\0'))
-            })
-        {
-            return Err("invalid hidden test cases".into());
-        }
+        validate_judge_cases(cases)?;
         let mut tx = self.client.transaction()?;
         lock_problem(&mut tx, problem.problem_id)?;
         tx.execute("INSERT INTO public.codenexus_v2_problem_authors (problem_id,teacher_id)

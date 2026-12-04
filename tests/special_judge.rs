@@ -16,6 +16,7 @@ fn checker_judges_real_worker_output_and_records_checker_failure() {
     let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
+    store.set_cpp_enabled(true).unwrap();
     let mut db = Client::connect(&url, NoTls).unwrap();
     let mut account = |id, role| {
         let password = "checker test password";

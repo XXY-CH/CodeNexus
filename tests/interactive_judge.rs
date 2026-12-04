@@ -16,6 +16,7 @@ fn interactive_worker_isolates_the_dialogue_and_classifies_failures() {
     let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
+    store.set_cpp_enabled(true).unwrap();
     let mut account = |id, role| {
         store.create_account(id, role, "dialogue password").unwrap();
         store
@@ -69,6 +70,13 @@ fn interactive_worker_isolates_the_dialogue_and_classifies_failures() {
             RunResult::TimeLimitExceeded,
         ),
         (
+            "sum",
+            "memory",
+            Language::Python3,
+            "input(); data = bytearray(256 * 1024 * 1024)",
+            RunResult::MemoryLimitExceeded,
+        ),
+        (
             "broken",
             "broken",
             Language::Python3,
@@ -101,5 +109,13 @@ fn interactive_worker_isolates_the_dialogue_and_classifies_failures() {
             Some(expected),
             "{key}"
         );
+        let details = store.own_judge_details(&student, &id).unwrap().unwrap();
+        assert_eq!(details.cases[0].verdict, Some(expected), "{key}");
+        if matches!(key, "python" | "cpp" | "memory") {
+            assert!(details.cases[0].elapsed_ms.is_some(), "{key}");
+            if std::env::var("CODENEXUS_VERIFY_CASE_MEMORY").is_ok() {
+                assert!(details.cases[0].peak_memory_bytes.is_some(), "{key}");
+            }
+        }
     }
 }

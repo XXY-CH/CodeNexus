@@ -5,6 +5,9 @@ use serde_json::Value;
 use super::{task_table, Language, Principal, Result, RunResult, Store};
 use crate::identity::Role;
 
+mod correction;
+pub use correction::{CorrectionContext, CorrectionOutcome, CorrectionRequest};
+
 /// School grants apply to that school's classroom submissions. Site grants also
 /// cover public practice and contests, which have no owning school in this store.
 #[derive(Clone, Copy)]
@@ -48,6 +51,7 @@ pub struct OperationalSubmission {
     pub submission_id: String,
     pub problem_id: String,
     pub revision: String,
+    pub judge_revision: String,
     pub language: String,
     pub state: String,
     pub attempts: i64,
@@ -98,9 +102,11 @@ impl Store {
                     CASE WHEN t.result='\"system_error\"'::jsonb THEN 'system_error'
                          WHEN t.result IS NOT NULL THEN 'finished'
                          WHEN t.lease_until > statement_timestamp() THEN 'running' ELSE 'queued' END,
-                    (SELECT count(*) FROM public.codenexus_v2_rejudges WHERE submission_id=s.id),
+                    (SELECT count(*) FROM public.codenexus_v2_rejudges WHERE submission_id=s.id)
+                    + (SELECT count(*) FROM public.codenexus_v2_correction_attempts WHERE submission_id=s.id),
                     (SELECT count(*) FROM public.codenexus_v2_judge_faults WHERE submission_id=s.id),
-                    fault.attempt, fault.reason, floor(extract(epoch from fault.recorded_at))::bigint, t.score_basis_points
+                    fault.attempt, fault.reason, floor(extract(epoch from fault.recorded_at))::bigint,
+                    t.score_basis_points, coalesce(s.judge_revision, s.revision)
              FROM public.codenexus_v2_submissions s JOIN public.codenexus_v2_all_tasks t ON t.submission_id=s.id
              LEFT JOIN LATERAL (SELECT attempt,reason,recorded_at FROM public.codenexus_v2_judge_faults
                  WHERE submission_id=s.id ORDER BY attempt DESC LIMIT 1) fault ON true
@@ -136,6 +142,7 @@ impl Store {
             submission_id: id.into(),
             problem_id: row.get(0),
             revision: row.get(1),
+            judge_revision: row.get(12),
             language: row.get(2),
             state: row.get(5),
             attempts,
@@ -159,14 +166,7 @@ impl Store {
         id: &str,
         key: &str,
     ) -> Result<RejudgeOutcome> {
-        if key.is_empty()
-            || key.len() > 128
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        {
-            return Err("invalid rejudge request key".into());
-        }
+        validate_rejudge_key(key)?;
         let mut tx = self.client.transaction()?;
         let prefix = authorize(&mut tx, actor, scope)?;
         let submission = tx.query_opt(
@@ -222,7 +222,19 @@ impl Store {
     }
 }
 
-fn authorize(
+fn validate_rejudge_key(key: &str) -> Result<()> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err("invalid rejudge request key".into());
+    }
+    Ok(())
+}
+
+pub(super) fn authorize(
     tx: &mut Transaction<'_>,
     actor: &Principal,
     scope: OperationScope<'_>,

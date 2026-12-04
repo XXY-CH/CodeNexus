@@ -143,6 +143,7 @@ fn published_limits_follow_the_revision_into_scoped_trials_and_worker_claims() {
     let py = std::env::var("CODENEXUS_PYTHON_IMAGE").unwrap();
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
+    store.set_cpp_enabled(true).unwrap();
     let teacher_id = "ide-author";
     let learner_id = "ide-learner";
     for (id, role) in [(teacher_id, Role::Teacher), (learner_id, Role::Student)] {

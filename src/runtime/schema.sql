@@ -210,3 +210,10 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_compile_diagnostics (
     truncated boolean NOT NULL,
     PRIMARY KEY (submission_id,attempt)
 );
+
+CREATE TABLE IF NOT EXISTS public.codenexus_v2_judge_details (
+    submission_id text NOT NULL REFERENCES public.codenexus_v2_submissions(id),
+    attempt bigint NOT NULL CHECK (attempt > 0),
+    details jsonb NOT NULL CHECK (jsonb_typeof(details) = 'object'),
+    PRIMARY KEY (submission_id,attempt)
+);

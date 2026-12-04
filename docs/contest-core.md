@@ -12,11 +12,16 @@ IOI 的 `problem_basis_points` 只包含有有效成绩的题。有效零分会�
 
 `contests` 可按游标分页。`contest_info` 返回报名窗口、登录者的报名状态和赛制。报名时间使用数据库时间，开始时刻包含在窗口内，关闭时刻排除在窗口外。`contest_problems` 列出可读的固定版本，`scoped_problem` 返回题面和公开样例。组织者可在赛前预览，选手从开赛时起可读，赛后仍可补题。
 
+通过 `publish_contest_with_eligibility` 发布限资格赛事时，可选择某学年的全校、某年级或某班，并附加明确邀请的学生 ID。学校管理员可选本校范围，任课教师可选本人负责的班级。邀请名单也可单独使用。内核在赛事发布事务中固定合资格名单，后续学年、分班和管理授权变化不会重算资格。同一赛事 ID 重试时，名单顺序和重复邀请不影响等价判断。旧发布入口仍发布开放赛事。
+
+赛事目录和详情通过 `registration_eligible` 返回当前学生的资格。报名窗口和已报名状态分别通过 `registration_open` 与 `registered` 返回。响应中没有学校名册、班级名单或受邀者 ID。学生须完成报名才能提交；受邀本身不等于已报名。允许旁观的榜单仍按赛事设置显示已报名参赛者。
+
 `contest_scoreboard` 和 `contest_scoreboard_batch` 使用相同的可见性规则。`spectator_scoreboard` 允许已登录的旁观者看榜。封榜时选手和旁观者只能看到封榜时刻之前收到的正式提交，组织者可看实时榜。赛事结束后组织者调用 `unfreeze_contest` 解榜。
 
 复跑报名、私题权限、ACM 与 IOI 排名、封榜和重判的数据库验收，以及包含真实 Python Worker 的计分流程：
 
 ```sh
 python3 scripts/verify_core.py --only contest_directory
+python3 scripts/verify_core.py --only contest_eligibility
 python3 scripts/verify_core.py --only contest_runtime
 ```

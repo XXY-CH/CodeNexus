@@ -12,7 +12,8 @@
 | `POST /v2/sessions` | 发送 JSON 字段 `id`、`password`，用返回的 `token` 设置后续请求的 Bearer 头。 |
 | `GET /v2/problems` | 游客可组合 `id`、`title`（忽略大小写的字面子串）、`tag`、`difficulty`。登录后可追加 `progress=unattempted/attempted/solved`，或使用旧参数 `solved=true/false`。`limit` 为 1–100。把 `next` 的值 URL 编码后传给 `after` 取下一页。 |
 | `GET /v2/problems/{id}` | 取得题面、当前版本、公开样例和难度颜色。 |
-| `POST /v2/practice/submissions` | 发送 `problem_id`、题面返回的 `revision`、`language`（`python3` 或 `cpp`）、`source`、`request_id`。收到 202 表示提交和任务已经持久化。一次提交的重试复用同一 `request_id`，改码重新提交使用新值。相同键对应不同内容返回 409，未公开版本返回 404。 |
+| `GET /v2/judge/languages` | 公开读取本部署接受的新提交语言。响应形如 `{"languages":["python3","cpp"]}`。 |
+| `POST /v2/practice/submissions` | 发送 `problem_id`、题面返回的 `revision`、`language`、`source`、`request_id`。收到 202 表示提交和任务已经持久化。一次提交的重试复用同一 `request_id`，改码重新提交使用新值。相同键对应不同内容返回 409，未公开版本返回 404。使用停用语言发起新提交时返回 422 和 `{"error":"language_disabled"}`。 |
 | `GET /v2/submissions/{id}/status` | 查看本人提交的状态与分数。 |
 | `GET /v2/me/submissions` | 本人各场景的提交按接收时间倒序，同秒按提交 ID 倒序。传入 `limit` 和上一页 `next` 对应的 `before` 游标可继续翻页。 |
 | `GET /v2/me/profile` | 返回当前公开练习的去重通过数、等级、颜色、距下一级的题数，以及 `solved_by_difficulty` 各难度通过数。缺省难度计为零。按 `progress=solved` 可回访已通过的题。 |

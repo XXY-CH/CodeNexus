@@ -90,6 +90,7 @@ impl Store {
                 &[&ids, &owners, &problems, &revisions, &languages, &sources],
             )?) {
                 outcomes[i] = Some(match row.get::<_, Option<bool>>(0) {
+                    None if !rows[i].get::<_, bool>(3) => PracticeReceipt::LanguageDisabled,
                     None => PracticeReceipt::Unpublished,
                     Some(false) => PracticeReceipt::Conflict,
                     Some(true) => PracticeReceipt::Queued((*id).to_owned()),

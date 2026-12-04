@@ -1,9 +1,11 @@
 use super::{
-    docker_container, run_container, run_cpp, run_python, CommandResult, CppProgram,
-    ExecutionLimits, Result, RunResult, TestCase, DOCKER_TIMEOUT,
+    docker_container, elapsed_ms, run_container, run_cpp, run_python, CaseMetrics, CommandResult,
+    CppProgram, ExecutionLimits, Result, RunResult, TestCase, BATCH_STDOUT_LIMIT, DOCKER_TIMEOUT,
+    OUTPUT_LIMIT,
 };
 use crate::runtime::store::JudgeFault;
 use crate::runtime::RuntimeError;
+use std::time::Instant;
 
 pub enum LearnerProgram<'a> {
     Python(&'a str),
@@ -18,11 +20,41 @@ pub fn judge_case(
     limits: ExecutionLimits,
     checker: Option<(&str, &str)>,
 ) -> std::result::Result<RunResult, (JudgeFault, RuntimeError)> {
+    judge_case_measured(
+        image,
+        program,
+        case,
+        limits,
+        checker,
+        &mut CaseMetrics::default(),
+    )
+}
+
+pub fn judge_case_measured(
+    image: &str,
+    program: LearnerProgram<'_>,
+    case: &TestCase,
+    limits: ExecutionLimits,
+    checker: Option<(&str, &str)>,
+    metrics: &mut CaseMetrics,
+) -> std::result::Result<RunResult, (JudgeFault, RuntimeError)> {
+    let stdout_limit = if checker.is_some() {
+        OUTPUT_LIMIT
+    } else {
+        BATCH_STDOUT_LIMIT
+    };
+    let started = Instant::now();
     let output = match program {
-        LearnerProgram::Python(source) => run_python(image, source, &case.input, limits),
-        LearnerProgram::Cpp(program) => run_cpp(image, program, &case.input, limits),
+        LearnerProgram::Python(source) => {
+            run_python(image, source, &case.input, limits, stdout_limit)
+        }
+        LearnerProgram::Cpp(program) => run_cpp(image, program, &case.input, limits, stdout_limit),
     }
     .map_err(|error| (JudgeFault::ExecutionInfrastructure, error))?;
+    if output.failure != Some(RunResult::CompilationError) {
+        metrics.elapsed_ms = Some(elapsed_ms(started));
+        metrics.peak_memory_bytes = output.peak_memory_bytes;
+    }
     if let Some(failure) = output.failure {
         return Ok(failure);
     }

@@ -18,6 +18,7 @@ struct Guest {
     name: String,
     overflow: Arc<AtomicBool>,
     stderr: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
+    stderr_bytes: Vec<u8>,
 }
 
 impl Guest {
@@ -38,6 +39,7 @@ impl Guest {
             name,
             overflow,
             stderr: Some(stderr),
+            stderr_bytes: Vec::new(),
         })
     }
 
@@ -46,7 +48,7 @@ impl Guest {
             return Ok(None);
         };
         if let Some(reader) = self.stderr.take() {
-            reader
+            self.stderr_bytes = reader
                 .join()
                 .map_err(|_| (side, "interactive stderr reader failed".into()))?
                 .map_err(|e| (side, e.into()))?;
@@ -120,6 +122,7 @@ fn learner_failure(code: i32) -> Outcome {
     match code {
         42 | 137 => Ok(RunResult::RuntimeError),
         43 => Ok(RunResult::CompilationError),
+        44 => Ok(RunResult::MemoryLimitExceeded),
         124 => Ok(RunResult::TimeLimitExceeded),
         _ => Err((EXECUTION, "interactive learner container failed".into())),
     }
@@ -132,6 +135,26 @@ pub fn judge_interactive_case(
     limits: ExecutionLimits,
     interactor_image: &str,
     interactor: &str,
+) -> Outcome {
+    judge_interactive_case_measured(
+        image,
+        program,
+        case,
+        limits,
+        interactor_image,
+        interactor,
+        &mut CaseMetrics::default(),
+    )
+}
+
+pub fn judge_interactive_case_measured(
+    image: &str,
+    program: LearnerProgram<'_>,
+    case: &TestCase,
+    limits: ExecutionLimits,
+    interactor_image: &str,
+    interactor: &str,
+    metrics: &mut CaseMetrics,
 ) -> Outcome {
     // Guest supervisors provide a hard stop even if the worker vanishes. The
     // interactor separately bills only dialogue waits to the learner's budget.
@@ -178,10 +201,15 @@ pub fn judge_interactive_case(
         learner_gate,
     );
     let mut ready_count = 0;
+    let mut started = None;
     let mut deadline = Instant::now() + DOCKER_TIMEOUT;
     let mut finish_deadline = None;
     loop {
-        let learner_status = learner.status(EXECUTION)?;
+        let (learner_status, has_peak) = learner_exit(learner.status(EXECUTION)?);
+        metrics.elapsed_ms = started.map(elapsed_ms);
+        if has_peak && metrics.peak_memory_bytes.is_none() {
+            metrics.peak_memory_bytes = take_peak(&mut learner.stderr_bytes);
+        }
         let judge_status = judge.status(INTERACTOR)?;
         if learner.overflow.load(Ordering::Acquire) {
             return Ok(RunResult::OutputLimitExceeded);
@@ -239,6 +267,7 @@ pub fn judge_interactive_case(
         if ready_count < 2 {
             ready_count += barrier.try_iter().count();
             if ready_count == 2 {
+                started = Some(Instant::now());
                 let _ = start_learner.send(());
                 let _ = start_judge.send(());
                 deadline = Instant::now() + limits.duration() + Duration::from_secs(5);

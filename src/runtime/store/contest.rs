@@ -8,10 +8,12 @@ use crate::identity::{Principal, Role};
 use crate::judging::SubmissionContext;
 
 mod directory;
+mod eligibility;
 pub(super) use directory::ACM_PENALTY_MINUTES;
 pub use directory::{
     ContestFormat, ContestInfo, ContestListing, ContestOptions, ContestProblemVersion, ContestRules,
 };
+pub use eligibility::{ContestEligibility, ContestRosterAudience};
 
 pub(super) const MICROS_PER_SECOND: i64 = 1_000_000;
 
@@ -72,6 +74,17 @@ impl Store {
         contest: ContestDefinition<'_>,
         options: ContestOptions<'_>,
     ) -> Result<()> {
+        self.publish_contest_with_eligibility(principal, contest, options, ContestEligibility::Open)
+    }
+
+    /// Publish an immutable enrollment policy alongside the contest definition.
+    pub fn publish_contest_with_eligibility(
+        &mut self,
+        principal: &Principal,
+        contest: ContestDefinition<'_>,
+        options: ContestOptions<'_>,
+        eligibility: ContestEligibility<'_>,
+    ) -> Result<()> {
         if principal.role() != Role::Teacher {
             return Err("contest publication requires an authenticated teacher".into());
         }
@@ -106,6 +119,7 @@ impl Store {
             }
         }
 
+        let configuration = eligibility.configuration()?;
         let mut transaction = self.client.transaction()?;
         let params: &[&(dyn postgres::types::ToSql + Sync)] = &[
             &contest.contest_id,
@@ -118,15 +132,18 @@ impl Store {
             &options.registration_closes_at,
             &options.spectator_scoreboard,
             &options.format.as_str(),
+            &configuration,
         ];
         let inserted = transaction.execute(
             "INSERT INTO public.codenexus_v2_contests
                  (contest_id, organizer_id, starts_at, ends_at, freeze_at, title,
-                  registration_opens_at, registration_closes_at, spectator_scoreboard, format)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (contest_id) DO NOTHING",
+                  registration_opens_at, registration_closes_at, spectator_scoreboard, format,
+                  eligibility_policy)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (contest_id) DO NOTHING",
             params,
         )?;
         if inserted == 1 {
+            eligibility.snapshot(&mut transaction, principal, contest.contest_id)?;
             for problem in contest.problems {
                 super::catalog::authorize_problem_binding(
                     &mut transaction,
@@ -147,6 +164,7 @@ impl Store {
                             AND freeze_at IS NOT DISTINCT FROM $5 AND title IS NOT DISTINCT FROM $6
                             AND registration_opens_at = $7 AND registration_closes_at IS NOT DISTINCT FROM $8
                             AND spectator_scoreboard = $9 AND format = $10
+                            AND eligibility_policy IS NOT DISTINCT FROM $11
                      FROM public.codenexus_v2_contests WHERE contest_id = $1",
                     params,
                 )?
@@ -184,6 +202,7 @@ impl Store {
              SELECT contest_id, $2 FROM public.codenexus_v2_contests
              WHERE contest_id = $1 AND EXTRACT(EPOCH FROM statement_timestamp()) >= registration_opens_at
                AND EXTRACT(EPOCH FROM statement_timestamp()) < COALESCE(registration_closes_at, ends_at)
+               AND public.codenexus_v2_contest_eligible(contest_id, eligibility_policy IS NULL, $2)
              ON CONFLICT (contest_id, learner_id) DO NOTHING",
             &[&contest_id, &principal.id()],
         )?;
@@ -223,6 +242,7 @@ impl Store {
              JOIN public.codenexus_v2_contest_problems AS problem USING (contest_id)
              WHERE contest_id = $1 AND registration.learner_id = $2 AND problem.problem_id = $3
                AND problem.revision = $4
+               AND public.codenexus_v2_contest_eligible(contest_id, contest.eligibility_policy IS NULL, $2)
                AND EXTRACT(EPOCH FROM statement_timestamp()) >= contest.starts_at",
             &[
                 contest_id,

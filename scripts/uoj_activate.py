@@ -9,6 +9,10 @@ import sys
 
 from uoj_import import command, copy_field
 
+MAX_TEST_CASES = 256
+MAX_CASE_BYTES = 1024 * 1024
+MAX_PACKAGE_BYTES = 16 * 1024 * 1024
+
 
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", value):
@@ -28,10 +32,10 @@ def case_text(base, name):
     if not path.is_relative_to(base) or not path.is_file():
         raise ValueError("test files must exist in the mapping directory")
     with path.open("rb") as stream:
-        content = stream.read(65537)
-    if len(content) > 65536 or b"\x00" in content:
-        raise ValueError("test input and expected output must fit in 64 KiB without NUL bytes")
-    return content.decode("utf-8")
+        content = stream.read(MAX_CASE_BYTES + 1)
+    if len(content) > MAX_CASE_BYTES or b"\x00" in content:
+        raise ValueError("test input and expected output must fit in 1 MiB without NUL bytes")
+    return content.decode("utf-8"), len(content)
 
 
 def load_mapping(path):
@@ -67,12 +71,18 @@ def load_mapping(path):
             raise ValueError("publish must be true and allow_hidden must be a boolean")
         if type(item.get("catalog", False)) is not bool:
             raise ValueError("catalog must be a boolean")
-        if not isinstance(item["cases"], list) or not 1 <= len(item["cases"]) <= 16:
-            raise ValueError("publish requires 1–16 test cases")
+        if not isinstance(item["cases"], list) or not 1 <= len(item["cases"]) <= MAX_TEST_CASES:
+            raise ValueError(f"publish requires 1–{MAX_TEST_CASES} test cases")
         cases = []
+        total_bytes = 0
         for case in item["cases"]:
             fields(case, ("input", "expected"))
-            cases.append({key: case_text(path.parent, case[key]) for key in ("input", "expected")})
+            input_text, input_bytes = case_text(path.parent, case["input"])
+            expected_text, expected_bytes = case_text(path.parent, case["expected"])
+            total_bytes += input_bytes + expected_bytes
+            if total_bytes > MAX_PACKAGE_BYTES:
+                raise ValueError("test input and expected output together must fit in 16 MiB per revision")
+            cases.append({"input": input_text, "expected": expected_text})
         rows.append({"entity": "problems", "source_key": [item["source"]],
                      "target_key": [identifier(item["id"]), identifier(item["revision"])],
                      "catalog": item.get("catalog", False),

@@ -45,6 +45,7 @@ fn formal(
 fn seed(url: &str) -> (Store, Vec<Principal>) {
     let mut store = Store::connect(url).unwrap();
     store.init().unwrap();
+    store.set_cpp_enabled(true).unwrap();
     let mut client = Client::connect(url, NoTls).unwrap();
     let mut tx = client.transaction().unwrap();
     let empty: bool = tx

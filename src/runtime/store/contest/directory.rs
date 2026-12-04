@@ -42,6 +42,8 @@ pub struct ContestInfo {
     pub registration_opens_at: i64,
     pub registration_closes_at: i64,
     pub registration_open: bool,
+    /// The signed-in student belongs to this contest's enrollment audience.
+    pub registration_eligible: bool,
     pub registered: bool,
     pub organizer: bool,
     pub spectator_scoreboard: bool,
@@ -82,6 +84,7 @@ fn contest_info(row: &Row) -> ContestInfo {
         registration_opens_at: row.get("registration_opens_at"),
         registration_closes_at: row.get("registration_closes_at"),
         registration_open: row.get("registration_open"),
+        registration_eligible: row.get("registration_eligible"),
         registered: row.get("registered"),
         organizer: row.get("organizer"),
         spectator_scoreboard: row.get("spectator_scoreboard"),
@@ -116,6 +119,8 @@ const CONTEST_INFO: &str = "SELECT c.contest_id, coalesce(c.title, c.contest_id)
     coalesce(c.registration_closes_at, c.ends_at) AS registration_closes_at,
     extract(epoch FROM statement_timestamp()) >= c.registration_opens_at AND
         extract(epoch FROM statement_timestamp()) < coalesce(c.registration_closes_at, c.ends_at) AS registration_open,
+    NOT $2 AND public.codenexus_v2_contest_eligible(
+        c.contest_id, c.eligibility_policy IS NULL, $1) AS registration_eligible,
     NOT $2 AND EXISTS (SELECT FROM public.codenexus_v2_contest_registrations r
         WHERE r.contest_id=c.contest_id AND r.learner_id=$1) AS registered,
     $2 AND c.organizer_id=$1 AS organizer, c.spectator_scoreboard
