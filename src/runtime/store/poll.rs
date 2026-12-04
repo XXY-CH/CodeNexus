@@ -81,6 +81,7 @@ impl Store {
             client,
             standings: super::standings::StandingsCache::default(),
             practice_insert: None,
+            practice_batch: None,
         })
     }
 }

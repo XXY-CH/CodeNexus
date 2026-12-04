@@ -43,7 +43,7 @@ def database(prefix, image):
 
 
 @contextmanager
-def practice_fixture():
+def practice_fixture(binary=None):
     with database(
         "practice", os.environ.get("CODENEXUS_POSTGRES_IMAGE", "postgres:16-alpine")
     ) as (name, url):
@@ -71,7 +71,7 @@ def practice_fixture():
             "CODENEXUS_DATABASE_URL": url,
             "CODENEXUS_STATUS_BIND": address,
         }
-        server = subprocess.Popen([ROOT / "target/release/codenexus-status"], env=env)
+        server = subprocess.Popen([binary or ROOT / "target/release/codenexus-status"], env=env)
         try:
             wait_server(server, [address])
             yield name, url, address, sql

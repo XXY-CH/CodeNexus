@@ -22,17 +22,7 @@ impl Store {
         language: Language,
         source: &str,
     ) -> Result<PracticeReceipt> {
-        if key.is_empty()
-            || key.len() > 128
-            || !key
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-            || [problem, revision]
-                .iter()
-                .any(|v| v.is_empty() || v.len() > 256 || v.contains('\0'))
-            || source.trim().is_empty()
-            || source.len() > MAX_SOURCE_BYTES
-        {
+        if !valid_input(problem, revision, key, source) {
             return Ok(PracticeReceipt::Invalid);
         }
         let owner = principal.id();
@@ -84,3 +74,16 @@ const PRACTICE_INSERT: &str = "WITH inserted AS (
 ), cpp_tasks AS (
     INSERT INTO public.codenexus_v2_cpp_tasks (submission_id) SELECT id FROM inserted WHERE language='cpp'
 ) SELECT EXISTS(SELECT 1 FROM inserted)";
+
+pub(super) fn valid_input(problem: &str, revision: &str, key: &str, source: &str) -> bool {
+    !(key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        || [problem, revision]
+            .iter()
+            .any(|v| v.is_empty() || v.len() > 256 || v.contains('\0'))
+        || source.trim().is_empty()
+        || source.len() > MAX_SOURCE_BYTES)
+}

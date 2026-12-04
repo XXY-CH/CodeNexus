@@ -16,6 +16,8 @@ mod history;
 pub use history::{HistoryCursor, HistoryEntry, HistoryPage};
 mod poll;
 mod practice;
+mod practice_batch;
+pub use practice_batch::{PracticeInput, MAX_PRACTICE_BATCH};
 pub use practice::PracticeReceipt;
 mod school;
 pub use accounts::Session;
@@ -32,6 +34,7 @@ pub struct Store {
     client: Client,
     standings: standings::StandingsCache,
     practice_insert: Option<postgres::Statement>,
+    practice_batch: Option<postgres::Statement>,
 }
 
 pub struct Claim {
@@ -72,6 +75,7 @@ impl Store {
             client: Client::connect(url, NoTls)?,
             standings: standings::StandingsCache::default(),
             practice_insert: None,
+            practice_batch: None,
         })
     }
 

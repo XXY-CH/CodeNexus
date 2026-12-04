@@ -7,7 +7,10 @@ use std::{
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use bytes::Bytes;
-use codenexus_core::{ide::Language, identity::LoginError, runtime::store::PracticeReceipt};
+use codenexus_core::{
+    identity::LoginError,
+    runtime::store::{PracticeInput, PracticeReceipt, MAX_PRACTICE_BATCH},
+};
 use codenexus_core::{
     progression::user_level,
     runtime::{
@@ -19,15 +22,6 @@ use hyper::StatusCode;
 use serde_json::json;
 use tokio::sync::oneshot;
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PracticeInput {
-    problem_id: String,
-    revision: String,
-    request_id: String,
-    language: String,
-    source: String,
-}
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoginInput {
@@ -139,31 +133,7 @@ impl Action {
         };
         let value = match self {
             Self::Login(_) => unreachable!(),
-            Self::Submit(input) => {
-                let language = match input.language.as_str() {
-                    "python3" => Language::Python3,
-                    "cpp" => Language::Cpp,
-                    _ => return Ok((StatusCode::BAD_REQUEST, Bytes::new())),
-                };
-                return Ok(
-                    match store.submit_public_practice(
-                        &principal,
-                        &input.problem_id,
-                        &input.revision,
-                        &input.request_id,
-                        language,
-                        &input.source,
-                    )? {
-                        PracticeReceipt::Queued(id) => (
-                            StatusCode::ACCEPTED,
-                            serde_json::to_vec(&json!({"submission_id":id}))?.into(),
-                        ),
-                        PracticeReceipt::Conflict => (StatusCode::CONFLICT, Bytes::new()),
-                        PracticeReceipt::Invalid => (StatusCode::BAD_REQUEST, Bytes::new()),
-                        PracticeReceipt::Unpublished => (StatusCode::NOT_FOUND, Bytes::new()),
-                    },
-                );
-            }
+            Self::Submit(_) => unreachable!("submissions use the batch path"),
             Self::Catalog { filter, limit } => {
                 serde_json::to_value(store.public_catalog(&principal, &filter, limit)?)?
             }
@@ -214,22 +184,47 @@ impl PracticeService {
                 .name(format!("practice-http-{i}"))
                 .spawn(move || {
                     let mut connection = None;
+                    let mut pending = None;
                     loop {
-                        let job = receive.lock().unwrap().recv();
-                        let Ok(job) = job else { break };
-                        if job.reply.is_closed() {
+                        let mut jobs = if let Some(deferred) = pending.take() {
+                            vec![deferred]
+                        } else {
+                            let rx = receive.lock().unwrap();
+                            let Ok(first) = rx.recv() else { break };
+                            let submit = matches!(first.read, Action::Submit(_));
+                            let mut jobs = vec![first];
+                            while submit && jobs.len() < MAX_PRACTICE_BATCH {
+                                let Ok(next) = rx.try_recv() else { break };
+                                if !matches!(next.read, Action::Submit(_)) {
+                                    pending = Some(next);
+                                    break;
+                                }
+                                jobs.push(next);
+                            }
+                            jobs
+                        };
+                        jobs.retain(|job| !job.reply.is_closed());
+                        if jobs.is_empty() {
                             continue;
                         }
-                        let result = (|| {
-                            if connection.is_none() {
-                                connection = Some(Store::connect_for_reads(&url)?);
-                            }
-                            job.read.execute(connection.as_mut().unwrap(), &job.token)
-                        })();
-                        if result.is_err() {
-                            connection = None;
+                        if connection.is_none() {
+                            connection = Store::connect_for_reads(&url).ok();
                         }
-                        let _ = job.reply.send(result);
+                        let Some(store) = connection.as_mut() else {
+                            continue;
+                        };
+                        if matches!(jobs[0].read, Action::Submit(_)) {
+                            if !submit_jobs(store, jobs) {
+                                connection = None;
+                            }
+                        } else {
+                            let job = jobs.pop().unwrap();
+                            let result = job.read.execute(store, &job.token);
+                            if result.is_err() {
+                                connection = None;
+                            }
+                            let _ = job.reply.send(result);
+                        }
                     }
                 })?;
         }
@@ -258,4 +253,31 @@ impl PracticeService {
         }
         (StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
     }
+}
+
+fn submit_jobs(store: &mut Store, jobs: Vec<Job>) -> bool {
+    let requests: Vec<_> = jobs
+        .iter()
+        .map(|job| match &job.read {
+            Action::Submit(input) => (job.token.as_str(), input),
+            _ => unreachable!(),
+        })
+        .collect();
+    let Ok(receipts) = store.submit_practice_batch(&requests) else {
+        return false;
+    };
+    for (job, receipt) in jobs.into_iter().zip(receipts) {
+        let result = match receipt {
+            None => (StatusCode::UNAUTHORIZED, Bytes::new()),
+            Some(PracticeReceipt::Queued(id)) => (
+                StatusCode::ACCEPTED,
+                Bytes::from(json!({"submission_id":id}).to_string()),
+            ),
+            Some(PracticeReceipt::Unpublished) => (StatusCode::NOT_FOUND, Bytes::new()),
+            Some(PracticeReceipt::Conflict) => (StatusCode::CONFLICT, Bytes::new()),
+            Some(PracticeReceipt::Invalid) => (StatusCode::BAD_REQUEST, Bytes::new()),
+        };
+        let _ = job.reply.send(Ok(result));
+    }
+    true
 }

@@ -123,4 +123,58 @@ fn practice_http_to_real_result() {
         "plus-one"
     );
     assert_eq!(get("/v2/problems?solved=false")["problems"], json!([]));
+    verify_mixed_batch(&mut store, &token, &id);
+}
+
+fn verify_mixed_batch(store: &mut Store, token: &str, old_id: &str) {
+    use codenexus_core::{
+        ide::Language,
+        runtime::store::{PracticeInput, PracticeReceipt},
+    };
+    use PracticeReceipt::*;
+    let input = |key: &str, language: &str, source: &str| PracticeInput {
+        problem_id: "plus-one".into(),
+        revision: "v1".into(),
+        request_id: key.into(),
+        language: language.into(),
+        source: source.into(),
+    };
+    let replay = input("attempt-1", "python3", "print(int(input())+1)");
+    let cpp = input("new-cpp", "cpp", "int main() {}");
+    let changed = input("new-cpp", "python3", "print(1)");
+    let invalid = input("nul\0key", "python3", "print(2)");
+    let missing = PracticeInput {
+        revision: "missing".into(),
+        ..input("missing", "cpp", "x")
+    };
+    let principal = store.session_principal(token).unwrap().unwrap();
+    let old = store
+        .submit_public_practice(
+            &principal,
+            "plus-one",
+            "v1",
+            "attempt-1",
+            Language::Python3,
+            &replay.source,
+        )
+        .unwrap();
+    assert!(matches!(old,Queued(ref id) if id==old_id));
+    let results = store
+        .submit_practice_batch(&[
+            (token, &cpp),
+            (token, &cpp),
+            (token, &changed),
+            (token, &replay),
+            ("invalid-session", &invalid),
+            (token, &invalid),
+            (token, &missing),
+        ])
+        .unwrap();
+    assert!(
+        matches!(results.as_slice(), [Some(Queued(first)),Some(Queued(second)),Some(Conflict),Some(Queued(retry)),None,Some(Invalid),Some(Unpublished)] if first==second && retry==old_id)
+    );
+    let claim = store.claim_for(Language::Cpp, 30).unwrap().unwrap();
+    assert!(matches!(&results[0],Some(Queued(id)) if id==&claim.submission_id));
+    assert_eq!(claim.source, cpp.source);
+    assert!(store.claim_for(Language::Cpp, 30).unwrap().is_none());
 }
