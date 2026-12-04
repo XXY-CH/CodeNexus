@@ -91,6 +91,10 @@ function getLanguageLabel(lang) {
   return normalizeLanguage(lang) === "cpp" ? "C++20" : "Python 3.12";
 }
 
+function getFileName(lang) {
+  return normalizeLanguage(lang) === "cpp" ? "solution.cpp" : "solution.py";
+}
+
 function escapeHtml(str) {
   return str
     .replace(/&/g, "&amp;")
@@ -574,6 +578,11 @@ export function mountCodeEditor(container, options = {}) {
   root.dataset.lang = currentLang;
 
   root.innerHTML = `
+    <div class="cn-editor__header">
+      <div class="cn-editor__filetab">
+        <span class="cn-editor__filename">${escapeHtml(getFileName(currentLang))}</span>
+      </div>
+    </div>
     <div class="cn-editor__workspace">
       <div class="cn-editor__gutter-wrap" aria-hidden="true">
         <div class="cn-editor__gutter"></div>
@@ -604,7 +613,8 @@ export function mountCodeEditor(container, options = {}) {
         <span class="cn-editor__lang-badge">${escapeHtml(getLanguageLabel(currentLang))}</span>
       </div>
       <div class="cn-editor__status-right">
-        <button class="cn-editor__btn" type="button" data-editor-action="copy">复制代码</button>
+        <span class="cn-editor__shortcut"><kbd class="cn-editor__kbd">⌘↵</kbd><span>提交</span></span>
+        <button class="cn-editor__btn cn-editor__btn--copy" type="button" data-editor-action="copy">复制代码</button>
         <button class="cn-editor__btn" type="button" data-editor-action="reset">重置模板</button>
       </div>
     </div>
@@ -613,6 +623,7 @@ export function mountCodeEditor(container, options = {}) {
   container.textContent = "";
   container.appendChild(root);
 
+  const fileNameEl = root.querySelector(".cn-editor__filename");
   const gutterEl = root.querySelector(".cn-editor__gutter");
   const activeLineEl = root.querySelector(".cn-editor__active-line");
   const highlightEl = root.querySelector(".cn-editor__highlight");
@@ -902,6 +913,7 @@ export function mountCodeEditor(container, options = {}) {
       if (destroyed) return;
       currentLang = normalizeLanguage(nextLang);
       root.dataset.lang = currentLang;
+      fileNameEl.textContent = getFileName(currentLang);
       langBadgeEl.textContent = getLanguageLabel(currentLang);
       renderCode();
     },

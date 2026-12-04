@@ -28,6 +28,18 @@ const ICONS = {
   sidebarExpand: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M9.5 6 11.5 8l-2 2"/></svg>`,
 };
 
+function renderBrandLogo(extraClass = "") {
+  const cls = extraClass ? `brand__logo ${extraClass}` : "brand__logo";
+  return `<svg class="${cls}" viewBox="0 0 120 80" fill="none" aria-hidden="true"><path fill="currentColor" d="M30 20V30.2L20.2 40L30 49.8V60L11.8 41.8A2.55 2.55 0 0 1 11.8 38.2Z"/><path fill="currentColor" d="M90 20V30.2L99.8 40L90 49.8V60L108.2 41.8A2.55 2.55 0 0 0 108.2 38.2Z"/><path fill="currentColor" d="M47 20H57.8L75.6 46.8V26.5H83V60H74.4L53.4 27.4H47A2.6 2.6 0 0 0 44.4 30V50A2.6 2.6 0 0 0 47 52.6H54.5L49.8 60H47A10 10 0 0 1 37 50V30A10 10 0 0 1 47 20Z"/><path stroke="currentColor" stroke-width="3.6" stroke-linecap="butt" d="M43 64.5L58.6 43.7M69.4 29.3L79 16.5"/><circle cx="43" cy="64.5" r="5.6" fill="currentColor"/><circle cx="79" cy="16.5" r="5.6" fill="currentColor"/></svg>`;
+}
+
+const DATA_STATES = [
+  { key: "full", label: "完整" },
+  { key: "loading", label: "加载" },
+  { key: "empty", label: "空态" },
+  { key: "error", label: "异常" },
+];
+
 const SIDEBAR_STORAGE_KEY = "codenexus-v2-sidebar";
 const DIFF_ORDER = [
   "introductory",
@@ -42,6 +54,7 @@ const DIFF_ORDER = [
 
 let ideEditor = null;
 let ideMountedKey = null;
+let cmdFlatItems = [];
 
 const VALID_VIEWS = [
   "problems",
@@ -66,6 +79,9 @@ const state = {
   sidebarPreferenceSet: false,
   ideAutoCollapsedOnce: false,
   mobileMenuOpen: false,
+  personaPopoverOpen: false,
+  cmdQuery: "",
+  cmdActiveIndex: 0,
 
   // Mutable prototype stores (allow creating contests/assignments/problems locally)
   problems: PUBLIC_PROBLEMS.map((p) => ({ ...p, tags: [...p.tags], statement: [...p.statement] })),
@@ -339,7 +355,7 @@ function renderProblemsView() {
     <header class="page-head">
       <div class="page-head__title">
         <h1>公开题库</h1>
-        <p class="page-head__sub">仅展示已公开发布的编程题目，班级私题与未公开赛题不会在此出现。难度档位与通过状态分别以独立文字标识。</p>
+        <p class="page-head__sub">共 ${state.problems.length} 道公开题</p>
       </div>
       <div class="page-head__actions">
         ${persona.isTeacher ? `<button class="btn" type="button" data-nav="create-problem">新建题目</button>` : ""}
@@ -377,17 +393,9 @@ function renderProblemsView() {
 
     <div class="toolbar" role="search" aria-label="题库筛选">
       <label class="visually-hidden" for="problem-search">按题号、标题或标签检索</label>
-      <input id="problem-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.search)}" placeholder="搜索题号（如 P1014）、标题或算法标签">
+      <input id="problem-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.search)}" placeholder="搜索题号、标题或标签">
 
       <div class="toolbar__group">
-        <label class="visually-hidden" for="filter-diff">按难度筛选</label>
-        <select id="filter-diff" class="field-select">
-          <option value="all">全部难度（8 档）</option>
-          ${Object.values(DIFFICULTIES)
-            .map((d) => `<option value="${d.key}" ${state.difficulty === d.key ? "selected" : ""}>${d.label}</option>`)
-            .join("")}
-        </select>
-
         <label class="visually-hidden" for="filter-tag">按算法标签筛选</label>
         <select id="filter-tag" class="field-select">
           <option value="all">全部标签</option>
@@ -409,7 +417,7 @@ function renderProblemsView() {
         }
       </div>
 
-      <span class="toolbar__meta">匹配 ${statePanel ? 0 : filtered.length} / ${state.problems.length} 题</span>
+      <span class="toolbar__meta">${statePanel ? 0 : filtered.length} / ${state.problems.length}</span>
     </div>
 
     ${
@@ -417,9 +425,9 @@ function renderProblemsView() {
       (filtered.length === 0
         ? `
       <section class="state-panel" role="status">
-        <h2>没有符合筛选条件的公开题目</h2>
-        <p>请调整关键词、难度档位或状态筛选条件后重新查看。</p>
-        <button class="btn" type="button" data-action="reset-filters">清空全部筛选</button>
+        <h2>无匹配题目</h2>
+        <p>请调整关键词或筛选条件。</p>
+        <button class="btn" type="button" data-action="reset-filters">清空筛选</button>
       </section>
     `
         : `
@@ -430,16 +438,17 @@ function renderProblemsView() {
               <th>题号</th>
               <th>题目名称</th>
               <th>难度</th>
-              <th class="hide-sm">算法标签</th>
-              ${persona.canSubmit ? "<th>练习状态</th>" : ""}
-              <th class="num hide-sm">通过 / 提交</th>
+              <th class="hide-sm">标签</th>
+              ${persona.canSubmit ? "<th>状态</th>" : ""}
+              <th class="num hide-sm">通过率</th>
               <th class="num">操作</th>
             </tr>
           </thead>
           <tbody>
             ${filtered
-              .map(
-                (p) => `
+              .map((p) => {
+                const rate = p.attemptCount > 0 ? Math.round((p.acceptedCount / p.attemptCount) * 100) : 0;
+                return `
               <tr>
                 <td class="cell-code">${escapeHtml(p.id)}</td>
                 <td>
@@ -454,13 +463,18 @@ function renderProblemsView() {
                   </div>
                 </td>
                 ${persona.canSubmit ? `<td>${renderVerdictBadge(p.status)}</td>` : ""}
-                <td class="num hide-sm">${p.acceptedCount} / ${p.attemptCount}</td>
+                <td class="num hide-sm">
+                  <div class="rate-cell" title="${p.acceptedCount} / ${p.attemptCount}">
+                    <span class="rate-cell__val">${rate}%</span>
+                    <span class="rate-bar" aria-hidden="true"><span class="rate-bar__fill" style="width: ${rate}%;"></span></span>
+                  </div>
+                </td>
                 <td class="num">
-                  <button class="btn btn--quiet" type="button" data-open-problem="${p.id}" data-context="public">进入做题</button>
+                  <button class="btn btn--quiet" type="button" data-open-problem="${p.id}" data-context="public">做题</button>
                 </td>
               </tr>
-            `
-              )
+            `;
+              })
               .join("")}
           </tbody>
         </table>
@@ -483,17 +497,14 @@ function getIdeViewModel() {
 }
 
 function renderIdeContextBannerHtml({ persona, activeContest, isAssignment, isContest }) {
-  let ctxTitle = "提交上下文：公开练习";
-  let ctxDesc = "通过判定将按不同公开题去重计入个人等级与学习者排行榜";
+  let ctxTitle = "公开练习";
+  let ctxDesc = "按公开题去重计入成长";
   if (isAssignment) {
-    ctxTitle = "提交上下文：2027 学年 高二 A1 班 第 6 周作业";
-    ctxDesc = "截止时间 2026-12-02 22:00:00（当前提交将标记为补交，独立于公开成长计数）";
+    ctxTitle = "高二 A1 班 第 6 周作业";
+    ctxDesc = "已过截止，当前提交计为补交";
   } else if (isContest) {
-    ctxTitle = `提交上下文：${activeContest.format} 比赛 ${activeContest.id}（题号 ${state.ideContestLetter}）`;
-    ctxDesc =
-      activeContest.status === "ended"
-        ? "比赛已结束：本次提交记为赛后补题，不改变正式榜名次与罚时"
-        : "封榜阶段按服务端接收时间冻结公开榜，仅作者本人与组织者可见即时判定";
+    ctxTitle = `${activeContest.format} ${activeContest.id} 题 ${state.ideContestLetter}`;
+    ctxDesc = activeContest.status === "ended" ? "赛后补题，不改正式终榜" : "封榜期按服务端接收时间冻结";
   }
 
   return `
@@ -505,12 +516,12 @@ function renderIdeContextBannerHtml({ persona, activeContest, isAssignment, isCo
       <div class="context-banner__meta">
         ${
           isContest
-            ? `<button class="btn btn--quiet" type="button" data-open-contest="${escapeHtml(activeContest.id)}">返回比赛界面</button>`
+            ? `<button class="btn btn--quiet" type="button" data-open-contest="${escapeHtml(activeContest.id)}">返回赛场</button>`
             : persona.hasClassroom
-            ? `<button class="btn btn--quiet" type="button" data-action="toggle-ide-context">${isAssignment ? "切回公开练习上下文" : "模拟班级作业上下文"}</button>`
+            ? `<button class="btn btn--quiet" type="button" data-action="toggle-ide-context">${isAssignment ? "切回公开练习" : "切换作业上下文"}</button>`
             : ""
         }
-        <button class="btn btn--quiet" type="button" data-nav="problems">返回题库列表</button>
+        <button class="btn btn--quiet" type="button" data-nav="problems">题库列表</button>
       </div>
     </div>
   `;
@@ -520,10 +531,10 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
   return `
     <div class="ide-left__tabs">
       <div class="tablist" role="tablist" aria-label="做题区左侧视图">
-        <button class="tab" type="button" role="tab" aria-selected="${state.ideLeftTab === "statement"}" data-ide-tab="statement">题面说明</button>
-        <button class="tab" type="button" role="tab" aria-selected="${state.ideLeftTab === "submissions"}" data-ide-tab="submissions">提交记录 <span class="tab__count">${problemSubs.length}</span></button>
+        <button class="tab" type="button" role="tab" aria-selected="${state.ideLeftTab === "statement"}" data-ide-tab="statement">题面</button>
+        <button class="tab" type="button" role="tab" aria-selected="${state.ideLeftTab === "submissions"}" data-ide-tab="submissions">提交 <span class="tab__count">${problemSubs.length}</span></button>
       </div>
-      <span>锁定版本 <span class="cell-code">${escapeHtml(problem.version)}</span></span>
+      <span class="cell-code">${escapeHtml(problem.version)}</span>
     </div>
 
     <div class="ide-left__body">
@@ -535,8 +546,8 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
           <div class="statement-meta">
             ${renderDifficultyBadge(problem.difficulty)}
             ${persona.canSubmit ? renderVerdictBadge(problem.status) : ""}
-            <span>时间限制 <span class="cell-code">${problem.timeLimitMs}&nbsp;ms</span></span>
-            <span>内存限制 <span class="cell-code">${problem.memoryLimitMb}&nbsp;MB</span></span>
+            <span>时限 <span class="cell-code">${problem.timeLimitMs}&nbsp;ms</span></span>
+            <span>内存 <span class="cell-code">${problem.memoryLimitMb}&nbsp;MB</span></span>
           </div>
         </div>
 
@@ -553,15 +564,20 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
           <h2>公开样例</h2>
           <div class="sample-grid">
             <div class="sample-box">
-              <div class="sample-box__head"><span>标准输入</span></div>
+              <div class="sample-box__head">
+                <span>标准输入</span>
+                <button class="sample-copy-btn" type="button" data-copy-sample="in">复制</button>
+              </div>
               <pre>${escapeHtml(problem.sampleIn)}</pre>
             </div>
             <div class="sample-box">
-              <div class="sample-box__head"><span>标准输出</span></div>
+              <div class="sample-box__head">
+                <span>标准输出</span>
+                <button class="sample-copy-btn" type="button" data-copy-sample="out">复制</button>
+              </div>
               <pre>${escapeHtml(problem.sampleOut)}</pre>
             </div>
           </div>
-          <p class="insight-note">隐藏测试数据与标准答案仅在独立判题沙箱中访问，接口响应中不返回任何隐藏用例。</p>
         </div>
       `
           : `
@@ -579,7 +595,7 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
             <tbody>
               ${
                 problemSubs.length === 0
-                  ? `<tr><td colspan="5">当前题目暂无个人提交记录。</td></tr>`
+                  ? `<tr><td colspan="5">暂无提交记录。</td></tr>`
                   : problemSubs
                       .map(
                         (s) => `
@@ -614,20 +630,20 @@ function renderIdeEditorBarInner({ persona }) {
         <option value="cpp" ${state.language === "cpp" ? "selected" : ""}>C++20 (g++ -O2)</option>
       </select>
 
-      <label class="visually-hidden" for="ide-sim">原型判题结果模拟</label>
-      <select id="ide-sim" class="editor-select" title="本地原型演练结果">
-        <option value="AC" ${state.simOutcome === "AC" ? "selected" : ""}>演练结果：通过 (AC)</option>
-        <option value="WA" ${state.simOutcome === "WA" ? "selected" : ""}>演练结果：答案错误 (WA)</option>
-        <option value="TLE" ${state.simOutcome === "TLE" ? "selected" : ""}>演练结果：运行超时 (TLE)</option>
-        <option value="CE" ${state.simOutcome === "CE" ? "selected" : ""}>演练结果：编译错误 (CE)</option>
-        <option value="SYS" ${state.simOutcome === "SYS" ? "selected" : ""}>演练结果：系统故障 (LeaseExpired)</option>
+      <label class="visually-hidden" for="ide-sim">本地判题模拟结果</label>
+      <select id="ide-sim" class="editor-select" title="本地判题模拟结果">
+        <option value="AC" ${state.simOutcome === "AC" ? "selected" : ""}>模拟：AC</option>
+        <option value="WA" ${state.simOutcome === "WA" ? "selected" : ""}>模拟：WA</option>
+        <option value="TLE" ${state.simOutcome === "TLE" ? "selected" : ""}>模拟：TLE</option>
+        <option value="CE" ${state.simOutcome === "CE" ? "selected" : ""}>模拟：CE</option>
+        <option value="SYS" ${state.simOutcome === "SYS" ? "selected" : ""}>模拟：系统故障</option>
       </select>
     </div>
 
     <div class="editor-bar__right">
       ${
         !persona.canSubmit
-          ? `<button class="btn btn--primary" type="button" data-nav="auth">登录账号后提交</button>`
+          ? `<button class="btn btn--primary" type="button" data-nav="auth">登录后提交</button>`
           : `
         <button
           class="btn btn--primary"
@@ -635,7 +651,7 @@ function renderIdeEditorBarInner({ persona }) {
           id="btn-submit-code"
           ${state.isJudging ? 'aria-busy="true" disabled' : ""}
         >
-          ${state.isJudging ? "正在沙箱判题…" : "提交判题（原型演练）"}
+          ${state.isJudging ? "判题中…" : "提交代码"}
         </button>
       `
       }
@@ -650,11 +666,11 @@ function renderIdeJudgeDrawerInner({ activeJudge }) {
         <span>判题详情</span>
         ${activeJudge ? `<span class="cell-code">${escapeHtml(activeJudge.id)}</span>` : ""}
         ${activeJudge ? renderVerdictBadge(activeJudge.verdict) : ""}
-        <span class="user-level__tier hide-sm">本地演练（未连接远端判题集群）</span>
+        <span class="user-level__tier hide-sm">本地演练</span>
       </div>
       <button class="btn btn--quiet" type="button" data-action="toggle-drawer" aria-expanded="${!state.drawerCollapsed}">
         ${ICONS.chevron}
-        <span>${state.drawerCollapsed ? "展开详情" : "收起面板"}</span>
+        <span>${state.drawerCollapsed ? "展开" : "收起"}</span>
       </button>
     </div>
 
@@ -663,7 +679,7 @@ function renderIdeJudgeDrawerInner({ activeJudge }) {
         state.isJudging
           ? `
         <div class="skeleton-stack" role="status" aria-live="polite">
-          <p class="page-head__sub">状态：排队中 → Worker 领取租约 → 独立 Linux 沙箱运行隐藏测试点…</p>
+          <p class="page-head__sub">沙箱评测运行中…</p>
           <div class="skeleton-row"></div>
         </div>
       `
@@ -673,8 +689,8 @@ function renderIdeJudgeDrawerInner({ activeJudge }) {
           activeJudge.verdict === "SYS"
             ? `
           <div class="sys-alert" role="status">
-            <div class="sys-alert__head">系统执行异常，不计为学生答错</div>
-            <div>${escapeHtml(activeJudge.note)} 运营人员可凭提交编号 ${escapeHtml(activeJudge.id)} 追踪租约并触发受限重判。</div>
+            <div class="sys-alert__head">系统异常，不计为答错</div>
+            <div>${escapeHtml(activeJudge.note)}</div>
           </div>
         `
             : `<p class="page-head__sub">${escapeHtml(activeJudge.note)}</p>`
@@ -682,7 +698,7 @@ function renderIdeJudgeDrawerInner({ activeJudge }) {
         <dl class="kv-list" style="margin-top: var(--space-sm);">
           <div><dt>题目版本</dt><dd class="cell-code">${escapeHtml(activeJudge.version)}</dd></div>
           <div><dt>语言与上下文</dt><dd>${escapeHtml(activeJudge.language)} / ${escapeHtml(activeJudge.context)}</dd></div>
-          <div><dt>服务端接收时间</dt><dd class="cell-code">${escapeHtml(activeJudge.receivedAt)}</dd></div>
+          <div><dt>接收时间</dt><dd class="cell-code">${escapeHtml(activeJudge.receivedAt)}</dd></div>
           <div><dt>峰值资源</dt><dd class="cell-code">${activeJudge.timeMs !== null ? `${activeJudge.timeMs}&nbsp;ms / ${Math.round(activeJudge.memoryKb / 1024)}&nbsp;MB` : "—"}</dd></div>
         </dl>
         ${
@@ -707,7 +723,7 @@ function renderIdeJudgeDrawerInner({ activeJudge }) {
             : ""
         }
       `
-          : `<p class="page-head__sub">点击上方按钮运行一次本地判题演练，查看各测试点或系统故障诊断形态。</p>`
+          : `<p class="page-head__sub">提交代码后在此查看测试点详情。</p>`
       }
     </div>
   `;
@@ -831,6 +847,10 @@ function renderLeaderboardView() {
     });
 
   const myRow = learners.findIndex((e) => e.handle === persona.handle);
+  const hasFilter = Boolean(state.lbSearch.trim()) || state.lbScope !== "all" || state.lbTier !== "all";
+  const showPodium = !statePanel && !hasFilter && filtered.length >= 3;
+  const podiumEntries = showPodium ? filtered.slice(0, 3) : [];
+  const tableEntries = showPodium ? filtered.slice(3) : filtered;
 
   const calloutHtml = persona.isTeacher
     ? `
@@ -838,11 +858,11 @@ function renderLeaderboardView() {
         <div class="rank-callout__main">
           <span class="rank-callout__pos">—</span>
           <div class="rank-callout__text">
-            <span class="rank-callout__title">教师账号不参与公开排名</span>
-            <span class="rank-callout__desc">当前为任课教师视角；公开榜仅纳入在校学生与独立刷题学习者（共 ${learners.length} 人）</span>
+            <span class="rank-callout__title">教师账号不参与排名</span>
+            <span class="rank-callout__desc">共 ${learners.length} 名学习者上榜</span>
           </div>
         </div>
-        <span class="rank-callout__rule">口径：去重公开有效 AC，不含班级私题与赛题</span>
+        <span class="rank-callout__rule">仅计公开有效 AC</span>
       </section>
     `
     : persona.id === "guest"
@@ -851,12 +871,12 @@ function renderLeaderboardView() {
         <div class="rank-callout__main">
           <span class="rank-callout__pos">—</span>
           <div class="rank-callout__text">
-            <span class="rank-callout__title">当前以游客身份浏览</span>
-            <span class="rank-callout__desc">登录或注册个人账号后计入公开练习排名（当前共 ${learners.length} 名学习者上榜）</span>
+            <span class="rank-callout__title">游客浏览</span>
+            <span class="rank-callout__desc">登录后计入公开排行</span>
           </div>
         </div>
         <div class="rank-callout__rule">
-          <button class="btn btn--quiet" type="button" data-nav="auth">登录查看个人名次</button>
+          <button class="btn btn--quiet" type="button" data-nav="auth">登录查看名次</button>
         </div>
       </section>
     `
@@ -866,41 +886,70 @@ function renderLeaderboardView() {
           <span class="rank-callout__pos">${myRow >= 0 ? `#${myRow + 1}` : "—"}</span>
           <div class="rank-callout__text">
             <span class="rank-callout__title">${renderUserLevel(persona.username, persona.publicSolved)}</span>
-            <span class="rank-callout__desc">去重公开 AC ${persona.publicSolved} 题${myRow >= 0 ? `，当前位列全部 ${learners.length} 名学习者第 ${myRow + 1} 名` : "，暂未进入公开榜单"}</span>
+            <span class="rank-callout__desc">公开 AC ${persona.publicSolved} 题</span>
           </div>
         </div>
-        <span class="rank-callout__rule">同题多次 AC 仅计一次，重判失效后自动重算</span>
+        <span class="rank-callout__rule">共 ${learners.length} 名学习者</span>
       </section>
     `;
+
+  const podiumHtml = showPodium
+    ? `
+      <section class="podium-grid" aria-label="排名前三学习者">
+        ${podiumEntries
+          .map((entry, idx) => {
+            const rate = Math.round((entry.publicSolved / Math.max(entry.attempts, 1)) * 100);
+            return `
+              <article class="podium-col">
+                <div class="podium-col__top">
+                  <span class="podium-col__rank ${idx === 0 ? "is-first" : ""}">#0${idx + 1}</span>
+                  <span class="podium-col__tag">${escapeHtml(entry.group)}</span>
+                </div>
+                <div class="podium-col__figure">
+                  <span>${entry.publicSolved}</span>
+                  <span class="podium-col__unit">AC</span>
+                </div>
+                <div class="podium-col__user">
+                  ${renderUserLevel(entry.name, entry.publicSolved)}
+                  <span class="podium-col__meta">${rate}%</span>
+                </div>
+              </article>
+            `;
+          })
+          .join("")}
+      </section>
+    `
+    : "";
 
   return `
     <header class="page-head">
       <div class="page-head__title">
-        <h1>公开练习排行榜</h1>
-        <p class="page-head__sub">仅统计学习者账号（在校学生与独立刷题用户），教师与教务账号自动排除在榜单之外。排名依据去重公开练习有效 AC 题数，不含班级私题与未公开赛题。</p>
+        <h1>排行榜</h1>
+        <p class="page-head__sub">公开练习去重 AC / 不含教师账号</p>
       </div>
       <div class="page-head__actions">
-        <button class="btn btn--primary" type="button" data-nav="problems">前往公开题库</button>
+        <button class="btn btn--primary" type="button" data-nav="problems">去刷题</button>
       </div>
     </header>
 
     ${calloutHtml}
+    ${podiumHtml}
 
     <div class="toolbar" role="search" aria-label="排行榜筛选">
       <label class="visually-hidden" for="lb-search">搜索学习者姓名、账号或班级</label>
-      <input id="lb-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.lbSearch)}" placeholder="搜索学习者姓名、账号或班级">
+      <input id="lb-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.lbSearch)}" placeholder="搜索姓名、账号或班级">
 
       <div class="toolbar__group">
         <label class="visually-hidden" for="lb-scope">按学习者范围筛选</label>
         <select id="lb-scope" class="field-select">
-          <option value="all" ${state.lbScope === "all" ? "selected" : ""}>全部学习者（不含教师）</option>
-          <option value="school" ${state.lbScope === "school" ? "selected" : ""}>仅本校在校学生</option>
-          <option value="solo" ${state.lbScope === "solo" ? "selected" : ""}>仅独立刷题用户</option>
+          <option value="all" ${state.lbScope === "all" ? "selected" : ""}>全部学习者</option>
+          <option value="school" ${state.lbScope === "school" ? "selected" : ""}>本校学生</option>
+          <option value="solo" ${state.lbScope === "solo" ? "selected" : ""}>独立用户</option>
         </select>
 
         <label class="visually-hidden" for="lb-tier">按用户等级筛选</label>
         <select id="lb-tier" class="field-select">
-          <option value="all" ${state.lbTier === "all" ? "selected" : ""}>全部 6 档等级</option>
+          <option value="all" ${state.lbTier === "all" ? "selected" : ""}>全部等级</option>
           <option value="5" ${state.lbTier === "5" ? "selected" : ""}>资深（300+）</option>
           <option value="4" ${state.lbTier === "4" ? "selected" : ""}>高手（150+）</option>
           <option value="3" ${state.lbTier === "3" ? "selected" : ""}>能手（75+）</option>
@@ -910,7 +959,7 @@ function renderLeaderboardView() {
         </select>
       </div>
 
-      <span class="toolbar__meta">共 ${statePanel ? 0 : filtered.length} 名学习者</span>
+      <span class="toolbar__meta">${statePanel ? 0 : filtered.length} 人</span>
     </div>
 
     ${
@@ -918,9 +967,9 @@ function renderLeaderboardView() {
       (filtered.length === 0
         ? `
       <section class="state-panel" role="status">
-        <h2>没有匹配的学习者记录</h2>
-        <p>请清空姓名搜索或等级筛选条件后重试。</p>
-        <button class="btn" type="button" data-action="reset-lb">清空排行榜筛选</button>
+        <h2>无匹配记录</h2>
+        <p>请清空搜索或筛选条件。</p>
+        <button class="btn" type="button" data-action="reset-lb">清空筛选</button>
       </section>
     `
         : `
@@ -929,16 +978,16 @@ function renderLeaderboardView() {
           <thead>
             <tr>
               <th>排名</th>
-              <th>学习者（含 6 档等级）</th>
+              <th>学习者</th>
               <th class="hide-sm">账号</th>
               <th class="hide-sm">归属</th>
-              <th class="num">去重公开 AC</th>
+              <th class="num">公开 AC</th>
               <th class="num hide-sm">通过率</th>
-              <th class="num hide-sm">最近通过题</th>
+              <th class="num hide-sm">最近通过</th>
             </tr>
           </thead>
           <tbody>
-            ${filtered
+            ${tableEntries
               .map((entry) => {
                 const rate = Math.round((entry.publicSolved / Math.max(entry.attempts, 1)) * 100);
                 const isSelf = entry.handle === persona.handle;
@@ -960,11 +1009,6 @@ function renderLeaderboardView() {
           </tbody>
         </table>
       </div>
-      ${
-        persona.isTeacher
-          ? `<p class="insight-note">教师视角说明：为保持学生成长排行公平，所有教师与教务账号默认过滤，不计入公开练习排行榜。</p>`
-          : ""
-      }
     `)
     }
   `;
@@ -992,49 +1036,49 @@ function renderContestsView() {
     <header class="page-head">
       <div class="page-head__title">
         <h1>竞赛</h1>
-        <p class="page-head__sub">首版交付完整 ACM 赛制，复用统一题目版本与判题沙箱。封榜判定以服务端接收时间为准，赛后开放补题且不影响正式终榜。</p>
+        <p class="page-head__sub">ACM 赛制 / 服务端接收时间计分</p>
       </div>
       <div class="page-head__actions">
         ${
           persona.isTeacher
             ? `<button class="btn btn--primary" type="button" data-nav="create-contest">${ICONS.plus}<span>创建比赛</span></button>`
-            : `<button class="btn btn--primary" type="button" data-open-contest="${escapeHtml(featured.id)}">进入当前比赛</button>`
+            : `<button class="btn btn--primary" type="button" data-open-contest="${escapeHtml(featured.id)}">进入比赛</button>`
         }
       </div>
     </header>
 
     ${
-      featured
+      featured && !statePanel
         ? `
-      <section class="contest-ruler" aria-label="当前焦点赛事时间轴">
-        <div class="contest-ruler__head">
-          <div class="contest-ruler__info">
-            <span class="contest-ruler__code">${escapeHtml(featured.id)}</span>
-            <h2 class="contest-ruler__title">${escapeHtml(featured.title)}</h2>
-            ${renderContestStatusBadge(featured.status, featured.statusLabel)}
+      <section class="contest-plate" aria-label="进行中赛事时间轴">
+        <div class="contest-plate__head">
+          <div class="contest-plate__info">
+            <span class="contest-plate__status">${escapeHtml(featured.statusLabel)}</span>
+            <h2 class="contest-plate__title">${escapeHtml(featured.title)}</h2>
+            <span class="contest-plate__code">${escapeHtml(featured.id)}</span>
           </div>
-          <div class="contest-ruler__actions">
-            <span class="contest-ruler__clock">21:34 / 22:00</span>
-            <button class="btn btn--primary" type="button" data-open-contest="${escapeHtml(featured.id)}">进入比赛</button>
+          <div class="contest-plate__actions">
+            <span class="contest-plate__clock">21:34 / 22:00</span>
+            <button class="btn btn--on-dark" type="button" data-open-contest="${escapeHtml(featured.id)}">进入比赛</button>
           </div>
         </div>
-        <div class="contest-ruler__scale">
-          <div class="contest-ruler__track" role="progressbar" aria-valuenow="89" aria-valuemin="0" aria-valuemax="100" aria-label="C-2026-01 比赛时间进度">
-            <div class="contest-ruler__fill" style="width: 89%;"></div>
-            <div class="contest-ruler__now" style="left: 89%;" aria-hidden="true"></div>
+        <div class="contest-plate__scale">
+          <div class="contest-plate__track" role="progressbar" aria-valuenow="89" aria-valuemin="0" aria-valuemax="100" aria-label="比赛时间进度">
+            <div class="contest-plate__fill" style="width: 89%;"></div>
+            <div class="contest-plate__now" style="left: 89%;" aria-hidden="true"></div>
           </div>
-          <div class="contest-ruler__ticks">
-            <div class="contest-ruler__tick is-passed">
-              <span class="contest-ruler__time">${escapeHtml(featured.startTime.slice(11, 16))}</span>
-              <span class="contest-ruler__label">开赛</span>
+          <div class="contest-plate__ticks">
+            <div class="contest-plate__tick is-passed">
+              <span class="contest-plate__time">${escapeHtml(featured.startTime.slice(11, 16))}</span>
+              <span class="contest-plate__label">开赛</span>
             </div>
-            <div class="contest-ruler__tick is-passed is-freeze">
-              <span class="contest-ruler__time">${escapeHtml(featured.freezeTime.slice(11, 16))}</span>
-              <span class="contest-ruler__label">封榜</span>
+            <div class="contest-plate__tick is-passed is-freeze">
+              <span class="contest-plate__time">${escapeHtml(featured.freezeTime.slice(11, 16))}</span>
+              <span class="contest-plate__label">封榜</span>
             </div>
-            <div class="contest-ruler__tick is-end">
-              <span class="contest-ruler__time">${escapeHtml(featured.endTime.slice(11, 16))}</span>
-              <span class="contest-ruler__label">结束</span>
+            <div class="contest-plate__tick is-end">
+              <span class="contest-plate__time">${escapeHtml(featured.endTime.slice(11, 16))}</span>
+              <span class="contest-plate__label">结束</span>
             </div>
           </div>
         </div>
@@ -1044,10 +1088,10 @@ function renderContestsView() {
     }
 
     <div class="tablist" role="tablist" aria-label="按比赛状态筛选">
-      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "all"}" data-contest-filter="all">全部比赛 <span class="tab__count">${state.contests.length}</span></button>
-      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "active"}" data-contest-filter="active">进行中 / 封榜中 <span class="tab__count">${activeCount}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "all"}" data-contest-filter="all">全部 <span class="tab__count">${state.contests.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "active"}" data-contest-filter="active">进行中 <span class="tab__count">${activeCount}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "upcoming"}" data-contest-filter="upcoming">报名中</button>
-      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "ended"}" data-contest-filter="ended">已结束（可补题）</button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "ended"}" data-contest-filter="ended">已结束</button>
     </div>
 
     ${
@@ -1123,15 +1167,15 @@ function renderContestRoomView() {
     <header class="page-head">
       <div class="page-head__title">
         <h1>${escapeHtml(contest.id)} ${escapeHtml(contest.title)}</h1>
-        <p class="page-head__sub">${escapeHtml(contest.ruleSummary)}</p>
+        <p class="page-head__sub">${escapeHtml(contest.format)} / 错题罚时 ${contest.penaltyMinutes}m / 封榜 ${escapeHtml(contest.freezeTime.slice(11, 16))}</p>
       </div>
       <div class="page-head__actions">
-        <button class="btn" type="button" data-nav="contests">返回竞赛列表</button>
+        <button class="btn" type="button" data-nav="contests">竞赛列表</button>
         ${
           contest.status === "upcoming" && !contest.isRegistered
-            ? `<button class="btn btn--primary" type="button" data-register-contest="${escapeHtml(contest.id)}">确认报名参赛</button>`
+            ? `<button class="btn btn--primary" type="button" data-register-contest="${escapeHtml(contest.id)}">确认报名</button>`
             : contest.problems.length > 0
-            ? `<button class="btn btn--primary" type="button" data-open-contest-problem="${escapeHtml(contest.problems[0].problemId)}" data-contest-letter="${escapeHtml(contest.problems[0].letter)}">开始作答 ${escapeHtml(contest.problems[0].letter)} 题</button>`
+            ? `<button class="btn btn--primary" type="button" data-open-contest-problem="${escapeHtml(contest.problems[0].problemId)}" data-contest-letter="${escapeHtml(contest.problems[0].letter)}">作答 ${escapeHtml(contest.problems[0].letter)} 题</button>`
             : ""
         }
       </div>
@@ -1208,16 +1252,16 @@ function renderContestRoomView() {
                         const smCls = idx > 1 ? "hide-sm" : "";
                         if (cell.state === "ac") {
                           const triesStr = cell.tries > 1 ? `+${cell.tries - 1}` : "+";
-                          return `<td class="center ${smCls}"><span class="sb-cell sb-cell--ac"><span>${triesStr}</span><span class="sb-cell__time sb-cell__time--mono">${cell.min}m</span></span></td>`;
+                          return `<td class="center sb-td--ac ${smCls}"><span class="sb-cell sb-cell--ac"><span>${triesStr}</span><span class="sb-cell__time sb-cell__time--mono">${cell.min}m</span></span></td>`;
                         }
                         if (cell.state === "frozen") {
-                          return `<td class="center ${smCls}"><span class="sb-cell sb-cell--frozen"><span>?</span><span class="sb-cell__time">${cell.tries}次待解榜</span></span></td>`;
+                          return `<td class="center sb-td--frozen ${smCls}"><span class="sb-cell sb-cell--frozen"><span>?</span><span class="sb-cell__time">${cell.tries}次</span></span></td>`;
                         }
                         if (cell.state === "wa") {
-                          return `<td class="center ${smCls}"><span class="sb-cell sb-cell--wa"><span>-${cell.tries}</span></span></td>`;
+                          return `<td class="center sb-td--wa ${smCls}"><span class="sb-cell sb-cell--wa"><span>-${cell.tries}</span></span></td>`;
                         }
                         if (cell.state === "upsolve") {
-                          return `<td class="center ${smCls}"><span class="sb-cell sb-cell--upsolve"><span>补题通过</span></span></td>`;
+                          return `<td class="center sb-td--upsolve ${smCls}"><span class="sb-cell sb-cell--upsolve"><span>补题</span></span></td>`;
                         }
                         return `<td class="center user-level__tier ${smCls}">—</td>`;
                       })
@@ -1229,7 +1273,7 @@ function renderContestRoomView() {
               </tbody>
             </table>
           </div>
-          <p class="insight-note">图例：+ 表示一次通过，+N 表示此前错误 N 次后通过；? 表示封榜期间提交（按服务端接收时间冻结）；补题 AC 单独标记，不影响正式榜名次。</p>
+          <p class="insight-note">+ 通过 / ? 封榜待解榜 / 补题不改终榜</p>
         `
         : state.contestTab === "submissions"
         ? `
@@ -1335,10 +1379,10 @@ function renderCreateContestView() {
     <header class="page-head">
       <div class="page-head__title">
         <h1>创建比赛</h1>
-        <p class="page-head__sub">配置 ACM 赛制起止与封榜时间，并从题库选入赛题。提交时系统会自动锁定所选题目的当前发布版本。</p>
+        <p class="page-head__sub">ACM 赛制 / 服务端时钟计分</p>
       </div>
       <div class="page-head__actions">
-        <button class="btn" type="button" data-nav="contests">返回竞赛列表</button>
+        <button class="btn" type="button" data-nav="contests">竞赛列表</button>
       </div>
     </header>
 
@@ -1517,11 +1561,11 @@ function renderCreateAssignmentView() {
   return `
     <header class="page-head">
       <div class="page-head__title">
-        <h1>创建班级作业</h1>
-        <p class="page-head__sub">面向当前任课班级布置指定题单与截止时间。右侧会按 codenexus-core 规则实时预览本次出题的算法标签分布。</p>
+        <h1>创建作业</h1>
+        <p class="page-head__sub">按班布置 / 实时标签分布预检</p>
       </div>
       <div class="page-head__actions">
-        <button class="btn" type="button" data-nav="classroom">返回班级报告</button>
+        <button class="btn" type="button" data-nav="classroom">班级作业</button>
       </div>
     </header>
 
@@ -1679,10 +1723,10 @@ function renderCreateProblemView() {
     <header class="page-head">
       <div class="page-head__title">
         <h1>新建题目</h1>
-        <p class="page-head__sub">发布带公开样例、隐藏用例限制与 8 档难度的编程题。每次发布生成独立版本，旧提交永久绑定提交当时的题目版本。</p>
+        <p class="page-head__sub">版本锁定 / 沙箱隔离测试</p>
       </div>
       <div class="page-head__actions">
-        <button class="btn" type="button" data-nav="problems">返回公开题库</button>
+        <button class="btn" type="button" data-nav="problems">公开题库</button>
       </div>
     </header>
 
@@ -1788,16 +1832,21 @@ function renderAuthView() {
   return `
     <header class="page-head">
       <div class="page-head__title">
-        <h1>${isReg ? "注册个人刷题账号" : "登录 CodeNexus V2"}</h1>
-        <p class="page-head__sub">个人账号无需加入任何学校或班级即可提交公开题并累积成长等级；在校学生也可填写班级邀请码接入教学空间。</p>
+        <h1>${isReg ? "注册账号" : "登录账号"}</h1>
+        <p class="page-head__sub">支持独立刷题与班级邀请接入</p>
       </div>
       <div class="page-head__actions">
-        <button class="btn" type="button" data-nav="problems">先以游客浏览公开题库</button>
+        <button class="btn" type="button" data-nav="problems">游客浏览</button>
       </div>
     </header>
 
     <div class="form-layout">
       <div class="auth-shell">
+        <div class="auth-brand">
+          ${renderBrandLogo("brand__logo--lg")}
+          <span class="auth-brand__name">CodeNexus</span>
+        </div>
+
         <div class="tablist" role="tablist" aria-label="登录或注册切换" style="margin-bottom: 0;">
           <button class="tab" type="button" role="tab" aria-selected="${!isReg}" data-auth-tab="login">账号登录</button>
           <button class="tab" type="button" role="tab" aria-selected="${isReg}" data-auth-tab="register">注册个人账号</button>
@@ -1818,37 +1867,33 @@ function renderAuthView() {
             isReg
               ? `
             <div class="form-field">
-              <label for="auth-invite">学校 / 班级邀请码（选填，留空即注册独立刷题账号）</label>
-              <input id="auth-invite" class="field-input" type="text" value="${escapeHtml(state.authInviteCode)}" placeholder="例如：A1-2027（无组织用户留空）">
+              <label for="auth-invite">班级邀请码（选填）</label>
+              <input id="auth-invite" class="field-input" type="text" value="${escapeHtml(state.authInviteCode)}" placeholder="例如 A1-2027，独立刷题留空">
             </div>
           `
               : ""
           }
 
           <p class="form-help ${state.authError ? "form-help--error" : ""}" role="status" aria-live="polite">
-            ${escapeHtml(state.authError || state.authNotice || "原型模式未连接认证接口，提交后仅在本地切换演示角色。")}
+            ${escapeHtml(state.authError || state.authNotice || "本地演练模式，提交后切换演示身份")}
           </p>
 
           <div class="form-actions" style="padding-top: 0;">
-            <button class="btn btn--primary" type="submit">${isReg ? "注册并进入公开题库" : "登录并继续刷题"}</button>
+            <button class="btn btn--primary" type="submit">${isReg ? "注册并进入" : "登录"}</button>
           </div>
         </form>
       </div>
 
-      <aside class="insight-panel" aria-label="账号范围与权限边界说明">
-        <h2>独立刷题与学校教学边界</h2>
+      <aside class="insight-panel" aria-label="账号权限说明">
+        <h2>账号范围</h2>
         <ul class="insight-list">
           <li class="insight-item">
-            <strong>无需学校或班级即可注册刷题</strong>
-            <p>个人账号注册后可立即提交全部公开题，获得 6 档用户名等级与公开练习排行榜名次。</p>
+            <strong>独立刷题账号</strong>
+            <p>无需加入班级即可刷公开题，计入 6 档等级与学习者排行榜。</p>
           </li>
           <li class="insight-item">
-            <strong>班级私题与作业严格隔离</strong>
-            <p>只有加入学校名册的成员才能访问对应学年的班级作业；作业与比赛记录不会泄露到公开主页。</p>
-          </li>
-          <li class="insight-item">
-            <strong>快捷体验演示视角</strong>
-            <p>也可直接通过顶部角色切换器在游客、独立学生、入班学生与任课教师之间切换。</p>
+            <strong>学校与班级空间</strong>
+            <p>凭邀请码加入班级作业；私题与赛题记录与公开主页隔离。</p>
           </li>
         </ul>
       </aside>
@@ -1899,10 +1944,10 @@ function renderProfileView() {
     <header class="page-head">
       <div class="page-head__title">
         <h1>${renderUserLevel(persona.username, persona.publicSolved)}</h1>
-        <p class="page-head__sub">账号 @${escapeHtml(persona.handle)} ${persona.org ? `/ ${escapeHtml(persona.org)} ${escapeHtml(persona.classLabel)}` : "/ 独立刷题账号（未加入任何学校或班级）"}。公开主页仅统计当前仍公开的练习通过题数，不透露班级私题或赛题。</p>
+        <p class="page-head__sub">@${escapeHtml(persona.handle)} / ${persona.org ? `${escapeHtml(persona.org)} ${escapeHtml(persona.classLabel)}` : "独立刷题账号"}</p>
       </div>
       <div class="page-head__actions">
-        <button class="btn btn--primary" type="button" data-nav="problems">去公开题库刷题</button>
+        <button class="btn btn--primary" type="button" data-nav="problems">公开题库</button>
       </div>
     </header>
 
@@ -1911,8 +1956,8 @@ function renderProfileView() {
       `
       <section class="profile-band">
         <div>
-          <h2>公开练习等级进度</h2>
-          <p class="page-head__sub" style="margin-top: var(--space-xs);">等级由不同公开练习题的有效 AC 数派生，同题多次通过仅计一次；若重判后无有效 AC 将重新计数。</p>
+          <h2>公开练习等级</h2>
+          <p class="page-head__sub" style="margin-top: var(--space-xs);">按不同公开题有效 AC 去重计数</p>
 
           <div class="level-meter">
             <div class="stat-strip stat-strip--three">
@@ -2008,7 +2053,7 @@ function renderClassroomView() {
       </header>
       <section class="state-panel" role="status">
         <h2>无已授权的班级空间</h2>
-        <p>权限按组织、学年与班级绑定。请从右上角切换为「任课教师」或「入班学生」视角预览教学工作台。</p>
+        <p>权限按组织、学年与班级绑定，可通过左下角账号菜单或 ⌘K 切换「任课教师」或「入班学生」视角。</p>
         <button class="btn btn--primary" type="button" data-switch-persona="teacher">切换为任课教师视角</button>
       </section>
     `;
@@ -2029,17 +2074,17 @@ function renderClassroomView() {
   return `
     <header class="page-head">
       <div class="page-head__title">
-        <h1>${persona.isTeacher ? "班级作业与学情报告" : "我的班级作业"}</h1>
-        <p class="page-head__sub">${escapeHtml(classroom.academicYear)} ${escapeHtml(classroom.grade)}${escapeHtml(classroom.label)} / 任课教师：${escapeHtml(classroom.teachers.join("、"))}。按服务端接收时间判定截止成绩，排队耗时不影响成绩。</p>
+        <h1>${persona.isTeacher ? "班级作业" : "我的作业"}</h1>
+        <p class="page-head__sub">${escapeHtml(classroom.academicYear)} ${escapeHtml(classroom.grade)}${escapeHtml(classroom.label)} / ${escapeHtml(classroom.teachers.join("、"))}</p>
       </div>
       <div class="page-head__actions">
         ${
           persona.isTeacher
             ? `
-          <button class="btn" type="button" data-open-problem="${assignment.problems[0].id}" data-context="assignment">预览作业题面</button>
+          <button class="btn" type="button" data-open-problem="${assignment.problems[0].id}" data-context="assignment">预览题面</button>
           <button class="btn btn--primary" type="button" data-nav="create-assignment">${ICONS.plus}<span>创建作业</span></button>
         `
-            : `<button class="btn btn--primary" type="button" data-open-problem="${assignment.problems[0].id}" data-context="assignment">进入作业做题</button>`
+            : `<button class="btn btn--primary" type="button" data-open-problem="${assignment.problems[0].id}" data-context="assignment">进入作业</button>`
         }
       </div>
     </header>
@@ -2352,7 +2397,284 @@ function syncShellChrome() {
   const mode = document.documentElement.dataset.mode || "light";
   const themeBtn = document.getElementById("theme-toggle");
   if (themeBtn) {
-    themeBtn.innerHTML = `${mode === "dark" ? ICONS.sun : ICONS.moon}<span>${mode === "dark" ? "浅色" : "深色"}</span>`;
+    const nextLabel = mode === "dark" ? "切换浅色主题" : "切换深色主题";
+    themeBtn.setAttribute("aria-label", nextLabel);
+    themeBtn.setAttribute("title", nextLabel);
+    themeBtn.innerHTML = mode === "dark" ? ICONS.sun : ICONS.moon;
+  }
+
+  renderPersonaPopover();
+}
+
+function renderPersonaPopover() {
+  const pop = document.getElementById("persona-popover");
+  const trigger = document.getElementById("persona-popover-btn");
+  if (trigger) {
+    trigger.setAttribute("aria-expanded", String(state.personaPopoverOpen));
+  }
+  if (!pop) return;
+  pop.hidden = !state.personaPopoverOpen;
+  if (!state.personaPopoverOpen) return;
+
+  const personaOrder = ["teacher", "student", "solo", "guest"];
+  pop.innerHTML = `
+    <div class="persona-popover__group">
+      <div class="persona-popover__label">角色视角</div>
+      <div class="persona-popover__list">
+        ${personaOrder
+          .map((key) => {
+            const p = PERSONAS[key];
+            return `
+              <button
+                class="persona-option"
+                type="button"
+                data-switch-persona="${key}"
+                aria-pressed="${state.persona === key}"
+              >
+                <span>${escapeHtml(p.label)}</span>
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+    </div>
+    <div class="persona-popover__group">
+      <div class="persona-popover__label">数据状态</div>
+      <div class="persona-popover__states">
+        ${DATA_STATES.map(
+          (st) => `
+          <button
+            class="state-pill"
+            type="button"
+            data-set-state="${st.key}"
+            aria-pressed="${state.dataState === st.key}"
+          >${escapeHtml(st.label)}</button>
+        `
+        ).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function switchPersonaTo(nextPersona) {
+  if (!PERSONAS[nextPersona]) return;
+  state.persona = nextPersona;
+  state.personaPopoverOpen = false;
+  if (!getPersona().hasClassroom && ["classroom", "create-assignment", "create-contest", "create-problem"].includes(state.view)) {
+    state.view = "problems";
+  }
+  state.inspectedCell = null;
+  render();
+}
+
+function setDataStateTo(nextState) {
+  if (!["full", "loading", "empty", "error"].includes(nextState)) return;
+  state.dataState = nextState;
+  state.personaPopoverOpen = false;
+  render();
+}
+
+// ─── Command Palette (⌘K) ────────────────────────────────────────────────
+function buildCommandGroups(query) {
+  const persona = getPersona();
+  const q = query.trim().toLowerCase();
+
+  const navItems = [
+    { id: "nav:problems", title: "公开题库", meta: `${state.problems.length}`, kbd: "", keywords: "problems 题库 list", run: () => { state.view = "problems"; render(); } },
+    { id: "nav:ide", title: "做题与判题", meta: state.problemId, kbd: "", keywords: "ide code 代码 做题", run: () => { state.view = "ide"; maybeAutoCollapseForIde(); render(); } },
+    { id: "nav:contests", title: "竞赛广场", meta: `ACM ${state.contests.length}`, kbd: "", keywords: "contests acm 比赛 竞赛", run: () => { state.view = "contests"; render(); } },
+    { id: "nav:leaderboard", title: "学习者排行榜", meta: "TOP", kbd: "", keywords: "leaderboard 排行 榜单", run: () => { state.view = "leaderboard"; render(); } },
+    { id: "nav:profile", title: "个人主页", meta: `@${persona.handle}`, kbd: "", keywords: "profile 个人 等级", run: () => { state.view = "profile"; render(); } },
+  ];
+  if (persona.hasClassroom) {
+    navItems.push({ id: "nav:classroom", title: persona.isTeacher ? "班级作业与报告" : "我的班级作业", meta: getClassroom().id, kbd: "", keywords: "classroom 班级 作业 核分", run: () => { state.view = "classroom"; render(); } });
+  }
+  if (persona.isTeacher) {
+    navItems.push(
+      { id: "nav:create-assignment", title: "创建作业", meta: "NEW", kbd: "", keywords: "assignment 布置作业", run: () => { state.view = "create-assignment"; render(); } },
+      { id: "nav:create-contest", title: "创建比赛", meta: "ACM", kbd: "", keywords: "contest 建赛 比赛", run: () => { state.view = "create-contest"; render(); } },
+      { id: "nav:create-problem", title: "新建题目", meta: "R2", kbd: "", keywords: "problem 出题 新建", run: () => { state.view = "create-problem"; render(); } }
+    );
+  }
+  navItems.push({ id: "nav:auth", title: "登录与注册", meta: "AUTH", kbd: "", keywords: "auth login register 登录 注册", run: () => { state.view = "auth"; render(); } });
+
+  const actionItems = [
+    { id: "act:sidebar", title: state.sidebarCollapsed ? "展开侧栏" : "收起侧栏", meta: "", kbd: "⌘B", keywords: "sidebar rail 侧栏 折叠 展开", run: () => setSidebarCollapsed(!state.sidebarCollapsed, true) },
+    {
+      id: "act:theme",
+      title: (document.documentElement.dataset.mode || "light") === "dark" ? "切换浅色主题" : "切换深色主题",
+      meta: (document.documentElement.dataset.mode || "light") === "dark" ? "LIGHT" : "DARK",
+      kbd: "",
+      keywords: "theme dark light 深色 浅色 主题",
+      run: () => {
+        const next = (document.documentElement.dataset.mode || "light") === "dark" ? "light" : "dark";
+        document.documentElement.dataset.mode = next;
+        try { localStorage.setItem("codenexus-v2-mode", next); } catch {}
+        syncShellChrome();
+      },
+    },
+  ];
+
+  const problemItems = state.problems.map((p) => {
+    const d = DIFFICULTIES[p.difficulty] || DIFFICULTIES.unrated;
+    return {
+      id: `prob:${p.id}`,
+      title: `${p.id} ${p.title}`,
+      meta: p.version,
+      kbd: "",
+      keywords: `${p.id} ${p.title} ${p.tags.join(" ")} ${d.label}`,
+      run: () => {
+        state.problemId = p.id;
+        state.ideContext = "public";
+        state.view = "ide";
+        state.ideLeftTab = "statement";
+        maybeAutoCollapseForIde();
+        render();
+      },
+    };
+  });
+
+  const contestItems = state.contests.map((c) => ({
+    id: `contest:${c.id}`,
+    title: `${c.id} ${c.title}`,
+    meta: c.format,
+    kbd: "",
+    keywords: `${c.id} ${c.title} ${c.format} ${c.statusLabel}`,
+    run: () => {
+      state.activeContestId = c.id;
+      state.contestTab = "problems";
+      state.view = "contest-room";
+      render();
+    },
+  }));
+
+  const personaItems = [
+    ...["teacher", "student", "solo", "guest"].map((key) => ({
+      id: `persona:${key}`,
+      title: `切换视角：${PERSONAS[key].label}`,
+      meta: state.persona === key ? "ACTIVE" : key,
+      kbd: "",
+      keywords: `persona role 角色 视角 ${key} ${PERSONAS[key].label} ${PERSONAS[key].username}`,
+      run: () => switchPersonaTo(key),
+    })),
+    ...DATA_STATES.map((st) => ({
+      id: `state:${st.key}`,
+      title: `数据状态：${st.label}`,
+      meta: state.dataState === st.key ? "ACTIVE" : st.key,
+      kbd: "",
+      keywords: `state 状态 ${st.key} ${st.label}`,
+      run: () => setDataStateTo(st.key),
+    })),
+  ];
+
+  const rawGroups = [
+    { label: "页面导航", items: navItems },
+    { label: "快捷操作", items: actionItems },
+    { label: "公开题目", items: problemItems },
+    { label: "ACM 竞赛", items: contestItems },
+    { label: "视角与四态", items: personaItems },
+  ];
+
+  if (!q) {
+    return rawGroups.map((g) => ({
+      label: g.label,
+      items: g.label === "公开题目" ? g.items.slice(0, 4) : g.items,
+    }));
+  }
+
+  return rawGroups
+    .map((g) => ({
+      label: g.label,
+      items: g.items.filter((it) => `${it.title} ${it.meta} ${it.keywords}`.toLowerCase().includes(q)),
+    }))
+    .filter((g) => g.items.length > 0);
+}
+
+function renderCommandList() {
+  const body = document.getElementById("cmd-body");
+  if (!body) return;
+  const groups = buildCommandGroups(state.cmdQuery);
+  cmdFlatItems = groups.flatMap((g) => g.items);
+  if (state.cmdActiveIndex >= cmdFlatItems.length) {
+    state.cmdActiveIndex = Math.max(0, cmdFlatItems.length - 1);
+  }
+  if (cmdFlatItems.length === 0) {
+    body.innerHTML = `<div class="cmd-dialog__empty">未找到匹配项</div>`;
+    return;
+  }
+
+  let idx = 0;
+  body.innerHTML = groups
+    .map(
+      (g) => `
+      <div class="cmd-group">
+        <div class="cmd-group__label">${escapeHtml(g.label)}</div>
+        ${g.items
+          .map((item) => {
+            const cur = idx++;
+            return `
+              <button
+                class="cmd-item ${cur === state.cmdActiveIndex ? "is-active" : ""}"
+                type="button"
+                data-cmd-idx="${cur}"
+              >
+                <span class="cmd-item__title">${escapeHtml(item.title)}</span>
+                <span class="cmd-item__meta">${escapeHtml(item.meta)}</span>
+                ${item.kbd ? `<kbd class="kbd">${escapeHtml(item.kbd)}</kbd>` : ""}
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+    `
+    )
+    .join("");
+}
+
+function openCommandPalette() {
+  const dialog = document.getElementById("cmd-dialog");
+  if (!dialog) return;
+  state.personaPopoverOpen = false;
+  syncShellChrome();
+  state.cmdQuery = "";
+  state.cmdActiveIndex = 0;
+  const input = document.getElementById("cmd-input");
+  if (input) input.value = "";
+  renderCommandList();
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+  if (input) input.focus();
+}
+
+function closeCommandPalette() {
+  const dialog = document.getElementById("cmd-dialog");
+  if (dialog && dialog.open) {
+    dialog.close();
+  }
+}
+
+function executeCommandItem(index) {
+  const item = cmdFlatItems[index];
+  if (!item) return;
+  closeCommandPalette();
+  item.run();
+}
+
+function copySampleText(btn, which) {
+  const problem = getProblem(state.problemId);
+  const text = which === "out" ? problem.sampleOut : problem.sampleIn;
+  const markCopied = () => {
+    btn.textContent = "已复制";
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => {
+      if (btn.isConnected) btn.textContent = "复制";
+    }, 1500);
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(text).then(markCopied).catch(markCopied);
+  } else {
+    markCopied();
   }
 }
 
@@ -2396,9 +2718,9 @@ function render() {
         ? `
       <div class="nav-group" role="group" aria-label="班级教学">
         <div class="nav-group__label">班级教学</div>
-        <button class="nav-item" type="button" data-nav="classroom" aria-current="${state.view === "classroom" ? "page" : "false"}" title="${persona.isTeacher ? "班级作业与报告" : "我的班级作业"}">
+        <button class="nav-item" type="button" data-nav="classroom" aria-current="${state.view === "classroom" ? "page" : "false"}" title="${persona.isTeacher ? "班级作业" : "我的作业"}">
           ${ICONS.school}
-          <span class="nav-item__label">${persona.isTeacher ? "班级作业与报告" : "我的班级作业"}</span>
+          <span class="nav-item__label">${persona.isTeacher ? "班级作业" : "我的作业"}</span>
           <span class="nav-item__count">${state.classrooms.length}</span>
         </button>
         ${
@@ -2426,41 +2748,42 @@ function render() {
   `;
 
   const footEl = document.getElementById("sidebar-foot");
-  footEl.innerHTML =
-    persona.id === "guest"
-      ? `
-    <button class="btn" type="button" data-nav="auth" style="width: 100%;" title="登录 / 注册" aria-label="登录或注册账号">
-      ${ICONS.user}
-      <span class="nav-item__label">登录 / 注册</span>
+  footEl.innerHTML = `
+    <button
+      class="user-chip-btn"
+      id="persona-popover-btn"
+      type="button"
+      data-action="toggle-persona-popover"
+      aria-expanded="${state.personaPopoverOpen}"
+      aria-controls="persona-popover"
+      title="${escapeHtml(persona.username)}（切换视角与状态）"
+    >
+      <span class="user-chip">
+        <span class="user-chip__avatar" aria-hidden="true">${escapeHtml(persona.initials)}</span>
+        <span class="user-chip__meta">
+          <span class="user-chip__name ${persona.id === "guest" ? "" : lvl.cls}" ${persona.id === "guest" ? "" : 'style="color: var(--lvl-tone)"'}>${escapeHtml(persona.username)}</span>
+          <span class="user-chip__sub">${persona.id === "guest" ? "切换视角 / 登录" : `${lvl.name} / AC ${persona.publicSolved}`}</span>
+        </span>
+      </span>
+      <svg class="user-chip-btn__caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
     </button>
-  `
-      : `
-    <div class="user-chip">
-      <span class="user-chip__avatar" aria-hidden="true">${escapeHtml(persona.initials)}</span>
-      <div class="user-chip__meta">
-        <span class="user-chip__name ${lvl.cls}" style="color: var(--lvl-tone)">${escapeHtml(persona.username)}</span>
-        <span class="user-chip__sub">${lvl.name} / 公开 AC ${persona.publicSolved}</span>
-      </div>
-    </div>
   `;
+  renderPersonaPopover();
 
   const crumbs = {
     problems: "公开练习 / 公开题库",
     ide: `做题工作区 / ${state.problemId}`,
     contests: "公开练习 / 竞赛广场",
     "contest-room": `竞赛 / ${state.activeContestId}`,
-    leaderboard: "公开练习 / 学习者排行榜",
+    leaderboard: "公开练习 / 排行榜",
     profile: "公开练习 / 个人主页",
-    classroom: persona.isTeacher ? "班级教学 / 作业与学情报告" : "班级教学 / 我的作业",
+    classroom: persona.isTeacher ? "班级教学 / 班级作业" : "班级教学 / 我的作业",
     "create-assignment": "班级教学 / 创建作业",
     "create-contest": "班级教学 / 创建比赛",
     "create-problem": "班级教学 / 新建题目",
-    auth: "账号认证 / 登录与注册",
+    auth: "账号 / 登录与注册",
   };
-  document.getElementById("topbar-crumb").textContent = crumbs[state.view] || "CodeNexus V2";
-
-  document.getElementById("persona-select").value = state.persona;
-  document.getElementById("state-select").value = state.dataState;
+  document.getElementById("topbar-crumb").textContent = crumbs[state.view] || "CodeNexus";
 
   const mainEl = document.getElementById("app-main");
   mainEl.classList.toggle("is-ide", state.view === "ide");
@@ -2567,11 +2890,39 @@ function runSimulatedJudge() {
 
 // ─── Event Delegation ─────────────────────────────────────────────────────
 document.addEventListener("click", (e) => {
+  const cmdDialog = document.getElementById("cmd-dialog");
+  if (cmdDialog && e.target === cmdDialog) {
+    closeCommandPalette();
+    return;
+  }
+
+  const cmdItemBtn = e.target.closest("[data-cmd-idx]");
+  if (cmdItemBtn) {
+    executeCommandItem(Number(cmdItemBtn.dataset.cmdIdx));
+    return;
+  }
+
+  const copySampleBtn = e.target.closest("[data-copy-sample]");
+  if (copySampleBtn) {
+    copySampleText(copySampleBtn, copySampleBtn.dataset.copySample);
+    return;
+  }
+
+  if (
+    state.personaPopoverOpen &&
+    !e.target.closest("#persona-popover") &&
+    !e.target.closest("#persona-popover-btn")
+  ) {
+    state.personaPopoverOpen = false;
+    syncShellChrome();
+  }
+
   const navBtn = e.target.closest("[data-nav]");
   if (navBtn) {
     e.preventDefault();
     state.view = navBtn.dataset.nav;
     state.mobileMenuOpen = false;
+    state.personaPopoverOpen = false;
     state.inspectedCell = null;
     maybeAutoCollapseForIde();
     render();
@@ -2671,8 +3022,13 @@ document.addEventListener("click", (e) => {
 
   const switchPersona = e.target.closest("[data-switch-persona]");
   if (switchPersona) {
-    state.persona = switchPersona.dataset.switchPersona;
-    render();
+    switchPersonaTo(switchPersona.dataset.switchPersona);
+    return;
+  }
+
+  const setStateBtn = e.target.closest("[data-set-state]");
+  if (setStateBtn) {
+    setDataStateTo(setStateBtn.dataset.setState);
     return;
   }
 
@@ -2735,6 +3091,11 @@ document.addEventListener("click", (e) => {
     const act = actionEl.dataset.action;
     if (act === "toggle-rail") {
       setSidebarCollapsed(!state.sidebarCollapsed, true);
+    } else if (act === "toggle-persona-popover") {
+      state.personaPopoverOpen = !state.personaPopoverOpen;
+      syncShellChrome();
+    } else if (act === "open-cmd") {
+      openCommandPalette();
     } else if (act === "toggle-menu") {
       state.mobileMenuOpen = !state.mobileMenuOpen;
       syncShellChrome();
@@ -2778,6 +3139,12 @@ document.addEventListener("click", (e) => {
 
 document.addEventListener("input", (e) => {
   const id = e.target.id;
+  if (id === "cmd-input") {
+    state.cmdQuery = e.target.value;
+    state.cmdActiveIndex = 0;
+    renderCommandList();
+    return;
+  }
   if (id === "problem-search") {
     state.search = e.target.value;
     render();
@@ -3042,13 +3409,50 @@ document.addEventListener("submit", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    const dialog = document.getElementById("cmd-dialog");
+    if (dialog && dialog.open) closeCommandPalette();
+    else openCommandPalette();
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
     e.preventDefault();
     setSidebarCollapsed(!state.sidebarCollapsed, true);
     return;
   }
+
+  const dialog = document.getElementById("cmd-dialog");
+  if (dialog && dialog.open) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (cmdFlatItems.length > 0) {
+        state.cmdActiveIndex = (state.cmdActiveIndex + 1) % cmdFlatItems.length;
+        renderCommandList();
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (cmdFlatItems.length > 0) {
+        state.cmdActiveIndex = (state.cmdActiveIndex - 1 + cmdFlatItems.length) % cmdFlatItems.length;
+        renderCommandList();
+      }
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      executeCommandItem(state.cmdActiveIndex);
+      return;
+    }
+    return;
+  }
+
   if (e.key === "Escape") {
-    if (state.inspectedCell) {
+    if (state.personaPopoverOpen) {
+      state.personaPopoverOpen = false;
+      syncShellChrome();
+    } else if (state.inspectedCell) {
       state.inspectedCell = null;
       render();
     } else if (state.mobileMenuOpen) {

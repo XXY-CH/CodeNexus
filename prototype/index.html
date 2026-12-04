@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CodeNexus V2 工作台原型</title>
-  <meta name="description" content="CodeNexus V2 自主刷题与班级教学工作台可交互原型，包含公开题库、分栏做题与判题抽屉、个人等级主页及教师核分与出题偏向报告。">
+  <title>CodeNexus</title>
+  <meta name="description" content="CodeNexus 算法训练、在线评测与班级教学平台。">
   <script>
     (function () {
       try {
@@ -15,7 +15,7 @@
   </script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -24,10 +24,16 @@
   <div class="app-shell" id="app-shell">
     <aside class="sidebar" aria-label="主导航">
       <div class="sidebar__head">
-        <a class="brand" href="#view=problems" data-nav="problems" aria-label="CodeNexus V2 返回公开题库">
-          <span class="brand__mark" aria-hidden="true">CN</span>
+        <a class="brand" href="#view=problems" data-nav="problems" aria-label="CodeNexus 返回公开题库">
+          <svg class="brand__logo" viewBox="0 0 120 80" fill="none" aria-hidden="true">
+            <path fill="currentColor" d="M30 20V30.2L20.2 40L30 49.8V60L11.8 41.8A2.55 2.55 0 0 1 11.8 38.2Z"/>
+            <path fill="currentColor" d="M90 20V30.2L99.8 40L90 49.8V60L108.2 41.8A2.55 2.55 0 0 0 108.2 38.2Z"/>
+            <path fill="currentColor" d="M47 20H57.8L75.6 46.8V26.5H83V60H74.4L53.4 27.4H47A2.6 2.6 0 0 0 44.4 30V50A2.6 2.6 0 0 0 47 52.6H54.5L49.8 60H47A10 10 0 0 1 37 50V30A10 10 0 0 1 47 20Z"/>
+            <path stroke="currentColor" stroke-width="3.6" stroke-linecap="butt" d="M43 64.5L58.6 43.7M69.4 29.3L79 16.5"/>
+            <circle cx="43" cy="64.5" r="5.6" fill="currentColor"/>
+            <circle cx="79" cy="16.5" r="5.6" fill="currentColor"/>
+          </svg>
           <span class="brand__text">CodeNexus</span>
-          <span class="brand__ver">V2</span>
         </a>
         <button
           id="sidebar-toggle"
@@ -41,6 +47,7 @@
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
             <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
             <path d="M6 2.5v11"/>
+            <path d="M11 6 9 8l2 2"/>
           </svg>
         </button>
       </div>
@@ -61,22 +68,23 @@
         <div class="nav-group">
           <div class="nav-group__label">班级教学</div>
           <button class="nav-item" type="button" data-nav="classroom">
-            <span class="nav-item__label">班级作业与报告</span>
+            <span class="nav-item__label">班级作业</span>
           </button>
         </div>
       </nav>
 
       <div class="sidebar__foot" id="sidebar-foot">
-        <div class="user-chip">
+        <button class="user-chip-btn" id="persona-popover-btn" type="button" data-action="toggle-persona-popover" aria-expanded="false" aria-controls="persona-popover">
           <span class="user-chip__avatar" aria-hidden="true">吴</span>
-          <div class="user-chip__meta">
+          <span class="user-chip__meta">
             <span class="user-chip__name">吴老师</span>
-            <span class="user-chip__sub">能手 / 公开 AC 88</span>
-          </div>
-        </div>
+            <span class="user-chip__sub">能手 / AC 88</span>
+          </span>
+        </button>
       </div>
     </aside>
     <div class="sidebar-scrim" data-action="close-menu" aria-hidden="true"></div>
+    <div class="persona-popover" id="persona-popover" role="region" aria-label="角色视角与演示状态" hidden></div>
 
     <div class="main-col">
       <header class="topbar">
@@ -92,24 +100,18 @@
         </div>
 
         <div class="topbar__right">
-          <label class="visually-hidden" for="persona-select">切换原型角色视角</label>
-          <select id="persona-select" class="topbar-select" title="切换角色视角">
-            <option value="teacher">任课教师（多班授课）</option>
-            <option value="student">入班学生（高二 A1）</option>
-            <option value="solo">独立学生（无组织）</option>
-            <option value="guest">游客（未登录）</option>
-          </select>
-
-          <label class="visually-hidden" for="state-select">切换数据四态预览</label>
-          <select id="state-select" class="topbar-select" title="数据四态预览">
-            <option value="full">状态：完整数据</option>
-            <option value="loading">状态：加载骨架</option>
-            <option value="empty">状态：空状态</option>
-            <option value="error">状态：异常态</option>
-          </select>
-
-          <button class="btn btn--quiet" type="button" id="theme-toggle" data-action="toggle-theme" aria-label="切换浅色或深色主题">
-            <span>深色</span>
+          <button class="cmd-trigger" type="button" data-action="open-cmd" aria-label="打开命令面板">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5"/>
+              <path d="m10.5 10.5 3 3"/>
+            </svg>
+            <span>快速跳转</span>
+            <kbd class="kbd">⌘K</kbd>
+          </button>
+          <button class="btn btn--quiet btn--icon" type="button" id="theme-toggle" data-action="toggle-theme" aria-label="切换深色主题" title="切换深色主题">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M13 9.7A5.2 5.2 0 1 1 6.3 3a4.3 4.3 0 0 0 6.7 6.7Z"/>
+            </svg>
           </button>
         </div>
       </header>
@@ -118,7 +120,6 @@
         <header class="page-head">
           <div class="page-head__title">
             <h1>公开题库</h1>
-            <p class="page-head__sub">CodeNexus V2 自主刷题与班级教学工作台原型。启用 JavaScript 后可交互体验全部视图。</p>
           </div>
         </header>
       </main>
@@ -126,6 +127,24 @@
   </div>
 
   <div id="drawer-root"></div>
+
+  <dialog class="cmd-dialog" id="cmd-dialog" aria-label="命令面板">
+    <div class="cmd-dialog__head">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <circle cx="7" cy="7" r="4.5"/>
+        <path d="m10.5 10.5 3 3"/>
+      </svg>
+      <label class="visually-hidden" for="cmd-input">搜索页面、题目、竞赛或命令</label>
+      <input id="cmd-input" class="cmd-dialog__input" type="search" placeholder="跳转页面、题号（如 P1014）、竞赛或切换角色…" autocomplete="off">
+      <kbd class="kbd">Esc</kbd>
+    </div>
+    <div class="cmd-dialog__body" id="cmd-body"></div>
+    <div class="cmd-dialog__foot">
+      <span>↑↓ 选择</span>
+      <span>↵ 打开</span>
+      <span>⌘B 切换侧栏</span>
+    </div>
+  </dialog>
 
   <script type="module" src="./app.js"></script>
 </body>
