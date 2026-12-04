@@ -9,7 +9,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use bytes::Bytes;
 use codenexus_core::{
     identity::LoginError,
-    runtime::store::{PracticeInput, PracticeReceipt, MAX_PRACTICE_BATCH},
+    runtime::store::{PracticeInput, PracticeReceipt, Registration, MAX_PRACTICE_BATCH},
 };
 use codenexus_core::{
     progression::user_level,
@@ -32,6 +32,7 @@ pub(super) struct LoginInput {
 pub(super) enum Action {
     Submit(PracticeInput),
     Login(LoginInput),
+    Register(LoginInput),
     Profile,
     Catalog {
         filter: CatalogFilter,
@@ -83,7 +84,8 @@ impl Action {
             .filter(|field| !field.is_empty())
         {
             let (key, raw) = field.split_once('=')?;
-            let value = percent_encoding::percent_decode_str(raw)
+            let raw = raw.replace('+', " ");
+            let value = percent_encoding::percent_decode_str(&raw)
                 .decode_utf8()
                 .ok()?
                 .into_owned();
@@ -91,9 +93,11 @@ impl Action {
                 return None;
             }
             match key {
-                "solved" if filter.solved.is_none() => {
-                    filter.solved = Some(value.parse::<bool>().ok()?)
+                "progress" if !filter.personal() => {
+                    filter.progress = Some(serde_json::from_value(value.into()).ok()?)
                 }
+                "title" if filter.title.is_none() => filter.title = Some(value),
+                "solved" if !filter.personal() => filter.solved = Some(value.parse::<bool>().ok()?),
                 "id" if filter.problem_id.is_none() => filter.problem_id = Some(value),
                 "tag" if filter.tag.is_none() => filter.tag = Some(value),
                 "after" if filter.after.is_none() => filter.after = Some(value),
@@ -128,14 +132,31 @@ impl Action {
                 Err(err) => Err(err),
             };
         }
-        let Some(principal) = store.session_principal(token)? else {
-            return Ok((StatusCode::UNAUTHORIZED, Bytes::new()));
+        if let Self::Register(credentials) = self {
+            return match store.register_student(&credentials.id, &credentials.password)? {
+                Registration::Created => Ok((StatusCode::CREATED, Bytes::from_static(b"{}"))),
+                Registration::IdUnavailable => Ok((StatusCode::CONFLICT, Bytes::new())),
+                Registration::Invalid => Ok((StatusCode::BAD_REQUEST, Bytes::new())),
+            };
+        }
+        let principal = if token.is_empty() {
+            None
+        } else {
+            let Some(viewer) = store.session_principal(token)? else {
+                return Ok((StatusCode::UNAUTHORIZED, Bytes::new()));
+            };
+            Some(viewer)
         };
         let value = match self {
-            Self::Login(_) => unreachable!(),
+            Self::Login(_) | Self::Register(_) => unreachable!(),
             Self::Submit(_) => unreachable!("submissions use the batch path"),
             Self::Catalog { filter, limit } => {
-                serde_json::to_value(store.public_catalog(&principal, &filter, limit)?)?
+                let page = match &principal {
+                    Some(viewer) => store.public_catalog(viewer, &filter, limit)?,
+                    None if !filter.personal() => store.guest_catalog(&filter, limit)?,
+                    None => return Ok((StatusCode::UNAUTHORIZED, Bytes::new())),
+                };
+                serde_json::to_value(page)?
             }
             Self::Problem(id) => {
                 let Some(problem) = store.public_problem(&id)? else {
@@ -144,13 +165,20 @@ impl Action {
                 serde_json::to_value(problem)?
             }
             Self::Profile => {
-                let solved = usize::try_from(store.public_solved_count(&principal)?)?;
+                let Some(viewer) = principal else {
+                    return Ok((StatusCode::UNAUTHORIZED, Bytes::new()));
+                };
+                let by_difficulty = store.public_solved_by_difficulty(&viewer)?;
+                let solved = usize::try_from(by_difficulty.values().sum::<i64>())?;
                 let level = user_level(solved);
-                json!({"user_id": principal.id(), "public_solved": solved, "level": level.name,
-                    "color": level.color, "remaining_to_next": level.remaining_to_next})
+                json!({"user_id": viewer.id(), "public_solved": solved, "level": level.name,
+                    "color": level.color, "remaining_to_next": level.remaining_to_next, "solved_by_difficulty": by_difficulty})
             }
             Self::History { limit, before } => {
-                let page = store.submission_history(&principal, before.as_ref(), limit)?;
+                let Some(viewer) = principal else {
+                    return Ok((StatusCode::UNAUTHORIZED, Bytes::new()));
+                };
+                let page = store.submission_history(&viewer, before.as_ref(), limit)?;
                 let next = page
                     .next
                     .map(|cursor| {
@@ -232,7 +260,12 @@ impl PracticeService {
     }
 
     pub(super) async fn dispatch(&self, token: &str, read: Action) -> (StatusCode, Bytes) {
-        if !matches!(read, Action::Login(_)) && token.len() != 43 {
+        let public = match &read {
+            Action::Login(_) | Action::Register(_) | Action::Problem(_) => true,
+            Action::Catalog { filter, .. } => !filter.personal(),
+            _ => false,
+        };
+        if token.len() != 43 && !(public && token.is_empty()) {
             return (StatusCode::UNAUTHORIZED, Bytes::new());
         }
         let (reply, result) = oneshot::channel();

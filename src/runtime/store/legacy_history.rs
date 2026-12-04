@@ -1,0 +1,47 @@
+use super::{Principal, Result, Store};
+use serde::Serialize;
+
+/// The source timestamp and score retain the source site's units and meaning.
+#[derive(Debug, Serialize)]
+pub struct LegacyReceipt {
+    pub source_id: i64,
+    pub problem_id: String,
+    pub submitted_at: String,
+    pub language: String,
+    pub status: String,
+    pub source_score: Option<i32>,
+}
+
+impl Store {
+    /// Descending source IDs within one import. Use the last returned ID as `before`.
+    pub fn legacy_history(
+        &mut self,
+        principal: &Principal,
+        instance: &str,
+        before: Option<i64>,
+        limit: u16,
+    ) -> Result<Vec<LegacyReceipt>> {
+        if !(1..=100).contains(&limit) {
+            return Err("history limit must be 1..100".into());
+        }
+        let rows = self.client.query(
+            "SELECT h.source_id,h.problem_id,h.submitted_at,h.language,h.status,h.source_score
+             FROM public.codenexus_v2_legacy_receipts h
+             JOIN public.codenexus_v2_visible_catalog c ON c.problem_id=h.problem_id
+             WHERE h.owner=$1 AND h.instance=$2 AND ($3::bigint IS NULL OR h.source_id<$3)
+             ORDER BY h.source_id DESC LIMIT $4",
+            &[&principal.id(), &instance, &before, &i64::from(limit)],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|r| LegacyReceipt {
+                source_id: r.get(0),
+                problem_id: r.get(1),
+                submitted_at: r.get(2),
+                language: r.get(3),
+                status: r.get(4),
+                source_score: r.get(5),
+            })
+            .collect())
+    }
+}

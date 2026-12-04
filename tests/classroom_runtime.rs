@@ -295,6 +295,17 @@ fn classroom_runtime_postgres_docker() {
     };
     assert!(store.enqueue(&public("boundary")).is_err());
     store.enqueue(&public("practice")).unwrap();
+    store
+        .publish_public_problem(codenexus_core::runtime::store::PublicProblem {
+            problem_id: PROBLEM,
+            revision: REVISION,
+            title: "Sum",
+            statement: "Print the sum.",
+            difficulty: codenexus_core::progression::Difficulty::Basic,
+            tags: &[],
+            samples: &[],
+        })
+        .unwrap();
     let colliding = classroom(&learner, "practice", deadline, SOURCE);
     assert!(store.enqueue_assignment(&learner, &colliding).is_err());
     run_worker(&url, &image);

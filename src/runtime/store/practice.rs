@@ -67,7 +67,7 @@ impl Store {
 const PRACTICE_INSERT: &str = "WITH inserted AS (
     INSERT INTO public.codenexus_v2_submissions (id, learner_id, problem_id, revision, received_at, source, language)
     SELECT $1,$2,problem_id,revision,floor(extract(epoch FROM statement_timestamp()))::bigint,$5,$6
-    FROM public.codenexus_v2_public_catalog WHERE problem_id=$3 AND revision=$4
+    FROM public.codenexus_v2_visible_catalog WHERE problem_id=$3 AND revision=$4
     ON CONFLICT(id) DO NOTHING RETURNING id, language
 ), python_tasks AS (
     INSERT INTO public.codenexus_v2_tasks (submission_id) SELECT id FROM inserted WHERE language='python3'

@@ -9,7 +9,7 @@ WITH requests AS MATERIALIZED (
     LEFT JOIN public.codenexus_v2_accounts a ON a.id=s.account_id AND a.enabled
 ), candidates AS (
     SELECT DISTINCT ON (r.id COLLATE "C") r.* FROM requests r
-    JOIN public.codenexus_v2_public_catalog c ON c.problem_id=r.problem AND c.revision=r.revision
+    JOIN public.codenexus_v2_visible_catalog c ON c.problem_id=r.problem AND c.revision=r.revision
     WHERE r.id IS NOT NULL ORDER BY r.id COLLATE "C", r.ord
 ), inserted AS (
     INSERT INTO public.codenexus_v2_submissions(id,learner_id,problem_id,revision,received_at,source,language)

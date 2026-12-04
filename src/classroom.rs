@@ -2,7 +2,7 @@
 //!
 //! Callers select and authorize one class and assignment before aggregation.
 //! Inputs are assigned problems and observed attempts. Learner counts use
-//! observed learners. This module has no enrollment roster.
+//! judged learners. Persisted assignment analysis also provides enrollment totals.
 //! Providers receive exact aggregate counts, including small-cohort counts.
 //! Callers decide whether sending those counts to a configured provider is allowed.
 
@@ -49,8 +49,18 @@ impl TagEvidence {
     }
 }
 
+/// Roster totals include submissions still pending or ending in a system error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EnrollmentCounts {
+    pub enrolled: usize,
+    pub submitted: usize,
+    pub unsubmitted: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClassroomAggregate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<EnrollmentCounts>,
     #[serde(flatten)]
     pub counts: Counts,
     pub tags: Vec<TagEvidence>,
@@ -150,6 +160,7 @@ pub fn aggregate<'a>(
     }
 
     Ok(ClassroomAggregate {
+        enrollment: None,
         counts: activity.counts(problems.len()),
         tags: tags
             .into_iter()
@@ -163,10 +174,30 @@ pub fn aggregate<'a>(
     })
 }
 
+/// Each persisted assignment currently selects one problem revision. Every
+/// distinct tag therefore has the same counts as the assignment itself.
+impl ClassroomAggregate {
+    pub(crate) fn for_assignment(
+        problem: ClassroomProblem,
+        counts: Counts,
+        enrollment: EnrollmentCounts,
+    ) -> Result<Self, AggregateError> {
+        let mut report = aggregate(std::slice::from_ref(&problem), &[])?;
+        for evidence in &mut report.tags {
+            evidence.counts = counts.clone();
+        }
+        report.counts = counts;
+        report.enrollment = Some(enrollment);
+        Ok(report)
+    }
+}
+
 /// Provider input contains cohort totals and tag evidence with no row identifiers.
 /// Unrecognized tag labels are omitted from this input, but remain in the report.
 #[derive(Debug, Serialize)]
 pub struct InsightInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<EnrollmentCounts>,
     #[serde(flatten)]
     pub counts: Counts,
     pub tags: Vec<InsightTag>,
@@ -245,6 +276,7 @@ pub fn analyze(
 ) -> ClassroomAnalysis {
     let model = if let Some(provider) = provider {
         let input = InsightInput {
+            enrollment: aggregate.enrollment,
             counts: aggregate.counts.clone(),
             tags: aggregate
                 .tags

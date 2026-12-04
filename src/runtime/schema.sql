@@ -5,6 +5,10 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_problem_versions (
     PRIMARY KEY (problem_id, revision)
 );
 
+ALTER TABLE public.codenexus_v2_problem_versions
+    ADD COLUMN IF NOT EXISTS time_limit_ms integer NOT NULL DEFAULT 2000 CHECK (time_limit_ms BETWEEN 50 AND 10000),
+    ADD COLUMN IF NOT EXISTS memory_limit_mib integer NOT NULL DEFAULT 128 CHECK (memory_limit_mib BETWEEN 16 AND 512);
+
 CREATE TABLE IF NOT EXISTS public.codenexus_v2_submissions (
     id text PRIMARY KEY,
     learner_id text NOT NULL,
@@ -151,16 +155,33 @@ CREATE INDEX IF NOT EXISTS codenexus_v2_pending_cpp_tasks
     ON public.codenexus_v2_cpp_tasks (queued_at, submission_id)
     WHERE result IS NULL;
 
+ALTER TABLE public.codenexus_v2_problem_versions
+    ADD COLUMN IF NOT EXISTS subtasks jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(subtasks)='array');
+
+-- Null means traditional verdict scoring. Older workers and existing receipts
+-- therefore keep their original interpretation without a table rewrite.
+ALTER TABLE public.codenexus_v2_tasks ADD COLUMN IF NOT EXISTS partial_score smallint
+    CHECK (partial_score IS NULL OR (partial_score BETWEEN 1 AND 9999 AND result IS NOT NULL AND result NOT IN ('"accepted"','"system_error"','"compilation_error"')));
+ALTER TABLE public.codenexus_v2_cpp_tasks ADD COLUMN IF NOT EXISTS partial_score smallint
+    CHECK (partial_score IS NULL OR (partial_score BETWEEN 1 AND 9999 AND result IS NOT NULL AND result NOT IN ('"accepted"','"system_error"','"compilation_error"')));
+
 CREATE OR REPLACE VIEW public.codenexus_v2_all_tasks AS
-    SELECT submission_id, queued_at, attempt, lease_until, result
-    FROM public.codenexus_v2_tasks
-    UNION ALL
-    SELECT submission_id, queued_at, attempt, lease_until, result
-    FROM public.codenexus_v2_cpp_tasks;
+    SELECT submission_id, queued_at, attempt, lease_until, result,
+        CASE WHEN result IS NULL OR result='"system_error"' THEN NULL
+             WHEN result='"accepted"' THEN 10000 ELSE coalesce(partial_score,0) END AS score_basis_points
+    FROM (
+        SELECT submission_id, queued_at, attempt, lease_until, result, partial_score FROM public.codenexus_v2_tasks
+        UNION ALL
+        SELECT submission_id, queued_at, attempt, lease_until, result, partial_score FROM public.codenexus_v2_cpp_tasks
+    ) tasks;
 
 -- Seek directly to a learner's newest submissions, including stable ties.
 CREATE INDEX IF NOT EXISTS codenexus_v2_owner_history
     ON public.codenexus_v2_submissions (learner_id, received_at DESC, id COLLATE "C" DESC);
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_owner_practice_progress
+    ON public.codenexus_v2_submissions (learner_id, problem_id) INCLUDE (id)
+    WHERE class_id IS NULL AND contest_id IS NULL;
 
 -- Only explicit catalog publication exposes a problem to public practice.
 CREATE TABLE IF NOT EXISTS public.codenexus_v2_public_catalog (
@@ -172,4 +193,20 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_public_catalog (
     tags text[] NOT NULL,
     samples jsonb NOT NULL CHECK (jsonb_typeof(samples)='array'),
     FOREIGN KEY (problem_id, revision) REFERENCES public.codenexus_v2_problem_versions (problem_id, revision)
+);
+
+-- A sample trial only stores its owner-visible, bounded result. Trials never enter
+-- the official submission queues, scores, or standings.
+CREATE TABLE IF NOT EXISTS public.codenexus_v2_sample_results (
+    job_id text PRIMARY KEY,
+    owner_id text NOT NULL,
+    feedback bytea NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.codenexus_v2_compile_diagnostics (
+    submission_id text NOT NULL REFERENCES public.codenexus_v2_submissions(id),
+    attempt bigint NOT NULL,
+    message bytea NOT NULL CHECK(octet_length(message) <= 4096),
+    truncated boolean NOT NULL,
+    PRIMARY KEY (submission_id,attempt)
 );

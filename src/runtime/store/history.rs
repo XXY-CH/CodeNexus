@@ -35,30 +35,44 @@ impl Store {
         before: Option<&HistoryCursor>,
         limit: u16,
     ) -> Result<HistoryPage> {
+        self.learner_history(principal.id(), None, before, limit)
+    }
+
+    /// The caller authorizes the learner and, if supplied, the exact assignment.
+    pub(super) fn learner_history(
+        &mut self,
+        owner: &str,
+        assignment: Option<(&str, &str)>,
+        before: Option<&HistoryCursor>,
+        limit: u16,
+    ) -> Result<HistoryPage> {
         if !(1..=100).contains(&limit) {
             return Err("history limit must be 1..100".into());
         }
-        let seek = if before.is_some() {
-            "AND (s.received_at, s.id COLLATE \"C\") < ($3, $4)"
-        } else {
-            ""
-        };
+        let count = i64::from(limit) + 1;
+        let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&owner, &count];
+        let mut filters = String::new();
+        if let Some((ref class_id, ref assignment_id)) = assignment {
+            params.extend_from_slice(&[class_id, assignment_id]);
+            filters.push_str(" AND s.class_id=$3 AND s.assignment_id=$4");
+        }
+        if let Some(cursor) = before {
+            let at = params.len() + 1;
+            let id = at + 1;
+            filters.push_str(&format!(
+                " AND (s.received_at, s.id COLLATE \"C\") < (${at}, ${id})"
+            ));
+            params.extend_from_slice(&[&cursor.received_at, &cursor.submission_id]);
+        }
         let sql = format!("SELECT s.id, s.received_at, s.problem_id, s.revision, s.language,
              CASE WHEN s.contest_id IS NOT NULL THEN 'contest' WHEN s.class_id IS NOT NULL THEN 'assignment' ELSE 'public' END,
-             CASE WHEN t.result IS NOT NULL THEN 'finished' WHEN t.lease_until > statement_timestamp() THEN 'running' ELSE 'queued' END, t.result
+             CASE WHEN t.result IS NOT NULL THEN 'finished' WHEN t.lease_until > statement_timestamp() THEN 'running' ELSE 'queued' END, t.result, t.partial_score
              FROM (SELECT id, received_at, problem_id, revision, language, contest_id, class_id
-                   FROM public.codenexus_v2_submissions s WHERE learner_id = $1 {seek}
+                   FROM public.codenexus_v2_submissions s WHERE learner_id = $1 {filters}
                    ORDER BY received_at DESC, id COLLATE \"C\" DESC LIMIT $2) s
-             JOIN LATERAL (SELECT result, lease_until FROM public.codenexus_v2_tasks WHERE s.language='python3' AND submission_id=s.id
-                           UNION ALL SELECT result, lease_until FROM public.codenexus_v2_cpp_tasks WHERE s.language='cpp' AND submission_id=s.id) t ON true
+             JOIN LATERAL (SELECT result, lease_until, partial_score FROM public.codenexus_v2_tasks WHERE s.language='python3' AND submission_id=s.id
+                           UNION ALL SELECT result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks WHERE s.language='cpp' AND submission_id=s.id) t ON true
              ORDER BY s.received_at DESC, s.id COLLATE \"C\" DESC");
-        let count = i64::from(limit) + 1;
-        let owner = principal.id();
-        let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&owner, &count];
-        if let Some(cursor) = before {
-            params.push(&cursor.received_at);
-            params.push(&cursor.submission_id);
-        }
         let rows = self.client.query(&sql, &params)?;
         let more = rows.len() > usize::from(limit);
         let mut entries = Vec::with_capacity(rows.len());
@@ -76,7 +90,11 @@ impl Store {
                 context: row.get(5),
                 state: row.get(6),
                 result,
-                score_basis_points: result.and_then(score),
+                score_basis_points: row
+                    .try_get::<_, Option<i16>>(8)?
+                    .map(u16::try_from)
+                    .transpose()?
+                    .or_else(|| result.and_then(score)),
             });
         }
         let next = entries.last().filter(|_| more).map(|row| HistoryCursor {

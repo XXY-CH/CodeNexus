@@ -46,13 +46,17 @@ async fn route(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
     if request.method() == Method::POST
-        && matches!(path, "/v2/sessions" | "/v2/practice/submissions")
+        && matches!(
+            path,
+            "/v2/sessions" | "/v2/students" | "/v2/practice/submissions"
+        )
     {
         if request.uri().query().is_some() {
             return empty(StatusCode::BAD_REQUEST);
         }
-        let login = path == "/v2/sessions";
-        let token = match (login, bearer) {
+        let register = path == "/v2/students";
+        let credentials = register || path == "/v2/sessions";
+        let token = match (credentials, bearer) {
             (true, _) => String::new(),
             (false, Some(token)) if token.len() == 43 => token.to_owned(),
             _ => return empty(StatusCode::UNAUTHORIZED),
@@ -61,7 +65,7 @@ async fn route(
         else {
             return empty(StatusCode::SERVICE_UNAVAILABLE);
         };
-        let max_bytes = if login { 8192 } else { 400 * 1024 };
+        let max_bytes = if credentials { 8192 } else { 400 * 1024 };
         let body = match tokio::time::timeout(
             Duration::from_secs(10),
             Limited::new(request.into_body(), max_bytes).collect(),
@@ -72,7 +76,9 @@ async fn route(
             Ok(Err(_)) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
             Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
         };
-        let read = if login {
+        let read = if register {
+            serde_json::from_slice(&body).map(Action::Register)
+        } else if credentials {
             serde_json::from_slice(&body).map(Action::Login)
         } else {
             serde_json::from_slice(&body).map(Action::Submit)
@@ -119,8 +125,10 @@ async fn route(
         _ => None,
     };
     if let Some(read) = read {
-        let Some(token) = bearer else {
-            return empty(StatusCode::UNAUTHORIZED);
+        let token = match bearer {
+            Some(token) if token.len() == 43 => token,
+            None if !request.headers().contains_key(header::AUTHORIZATION) => "",
+            _ => return empty(StatusCode::UNAUTHORIZED),
         };
         let (code, body) = personal.dispatch(token, read).await;
         return reply(code, body);

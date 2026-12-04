@@ -34,6 +34,7 @@ def verify(address, sql):
         # Formal test data alone must never expose an unpublished problem.
         assert get("/v2/problems")["problems"] == []
         get("/v2/problems/bench-problem", expected=404)
+        assert get(profile)["solved_by_difficulty"] == {}
         sql("""INSERT INTO codenexus_v2_problem_versions VALUES ('b2','r1','[]');
                INSERT INTO codenexus_v2_public_catalog VALUES
                  ('bench-problem','r1','Example','Read two numbers','basic',ARRAY['math'],'[]'),
@@ -49,6 +50,21 @@ def verify(address, sql):
             == "orange"
         )
         assert get("/v2/problems?id=b2")["problems"][0]["color"] == "green"
+        assert [p["problem_id"] for p in get("/v2/problems?title=example+2")["problems"]] == ["b2"]
+        assert get("/v2/problems?title=xAmPlE&progress=solved")["problems"][0]["problem_id"] == "bench-problem"
+        assert get("/v2/problems?progress=solved", user=1)["problems"] == []
+        assert [p["problem_id"] for p in get("/v2/problems?progress=attempted", user=1)["problems"]] == ["bench-problem"]
+        assert [p["problem_id"] for p in get("/v2/problems?progress=unattempted")["problems"]] == ["b2"]
+        # Solving the same visible problem in class changes neither practice status nor levels.
+        sql(r"""INSERT INTO codenexus_v2_assignments
+                   (class_id, assignment_id, problem_id, revision, deadline, students, teachers)
+                 VALUES ('class-a','homework','b2','r1',0,ARRAY['bench-student-3'],ARRAY['protected-teacher']);
+                 INSERT INTO codenexus_v2_submissions
+                   (id, learner_id, problem_id, revision, received_at, source, class_id, assignment_id)
+                 VALUES ('class-only','bench-student-3','b2','r1',-1,'class-source','class-a','homework');
+                 INSERT INTO codenexus_v2_tasks (submission_id,attempt,result) VALUES ('class-only',1,'"accepted"');""")
+        assert [p["problem_id"] for p in get("/v2/problems?progress=unattempted", user=3)["problems"]] == ["b2"]
+        assert get(profile, 3)["solved_by_difficulty"] == {}
         detail = get("/v2/problems/bench-problem")
         assert (
             detail["statement"] == "Read two numbers"
@@ -73,6 +89,7 @@ def verify(address, sql):
         assert get(profile) == {
             "user_id": "bench-student-2",
             "public_solved": 1,
+            "solved_by_difficulty": {"basic": 1},
             "level": "起步",
             "color": "gray",
             "remaining_to_next": 9,

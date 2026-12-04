@@ -1,0 +1,259 @@
+use codenexus_core::{
+    ide::Language,
+    identity::{Principal, Role},
+    runtime::{
+        store::{JudgeFault, OperationScope, RejudgeOutcome, Store},
+        RunResult,
+    },
+};
+use postgres::{Client, NoTls};
+
+fn account(store: &mut Store, id: &str, role: Role) -> Principal {
+    store.create_account(id, role, "fixture password").unwrap();
+    store
+        .open_session(id, "fixture password")
+        .unwrap()
+        .principal
+}
+
+#[test]
+#[ignore = "requires a dedicated empty PostgreSQL database"]
+fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
+    let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
+    let mut store = Store::connect(&url).unwrap();
+    store.init().unwrap();
+    let admin = account(&mut store, "ta", Role::Teacher);
+    let student = account(&mut store, "s", Role::Student);
+    let site = account(&mut store, "ops", Role::Teacher);
+    let school = OperationScope::School("中:%");
+    let class = "roster:5:中:%:2026:10:1";
+    store
+        .set_school_admins("中:%", &[admin.id().to_owned()])
+        .unwrap();
+    store.set_site_operator(site.id(), true).unwrap();
+    assert!(store.set_site_operator(student.id(), true).is_err());
+    let mut db = Client::connect(&url, NoTls).unwrap();
+    db.batch_execute(r#"
+        INSERT INTO public.codenexus_v2_problem_versions(problem_id,revision,cases) VALUES ('p','v','[{"input":"","expected":""}]');
+        INSERT INTO public.codenexus_v2_public_catalog(problem_id,revision,title,statement,difficulty,tags,samples)
+            VALUES ('p','v','P','P','basic','{}','[]');
+        INSERT INTO public.codenexus_v2_assignments(class_id,assignment_id,problem_id,revision,deadline,students,teachers)
+            VALUES ('roster:5:中:%:2026:10:1','a','p','v',100,ARRAY['s'],ARRAY['ta']),
+                   ('roster:5:中:x:2026:10:1','a','p','v',100,ARRAY['s'],ARRAY['ta']);
+        INSERT INTO public.codenexus_v2_contests(contest_id,organizer_id,starts_at,ends_at) VALUES ('cup','ta',1,100);
+        INSERT INTO public.codenexus_v2_contest_problems VALUES ('cup','p','v');
+        INSERT INTO public.codenexus_v2_contest_registrations VALUES ('cup','s');
+        INSERT INTO public.codenexus_v2_submissions(id,learner_id,problem_id,revision,received_at,source,class_id,assignment_id,language) VALUES
+            ('class','s','p','v',10,'','roster:5:中:%:2026:10:1','a','cpp'),
+            ('foreign','s','p','v',10,'','roster:5:中:x:2026:10:1','a','cpp'),
+            ('public','s','p','v',10,'',NULL,NULL,'python3');
+        INSERT INTO public.codenexus_v2_submissions(id,learner_id,problem_id,revision,received_at,source,contest_id,contest_official,contest_received_at_us)
+            VALUES ('contest','s','p','v',10,'','cup',true,10000000);
+        INSERT INTO public.codenexus_v2_cpp_tasks(submission_id,attempt,result) VALUES ('class',1,'"accepted"'),('foreign',1,'"accepted"');
+        INSERT INTO public.codenexus_v2_tasks(submission_id,attempt,result) VALUES ('public',1,'"accepted"'),('contest',1,'"accepted"');
+    "#).unwrap();
+    for id in ["foreign", "public", "contest", "missing"] {
+        assert!(store
+            .operational_submission(&admin, school, id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .rejudge_submission(&admin, school, id, "scope")
+                .unwrap(),
+            RejudgeOutcome::NotFound
+        );
+    }
+    assert!(store
+        .operational_submission(&student, school, "class")
+        .is_err());
+    assert!(store
+        .rejudge_submission(&admin, OperationScope::Site, "foreign", "key")
+        .is_err());
+    assert!(store
+        .rejudge_submission(&admin, school, "class", " ")
+        .is_err());
+    let report = |store: &mut Store| {
+        store
+            .assignment_report(&admin, class, "a")
+            .unwrap()
+            .unwrap()
+            .learners
+            .remove(0)
+    };
+    assert_eq!(
+        report(&mut store).on_time.unwrap().score_basis_points,
+        10000
+    );
+    assert_eq!(
+        store
+            .rejudge_submission(&admin, school, "class", "r1")
+            .unwrap(),
+        RejudgeOutcome::Requeued
+    );
+    assert!(report(&mut store).has_pending);
+    let old = store.claim_for(Language::Cpp, 60).unwrap().unwrap();
+    assert_eq!(
+        store
+            .operational_submission(&admin, school, "class")
+            .unwrap()
+            .unwrap()
+            .state,
+        "running"
+    );
+    assert_eq!(
+        store
+            .rejudge_submission(&admin, school, "class", "r2")
+            .unwrap(),
+        RejudgeOutcome::Requeued
+    );
+    assert!(!store.renew(&old, 60).unwrap());
+    assert!(!store
+        .finish_system_error(&old, JudgeFault::CompilerInfrastructure)
+        .unwrap());
+    let current = store.claim_for(Language::Cpp, 60).unwrap().unwrap();
+    assert!(current.attempt > old.attempt);
+    assert!(store
+        .finish_system_error(&current, JudgeFault::CompilerInfrastructure)
+        .unwrap());
+    assert!(store
+        .finish_system_error(&current, JudgeFault::ExecutionInfrastructure)
+        .unwrap());
+    assert!(!store.finish(&old, RunResult::Accepted).unwrap());
+    assert!(report(&mut store).has_system_error);
+    assert!(report(&mut store).on_time.is_none());
+    drop(store);
+    let mut store = Store::connect(&url).unwrap();
+    let before = store
+        .operational_submission(&admin, school, "class")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            before.state.as_str(),
+            before.rejudge_count,
+            before.fault_count
+        ),
+        ("system_error", 2, 1)
+    );
+    let fault = before.last_fault.unwrap();
+    assert_eq!(fault.reason, "compiler_infrastructure");
+    assert!(fault.recorded_at.is_some());
+    assert_eq!(
+        store
+            .rejudge_submission(&admin, school, "class", "r2")
+            .unwrap(),
+        RejudgeOutcome::AlreadyRequested
+    );
+    assert_eq!(
+        store
+            .rejudge_submission(&admin, school, "class", "r3")
+            .unwrap(),
+        RejudgeOutcome::Requeued
+    );
+    let retry = store.claim_for(Language::Cpp, 60).unwrap().unwrap();
+    assert!(store.finish(&retry, RunResult::WrongAnswer).unwrap());
+    assert_eq!(report(&mut store).on_time.unwrap().score_basis_points, 0);
+    assert_eq!(
+        store
+            .operational_submission(&admin, school, "class")
+            .unwrap()
+            .unwrap()
+            .fault_count,
+        1
+    );
+    assert_eq!(store.public_solved_count(&student).unwrap(), 1);
+    let results = std::thread::scope(|scope| {
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let mut worker = Store::connect(&url).unwrap();
+                let actor = &site;
+                let start = start.clone();
+                scope.spawn(move || {
+                    start.wait();
+                    worker
+                        .rejudge_submission(actor, OperationScope::Site, "public", "same")
+                        .unwrap()
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        results.contains(&RejudgeOutcome::Requeued)
+            && results.contains(&RejudgeOutcome::AlreadyRequested)
+    );
+    assert_eq!(store.public_solved_count(&student).unwrap(), 0);
+    let retry = store.claim(60).unwrap().unwrap();
+    assert!(store.finish(&retry, RunResult::Accepted).unwrap());
+    assert_eq!(store.public_solved_count(&student).unwrap(), 1);
+    let board = |store: &mut Store| {
+        store
+            .contest_scoreboard(&admin, "cup")
+            .unwrap()
+            .unwrap()
+            .rows[0]
+            .solved
+    };
+    assert_eq!(board(&mut store), 1);
+    store
+        .rejudge_submission(&site, OperationScope::Site, "contest", "appeal")
+        .unwrap();
+    assert_eq!(board(&mut store), 0);
+    let retry = store.claim(60).unwrap().unwrap();
+    assert!(store.finish(&retry, RunResult::Accepted).unwrap());
+    assert_eq!(board(&mut store), 1);
+    // Existing data has a verdict but no corresponding fault record. Retrying
+    // must keep its unknown timestamp and record the next worker failure once.
+    db.execute(
+        "UPDATE public.codenexus_v2_tasks SET result='\"system_error\"' WHERE submission_id='public'",
+        &[],
+    ).unwrap();
+    let public = |store: &mut Store| {
+        store
+            .operational_submission(&site, OperationScope::Site, "public")
+            .unwrap()
+            .unwrap()
+    };
+    let legacy = public(&mut store);
+    assert_eq!(legacy.fault_count, 1);
+    assert!(legacy.last_fault.unwrap().recorded_at.is_none());
+    store
+        .rejudge_submission(&site, OperationScope::Site, "public", "recover")
+        .unwrap();
+    let queued = public(&mut store);
+    assert_eq!(queued.state, "queued");
+    assert_eq!(queued.fault_count, 1);
+    assert!(queued.last_fault.unwrap().recorded_at.is_none());
+    let worker = std::process::Command::new(env!("CARGO_BIN_EXE_codenexus-worker"))
+        .arg("--once")
+        .env("CODENEXUS_DATABASE_URL", &url)
+        .env("CODENEXUS_PYTHON_IMAGE", "unused")
+        .env_remove("CODENEXUS_CPP_IMAGE")
+        .env("PATH", "")
+        .output()
+        .unwrap(); // Docker executable unavailable.
+    assert!(
+        worker.status.success(),
+        "{}",
+        String::from_utf8_lossy(&worker.stderr)
+    );
+    let failed = public(&mut store);
+    assert_eq!(failed.fault_count, 2);
+    assert_eq!(
+        failed.last_fault.unwrap().reason,
+        "execution_infrastructure"
+    );
+    store.set_school_admins("中:%", &[]).unwrap();
+    assert!(store
+        .rejudge_submission(&admin, school, "class", "r4")
+        .is_err());
+    store.set_account_enabled(site.id(), false).unwrap();
+    assert!(store
+        .operational_submission(&site, OperationScope::Site, "contest")
+        .is_err());
+}

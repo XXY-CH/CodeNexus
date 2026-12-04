@@ -4,21 +4,26 @@
 
 ## 学生刷题
 
-在受信任的配置端，用 `Store::create_account` 建号，调用 `Store::publish` 固定测试数据，再用 `Store::publish_public_problem` 指定公开版本、题面、难度、标签和样例。旧库激活的判题版本也须显式选择公开题面。公开样例由发布者单独提供，数据库中的判题用例仅供 Worker 使用。
+学生可以自助注册，无须绑定班级。教师账号由可信配置端调用 `Store::create_account` 创建。配置端可调用 `Store::publish` 固定测试数据，再用 `Store::publish_public_problem` 指定公开版本、题面、难度、标签和样例。旧库激活的判题版本也须显式选择公开题面。公开样例由发布者单独提供，数据库中的判题用例仅供 Worker 使用。
 
 | HTTP 接口 | 客户端行为 |
 |---|---|
+| `POST /v2/students` | 发送 `id`、`password` 创建个人学生账号，成功返回 201，ID 已占用返回 409。 |
 | `POST /v2/sessions` | 发送 JSON 字段 `id`、`password`，用返回的 `token` 设置后续请求的 Bearer 头。 |
-| `GET /v2/problems` | `id`、`tag`、`difficulty`、`solved=true/false` 可组合，`limit` 为 1–100。把 `next` 的值 URL 编码后传给 `after` 取下一页。 |
+| `GET /v2/problems` | 游客可组合 `id`、`title`（忽略大小写的字面子串）、`tag`、`difficulty`。登录后可追加 `progress=unattempted/attempted/solved`，或使用旧参数 `solved=true/false`。`limit` 为 1–100。把 `next` 的值 URL 编码后传给 `after` 取下一页。 |
 | `GET /v2/problems/{id}` | 取得题面、当前版本、公开样例和难度颜色。 |
 | `POST /v2/practice/submissions` | 发送 `problem_id`、题面返回的 `revision`、`language`（`python3` 或 `cpp`）、`source`、`request_id`。收到 202 表示提交和任务已经持久化。一次提交的重试复用同一 `request_id`，改码重新提交使用新值。相同键对应不同内容返回 409，未公开版本返回 404。 |
 | `GET /v2/submissions/{id}/status` | 查看本人提交的状态与分数。 |
 | `GET /v2/me/submissions` | 本人各场景的提交按接收时间倒序，同秒按提交 ID 倒序。传入 `limit` 和上一页 `next` 对应的 `before` 游标可继续翻页。 |
-| `GET /v2/me/profile` | 返回公开练习去重通过数、等级、颜色和距下一级的题数。 |
+| `GET /v2/me/profile` | 返回当前公开练习的去重通过数、等级、颜色、距下一级的题数，以及 `solved_by_difficulty` 各难度通过数。缺省难度计为零。按 `progress=solved` 可回访已通过的题。 |
 
-`tests/practice_http.rs` 从登录开始，核对首次公开前不可提交、按题号查找、样例内容、两个请求并发重试只写入一次、改码重用键返回冲突、排队、真实 Python AC、个人已解题筛选和历史记录。`scripts/verify_personal_http.py` 另检查撤销会话、跨用户游标、同秒翻页、运行中与排队中记录。验收使用本机 HTTP 客户端。浏览器内编辑、样例实际试跑及编译诊断仍在首发清单内。
+后端以当前会话的 `Principal` 调用 `Store::create_problem_list`、`rename_problem_list`、`delete_problem_list` 和 `my_problem_lists` 管理个人题单。题单键在本人账户内唯一。`save_problem`、`remove_saved_problem` 和 `saved_problems` 接受 `ProblemShelf::Favorites` 或 `ProblemShelf::List(key)`。重复保存返回成功，题目或题单不可见时返回 `false`。读取使用当前公开版本，收藏中的题目下架后随即从结果和游标中消失。`python3 scripts/verify_core.py --only collections` 使用 PostgreSQL 验证这组接口。
 
-本轮分组执行了 Cargo 的全部 50 个测试项，35 个由默认命令执行，15 个需要数据库、容器或专用负载。全部通过，包含一个子进程测试辅助项。另用规划分支的原 DDL 和合成数据复验了改造版 UOJ 的迁移、对账和激活，真实生产快照仍待验证。50/50 是现有测试项的执行结果，需求覆盖范围见[场景清单](oj-scenario-audit.md)。
+公开题库的个人进度、按难度统计和 `public_solved_count` 采用同一份记录。线上公开练习的 AC 和已显式确认的 UOJ 公开练习 AC 按在线题号去重，等级只计当前公开题目。
+
+`tests/practice_http.rs` 验证学生自助注册、教师账号冲突、游客按标题找题、个人筛选鉴权，以及一次真实 Python WA 和一次 AC 后的进度变化、历史与难度统计。它还核对首次公开前不可提交、样例内容、两个请求并发重试只写入一次、改码重用键返回冲突和排队状态。`scripts/verify_personal_http.py` 另检查撤销会话、跨用户游标、同秒翻页、运行中与排队中记录。公开样例执行和编译诊断已用真实 Worker 验证，浏览器联调仍待完成。
+
+集成版的 `scripts/verify_core.py` 共记录 58 次测试通过，包含一个子进程测试辅助项，使用临时数据库、原 UOJ DDL、合成数据及本地判题镜像。容量基准单独执行。生产快照仍待验证。需求覆盖范围见[场景清单](oj-scenario-audit.md)。
 
 ## 300 并发与 100 倍目标
 
@@ -29,6 +34,9 @@
 | 300 人读取同一份热榜，整批返回 | 67.80 ms | 0.643 ms | 105.4× |
 | 300 个独立 HTTP 交题，确认 p95 | 173.34 ms | 76.32 ms | 2.27× |
 | 300 个独立 HTTP 交题，`788cb87` 与请求合批版，确认 p95 | 80.30 ms | 23.40 ms | 3.43× |
+| 300 个独立 HTTP 交题，`788cb87` 与集成版，确认 p95 | 79.72 ms | 23.29 ms | 3.42× |
+
+集成版复测沿用 A/B/B/A 和每阶段三轮的口径。3,600 次请求零错误，基线与候选 p99 分别为 83.52 和 24.77 ms。
 
 查分用两条数据库连接，三个交错轮次取中位数，身份和归属均逐条核验。内核入队沿用既有对照，四连接逐笔提交对一个预组批次，事务提交后另行核对 300 条记录和任务。HTTP 写入另测独立请求，四条数据库连接，基线和候选各跑三轮，分别取中位数。合并提交及任务写入后，三轮 HTTP p99 为 87.15、80.01、81.21 ms，900 个响应均成功。该对照按先基线后候选的次序执行。
 

@@ -12,3 +12,7 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_school_rosters (
     classes jsonb NOT NULL CHECK (jsonb_typeof(classes) = 'array'),
     PRIMARY KEY (school_id, academic_year, grade)
 );
+
+-- Narrow membership discovery to candidate snapshots before expanding classes.
+CREATE INDEX IF NOT EXISTS codenexus_v2_school_roster_member_idx
+    ON public.codenexus_v2_school_rosters USING gin (classes jsonb_path_ops);

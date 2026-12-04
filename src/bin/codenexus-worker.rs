@@ -1,8 +1,8 @@
 use codenexus_core::ide::Language;
 use codenexus_core::runtime::{
     runner,
-    store::{Claim, Store},
-    Result, RunResult,
+    store::{Claim, JudgeFault, Store},
+    Result, RunResult, RuntimeError, Subtask,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, thread, time::Duration};
@@ -22,52 +22,119 @@ struct Images {
     cpp: Option<String>,
 }
 
-fn judge_claim(store: &mut Store, image: &str, claim: &Claim) -> Result<()> {
-    let result = match evaluate_claim(store, image, claim)? {
-        Some(Ok(result)) => result,
-        Some(Err(error)) => {
+fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Claim) -> Result<()> {
+    match evaluate_claim(store, image, checker_image, claim)? {
+        Some(Ok((RunResult::CompilationError, _))) => {
+            if !store.renew(claim, LEASE_SECONDS)? {
+                return Ok(());
+            }
+            // Collect only source-only compiler diagnostics. The hidden-case execution
+            // never contributes stdout/stderr to the owner-facing result.
+            match runner::compilation_diagnostic(image, claim.language, &claim.source) {
+                Ok(Some(diagnostic)) => {
+                    store.finish_compilation_error(claim, &diagnostic)?;
+                }
+                Ok(None) => {
+                    store.finish(claim, RunResult::CompilationError)?;
+                }
+                Err(error) => {
+                    eprintln!("compiler diagnostics unavailable: {error}");
+                    store.finish(claim, RunResult::CompilationError)?;
+                }
+            }
+        }
+        Some(Ok((result, points))) => {
+            store.finish_scored(claim, result, points)?;
+        }
+        Some(Err((reason, error))) => {
             eprintln!(
                 "{:?} execution infrastructure error: {error}",
                 claim.language
             );
-            RunResult::SystemError
+            store.finish_system_error(claim, reason)?;
         }
-        None => return Ok(()),
-    };
-    store.finish(claim, result)?;
+        None => {}
+    }
     Ok(())
 }
+
+type Evaluation = std::result::Result<(RunResult, u16), (JudgeFault, RuntimeError)>;
 
 fn evaluate_claim(
     store: &mut Store,
     image: &str,
+    checker_image: &str,
     claim: &Claim,
-) -> Result<Option<Result<RunResult>>> {
+) -> Result<Option<Evaluation>> {
     let program = if claim.language == Language::Cpp {
         if !store.renew(claim, LEASE_SECONDS)? {
             return Ok(None);
         }
         match runner::compile_cpp(image, &claim.source) {
             Ok(Ok(program)) => Some(program),
-            Ok(Err(result)) => return Ok(Some(Ok(result))),
-            Err(error) => return Ok(Some(Err(error))),
+            Ok(Err(result)) => return Ok(Some(Ok((result, 0)))),
+            Err(error) => return Ok(Some(Err((JudgeFault::CompilerInfrastructure, error)))),
         }
     } else {
         None
     };
-    for case in &claim.cases {
-        if !store.renew(claim, LEASE_SECONDS)? {
-            return Ok(None);
+    let traditional = [Subtask {
+        case_count: u16::try_from(claim.cases.len())?,
+        score_basis_points: 10_000,
+    }];
+    let groups = if claim.subtasks.is_empty() {
+        &traditional[..]
+    } else {
+        &claim.subtasks
+    };
+    let mut cases = claim.cases.iter();
+    let mut first_failure = None;
+    let mut score = 0;
+    for group in groups {
+        let mut passed = true;
+        for case in cases.by_ref().take(usize::from(group.case_count)) {
+            if !passed {
+                continue;
+            }
+            if !store.renew(claim, LEASE_SECONDS)? {
+                return Ok(None);
+            }
+            let learner = match &program {
+                Some(binary) => runner::LearnerProgram::Cpp(binary),
+                None => runner::LearnerProgram::Python(&claim.source),
+            };
+            let checker = claim
+                .checker_source
+                .as_deref()
+                .map(|source| (checker_image, source));
+            let verdict = match &claim.interactor_source {
+                Some(interactor) => runner::judge_interactive_case(
+                    image,
+                    learner,
+                    case,
+                    claim.limits,
+                    checker_image,
+                    interactor,
+                ),
+                None => runner::judge_case(image, learner, case, claim.limits, checker),
+            };
+            match verdict {
+                Ok(RunResult::Accepted) => {}
+                Ok(failure) => {
+                    first_failure.get_or_insert(failure);
+                    passed = false;
+                }
+                Err(fault) => return Ok(Some(Err(fault))),
+            }
         }
-        let result = match &program {
-            Some(program) => runner::evaluate_cpp_case(image, program, case),
-            None => runner::evaluate(image, &claim.source, std::slice::from_ref(case)),
-        };
-        if !matches!(result, Ok(RunResult::Accepted)) {
-            return Ok(Some(result));
+        if passed {
+            score += group.score_basis_points;
         }
     }
-    Ok(Some(Ok(RunResult::Accepted)))
+    Ok(Some(Ok((
+        first_failure.unwrap_or(RunResult::Accepted),
+        score,
+    ))))
 }
 
 fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBool) -> Result<()> {
@@ -83,7 +150,7 @@ fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBoo
         let mut processed = false;
         for (language, image) in queues.into_iter().flatten() {
             if let Some(claim) = store.claim_for(language, LEASE_SECONDS)? {
-                judge_claim(&mut store, image, &claim)?;
+                judge_claim(&mut store, image, &images.python, &claim)?;
                 prefer_cpp = language == Language::Python3;
                 processed = true;
                 break;

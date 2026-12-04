@@ -1,0 +1,270 @@
+use postgres::Transaction;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{task_table, Language, Principal, Result, RunResult, Store};
+use crate::identity::Role;
+
+/// School grants apply to that school's classroom submissions. Site grants also
+/// cover public practice and contests, which have no owning school in this store.
+#[derive(Clone, Copy)]
+pub enum OperationScope<'a> {
+    School(&'a str),
+    Site,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeFault {
+    CheckerInfrastructure,
+    InteractorInfrastructure,
+    CompilerInfrastructure,
+    ExecutionInfrastructure,
+    Unspecified,
+}
+
+impl JudgeFault {
+    fn code(self) -> &'static str {
+        match self {
+            Self::InteractorInfrastructure => "interactor_infrastructure",
+            Self::CheckerInfrastructure => "checker_infrastructure",
+            Self::CompilerInfrastructure => "compiler_infrastructure",
+            Self::ExecutionInfrastructure => "execution_infrastructure",
+            Self::Unspecified => "unspecified",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct JudgeFaultRecord {
+    pub attempt: i64,
+    pub reason: String,
+    /// Unix seconds. Historical results from older workers have no recorded time.
+    pub recorded_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OperationalSubmission {
+    pub submission_id: String,
+    pub problem_id: String,
+    pub revision: String,
+    pub language: String,
+    pub state: String,
+    pub attempts: i64,
+    pub result: Option<RunResult>,
+    pub score_basis_points: Option<u16>,
+    pub rejudge_count: i64,
+    pub fault_count: i64,
+    pub last_fault: Option<JudgeFaultRecord>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum RejudgeOutcome {
+    Requeued,
+    AlreadyRequested,
+    NotFound,
+}
+
+impl Store {
+    /// Trusted provisioning only. No account is an operator by default.
+    pub fn set_site_operator(&mut self, teacher_id: &str, enabled: bool) -> Result<()> {
+        if enabled {
+            self.client.query_opt(
+                "INSERT INTO public.codenexus_v2_site_operators (teacher_id)
+                 SELECT id FROM public.codenexus_v2_accounts WHERE id=$1 AND role='teacher' AND enabled
+                 ON CONFLICT(teacher_id) DO UPDATE SET teacher_id=excluded.teacher_id RETURNING teacher_id",
+                &[&teacher_id],
+            )?.ok_or("site operations requires an enabled teacher account")?;
+        } else {
+            self.client.execute(
+                "DELETE FROM public.codenexus_v2_site_operators WHERE teacher_id=$1",
+                &[&teacher_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Look up a receipt without exposing source, test input or student data.
+    pub fn operational_submission(
+        &mut self,
+        actor: &Principal,
+        scope: OperationScope<'_>,
+        id: &str,
+    ) -> Result<Option<OperationalSubmission>> {
+        let mut tx = self.client.transaction()?;
+        let prefix = authorize(&mut tx, actor, scope)?;
+        let row = tx.query_opt(
+            "SELECT s.problem_id, s.revision, s.language, t.attempt, t.result,
+                    CASE WHEN t.result='\"system_error\"'::jsonb THEN 'system_error'
+                         WHEN t.result IS NOT NULL THEN 'finished'
+                         WHEN t.lease_until > statement_timestamp() THEN 'running' ELSE 'queued' END,
+                    (SELECT count(*) FROM public.codenexus_v2_rejudges WHERE submission_id=s.id),
+                    (SELECT count(*) FROM public.codenexus_v2_judge_faults WHERE submission_id=s.id),
+                    fault.attempt, fault.reason, floor(extract(epoch from fault.recorded_at))::bigint, t.score_basis_points
+             FROM public.codenexus_v2_submissions s JOIN public.codenexus_v2_all_tasks t ON t.submission_id=s.id
+             LEFT JOIN LATERAL (SELECT attempt,reason,recorded_at FROM public.codenexus_v2_judge_faults
+                 WHERE submission_id=s.id ORDER BY attempt DESC LIMIT 1) fault ON true
+             WHERE s.id=$1 AND ($2::text IS NULL OR starts_with(s.class_id,$2))",
+            &[&id,&prefix])?;
+        tx.commit()?;
+        let Some(row) = row else { return Ok(None) };
+        let result = row
+            .try_get::<_, Option<Value>>(4)?
+            .map(serde_json::from_value)
+            .transpose()?;
+        let attempts = row.get(3);
+        let mut fault_count = row.get(7);
+        let mut last_fault = row
+            .get::<_, Option<i64>>(8)
+            .map(|attempt| JudgeFaultRecord {
+                attempt,
+                reason: row.get(9),
+                recorded_at: row.get(10),
+            });
+        // Pre-upgrade workers wrote the result but recorded no diagnostic.
+        if result == Some(RunResult::SystemError)
+            && last_fault.as_ref().map(|f| f.attempt) != Some(attempts)
+        {
+            fault_count += 1;
+            last_fault = Some(JudgeFaultRecord {
+                attempt: attempts,
+                reason: JudgeFault::Unspecified.code().into(),
+                recorded_at: None,
+            });
+        }
+        Ok(Some(OperationalSubmission {
+            submission_id: id.into(),
+            problem_id: row.get(0),
+            revision: row.get(1),
+            language: row.get(2),
+            state: row.get(5),
+            attempts,
+            result,
+            score_basis_points: row
+                .try_get::<_, Option<i32>>(11)?
+                .map(u16::try_from)
+                .transpose()?,
+            rejudge_count: row.get(6),
+            fault_count,
+            last_fault,
+        }))
+    }
+
+    /// Retry keys are scoped to one actor and submission. A replay after the
+    /// worker has already finished keeps that new verdict intact.
+    pub fn rejudge_submission(
+        &mut self,
+        actor: &Principal,
+        scope: OperationScope<'_>,
+        id: &str,
+        key: &str,
+    ) -> Result<RejudgeOutcome> {
+        if key.is_empty()
+            || key.len() > 128
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err("invalid rejudge request key".into());
+        }
+        let mut tx = self.client.transaction()?;
+        let prefix = authorize(&mut tx, actor, scope)?;
+        let submission = tx.query_opt(
+            "SELECT language FROM public.codenexus_v2_submissions
+             WHERE id=$1 AND ($2::text IS NULL OR starts_with(class_id,$2))",
+            &[&id, &prefix],
+        )?;
+        let Some(row) = submission else {
+            return Ok(RejudgeOutcome::NotFound);
+        };
+        let language = match row.get::<_, &str>(0) {
+            "cpp" => Language::Cpp,
+            "python3" => Language::Python3,
+            _ => return Err("unknown submission language".into()),
+        };
+        let table = task_table(language);
+        let task = tx.query_one(
+            &format!("SELECT attempt,result,partial_score FROM {table} WHERE submission_id=$1 FOR UPDATE"),
+            &[&id],
+        )?;
+        let attempt: i64 = task.get(0);
+        let previous: Option<Value> = task.get(1);
+        let inserted = tx.execute(
+            "INSERT INTO public.codenexus_v2_rejudges
+             (submission_id,operator_id,request_key,previous_attempt,previous_result,previous_partial_score)
+             VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+            &[&id, &actor.id(), &key, &attempt, &previous, &task.get::<_,Option<i16>>(2)],
+        )?;
+        if inserted == 0 {
+            return Ok(RejudgeOutcome::AlreadyRequested);
+        }
+        if previous == Some(serde_json::to_value(RunResult::SystemError)?) {
+            // Preserve a legacy worker failure across the requeue. Its original
+            // timestamp was never recorded, so keep that fact explicit.
+            tx.execute(
+                "INSERT INTO public.codenexus_v2_judge_faults(submission_id,attempt,reason,recorded_at)
+                 VALUES($1,$2,'unspecified',NULL) ON CONFLICT DO NOTHING",
+                &[&id, &attempt],
+            )?;
+        }
+        // An expired lease fences the old worker immediately. The next claim
+        // increments the original attempt counter, even across a process restart.
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET result=NULL, partial_score=NULL, queued_at=clock_timestamp(),
+                     lease_until=CASE WHEN attempt=0 THEN NULL ELSE '-infinity'::timestamptz END
+                     WHERE submission_id=$1"
+            ),
+            &[&id],
+        )?;
+        tx.commit()?;
+        Ok(RejudgeOutcome::Requeued)
+    }
+}
+
+fn authorize(
+    tx: &mut Transaction<'_>,
+    actor: &Principal,
+    scope: OperationScope<'_>,
+) -> Result<Option<String>> {
+    if actor.role() != Role::Teacher {
+        return Err("operations access denied".into());
+    }
+    // Row locks serialize revocation or account disable with the operation.
+    match scope {
+        OperationScope::School(id) => {
+            tx.query_opt(
+                "SELECT 1 FROM public.codenexus_v2_school_admins g
+                 JOIN public.codenexus_v2_accounts a ON a.id=g.teacher_id
+                 WHERE g.school_id=$1 AND a.id=$2 AND a.role='teacher' AND a.enabled
+                 FOR SHARE OF g,a",
+                &[&id, &actor.id()],
+            )?
+            .ok_or("operations access denied")?;
+            Ok(Some(format!("roster:{}:{}:", id.len(), id)))
+        }
+        OperationScope::Site => {
+            tx.query_opt(
+                "SELECT 1 FROM public.codenexus_v2_site_operators g
+                 JOIN public.codenexus_v2_accounts a ON a.id=g.teacher_id
+                 WHERE a.id=$1 AND a.role='teacher' AND a.enabled FOR SHARE OF g,a",
+                &[&actor.id()],
+            )?
+            .ok_or("operations access denied")?;
+            Ok(None)
+        }
+    }
+}
+
+pub(super) fn record_fault(
+    tx: &mut Transaction<'_>,
+    id: &str,
+    attempt: i64,
+    reason: JudgeFault,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO public.codenexus_v2_judge_faults(submission_id,attempt,reason) VALUES($1,$2,$3)",
+        &[&id, &attempt, &reason.code()],
+    )?;
+    Ok(())
+}

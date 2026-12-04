@@ -52,6 +52,7 @@ python3 scripts/uoj_import.py verify --instance app_uoj233-2026-12-03
       "id": "print-seven",
       "revision": "r1",
       "publish": true,
+      "catalog": true,
       "cases": [{"input": "input.txt", "expected": "expected.txt"}]
     }
   ]
@@ -77,3 +78,11 @@ cargo test --test uoj_activation -- --ignored --nocapture
 ```
 
 测试会初始化在线表、归档并对账、从两行文件发布可评测版本、重设密码并启用账号，随后用正式提交入口和一次实际 worker 运行验证 AC。它还检查同批重跑保留账号密码及已有会话，历史 AC 不计入在线通过数，并在判题后重新对账。测试会在专用测试库留下数据。复跑时使用新的空库。
+
+## 后端读取历史
+
+`catalog: true` 将选定版本的题面发布到公开目录。导入优先取 Markdown，原站仅有 HTML 时按文本交给后端展示。难度从待评定开始，隐藏用例不生成公开样例。旧清单省略此字段时只激活判题版本。
+
+`Store::legacy_history` 按会话、来源实例及倒序源提交号分页。只投影已映射账号、当前仍公开的映射题目、源题和提交均公开且无比赛关联的记录。返回源日期、语言、状态和源分数。隐藏题及未映射的历史保留在归档。
+
+仅在迁移人员核实旧提交的公开练习归属和 AC 判定后，才把源提交号列入激活清单的 `confirmed_public_ac`。例如合成 fixture 的 `[302, 303]` 计为一道公开题。脚本还要求源状态为 `Judged`、源分数为 100，任何一项不符都会回滚整批确认。普通历史分数默认只供查询。

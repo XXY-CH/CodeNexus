@@ -1,6 +1,7 @@
 use serde::Serialize;
 
-use super::{Principal, Result, Store};
+use super::{Result, Store};
+use crate::runtime::runner::ExecutionLimits;
 use crate::{ide::PublicSample, progression::Difficulty};
 
 pub struct PublicProblem<'a> {
@@ -11,15 +12,6 @@ pub struct PublicProblem<'a> {
     pub difficulty: Difficulty,
     pub tags: &'a [&'a str],
     pub samples: &'a [PublicSample],
-}
-
-#[derive(Default)]
-pub struct CatalogFilter {
-    pub after: Option<String>,
-    pub solved: Option<bool>,
-    pub tag: Option<String>,
-    pub difficulty: Option<Difficulty>,
-    pub problem_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -44,9 +36,10 @@ pub struct ProblemDetail {
     pub entry: CatalogEntry,
     pub statement: String,
     pub samples: serde_json::Value,
+    pub limits: ExecutionLimits,
 }
 
-fn entry(row: &postgres::Row) -> Result<CatalogEntry> {
+pub(super) fn entry(row: &postgres::Row) -> Result<CatalogEntry> {
     let difficulty: Difficulty = serde_json::from_value(serde_json::Value::String(row.get(3)))?;
     Ok(CatalogEntry {
         problem_id: row.get(0),
@@ -58,76 +51,88 @@ fn entry(row: &postgres::Row) -> Result<CatalogEntry> {
     })
 }
 
+mod authoring;
+pub(crate) use authoring::authorize_problem_binding;
+use authoring::lock_problem;
+pub use authoring::{DraftDetail, ProblemPublication, TeacherRevision};
+
+fn detail(row: &postgres::Row) -> Result<ProblemDetail> {
+    Ok(ProblemDetail {
+        entry: entry(row)?,
+        statement: row.get(5),
+        samples: row.get(6),
+        limits: ExecutionLimits::new(
+            u32::try_from(row.get::<_, i32>(7))?,
+            u32::try_from(row.get::<_, i32>(8))?,
+        )?,
+    })
+}
+
+fn validate_metadata(problem: &PublicProblem<'_>, draft: bool) -> Result<()> {
+    if [problem.problem_id, problem.revision, problem.title]
+        .iter()
+        .any(|v| v.trim().is_empty() || v.len() > 256)
+        || (!draft && problem.statement.trim().is_empty())
+        || problem.statement.len() > 256 * 1024
+        || problem.tags.len() > 32
+        || problem
+            .tags
+            .iter()
+            .any(|v| v.trim().is_empty() || v.len() > 128)
+        || problem.samples.len() > 16
+    {
+        return Err("invalid public problem metadata".into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    if problem
+        .samples
+        .iter()
+        .any(|s| s.id().len() > 256 || !ids.insert(s.id()))
+    {
+        return Err("invalid public sample IDs".into());
+    }
+    Ok(())
+}
+
 impl Store {
     /// A trusted publisher explicitly selects the visible revision and its public samples.
     /// Test cases and submissions never populate the catalog implicitly.
     pub fn publish_public_problem(&mut self, problem: PublicProblem<'_>) -> Result<()> {
-        if [problem.problem_id, problem.revision, problem.title]
-            .iter()
-            .any(|v| v.trim().is_empty() || v.len() > 256)
-            || problem.statement.trim().is_empty()
-            || problem.statement.len() > 256 * 1024
-            || problem.tags.len() > 32
-            || problem
-                .tags
-                .iter()
-                .any(|v| v.trim().is_empty() || v.len() > 128)
-            || problem.samples.len() > 16
+        validate_metadata(&problem, false)?;
+        let mut tx = self.client.transaction()?;
+        lock_problem(&mut tx, problem.problem_id)?;
+        if tx
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_problem_authors WHERE problem_id=$1",
+                &[&problem.problem_id],
+            )?
+            .is_some()
         {
-            return Err("invalid public problem metadata".into());
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        if problem
-            .samples
-            .iter()
-            .any(|s| s.id().len() > 256 || !ids.insert(s.id()))
-        {
-            return Err("invalid public sample IDs".into());
+            return Err("teacher-owned problems require the author publication API".into());
         }
         let samples = serde_json::to_value(problem.samples)?;
         let difficulty = serde_json::to_value(problem.difficulty)?;
-        self.client.execute("INSERT INTO public.codenexus_v2_public_catalog
+        tx.execute("INSERT INTO public.codenexus_v2_public_catalog
             (problem_id,revision,title,statement,difficulty,tags,samples) VALUES($1,$2,$3,$4,$5,$6,$7)
             ON CONFLICT(problem_id) DO UPDATE SET revision=excluded.revision,title=excluded.title,
             statement=excluded.statement,difficulty=excluded.difficulty,tags=excluded.tags,samples=excluded.samples",
             &[&problem.problem_id,&problem.revision,&problem.title,&problem.statement,&difficulty.as_str(),&problem.tags,&samples])?;
+        // Preserve the exact statement when a trusted publisher later advances the catalog.
+        let stored = tx.execute("INSERT INTO public.codenexus_v2_problem_statements AS s
+            (problem_id,revision,title,statement,difficulty,tags,samples)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(problem_id,revision) DO UPDATE
+            SET title=s.title WHERE (s.title,s.statement,s.difficulty,s.tags,s.samples) =
+              (excluded.title,excluded.statement,excluded.difficulty,excluded.tags,excluded.samples)",
+            &[&problem.problem_id,&problem.revision,&problem.title,&problem.statement,&difficulty.as_str(),&problem.tags,&samples])?;
+        if stored != 1 {
+            return Err("published problem revision is immutable".into());
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn public_catalog(
-        &mut self,
-        viewer: &Principal,
-        filter: &CatalogFilter,
-        limit: u16,
-    ) -> Result<CatalogPage> {
-        if !(1..=100).contains(&limit) {
-            return Err("catalog limit must be 1..100".into());
-        }
-        let difficulty = serde_json::to_value(filter.difficulty)?;
-        let rows = self.client.query("SELECT problem_id,revision,title,difficulty,tags FROM public.codenexus_v2_public_catalog catalog
-            WHERE ($1::text IS NULL OR problem_id COLLATE \"C\">$1) AND ($2::text IS NULL OR $2=ANY(tags))
-            AND ($3::text IS NULL OR difficulty=$3) AND ($4::text IS NULL OR problem_id=$4)
-            AND ($6::boolean IS NULL OR $6=EXISTS (
-                SELECT 1 FROM public.codenexus_v2_submissions s
-                JOIN public.codenexus_v2_all_tasks t ON t.submission_id=s.id
-                WHERE s.problem_id=catalog.problem_id AND s.learner_id=$7
-                AND s.class_id IS NULL AND s.contest_id IS NULL AND t.result=to_jsonb('accepted'::text)))
-            ORDER BY problem_id COLLATE \"C\" LIMIT $5", &[&filter.after,&filter.tag,&difficulty.as_str(),&filter.problem_id,&(i64::from(limit)+1),&filter.solved,&viewer.id()])?;
-        let more = rows.len() > usize::from(limit);
-        let problems = rows
-            .iter()
-            .take(usize::from(limit))
-            .map(entry)
-            .collect::<Result<Vec<_>>>()?;
-        let next = problems
-            .last()
-            .filter(|_| more)
-            .map(|p| p.problem_id.clone());
-        Ok(CatalogPage { problems, next })
-    }
-
     pub fn public_problem(&mut self, id: &str) -> Result<Option<ProblemDetail>> {
-        self.client.query_opt("SELECT problem_id,revision,title,difficulty,tags,statement,samples FROM public.codenexus_v2_public_catalog WHERE problem_id=$1", &[&id])?
-            .as_ref().map(|row| Ok(ProblemDetail { entry: entry(row)?, statement: row.get(5), samples: row.get(6) })).transpose()
+        self.client.query_opt("SELECT problem_id,revision,title,difficulty,tags,statement,samples,time_limit_ms,memory_limit_mib FROM public.codenexus_v2_visible_catalog JOIN public.codenexus_v2_problem_versions USING(problem_id,revision) WHERE problem_id=$1", &[&id])?
+            .as_ref().map(detail).transpose()
     }
 }

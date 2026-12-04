@@ -55,6 +55,17 @@ pub struct RosterScope {
 }
 
 impl RosterScope {
+    pub(crate) fn class_id(&self, label: ClassLabel) -> String {
+        format!(
+            "roster:{}:{}:{}:{}:{}",
+            self.school_id.len(),
+            self.school_id,
+            self.academic_year,
+            self.grade.number(),
+            label
+        )
+    }
+
     fn at(&self, academic_year: u32, grade: Grade) -> Self {
         Self {
             school_id: self.school_id.clone(),
@@ -178,16 +189,9 @@ impl RosterSnapshot {
     /// Stable identifier for submission and assignment contexts. The school ID
     /// includes a byte length so arbitrary IDs can contain delimiters.
     pub fn class_id(&self, label: ClassLabel) -> Option<String> {
-        self.classes.contains_key(&label).then(|| {
-            format!(
-                "roster:{}:{}:{}:{}:{}",
-                self.scope.school_id.len(),
-                self.scope.school_id,
-                self.scope.academic_year,
-                self.scope.grade.number(),
-                label
-            )
-        })
+        self.classes
+            .contains_key(&label)
+            .then(|| self.scope.class_id(label))
     }
 }
 

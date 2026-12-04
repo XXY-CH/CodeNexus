@@ -131,6 +131,17 @@ fn python_runtime_postgres_docker() {
     store.publish("runtime-sum", "first", &cases).unwrap();
     store.publish("runtime-sum", "first", &cases).unwrap();
     assert!(store.publish("runtime-sum", "first", &cases[..1]).is_err());
+    store
+        .publish_public_problem(codenexus_core::runtime::store::PublicProblem {
+            problem_id: "runtime-sum",
+            revision: "first",
+            title: "Sum",
+            statement: "Print the sum.",
+            difficulty: codenexus_core::progression::Difficulty::Basic,
+            tags: &[],
+            samples: &[],
+        })
+        .unwrap();
     for (context, id) in [
         (
             SubmissionContext::ClassAssignment {
@@ -277,6 +288,10 @@ fn python_runtime_postgres_docker() {
         language: Language::Python3,
         source: SUM.into(),
         cases: cases.to_vec(),
+        subtasks: vec![],
+        checker_source: None,
+        interactor_source: None,
+        limits: Default::default(),
     };
     assert!(!store.finish(&stale, RunResult::Accepted).unwrap());
     run_worker(&url, &image);

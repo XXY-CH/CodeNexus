@@ -368,8 +368,86 @@ fn contest_runtime_postgres_docker() {
         CORRECT,
     );
     store.enqueue(&public).unwrap();
+    store
+        .publish_public_problem(codenexus_core::runtime::store::PublicProblem {
+            problem_id: SUM,
+            revision: REVISION,
+            title: "Sum",
+            statement: "Print the sum.",
+            difficulty: codenexus_core::progression::Difficulty::Basic,
+            tags: &[],
+            samples: &[],
+        })
+        .unwrap();
     run_worker(&url, &image);
     assert_eq!(store.public_solved_count(&peer).unwrap(), 1);
     assert_eq!(learner_row(&mut store, &peer), (false, 2, final_penalty));
     assert!(store.claim(60).unwrap().is_none());
+    weighted_ioi_worker(&mut store, &owner, &learner, &url, &image, anchor);
+}
+
+fn weighted_ioi_worker(
+    store: &mut Store,
+    owner: &Principal,
+    learner: &Principal,
+    url: &str,
+    image: &str,
+    now: i64,
+) {
+    use codenexus_core::runtime::store::{ContestFormat, ContestOptions};
+    use codenexus_core::runtime::Subtask;
+    let problem = "weighted-ioi-problem";
+    let contest = "weighted-ioi";
+    let cases = ["1", "2"].map(|n| TestCase {
+        input: format!("{n}\n"),
+        expected: format!("{n}\n"),
+    });
+    let groups = [3000, 7000].map(|score_basis_points| Subtask {
+        case_count: 1,
+        score_basis_points,
+    });
+    store
+        .publish_judge_package(problem, "first", &cases, Default::default(), &groups)
+        .unwrap();
+    store
+        .publish_contest_with_options(
+            owner,
+            ContestDefinition {
+                contest_id: contest,
+                starts_at: now - 600,
+                ends_at: now + 3600,
+                freeze_at: None,
+                problems: &[ContestProblem {
+                    problem_id: problem,
+                    revision: "first",
+                }],
+            },
+            ContestOptions {
+                format: ContestFormat::Ioi,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.register_contest(learner, contest).unwrap();
+    let receipt = job(
+        learner,
+        SubmissionContext::Contest {
+            contest_id: contest.into(),
+        },
+        problem,
+        "first",
+        "only-small-group",
+        now,
+        "print(1)",
+    );
+    store.enqueue_contest(learner, &receipt).unwrap();
+    run_worker(url, image);
+    let status = store.status(learner, "only-small-group").unwrap().unwrap();
+    assert_eq!(status.score_basis_points, Some(3000));
+    let board = store.contest_scoreboard(learner, contest).unwrap().unwrap();
+    assert_eq!(board.rows[0].total_basis_points, Some(3000));
+    assert_eq!(
+        board.rows[0].problem_basis_points.as_ref().unwrap()[problem],
+        3000
+    );
 }

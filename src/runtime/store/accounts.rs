@@ -4,6 +4,13 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Registration {
+    Created,
+    IdUnavailable,
+    Invalid,
+}
+
 /// A bearer credential returned once to the service for delivery to its caller.
 pub struct Session {
     pub principal: Principal,
@@ -19,6 +26,34 @@ pub(super) fn digest(token: &str) -> Option<Vec<u8>> {
 }
 
 impl Store {
+    /// Public signup only creates independent students. Imported accounts, including
+    /// disabled accounts, and historical learner identities cannot be claimed.
+    pub fn register_student(&mut self, id: &str, password: &str) -> Result<Registration> {
+        if id.trim().is_empty()
+            || id.trim() != id
+            || id.len() > 256
+            || id.chars().any(char::is_control)
+            || password.is_empty()
+            || password.len() > crate::identity::MAX_PASSWORD_BYTES
+        {
+            return Ok(Registration::Invalid);
+        }
+        let hash = hash_password(password)?;
+        let inserted = self.client.execute(
+            "INSERT INTO public.codenexus_v2_accounts (id, role, password_hash)
+             SELECT $1,'student',$2
+             WHERE NOT EXISTS (SELECT 1 FROM public.codenexus_v2_submissions WHERE learner_id=$1)
+               AND NOT EXISTS (SELECT 1 FROM public.codenexus_v2_assignments WHERE $1=ANY(students) OR $1=ANY(teachers))
+               AND NOT EXISTS (SELECT 1 FROM public.codenexus_v2_contest_registrations WHERE learner_id=$1)
+               AND NOT EXISTS (SELECT 1 FROM public.codenexus_v2_contests WHERE organizer_id=$1)
+             ON CONFLICT (id) DO NOTHING", &[&id,&hash])?;
+        Ok(if inserted == 1 {
+            Registration::Created
+        } else {
+            Registration::IdUnavailable
+        })
+    }
+
     /// Trusted provisioning boundary. An existing account ID is never overwritten.
     pub fn create_account(&mut self, id: &str, role: Role, password: &str) -> Result<()> {
         if id.trim().is_empty() {

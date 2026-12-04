@@ -25,6 +25,14 @@ pub enum IdeError {
     SourceTooLarge,
 }
 
+impl std::fmt::Display for IdeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for IdeError {}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PublicSample {
     id: String,

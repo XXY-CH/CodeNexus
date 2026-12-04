@@ -74,9 +74,10 @@ fn uoj_activation_online_practice() {
         &mapping,
         r#"{
       "instance": "fixture",
-      "accounts": [{"source": "fixture_ada", "id": "uoj-ada", "role": "student"}],
+      "accounts": [{"source": "fixture_ada", "id": "uoj-ada", "role": "student"},
+                   {"source": "fixture_lin", "id": "uoj-lin", "role": "student"}],
       "problems": [{
-        "source": 101, "id": "uoj-seven", "revision": "r1", "publish": true,
+        "source": 101, "id": "uoj-seven", "revision": "r1", "publish": true, "catalog": true,
         "cases": [{"input": "input.txt", "expected": "expected.txt"}]
       }]
     }"#,
@@ -105,9 +106,90 @@ fn uoj_activation_online_practice() {
     assert!(store
         .open_session("uoj-ada", "activation-test-password")
         .is_ok());
+    let visible = store.public_problem("uoj-seven").unwrap().unwrap();
+    assert_eq!(visible.statement, "Print 7.");
+    assert_eq!(visible.samples, serde_json::json!([]));
+    let history = store
+        .legacy_history(&session.principal, "fixture", None, 1)
+        .unwrap();
+    assert_eq!(history[0].source_id, 303);
+    let next = store
+        .legacy_history(&session.principal, "fixture", Some(303), 10)
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].source_id, 302);
+    assert_eq!(next[0].source_score, Some(100));
+    store
+        .reset_account_password("uoj-lin", "another-test-password")
+        .unwrap();
+    store.set_account_enabled("uoj-lin", true).unwrap();
+    let lin = store
+        .open_session("uoj-lin", "another-test-password")
+        .unwrap();
+    let other = store
+        .legacy_history(&lin.principal, "fixture", None, 10)
+        .unwrap();
+    assert_eq!(other.len(), 1);
+    assert_eq!((other[0].source_id, other[0].source_score), (301, Some(0)));
+    // Two reviewed legacy ACs for the same public problem contribute one solve.
+    let evidence = |ids: &[u32]| {
+        fs::write(
+            &mapping,
+            serde_json::json!({"instance":"fixture",
+        "accounts":[], "problems":[], "confirmed_public_ac":ids})
+            .to_string(),
+        )
+        .unwrap()
+    };
+    evidence(&[302, 301]);
+    let invalid = Command::new("python3")
+        .current_dir(root)
+        .arg("scripts/uoj_activate.py")
+        .arg(&mapping)
+        .env("PGDATABASE", &url)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert_eq!(store.public_solved_count(&session.principal).unwrap(), 0);
+    evidence(&[302, 303]);
+    activate();
+    activate();
+    assert_eq!(store.public_solved_count(&session.principal).unwrap(), 1);
+    assert_eq!(store.public_solved_count(&lin.principal).unwrap(), 0);
+    use codenexus_core::runtime::store::{CatalogFilter, PracticeProgress};
+    let progress = |state| CatalogFilter {
+        progress: Some(state),
+        ..CatalogFilter::default()
+    };
+    assert_eq!(
+        store
+            .public_catalog(&session.principal, &progress(PracticeProgress::Solved), 5)
+            .unwrap()
+            .problems
+            .len(),
+        1
+    );
+    assert!(store
+        .public_catalog(
+            &session.principal,
+            &progress(PracticeProgress::Unattempted),
+            5
+        )
+        .unwrap()
+        .problems
+        .is_empty());
+    assert_eq!(
+        store
+            .public_catalog(&lin.principal, &progress(PracticeProgress::Unattempted), 5)
+            .unwrap()
+            .problems
+            .len(),
+        1
+    );
     let problem = AuthorizedProblem::new(
-        "uoj-seven".into(),
-        "r1".into(),
+        visible.entry.problem_id,
+        visible.entry.revision,
         SubmissionContext::PublicPractice,
         [Language::Python3],
         [],
@@ -135,7 +217,27 @@ fn uoj_activation_online_practice() {
         .unwrap();
     assert_eq!(result.result, Some(RunResult::Accepted));
     assert_eq!(result.score_basis_points, Some(10_000));
+    let source = store
+        .own_submission_source(&session.principal, "uoj-new-ac")
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.source, formal.source());
+    assert!(store
+        .own_submission_source(&lin.principal, "uoj-new-ac")
+        .unwrap()
+        .is_none());
     assert_eq!(store.public_solved_count(&session.principal).unwrap(), 1);
+    database
+        .execute(
+            "DELETE FROM public.codenexus_v2_public_catalog WHERE problem_id=$1",
+            &[&"uoj-seven"],
+        )
+        .unwrap();
+    assert!(store
+        .legacy_history(&session.principal, "fixture", None, 10)
+        .unwrap()
+        .is_empty());
+    assert_eq!(store.public_solved_count(&session.principal).unwrap(), 0);
     python(
         "scripts/uoj_import.py",
         &["verify", "--instance", "fixture"],

@@ -2,6 +2,8 @@
 pub mod poll;
 pub mod runner;
 pub mod store;
+mod subtasks;
+pub use subtasks::Subtask;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,7 @@ pub enum RunResult {
     Accepted,
     WrongAnswer,
     TimeLimitExceeded,
+    MemoryLimitExceeded,
     RuntimeError,
     CompilationError,
     OutputLimitExceeded,

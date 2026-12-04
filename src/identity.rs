@@ -6,7 +6,7 @@ use argon2::{
 };
 use rand_core::{OsRng, RngCore};
 
-const MAX_PASSWORD_BYTES: usize = 1024;
+pub(crate) const MAX_PASSWORD_BYTES: usize = 1024;
 const MAX_HASH_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

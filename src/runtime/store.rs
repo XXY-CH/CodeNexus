@@ -2,30 +2,49 @@ use postgres::{Client, IsolationLevel, NoTls, Transaction};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Result, RunResult, TestCase};
+use super::{runner::ExecutionLimits, Result, RunResult, TestCase};
 use crate::ide::{FormalSubmission, Language, MAX_PUBLIC_SAMPLE_BYTES};
 use crate::identity::Principal;
 use crate::judging::SubmissionContext;
 
 mod accounts;
-mod catalog;
-pub use catalog::{CatalogEntry, CatalogFilter, CatalogPage, ProblemDetail, PublicProblem};
+pub mod catalog;
+pub use catalog::{CatalogEntry, CatalogPage, ProblemDetail, PublicProblem};
+mod collections;
+pub use collections::{PersonalList, PersonalListsPage, ProblemShelf};
 mod contest;
+mod discovery;
+pub use discovery::{CatalogFilter, PracticeProgress};
 mod enqueue_batch;
 mod history;
+mod legacy_history;
 pub use history::{HistoryCursor, HistoryEntry, HistoryPage};
+pub use legacy_history::LegacyReceipt;
+mod operations;
+pub use operations::{
+    JudgeFault, JudgeFaultRecord, OperationScope, OperationalSubmission, RejudgeOutcome,
+};
 mod poll;
 mod practice;
 mod practice_batch;
-pub use practice_batch::{PracticeInput, MAX_PRACTICE_BATCH};
 pub use practice::PracticeReceipt;
+pub use practice_batch::{PracticeInput, MAX_PRACTICE_BATCH};
+mod sample;
+pub use sample::{CompletedSample, PreparedSample, SampleRequest};
+mod submission_source;
+pub use submission_source::SubmissionSource;
 mod school;
-pub use accounts::Session;
+pub use accounts::{Registration, Session};
+pub use school::MyClass;
 mod standings;
 mod teaching;
-pub use contest::{ContestDefinition, ContestProblem, ContestScoreboard, ContestScoreboardRow};
+pub use contest::{
+    ContestDefinition, ContestFormat, ContestInfo, ContestListing, ContestOptions, ContestProblem,
+    ContestProblemVersion, ContestRules, ContestScoreboard, ContestScoreboardRow,
+};
 pub use teaching::{
-    AssignmentDefinition, AssignmentGrade, AssignmentReport, LearnerAssignmentReport,
+    AssignmentDefinition, AssignmentDetail, AssignmentGrade, AssignmentPage, AssignmentReport,
+    AssignmentSubmissionSource, LearnerAssignmentReport,
 };
 
 pub const MAX_TEST_CASES: usize = 16;
@@ -43,6 +62,10 @@ pub struct Claim {
     pub language: Language,
     pub source: String,
     pub cases: Vec<TestCase>,
+    pub subtasks: Vec<super::Subtask>,
+    pub checker_source: Option<String>,
+    pub interactor_source: Option<String>,
+    pub limits: ExecutionLimits,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,6 +76,13 @@ pub struct Status {
     pub state: String,
     pub result: Option<RunResult>,
     pub score_basis_points: Option<u16>,
+}
+
+fn limits_from_row(row: &postgres::Row) -> Result<ExecutionLimits> {
+    ExecutionLimits::new(
+        row.try_get::<_, i32>("time_limit_ms")?.try_into()?,
+        row.try_get::<_, i32>("memory_limit_mib")?.try_into()?,
+    )
 }
 
 fn task_table(language: Language) -> &'static str {
@@ -87,12 +117,30 @@ impl Store {
         transaction.batch_execute(include_str!("contest_scoreboard.sql"))?;
         transaction.batch_execute(include_str!("accounts.sql"))?;
         transaction.batch_execute(include_str!("school.sql"))?;
+        transaction.batch_execute(include_str!("store/catalog/authoring.sql"))?;
+        transaction.batch_execute(include_str!("store/legacy_history.sql"))?;
+        transaction.batch_execute(include_str!("operations.sql"))?;
+        transaction.batch_execute(include_str!("store/collections.sql"))?;
+        transaction.batch_execute(include_str!("store/practice_evidence.sql"))?;
         transaction.commit()?;
         Ok(())
     }
 
     /// Publish an immutable version of a public-practice problem.
     pub fn publish(&mut self, problem: &str, revision: &str, cases: &[TestCase]) -> Result<()> {
+        self.publish_judge_package(problem, revision, cases, ExecutionLimits::default(), &[])
+    }
+
+    /// Trusted package import. Cases, limits and scoring are immutable under a version.
+    pub fn publish_judge_package(
+        &mut self,
+        problem: &str,
+        revision: &str,
+        cases: &[TestCase],
+        limits: ExecutionLimits,
+        subtasks: &[super::Subtask],
+    ) -> Result<()> {
+        super::subtasks::validate_subtasks(subtasks, cases.len())?;
         if problem.trim().is_empty() || revision.trim().is_empty() {
             return Err("problem and revision are required".into());
         }
@@ -111,22 +159,25 @@ impl Store {
             );
         }
         let cases = serde_json::to_value(cases)?;
+        let subtasks = serde_json::to_value(subtasks)?;
+        let time_ms = i32::try_from(limits.time_ms())?;
+        let memory_mib = i32::try_from(limits.memory_mib())?;
         let mut transaction = self
             .client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
         let inserted = transaction.execute(
-            "INSERT INTO public.codenexus_v2_problem_versions (problem_id, revision, cases)
-             VALUES ($1, $2, $3) ON CONFLICT (problem_id, revision) DO NOTHING",
-            &[&problem, &revision, &cases],
+            "INSERT INTO public.codenexus_v2_problem_versions (problem_id, revision, cases, time_limit_ms, memory_limit_mib, subtasks)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (problem_id, revision) DO NOTHING",
+            &[&problem, &revision, &cases, &time_ms, &memory_mib, &subtasks],
         )?;
         if inserted == 0 {
             let identical: bool = transaction
                 .query_one(
-                    "SELECT cases = $3 FROM public.codenexus_v2_problem_versions
+                    "SELECT cases = $3 AND time_limit_ms=$4 AND memory_limit_mib=$5 AND subtasks=$6 FROM public.codenexus_v2_problem_versions
                      WHERE problem_id = $1 AND revision = $2",
-                    &[&problem, &revision, &cases],
+                    &[&problem, &revision, &cases, &time_ms, &memory_mib, &subtasks],
                 )?
                 .get(0);
             if !identical {
@@ -240,7 +291,7 @@ impl Store {
                  USING (problem_id, revision)
              WHERE task.submission_id = next_task.submission_id
                AND task.submission_id = submission.id
-             RETURNING submission.id, task.attempt, submission.source, version.cases"
+             RETURNING submission.id, task.attempt, submission.source, version.cases, version.time_limit_ms, version.memory_limit_mib, version.subtasks, version.checker_source, version.interactor_source"
             ),
             &[&lease_secs],
         )?;
@@ -251,21 +302,83 @@ impl Store {
                 language,
                 source: String::from_utf8(row.get(2))?,
                 cases: serde_json::from_value(row.get(3))?,
+                limits: limits_from_row(&row)?,
+                subtasks: serde_json::from_value(row.get("subtasks"))?,
+                checker_source: row.get("checker_source"),
+                interactor_source: row.get("interactor_source"),
             }),
             None => None,
         };
+        if let Some(claim) = &claim {
+            super::subtasks::validate_subtasks(&claim.subtasks, claim.cases.len())?;
+        }
         transaction.commit()?;
         Ok(claim)
     }
 
     pub fn finish(&mut self, claim: &Claim, result: RunResult) -> Result<bool> {
+        self.finish_with_fault(claim, result, None, JudgeFault::Unspecified, None)
+    }
+
+    /// Worker entry point for a failed infrastructure step. The reason is safe
+    /// for the operations console and cannot contain hidden inputs or secrets.
+    pub fn finish_system_error(&mut self, claim: &Claim, reason: JudgeFault) -> Result<bool> {
+        self.finish_with_fault(claim, RunResult::SystemError, None, reason, None)
+    }
+
+    /// Persist the worker's partial credit and verdict together under its lease.
+    pub fn finish_scored(&mut self, claim: &Claim, result: RunResult, points: u16) -> Result<bool> {
+        if score(result) == Some(points) {
+            return self.finish(claim, result);
+        }
+        if !(1..10_000).contains(&points)
+            || !super::subtasks::reachable_partial_score(&claim.subtasks, points)
+            || matches!(
+                result,
+                RunResult::Accepted | RunResult::SystemError | RunResult::CompilationError
+            )
+        {
+            return Err("invalid score for the submission verdict".into());
+        }
+        self.finish_with_fault(
+            claim,
+            result,
+            Some(i16::try_from(points)?),
+            JudgeFault::Unspecified,
+            None,
+        )
+    }
+
+    pub fn finish_compilation_error(
+        &mut self,
+        claim: &Claim,
+        diagnostic: &super::runner::CompilationDiagnostic,
+    ) -> Result<bool> {
+        self.finish_with_fault(
+            claim,
+            RunResult::CompilationError,
+            None,
+            JudgeFault::Unspecified,
+            Some(diagnostic),
+        )
+    }
+
+    fn finish_with_fault(
+        &mut self,
+        claim: &Claim,
+        result: RunResult,
+        partial: Option<i16>,
+        reason: JudgeFault,
+        diagnostic: Option<&super::runner::CompilationDiagnostic>,
+    ) -> Result<bool> {
+        let failed = result == RunResult::SystemError;
         let result = serde_json::to_value(result)?;
         let mut transaction = self.client.transaction()?;
         let table = task_table(claim.language);
         // Check the database clock after acquiring the lock, so waiting cannot extend a lease.
         let task = transaction.query_opt(
             &format!(
-                "SELECT attempt, result FROM {table}
+                "SELECT attempt, result, partial_score FROM {table}
              WHERE submission_id = $1 FOR UPDATE"
             ),
             &[&claim.submission_id],
@@ -277,16 +390,27 @@ impl Store {
             return Ok(false);
         }
         if let Some(completed) = task.get::<_, Option<Value>>(1) {
-            return Ok(completed == result);
+            return Ok(completed == result && task.get::<_, Option<i16>>(2) == partial);
         }
         let updated = transaction.execute(
             &format!(
-                "UPDATE {table} SET result = $3, lease_until = NULL
+                "UPDATE {table} SET result = $3, lease_until = NULL, partial_score=$4
              WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
                AND lease_until > clock_timestamp()"
             ),
-            &[&claim.submission_id, &claim.attempt, &result],
+            &[&claim.submission_id, &claim.attempt, &result, &partial],
         )?;
+        if let Some(message) = diagnostic.filter(|_| updated == 1).map(|d| d.preview()) {
+            transaction.execute("INSERT INTO public.codenexus_v2_compile_diagnostics (submission_id,attempt,message,truncated) VALUES($1,$2,$3,$4)", &[&claim.submission_id,&claim.attempt,&message.text.as_bytes(),&message.truncated])?;
+        }
+        if failed && updated == 1 {
+            operations::record_fault(
+                &mut transaction,
+                &claim.submission_id,
+                claim.attempt,
+                reason,
+            )?;
+        }
         transaction.commit()?;
         Ok(updated == 1)
     }
@@ -327,7 +451,7 @@ impl Store {
                     CASE WHEN task.result IS NOT NULL THEN 'finished'
                          WHEN task.lease_until > statement_timestamp() THEN 'running'
                          ELSE 'queued' END,
-                    task.result
+                    task.result, task.score_basis_points
              FROM public.codenexus_v2_submissions AS submission
              JOIN public.codenexus_v2_all_tasks AS task ON task.submission_id = submission.id
              WHERE submission.id = $1 AND submission.learner_id = $2",
@@ -340,7 +464,10 @@ impl Store {
             .get::<_, Option<Value>>(4)
             .map(serde_json::from_value)
             .transpose()?;
-        let score_basis_points = result.and_then(score);
+        let score_basis_points = row
+            .try_get::<_, Option<i32>>(5)?
+            .map(u16::try_from)
+            .transpose()?;
         Ok(Some(Status {
             submission_id: row.get(0),
             problem_id: row.get(1),
@@ -352,18 +479,7 @@ impl Store {
     }
 
     pub fn public_solved_count(&mut self, principal: &Principal) -> Result<i64> {
-        let accepted = serde_json::to_value(RunResult::Accepted)?;
-        Ok(self
-            .client
-            .query_one(
-                "SELECT COUNT(DISTINCT submission.problem_id)
-                 FROM public.codenexus_v2_submissions AS submission
-                 JOIN public.codenexus_v2_all_tasks AS task ON task.submission_id = submission.id
-                 WHERE submission.learner_id = $1 AND task.result = $2
-                   AND submission.class_id IS NULL AND submission.contest_id IS NULL",
-                &[&principal.id(), &accepted],
-            )?
-            .get(0))
+        Ok(self.public_solved_by_difficulty(principal)?.values().sum())
     }
 }
 

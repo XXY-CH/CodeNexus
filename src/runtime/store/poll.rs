@@ -10,7 +10,7 @@ const STATUS_QUERY: &str = "
     SELECT active.account_id IS NOT NULL, owned.id, owned.problem_id, owned.revision,
            CASE WHEN task.result IS NOT NULL THEN 'finished'
                 WHEN task.lease_until > statement_timestamp() THEN 'running'
-                ELSE 'queued' END, task.result, task.submission_id
+                ELSE 'queued' END, task.result, task.submission_id, task.partial_score
     FROM unnest($1::bytea[], $2::text[]) WITH ORDINALITY AS request(token_digest, id, ordinal)
     LEFT JOIN LATERAL (
         SELECT s.account_id
@@ -27,10 +27,10 @@ const STATUS_QUERY: &str = "
         LIMIT 1
     ) AS owned ON true
     LEFT JOIN LATERAL (
-        SELECT submission_id, result, lease_until FROM public.codenexus_v2_tasks
+        SELECT submission_id, result, lease_until, partial_score FROM public.codenexus_v2_tasks
         WHERE owned.language = 'python3' AND submission_id = owned.id
         UNION ALL
-        SELECT submission_id, result, lease_until FROM public.codenexus_v2_cpp_tasks
+        SELECT submission_id, result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks
         WHERE owned.language = 'cpp' AND submission_id = owned.id
         LIMIT 1
     ) AS task ON true
@@ -112,7 +112,11 @@ fn query_statuses(
                 revision: row.get(3),
                 state: row.get(4),
                 result,
-                score_basis_points: result.and_then(score),
+                score_basis_points: row
+                    .try_get::<_, Option<i16>>(7)?
+                    .map(u16::try_from)
+                    .transpose()?
+                    .or_else(|| result.and_then(score)),
             }))
         })
         .collect()

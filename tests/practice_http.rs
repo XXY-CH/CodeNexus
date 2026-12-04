@@ -20,9 +20,41 @@ fn practice_http_to_real_result() {
     let base = std::env::var("CODENEXUS_TEST_HTTP").unwrap();
     let mut store = Store::connect(&url).unwrap();
     let http = Client::builder().no_proxy().build().unwrap();
+    let register = |body: Value| {
+        http.post(format!("{base}/v2/students"))
+            .json(&body)
+            .send()
+            .unwrap()
+            .status()
+    };
     store
-        .create_account("practice-user", Role::Student, "practice-example")
+        .create_account("protected-teacher", Role::Teacher, "teacher-original")
         .unwrap();
+    assert_eq!(
+        register(json!({"id":"protected-teacher","password":"different"})),
+        409
+    );
+    assert_eq!(
+        store
+            .open_session("protected-teacher", "teacher-original")
+            .unwrap()
+            .principal
+            .role(),
+        Role::Teacher
+    );
+    assert_eq!(
+        register(json!({"id":"practice-user","password":"test","role":"teacher"})),
+        400
+    );
+    assert_eq!(register(json!({"id":"practice-user","password":""})), 400);
+    assert_eq!(
+        register(json!({"id":"practice-user","password":"practice-example"})),
+        201
+    );
+    assert_eq!(
+        register(json!({"id":"practice-user","password":"different"})),
+        409
+    );
     store
         .publish(
             "plus-one",
@@ -83,6 +115,61 @@ fn practice_http_to_real_result() {
         "加一"
     );
     assert_eq!(get("/v2/problems/plus-one")["samples"][0]["expected"], "2");
+    let guest = |path: &str| http.get(format!("{base}{path}")).send().unwrap();
+    assert_eq!(
+        guest("/v2/problems?title=%E5%8A%A0&tag=math&difficulty=introductory")
+            .json::<Value>()
+            .unwrap()["problems"][0]["problem_id"],
+        "plus-one"
+    );
+    assert_eq!(
+        guest("/v2/problems?title=%25").json::<Value>().unwrap()["problems"],
+        json!([])
+    );
+    assert_eq!(guest("/v2/problems/plus-one").status(), 200);
+    assert_eq!(guest("/v2/problems?progress=unattempted").status(), 401);
+    assert_eq!(guest("/v2/problems?progress=unknown").status(), 400);
+    assert_eq!(
+        guest("/v2/problems?solved=true&progress=solved").status(),
+        400
+    );
+    assert_eq!(
+        get("/v2/problems?progress=unattempted")["problems"][0]["problem_id"],
+        "plus-one"
+    );
+    let run_worker = || {
+        assert!(Command::new(env!("CARGO_BIN_EXE_codenexus-worker"))
+            .arg("--once")
+            .env("CODENEXUS_DATABASE_URL", &url)
+            .env_remove("CODENEXUS_CPP_IMAGE")
+            .status()
+            .unwrap()
+            .success())
+    };
+    let mut wrong = input.clone();
+    wrong["source"] = json!("print(0)");
+    wrong["request_id"] = json!("first-wrong");
+    let wrong = post(&wrong)
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    run_worker();
+    assert_eq!(
+        get(&format!(
+            "/v2/submissions/{}/status",
+            wrong["submission_id"].as_str().unwrap()
+        ))["result"],
+        "wrong_answer"
+    );
+    assert_eq!(
+        get("/v2/problems?progress=unattempted")["problems"],
+        json!([])
+    );
+    assert_eq!(
+        get("/v2/problems?progress=attempted")["problems"][0]["problem_id"],
+        "plus-one"
+    );
     let id = std::thread::scope(|scope| {
         let send = || {
             let response = post(&input);
@@ -106,24 +193,46 @@ fn practice_http_to_real_result() {
     let path = format!("/v2/submissions/{id}/status");
     assert_eq!(get("/v2/problems?solved=true")["problems"], json!([]));
     assert_eq!(get(&path)["state"], "queued");
-    assert!(Command::new(env!("CARGO_BIN_EXE_codenexus-worker"))
-        .arg("--once")
-        .env("CODENEXUS_DATABASE_URL", url)
-        .env_remove("CODENEXUS_CPP_IMAGE")
-        .status()
-        .unwrap()
-        .success());
+    run_worker();
     assert_eq!(get(&path)["result"], "accepted");
     let history = get("/v2/me/submissions");
-    assert_eq!(history["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(history["entries"][0]["submission_id"], id);
+    let history = history["entries"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().any(|entry| entry["submission_id"] == id));
+    assert!(history
+        .iter()
+        .any(|entry| entry["submission_id"] == wrong["submission_id"]));
     assert_eq!(get("/v2/me/profile")["public_solved"], 1);
     assert_eq!(
         get("/v2/problems?solved=true")["problems"][0]["problem_id"],
         "plus-one"
     );
     assert_eq!(get("/v2/problems?solved=false")["problems"], json!([]));
+    assert_eq!(
+        get("/v2/problems?progress=solved")["problems"][0]["problem_id"],
+        "plus-one"
+    );
+    assert_eq!(
+        get("/v2/problems?progress=attempted")["problems"],
+        json!([])
+    );
+    assert_eq!(
+        get("/v2/me/profile")["solved_by_difficulty"],
+        json!({"introductory":1})
+    );
     verify_mixed_batch(&mut store, &token, &id);
+    store.close_session(&token).unwrap();
+    let next_login = login("practice-example").json::<Value>().unwrap();
+    let revisited = http
+        .get(format!("{base}/v2/problems?progress=solved"))
+        .bearer_auth(next_login["token"].as_str().unwrap())
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(revisited["problems"][0]["problem_id"], "plus-one");
 }
 
 fn verify_mixed_batch(store: &mut Store, token: &str, old_id: &str) {

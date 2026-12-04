@@ -7,6 +7,12 @@ use crate::ide::FormalSubmission;
 use crate::identity::{Principal, Role};
 use crate::judging::SubmissionContext;
 
+mod directory;
+pub(super) use directory::ACM_PENALTY_MINUTES;
+pub use directory::{
+    ContestFormat, ContestInfo, ContestListing, ContestOptions, ContestProblemVersion, ContestRules,
+};
+
 pub(super) const MICROS_PER_SECOND: i64 = 1_000_000;
 
 pub struct ContestDefinition<'a> {
@@ -35,6 +41,12 @@ pub struct ContestScoreboardRow {
     pub rank: i64,
     pub solved: i64,
     pub penalty_minutes: i64,
+    /// Sum of per-problem best scores for IOI. Omitted on ACM standings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_basis_points: Option<i64>,
+    /// Best valid receipt by problem for IOI. Unattempted problems have no entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem_basis_points: Option<std::collections::BTreeMap<String, u16>>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +62,16 @@ impl Store {
         principal: &Principal,
         contest: ContestDefinition<'_>,
     ) -> Result<()> {
+        self.publish_contest_with_options(principal, contest, ContestOptions::default())
+    }
+
+    /// Publish the schedule, rules and problem versions atomically. Times are Unix seconds.
+    pub fn publish_contest_with_options(
+        &mut self,
+        principal: &Principal,
+        contest: ContestDefinition<'_>,
+        options: ContestOptions<'_>,
+    ) -> Result<()> {
         if principal.role() != Role::Teacher {
             return Err("contest publication requires an authenticated teacher".into());
         }
@@ -60,6 +82,15 @@ impl Store {
             || contest.freeze_at.is_some_and(|freeze_at| {
                 freeze_at < contest.starts_at || freeze_at >= contest.ends_at
             })
+            || options
+                .title
+                .is_some_and(|t| t.trim().is_empty() || t.len() > 256)
+            || options.registration_opens_at < 0
+            || options.registration_closes_at.unwrap_or(contest.ends_at)
+                <= options.registration_opens_at
+            || options
+                .registration_closes_at
+                .is_some_and(|t| t > contest.ends_at)
             || contest.problems.is_empty()
         {
             return Err("invalid contest definition".into());
@@ -82,15 +113,27 @@ impl Store {
             &contest.starts_at,
             &contest.ends_at,
             &contest.freeze_at,
+            &options.title,
+            &options.registration_opens_at,
+            &options.registration_closes_at,
+            &options.spectator_scoreboard,
+            &options.format.as_str(),
         ];
         let inserted = transaction.execute(
             "INSERT INTO public.codenexus_v2_contests
-                 (contest_id, organizer_id, starts_at, ends_at, freeze_at)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (contest_id) DO NOTHING",
+                 (contest_id, organizer_id, starts_at, ends_at, freeze_at, title,
+                  registration_opens_at, registration_closes_at, spectator_scoreboard, format)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (contest_id) DO NOTHING",
             params,
         )?;
         if inserted == 1 {
             for problem in contest.problems {
+                super::catalog::authorize_problem_binding(
+                    &mut transaction,
+                    principal,
+                    problem.problem_id,
+                    problem.revision,
+                )?;
                 transaction.execute(
                     "INSERT INTO public.codenexus_v2_contest_problems
                          (contest_id, problem_id, revision) VALUES ($1, $2, $3)",
@@ -101,7 +144,9 @@ impl Store {
             let identical: bool = transaction
                 .query_one(
                     "SELECT organizer_id = $2 AND starts_at = $3 AND ends_at = $4
-                            AND freeze_at IS NOT DISTINCT FROM $5
+                            AND freeze_at IS NOT DISTINCT FROM $5 AND title IS NOT DISTINCT FROM $6
+                            AND registration_opens_at = $7 AND registration_closes_at IS NOT DISTINCT FROM $8
+                            AND spectator_scoreboard = $9 AND format = $10
                      FROM public.codenexus_v2_contests WHERE contest_id = $1",
                     params,
                 )?
@@ -137,7 +182,8 @@ impl Store {
         transaction.execute(
             "INSERT INTO public.codenexus_v2_contest_registrations (contest_id, learner_id)
              SELECT contest_id, $2 FROM public.codenexus_v2_contests
-             WHERE contest_id = $1 AND EXTRACT(EPOCH FROM statement_timestamp()) < ends_at
+             WHERE contest_id = $1 AND EXTRACT(EPOCH FROM statement_timestamp()) >= registration_opens_at
+               AND EXTRACT(EPOCH FROM statement_timestamp()) < COALESCE(registration_closes_at, ends_at)
              ON CONFLICT (contest_id, learner_id) DO NOTHING",
             &[&contest_id, &principal.id()],
         )?;

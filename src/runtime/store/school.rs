@@ -11,6 +11,18 @@ use crate::roster::{
 };
 use crate::runtime::Result;
 
+/// A class visible to its member in a published academic year. Student IDs
+/// are intentionally absent, including when a student reads their own class.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MyClass {
+    pub class_id: String,
+    pub school_id: String,
+    pub academic_year: u32,
+    pub grade: u8,
+    pub label: String,
+    pub teachers: Vec<String>,
+}
+
 enum Publication {
     Initialize(Vec<ClassRoster>),
     Regroup(Vec<ClassRoster>),
@@ -18,6 +30,52 @@ enum Publication {
 }
 
 impl Store {
+    /// Discover a student's classes or a teacher's assigned classes, newest year
+    /// first. Supply a year to restrict discovery to that roster snapshot.
+    pub fn my_classes(
+        &mut self,
+        principal: &Principal,
+        academic_year: Option<u32>,
+    ) -> Result<Vec<MyClass>> {
+        let member_column = match principal.role() {
+            crate::identity::Role::Student => 1_i32,
+            crate::identity::Role::Teacher => 2_i32,
+        };
+        let rows = self.client.query(
+            "SELECT school_id, academic_year, grade, c.members->>0, c.members->2
+             FROM public.codenexus_v2_school_rosters r
+             CROSS JOIN LATERAL jsonb_array_elements(r.classes) WITH ORDINALITY c(members, pos)
+             WHERE ($2::bigint IS NULL OR academic_year = $2)
+               AND classes @> jsonb_build_array(jsonb_build_array(jsonb_build_array($1::text)))
+               AND (c.members->$3::integer) ? $1
+             ORDER BY academic_year DESC, school_id COLLATE \"C\", grade, c.pos",
+            &[
+                &principal.id(),
+                &academic_year.map(i64::from),
+                &member_column,
+            ],
+        )?;
+        rows.iter()
+            .map(|row| {
+                let grade: i16 = row.get(2);
+                let scope = RosterScope {
+                    school_id: row.get(0),
+                    academic_year: row.get::<_, i64>(1).try_into()?,
+                    grade: stored_grade(grade)?,
+                };
+                let label: String = row.get(3);
+                Ok(MyClass {
+                    class_id: scope.class_id(parse_label(&label)?),
+                    school_id: scope.school_id,
+                    academic_year: scope.academic_year,
+                    grade: grade.try_into()?,
+                    label,
+                    teachers: serde_json::from_value(row.get(4))?,
+                })
+            })
+            .collect()
+    }
+
     /// Resolve the immutable calendar-year snapshot inside the store, so a
     /// teacher can publish without receiving the school's full roster.
     pub fn publish_roster_assignment(
@@ -282,12 +340,7 @@ fn load_rosters(tx: &mut Transaction<'_>, school_id: &str) -> Result<SchoolRoste
         &[&school_id],
     )? {
         let year: u32 = row.get::<_, i64>(0).try_into()?;
-        let grade = match row.get::<_, i16>(1) {
-            10 => Grade::G10,
-            11 => Grade::G11,
-            12 => Grade::G12,
-            _ => return Err("invalid stored grade".into()),
-        };
+        let grade = stored_grade(row.get(1))?;
         let scope = RosterScope {
             school_id: school_id.to_owned(),
             academic_year: year,
@@ -361,20 +414,32 @@ fn decode_classes(value: Value) -> Result<Vec<ClassRoster>> {
     let rows: Vec<(String, Vec<String>, Vec<String>)> = serde_json::from_value(value)?;
     rows.into_iter()
         .map(|(label, students, teachers)| {
-            let label = if let Some(number) = label.strip_prefix('A') {
-                ClassLabel::Elective(number.parse()?)
-            } else if let Some(number) = label.strip_prefix('B') {
-                ClassLabel::Academic(number.parse()?)
-            } else {
-                ClassLabel::Numeric(label.parse()?)
-            };
             Ok(ClassRoster {
-                label,
+                label: parse_label(&label)?,
                 students,
                 teachers,
             })
         })
         .collect()
+}
+
+fn stored_grade(number: i16) -> Result<Grade> {
+    match number {
+        10 => Ok(Grade::G10),
+        11 => Ok(Grade::G11),
+        12 => Ok(Grade::G12),
+        _ => Err("invalid stored grade".into()),
+    }
+}
+
+fn parse_label(label: &str) -> Result<ClassLabel> {
+    Ok(if let Some(number) = label.strip_prefix('A') {
+        ClassLabel::Elective(number.parse()?)
+    } else if let Some(number) = label.strip_prefix('B') {
+        ClassLabel::Academic(number.parse()?)
+    } else {
+        ClassLabel::Numeric(label.parse()?)
+    })
 }
 
 fn roster_error(error: RosterError) -> crate::runtime::RuntimeError {

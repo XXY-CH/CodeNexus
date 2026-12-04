@@ -197,6 +197,7 @@ mod tests {
         )
         .unwrap();
         let input = InsightInput {
+            enrollment: None,
             counts: Default::default(),
             tags: vec![],
         };

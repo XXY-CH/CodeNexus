@@ -1,0 +1,400 @@
+use postgres::Transaction;
+use serde::Serialize;
+
+use super::{detail, validate_metadata, ProblemDetail, PublicProblem};
+use crate::ide::MAX_PUBLIC_SAMPLE_BYTES;
+use crate::identity::{Principal, Role};
+use crate::judging::SubmissionContext;
+use crate::runtime::runner::ExecutionLimits;
+use crate::runtime::store::{Store, MAX_TEST_CASES};
+use crate::runtime::{Result, Subtask, TestCase};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProblemPublication {
+    Scoped,
+    PublicNow,
+    /// Unix time in seconds according to the database clock.
+    PublicAt(i64),
+}
+
+/// Private author response. Use `ProblemDetail` for learners.
+#[derive(Serialize)]
+pub struct DraftDetail {
+    pub problem: ProblemDetail,
+    pub hidden_cases: Vec<TestCase>,
+    pub subtasks: Vec<Subtask>,
+    pub checker_source: Option<String>,
+    pub interactor_source: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct TeacherRevision {
+    pub revision: String,
+    pub title: String,
+    pub published: bool,
+    pub public_at: Option<i64>,
+}
+
+pub(super) fn lock_problem(tx: &mut Transaction<'_>, problem: &str) -> Result<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 9471))",
+        &[&problem],
+    )?;
+    Ok(())
+}
+
+fn require_teacher(principal: &Principal) -> Result<()> {
+    if principal.role() != Role::Teacher {
+        return Err("problem authoring requires a teacher".into());
+    }
+    Ok(())
+}
+
+fn lock_owner(tx: &mut Transaction<'_>, principal: &Principal, problem: &str) -> Result<()> {
+    require_teacher(principal)?;
+    lock_problem(tx, problem)?;
+    if tx.query_opt("SELECT 1 FROM public.codenexus_v2_problem_authors WHERE problem_id=$1 AND teacher_id=$2", &[&problem,&principal.id()])?.is_none() {
+        return Err("teacher does not own this problem".into());
+    }
+    Ok(())
+}
+
+/// Trusted unowned imports retain their existing assignment/contest semantics.
+/// Only the owner may attach a private authored revision to a new audience.
+pub(crate) fn authorize_problem_binding(
+    tx: &mut Transaction<'_>,
+    principal: &Principal,
+    problem: &str,
+    revision: &str,
+) -> Result<()> {
+    require_teacher(principal)?;
+    let allowed: bool = tx.query_one("SELECT EXISTS (
+        SELECT FROM public.codenexus_v2_problem_versions v
+        LEFT JOIN public.codenexus_v2_problem_authors a USING(problem_id)
+        WHERE v.problem_id=$1 AND v.revision=$2 AND (a.teacher_id IS NULL OR (a.teacher_id=$3
+        AND EXISTS (SELECT FROM public.codenexus_v2_problem_statements s WHERE s.problem_id=$1 AND s.revision=$2))
+        OR EXISTS (SELECT FROM public.codenexus_v2_visible_catalog c WHERE c.problem_id=$1 AND c.revision=$2)))", &[&problem,&revision,&principal.id()])?.get(0);
+    if !allowed {
+        return Err("problem revision is unavailable for publication".into());
+    }
+    Ok(())
+}
+
+impl Store {
+    /// An owner can save a draft with an empty statement or zero hidden cases.
+    pub fn save_problem_draft(
+        &mut self,
+        principal: &Principal,
+        problem: PublicProblem<'_>,
+        cases: &[TestCase],
+    ) -> Result<()> {
+        self.save_problem_draft_with_limits(principal, problem, cases, ExecutionLimits::default())
+    }
+
+    pub fn save_problem_draft_with_limits(
+        &mut self,
+        principal: &Principal,
+        problem: PublicProblem<'_>,
+        cases: &[TestCase],
+        limits: ExecutionLimits,
+    ) -> Result<()> {
+        self.save_problem_draft_with_scoring(principal, problem, cases, limits, &[])
+    }
+
+    pub fn save_problem_draft_with_scoring(
+        &mut self,
+        principal: &Principal,
+        problem: PublicProblem<'_>,
+        cases: &[TestCase],
+        limits: ExecutionLimits,
+        subtasks: &[Subtask],
+    ) -> Result<()> {
+        require_teacher(principal)?;
+        crate::runtime::subtasks::validate_subtasks(subtasks, cases.len())?;
+        validate_metadata(&problem, true)?;
+        if cases.len() > MAX_TEST_CASES
+            || cases.iter().any(|c| {
+                [c.input.as_str(), c.expected.as_str()]
+                    .iter()
+                    .any(|s| s.len() > MAX_PUBLIC_SAMPLE_BYTES || s.contains('\0'))
+            })
+        {
+            return Err("invalid hidden test cases".into());
+        }
+        let mut tx = self.client.transaction()?;
+        lock_problem(&mut tx, problem.problem_id)?;
+        tx.execute("INSERT INTO public.codenexus_v2_problem_authors (problem_id,teacher_id)
+            SELECT $1,$2 WHERE NOT EXISTS (SELECT FROM public.codenexus_v2_problem_versions WHERE problem_id=$1)
+            ON CONFLICT(problem_id) DO NOTHING", &[&problem.problem_id,&principal.id()])?;
+        let samples = serde_json::to_value(problem.samples)?;
+        let difficulty = serde_json::to_value(problem.difficulty)?;
+        let cases = serde_json::to_value(cases)?;
+        let subtasks = serde_json::to_value(subtasks)?;
+        let statement = if problem.statement.trim().is_empty() {
+            ""
+        } else {
+            problem.statement
+        };
+        let saved = tx.execute("INSERT INTO public.codenexus_v2_problem_drafts
+            (problem_id,revision,title,statement,difficulty,tags,samples,cases,time_limit_ms,memory_limit_mib,subtasks)
+            SELECT $1,$2,$3,$4,$5,$6,$7,$8,$10,$11,$12 FROM public.codenexus_v2_problem_authors a
+            WHERE a.problem_id=$1 AND a.teacher_id=$9 AND NOT EXISTS
+               (SELECT FROM public.codenexus_v2_problem_versions WHERE problem_id=$1 AND revision=$2)
+            ON CONFLICT(problem_id,revision) DO UPDATE SET title=excluded.title,
+            statement=excluded.statement,difficulty=excluded.difficulty,tags=excluded.tags,
+            samples=excluded.samples,cases=excluded.cases,time_limit_ms=excluded.time_limit_ms,
+            memory_limit_mib=excluded.memory_limit_mib,subtasks=excluded.subtasks",
+            &[
+                &problem.problem_id, &problem.revision, &problem.title, &statement,
+                &difficulty.as_str(), &problem.tags, &samples, &cases, &principal.id(),
+                &i32::try_from(limits.time_ms())?, &i32::try_from(limits.memory_mib())?, &subtasks,
+            ],
+        )?;
+        if saved != 1 {
+            return Err("problem is unavailable or revision already published".into());
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn problem_draft(
+        &mut self,
+        principal: &Principal,
+        problem: &str,
+        revision: &str,
+    ) -> Result<Option<DraftDetail>> {
+        require_teacher(principal)?;
+        let row = self.client.query_opt(
+            "SELECT d.problem_id,revision,title,difficulty,tags,statement,samples,time_limit_ms,memory_limit_mib,cases,checker_source,interactor_source,subtasks
+             FROM public.codenexus_v2_problem_drafts d JOIN public.codenexus_v2_problem_authors a USING(problem_id)
+             WHERE d.problem_id=$1 AND revision=$2 AND a.teacher_id=$3",
+            &[&problem, &revision, &principal.id()],
+        )?;
+        row.as_ref().map(author_detail).transpose()
+    }
+
+    /// Attach a trusted Python checker to this draft. `None` restores text judging.
+    pub fn set_draft_checker(
+        &mut self,
+        principal: &Principal,
+        problem: &str,
+        revision: &str,
+        source: Option<&str>,
+    ) -> Result<()> {
+        if source.is_some_and(|s| {
+            s.trim().is_empty() || s.len() > crate::ide::MAX_SOURCE_BYTES || s.contains('\0')
+        }) {
+            return Err("invalid checker source".into());
+        }
+        let mut tx = self.client.transaction()?;
+        lock_owner(&mut tx, principal, problem)?;
+        if tx.execute("UPDATE public.codenexus_v2_problem_drafts SET checker_source=$3 WHERE problem_id=$1 AND revision=$2", &[&problem,&revision,&source])? != 1 { return Err("editable draft not found".into()); }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Configure an isolated Python interactor implementing
+    /// `interact(problem_input, expected, send_line, read_line) -> bool`.
+    pub fn set_draft_interactor(
+        &mut self,
+        principal: &Principal,
+        problem: &str,
+        revision: &str,
+        source: Option<&str>,
+    ) -> Result<()> {
+        if source.is_some_and(|s| {
+            s.trim().is_empty() || s.len() > crate::ide::MAX_SOURCE_BYTES || s.contains('\0')
+        }) {
+            return Err("invalid interactor source".into());
+        }
+        let mut tx = self.client.transaction()?;
+        lock_owner(&mut tx, principal, problem)?;
+        if tx.execute("UPDATE public.codenexus_v2_problem_drafts SET interactor_source=$3 WHERE problem_id=$1 AND revision=$2", &[&problem,&revision,&source])? != 1 {return Err("editable draft not found".into());}
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reopen a released revision with its judge package when preparing the next draft.
+    pub fn authored_problem_version(
+        &mut self,
+        principal: &Principal,
+        problem: &str,
+        revision: &str,
+    ) -> Result<Option<DraftDetail>> {
+        require_teacher(principal)?;
+        let row = self.client.query_opt(
+            "SELECT s.problem_id,s.revision,s.title,s.difficulty,s.tags,s.statement,s.samples,v.time_limit_ms,v.memory_limit_mib,v.cases,v.checker_source,v.interactor_source,v.subtasks
+             FROM public.codenexus_v2_problem_statements s
+             JOIN public.codenexus_v2_problem_authors a USING(problem_id)
+             JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
+             WHERE s.problem_id=$1 AND s.revision=$2 AND a.teacher_id=$3",
+            &[&problem, &revision, &principal.id()],
+        )?;
+        row.as_ref().map(author_detail).transpose()
+    }
+
+    /// Use the last returned ID as the next cursor.
+    pub fn authored_problem_ids(
+        &mut self,
+        principal: &Principal,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<String>> {
+        require_teacher(principal)?;
+        if !(1..=100).contains(&limit) {
+            return Err("problem limit must be 1..100".into());
+        }
+        let rows = self.client.query(
+            "SELECT problem_id FROM public.codenexus_v2_problem_authors
+             WHERE teacher_id=$1 AND ($2::text IS NULL OR problem_id COLLATE \"C\">$2)
+             ORDER BY problem_id COLLATE \"C\" LIMIT $3",
+            &[&principal.id(), &after, &i64::from(limit)],
+        )?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// Publish the statement and judge package atomically. Later edits use a new revision.
+    pub fn publish_problem_draft(
+        &mut self,
+        principal: &Principal,
+        problem: &str,
+        revision: &str,
+        visibility: ProblemPublication,
+    ) -> Result<()> {
+        let mut tx = self.client.transaction()?;
+        lock_owner(&mut tx, principal, problem)?;
+        let cases = tx.execute("INSERT INTO public.codenexus_v2_problem_versions (problem_id,revision,cases,time_limit_ms,memory_limit_mib,checker_source,interactor_source,subtasks)
+            SELECT problem_id,revision,cases,time_limit_ms,memory_limit_mib,checker_source,interactor_source,subtasks FROM public.codenexus_v2_problem_drafts
+            WHERE problem_id=$1 AND revision=$2 AND btrim(statement) <> '' AND jsonb_array_length(cases)>0",
+            &[&problem,&revision])?;
+        if cases != 1 {
+            // A retry after a successful commit can acknowledge the existing publication,
+            // without moving its release time or overriding a subsequent visibility change.
+            let row = tx.query_opt(
+                "SELECT public_at IS NULL, public_at <= statement_timestamp(),
+                        extract(epoch from public_at)::double precision
+                 FROM public.codenexus_v2_problem_statements WHERE problem_id=$1 AND revision=$2",
+                &[&problem, &revision],
+            )?;
+            if row.is_some_and(|r| match visibility {
+                ProblemPublication::Scoped => r.get(0),
+                ProblemPublication::PublicNow => r.get::<_, Option<bool>>(1) == Some(true),
+                ProblemPublication::PublicAt(t) => r.get::<_, Option<f64>>(2) == Some(t as f64),
+            }) {
+                return Ok(());
+            }
+            return Err("publish requires a draft with a statement and hidden cases".into());
+        }
+        tx.execute("INSERT INTO public.codenexus_v2_problem_statements
+            (problem_id,revision,title,statement,difficulty,tags,samples)
+            SELECT problem_id,revision,title,statement,difficulty,tags,samples FROM public.codenexus_v2_problem_drafts
+            WHERE problem_id=$1 AND revision=$2", &[&problem,&revision])?;
+        update_visibility(&mut tx, problem, revision, visibility)?;
+        tx.execute(
+            "DELETE FROM public.codenexus_v2_problem_drafts WHERE problem_id=$1 AND revision=$2",
+            &[&problem, &revision],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Change the public practice release time of an immutable revision. Class/contest pins survive.
+    pub fn set_problem_publication(
+        &mut self,
+        principal: &Principal,
+        problem: &str,
+        revision: &str,
+        visibility: ProblemPublication,
+    ) -> Result<()> {
+        let mut tx = self.client.transaction()?;
+        lock_owner(&mut tx, principal, problem)?;
+        update_visibility(&mut tx, problem, revision, visibility)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn teacher_problem_revisions(
+        &mut self,
+        principal: &Principal,
+        problem: &str,
+        after_revision: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<TeacherRevision>> {
+        require_teacher(principal)?;
+        if !(1..=100).contains(&limit) {
+            return Err("revision limit must be 1..100".into());
+        }
+        let rows=self.client.query("SELECT r.revision,r.title,r.published, floor(extract(epoch from r.public_at))::bigint
+            FROM public.codenexus_v2_problem_authors a JOIN (
+              SELECT problem_id,revision,title,false AS published,NULL::timestamptz AS public_at FROM public.codenexus_v2_problem_drafts
+              UNION ALL SELECT problem_id,revision,title,true,public_at FROM public.codenexus_v2_problem_statements
+            ) r USING(problem_id) WHERE a.teacher_id=$1 AND a.problem_id=$2 AND ($3::text IS NULL OR r.revision COLLATE \"C\">$3)
+            ORDER BY r.revision COLLATE \"C\" LIMIT $4", &[&principal.id(),&problem,&after_revision,&i64::from(limit)])?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TeacherRevision {
+                revision: r.get(0),
+                title: r.get(1),
+                published: r.get(2),
+                public_at: r.get(3),
+            })
+            .collect())
+    }
+
+    /// Resolve the audience and exact pinned revision in one database snapshot.
+    pub fn scoped_problem(
+        &mut self,
+        principal: &Principal,
+        scope: &SubmissionContext,
+        problem: &str,
+    ) -> Result<Option<ProblemDetail>> {
+        let teacher = principal.role() == Role::Teacher;
+        let row=match scope {
+            SubmissionContext::PublicPractice => return self.public_problem(problem),
+            SubmissionContext::ClassAssignment{ class_id, assignment_id } => self.client.query_opt("SELECT s.*,v.time_limit_ms,v.memory_limit_mib FROM public.codenexus_v2_scoped_statements s
+                JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
+                JOIN public.codenexus_v2_assignments a USING(problem_id,revision)
+                WHERE s.problem_id=$1 AND a.class_id=$2 AND a.assignment_id=$3
+                AND (( $5 AND $4=ANY(a.teachers)) OR (NOT $5 AND $4=ANY(a.students)))", &[&problem,class_id,assignment_id,&principal.id(),&teacher])?,
+            SubmissionContext::Contest{contest_id} => self.client.query_opt("SELECT s.*,v.time_limit_ms,v.memory_limit_mib FROM public.codenexus_v2_scoped_statements s
+                JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
+                JOIN public.codenexus_v2_contest_problems p USING(problem_id,revision)
+                JOIN public.codenexus_v2_contests c USING(contest_id)
+                WHERE s.problem_id=$1 AND c.contest_id=$2 AND (($4 AND c.organizer_id=$3) OR
+                  (NOT $4 AND extract(epoch from statement_timestamp()) >= c.starts_at AND EXISTS
+                  (SELECT FROM public.codenexus_v2_contest_registrations r WHERE r.contest_id=c.contest_id AND r.learner_id=$3)))", &[&problem,contest_id,&principal.id(),&teacher])?,
+        };
+        row.as_ref().map(detail).transpose()
+    }
+}
+
+fn author_detail(row: &postgres::Row) -> Result<DraftDetail> {
+    Ok(DraftDetail {
+        problem: detail(row)?,
+        hidden_cases: serde_json::from_value(row.get(9))?,
+        subtasks: serde_json::from_value(row.get("subtasks"))?,
+        checker_source: row.get("checker_source"),
+        interactor_source: row.get("interactor_source"),
+    })
+}
+
+fn update_visibility(
+    tx: &mut Transaction<'_>,
+    problem: &str,
+    revision: &str,
+    visibility: ProblemPublication,
+) -> Result<()> {
+    let at = match visibility {
+        ProblemPublication::PublicAt(t) if (0..=253_402_300_799).contains(&t) => Some(t),
+        ProblemPublication::PublicAt(_) => return Err("public release time is out of range".into()),
+        _ => None,
+    };
+    let now = visibility == ProblemPublication::PublicNow;
+    let updated = tx.execute("UPDATE public.codenexus_v2_problem_statements SET public_at =
+        CASE WHEN $3 THEN COALESCE(LEAST(public_at, statement_timestamp()), statement_timestamp()) ELSE to_timestamp($4::bigint::double precision) END
+        WHERE problem_id=$1 AND revision=$2", &[&problem,&revision,&now,&at])?;
+    if updated != 1 {
+        return Err("published problem revision not found".into());
+    }
+    Ok(())
+}

@@ -64,13 +64,14 @@ def practice_fixture(binary=None):
                 input=statement,
             )
 
-        for schema in ("schema", "contest_scoreboard", "accounts", "school"):
-            sql((ROOT / "src/runtime" / (schema + ".sql")).read_text())
+        subprocess.run([ROOT / "target/release/codenexus-init"], check=True,
+                       env=os.environ | {"CODENEXUS_DATABASE_URL": url})
         address = loopback_binds()[0]
         env = os.environ | {
             "CODENEXUS_DATABASE_URL": url,
             "CODENEXUS_STATUS_BIND": address,
         }
+        subprocess.run([ROOT / "target/release/codenexus-init"], env=env, check=True)
         server = subprocess.Popen([binary or ROOT / "target/release/codenexus-status"], env=env)
         try:
             wait_server(server, [address])

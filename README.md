@@ -1,5 +1,7 @@
 # CodeNexus V2 内核
 
+后端从[内核接入说明](docs/backend-integration.md)开始，包含数据库升级、会话、公开刷题、课堂、比赛、IDE、运维和迁移的调用入口，以及可复跑的集成验收。
+
 学生可通过 HTTP 登录、筛选公开题库、阅读题面、交题、查分和翻看个人记录。接口参数、复跑命令和各项 100 倍目标的实测进度见[公开刷题验收](docs/practice-acceptance.md)。
 
 ## 提交状态与容量
@@ -26,17 +28,17 @@
 
 ## IDE 与提交结果
 
-服务层先载入调用者有权访问的题目版本、可用语言和公开样例，随后把已验证身份交给 `ide::run_public_sample` 或 `ide::submit`。前者生成单样例任务。执行成功后，`feedback::compare_sample_output` 可对照标准文本输出并返回首个不同的行号，输入输出预览最多各 4 KiB。特殊判题题目可由执行器提供样例判定。
+服务层用 `Store::prepare_scoped_sample` 按身份、场景和题目版本选择公开样例。在有 Docker 权限的工作线程调用 `PreparedSample::execute`，用 `save_sample_result` 保存反馈。本人可凭试跑编号通过 `sample_result` 读取期望输出、实际输出、编译诊断及首个不同行。每项预览最多 4 KiB，行号按完整输出计算。
 
-正式提交固定源码、语言、题目版本和接收时间。内存接口 `feedback::submission_feedback` 提供本人的中文状态提示。公开练习、班级作业与比赛的 Python 和 C++ 正式提交可送入下面的持久队列，调用 `Store::status` 查询自己的状态与分数。公开练习 HTTP 已接入，浏览器联调和样例试运行待验收。
+正式提交固定源码、语言、题目版本和接收时间。公开练习、课堂作业与比赛使用持久队列。`Store::status` 返回本人的状态与分数，`own_compilation_diagnostic` 返回当前判题尝试的编译诊断。浏览器草稿保留、改码重试和切换结果视图由后端和前端联调验收。
 
 ## 本地 Python 与 C++ 判题
 
-运行环境需要 PostgreSQL、Docker daemon 和本机已拉取的可信 Python 3.12 Alpine 镜像。服务端以 `Store::init` 建表，以 `Store::publish` 固定题号、版本和测试数据，再把 `ide::submit` 返回的正式提交传给 `Store::enqueue`。数据库用一个事务保存提交和任务。题目版本一经发布即不可更换用例。Worker 按标准文本比对结果，每个执行用例限时 2 秒；通过获满分，系统错误无分数。
+运行环境需要 PostgreSQL、Docker daemon 和本机已拉取的可信 Python 3.12 Alpine 镜像。服务端以 `Store::init` 建表，以 `Store::publish` 固定题号、版本和测试数据，再把 `ide::submit` 返回的正式提交传给 `Store::enqueue`。数据库用一个事务保存提交和任务。题目版本一经发布即不可更换用例。Worker 按题目版本为每个执行用例设置时间和内存限制，默认值为 2 秒和 128 MiB。
 
 向 Worker 提供本地 PostgreSQL 的 `CODENEXUS_DATABASE_URL` 和可信的 `CODENEXUS_PYTHON_IMAGE`（可指定已拉取的镜像摘要）。运行 `cargo run --locked --bin codenexus-worker` 持续领取任务；附加 `-- --once` 最多处理一份提交，`-- --drain` 处理当前可领取的任务后退出。环境变量 `CODENEXUS_WORKER_CONCURRENCY` 指定并发数（1–64，默认 1）；持续运行和 drain 模式下每路使用独立数据库连接，同一提交内的用例顺序执行。Worker 需要操作 Docker daemon 的权限，学生代码则在无网络、无宿主挂载、非 root、限制内存和输出的独立 Linux 容器中执行。预期答案在 Worker 侧比较。数据库连接当前使用本地明文传输。
 
-C++ 使用 GNU C++17。在具备编译器的 Worker 上设置 `CODENEXUS_CPP_IMAGE`，值须为已拉取 GCC 镜像的完整摘要引用或本地镜像 ID。本轮在 GCC 14 镜像摘要 `sha256:6afe6f6b109bb84ff37dd4dc3ceee69cb617a2a99083cafff96d1efd62fb0b6d` 上完成验收。每次领取任务编译一次，每个用例以独立容器运行；只配置 Python 的 Worker 只领取 Python 任务。API 应只为学生开放部署中有对应 Worker 的语言。C++ 验收使用同样的数据库和镜像变量，执行 `cargo test --locked --test cpp_runtime -- --ignored`。
+C++ 使用 GNU C++17。在具备编译器的 Worker 上设置 `CODENEXUS_CPP_IMAGE`，值须为已拉取 GCC 镜像的完整摘要引用或本地镜像 ID。本轮在 GCC 14 镜像摘要 `sha256:6afe6f6b109bb84ff37dd4dc3ceee69cb617a2a99083cafff96d1efd62fb0b6d` 上完成验收。成功编译的程序供同一任务的各用例复用，每个用例以独立容器运行；只配置 Python 的 Worker 只领取 Python 任务。API 应只为学生开放部署中有对应 Worker 的语言。C++ 验收使用同样的数据库和镜像变量，执行 `cargo test --locked --test cpp_runtime -- --ignored`。
 
 要复现集成验收，准备一个独立的空测试库，通过 `CODENEXUS_TEST_DATABASE_URL` 指向它，配置上述镜像变量，然后运行：
 
@@ -94,4 +96,4 @@ assert_eq!(report.aggregate.tags[0].counts.attempt_count, 0);
 
 ## UOJ 历史迁移
 
-旧库到 PostgreSQL 的快照导入、对账、重跑及未映射数据的处理见[迁移文档](docs/uoj-import.md)。可按显式清单激活在线账号，以及有题包的公开练习题版本。历史成绩保留来源，不计入在线刷题等级。
+旧库到 PostgreSQL 的快照导入、对账、重跑及未映射数据的处理见[迁移文档](docs/uoj-import.md)。可按显式清单激活在线账号，以及有题包的公开练习题版本。历史成绩保留来源。显式核实为个人公开练习 AC 后，可按在线题号去重计入等级。

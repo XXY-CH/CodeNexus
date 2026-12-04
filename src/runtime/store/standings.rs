@@ -2,23 +2,24 @@ use std::sync::Arc;
 
 use postgres::{GenericClient, IsolationLevel, Statement};
 
-use super::contest::MICROS_PER_SECOND;
+use super::contest::{ACM_PENALTY_MINUTES, MICROS_PER_SECOND};
 use super::{ContestScoreboard, ContestScoreboardRow, Result, RunResult, Store};
 use crate::identity::{Principal, Role};
 
 const ACCESS_SQL: &str = "SELECT starts_at, standings_revision,
-        CASE WHEN NOT $3 AND NOT unfrozen
+        CASE WHEN NOT ($3 AND organizer_id = $2) AND NOT unfrozen
               AND EXTRACT(EPOCH FROM statement_timestamp()) >= freeze_at
-             THEN freeze_at END
+             THEN freeze_at END, format = 'IOI'
      FROM public.codenexus_v2_contests
      WHERE contest_id = $1 AND (
-         ($3 AND organizer_id = $2) OR ($4 AND EXISTS (
+         spectator_scoreboard OR ($3 AND organizer_id = $2) OR ($4 AND EXISTS (
               SELECT 1 FROM public.codenexus_v2_contest_registrations
               WHERE contest_id = $1 AND learner_id = $2)))";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Version {
     starts_at_us: i64,
+    ioi: bool,
     revision: i64,
     cutoff_us: Option<i64>,
 }
@@ -50,6 +51,7 @@ fn authorize(
         .map(|row| Version {
             starts_at_us: row.get::<_, i64>(0) * MICROS_PER_SECOND,
             revision: row.get(1),
+            ioi: row.get(3),
             cutoff_us: row.get::<_, Option<i64>>(2).map(|t| t * MICROS_PER_SECOND),
         }))
 }
@@ -107,11 +109,11 @@ impl Store {
 /// Resolve up to 300 simultaneous viewers of one contest. The ordered rows from
 /// this statement bind membership, freeze time and score revision to one snapshot.
 const BATCH_ACCESS_SQL: &str = "SELECT c.starts_at, c.standings_revision,
-    CASE WHEN NOT v.teacher AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.freeze_at
-         THEN c.freeze_at END
+    CASE WHEN NOT (v.teacher AND c.organizer_id=v.id) AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.freeze_at
+         THEN c.freeze_at END, c.format = 'IOI'
     FROM unnest($2::text[], $3::boolean[]) WITH ORDINALITY AS v(id, teacher, ord)
     LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=$1 AND (
-        (v.teacher AND c.organizer_id=v.id) OR (NOT v.teacher AND EXISTS (
+        c.spectator_scoreboard OR (v.teacher AND c.organizer_id=v.id) OR (NOT v.teacher AND EXISTS (
             SELECT 1 FROM public.codenexus_v2_contest_registrations r
             WHERE r.contest_id=c.contest_id AND r.learner_id=v.id)))
     ORDER BY v.ord";
@@ -130,6 +132,7 @@ fn viewer_versions(
             row.get::<_, Option<i64>>(0).map(|start| Version {
                 starts_at_us: start * MICROS_PER_SECOND,
                 revision: row.get(1),
+                ioi: row.get(3),
                 cutoff_us: row.get::<_, Option<i64>>(2).map(|v| v * MICROS_PER_SECOND),
             })
         })
@@ -223,6 +226,9 @@ fn calculate(
         cutoff_us,
         ..
     } = version;
+    if version.ioi {
+        return calculate_ioi(transaction, contest_id, *cutoff_us);
+    }
     let accepted = serde_json::to_value(RunResult::Accepted)?;
     let system_error = serde_json::to_value(RunResult::SystemError)?;
     let rows = transaction.query(
@@ -243,7 +249,7 @@ fn calculate(
                  FROM attempts
              ), solves AS (
                  SELECT DISTINCT ON (learner_id, problem_id) learner_id, problem_id,
-                        (received_at_us - $2) / 60000000 + 20 * wrong_attempts AS penalty_minutes
+                        (received_at_us - $2) / 60000000 + $6::bigint * wrong_attempts AS penalty_minutes
                  FROM ordered
                  WHERE result = $4
                  ORDER BY learner_id, problem_id, received_at_us, id
@@ -264,6 +270,7 @@ fn calculate(
             cutoff_us,
             &accepted,
             &system_error,
+            &ACM_PENALTY_MINUTES,
         ],
     )?;
     Ok(ContestScoreboard {
@@ -276,8 +283,38 @@ fn calculate(
                 rank: row.get(1),
                 solved: row.get(2),
                 penalty_minutes: row.get(3),
+                total_basis_points: None,
+                problem_basis_points: None,
             })
             .collect(),
+    })
+}
+
+fn calculate_ioi(
+    transaction: &mut postgres::Transaction<'_>,
+    contest_id: &str,
+    cutoff_us: Option<i64>,
+) -> Result<ContestScoreboard> {
+    let rows = transaction.query(
+        include_str!("standings/ioi.sql"),
+        &[&contest_id, &cutoff_us],
+    )?;
+    Ok(ContestScoreboard {
+        contest_id: contest_id.to_owned(),
+        frozen: cutoff_us.is_some(),
+        rows: rows
+            .into_iter()
+            .map(|row| {
+                Ok(ContestScoreboardRow {
+                    learner_id: row.get(0),
+                    rank: row.get(1),
+                    solved: row.get(2),
+                    penalty_minutes: 0,
+                    total_basis_points: Some(row.get(3)),
+                    problem_basis_points: Some(serde_json::from_value(row.get(4))?),
+                })
+            })
+            .collect::<Result<_>>()?,
     })
 }
 

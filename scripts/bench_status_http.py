@@ -148,11 +148,10 @@ def main():
                *(["-c", "track_commit_timestamp=on"] if args.mixed else []),
                env=os.environ | {"POSTGRES_PASSWORD": password})
         wait_database(container)
-        for name in ("schema.sql", "contest_scoreboard.sql", "accounts.sql", "school.sql"):
-            docker("exec", "-i", container, "psql", "-X", "-U", "postgres", "-d", "bench",
-                   "-v", "ON_ERROR_STOP=1", input=(ROOT / "src/runtime" / name).read_text())
-        seed(container, max(args.connections), mixed=args.mixed)
         port = docker("port", container, "5432/tcp").rsplit(":", 1)[-1]
+        subprocess.run([ROOT / "target/release/codenexus-init"], check=True,
+                       env=os.environ | {"CODENEXUS_DATABASE_URL": f"postgres://postgres:{password}@127.0.0.1:{port}/bench"})
+        seed(container, max(args.connections), mixed=args.mixed)
         binds = loopback_binds()
         env = os.environ | {
             "CODENEXUS_DATABASE_URL": f"postgres://postgres:{password}@127.0.0.1:{port}/bench",

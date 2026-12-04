@@ -1,5 +1,7 @@
 # V2 提交状态 HTTP 压测
 
+2026-12-04 集成复测使用 30,000 个已登录学生的预热长连接。每 2.5 秒错峰查一次本人状态，60 秒完成 720,000 次，零错误，p95 为 2.06 ms，p99 为 7.20 ms。三轮 30,000 人同步查分的 p99 分别为 414.11、475.05、608.91 ms。300 个连接连续读取 30,000 次，零错误，p95 为 4.17 ms。以下表格保留早期测量，以便复核环境变化。
+
 在 Apple M5 Pro（18 个逻辑 CPU）上运行 release 版 `codenexus-status`，由同一进程在 8 个本地回环端口监听。PostgreSQL 16.16 运行于分配 4 CPU 的 Docker 环境。查询批处理开启 4 个数据库 worker，批长上限 256，队列上限 40,000。
 
 脚本创建独立的本地 PostgreSQL 实例和 30,000 个学生会话，每个学生持有一份提交。Python 和 C++ 提交各占一半，排队、运行及已完成状态均匀分布。每条连接用自己的 bearer token 预热，所有连接预热完成后才放行计时请求。每个成功响应核对 HTTP 状态码、提交编号、题号、版本、判定状态、结果及分数。另在两档连接量下各验证跨账号访问返回 404、无效 token 返回 401。
@@ -22,6 +24,6 @@
 复跑需要 Go 1.25 或更新版本、本地可用的 PostgreSQL Docker 镜像，以及客户端和服务进程各可打开 30,000 个以上文件描述符。
 
 ```sh
-cargo build --release --bin codenexus-status
+cargo build --release --locked --bins
 python3 scripts/bench_status_http.py --sustained-reads 3000
 ```
