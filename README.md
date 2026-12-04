@@ -1,5 +1,13 @@
 # CodeNexus V2 内核
 
+## 提交状态与容量
+
+对初始化好的数据库设置 `CODENEXUS_DATABASE_URL`，运行 `cargo run --release --locked --bin codenexus-status`。默认监听 `127.0.0.1:8081`。使用 `GET /v2/submissions/{id}/status` 并提供 `Authorization: Bearer <session-token>`。服务按当前会话和提交所有者查库，成功时返回状态与分数；无效会话返回 401，找不到本人提交返回 404，队列满或数据库暂不可用返回 503。健康探针 `/healthz` 仅检查进程可响应。面向外部使用时，TLS 由入口代理提供。
+
+多名学生同时轮询时，`PollDispatcher` 用有界队列将独立请求合并为一次批量查询。默认 HTTP 服务使用 4 个数据库连接、最多 256 条一批、40,000 个请求队列槽位，另有连接和在途字节限制。对已验证并构造好的公开练习交题，可通过 `Store::enqueue_public_batch` 一次原子写入最多 300 份；课堂、比赛及单份提交仍用各自原有入口。
+
+实测条件与验收范围见[HTTP 连接压测](docs/status-http-benchmark.md)、[内核性能对照](docs/performance.md)和[用户场景缺口](docs/oj-scenario-audit.md)。
+
 `codenexus-core` 是服务端可直接调用的 Rust 库。用 `cargo test --locked` 验证领域规则、Python/C++ 解析器和模型适配器的本地 HTTP 通信。
 
 ## 年级、分班与任课老师

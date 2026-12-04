@@ -9,6 +9,8 @@ use crate::judging::SubmissionContext;
 
 mod accounts;
 mod contest;
+mod enqueue_batch;
+mod poll;
 mod school;
 pub use accounts::Session;
 mod standings;
@@ -124,9 +126,7 @@ impl Store {
     }
 
     pub fn enqueue(&mut self, formal: &FormalSubmission) -> Result<()> {
-        if formal.submission().context() != &SubmissionContext::PublicPractice {
-            return Err("the runtime requires a public-practice submission".into());
-        }
+        enqueue_batch::require_public(formal)?;
         let mut transaction = self
             .client
             .build_transaction()
@@ -195,7 +195,7 @@ impl Store {
                 )?
                 .get(0);
             if !identical {
-                return Err("submission ID already exists with different data".into());
+                return Err(enqueue_batch::SUBMISSION_CONFLICT.into());
             }
         }
         Ok(())

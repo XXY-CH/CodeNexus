@@ -1,4 +1,5 @@
 //! Persistent Python practice and classroom judging for a trusted application and worker.
+pub mod poll;
 pub mod runner;
 pub mod store;
 

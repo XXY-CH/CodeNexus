@@ -10,7 +10,7 @@ pub struct Session {
     pub token: String,
 }
 
-fn digest(token: &str) -> Option<Vec<u8>> {
+pub(super) fn digest(token: &str) -> Option<Vec<u8>> {
     if token.len() != 43 {
         return None;
     }
