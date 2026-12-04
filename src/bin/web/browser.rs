@@ -7,7 +7,7 @@ use std::{
 use axum::{
     body::to_bytes,
     extract::{Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -64,6 +64,28 @@ pub(super) fn session_token(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
+pub(super) fn authenticated_token<'a>(
+    headers: &'a HeaderMap,
+    trusted_origin: &HeaderValue,
+    method: &Method,
+) -> std::result::Result<&'a str, StatusCode> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    if let Some(value) = values.next() {
+        return value
+            .to_str()
+            .ok()
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .filter(|token| values.next().is_none() && valid_token(token))
+            .ok_or(StatusCode::UNAUTHORIZED);
+    }
+
+    let token = session_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if method != Method::GET && method != Method::HEAD && !same_origin(headers, trusted_origin) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(token)
+}
+
 fn set_session_cookie(response: &mut Response, token: Option<&str>) {
     let value = match token {
         Some(token) => format!("{SESSION_COOKIE}={token}; {COOKIE_ATTRIBUTES}"),
@@ -91,11 +113,7 @@ impl SessionAction {
     }
 }
 
-struct Job {
-    token: String,
-    action: SessionAction,
-    reply: oneshot::Sender<Result<Option<Principal>>>,
-}
+type Job = Box<dyn FnOnce(&mut Option<Store>, &str) + Send>;
 
 #[derive(Clone)]
 pub(super) struct BrowserService {
@@ -119,48 +137,65 @@ impl BrowserService {
                     loop {
                         let job = receive.lock().unwrap().recv();
                         let Ok(job) = job else { break };
-                        if job.reply.is_closed() {
-                            continue;
-                        }
-                        let store = match connection.as_mut() {
-                            Some(store) => store,
-                            None => match Store::connect_for_reads(&url) {
-                                Ok(store) => connection.insert(store),
-                                Err(error) => {
-                                    let _ = job.reply.send(Err(error));
-                                    continue;
-                                }
-                            },
-                        };
-                        let result = job.action.execute(store, &job.token);
-                        if result.is_err() {
-                            connection = None;
-                        }
-                        let _ = job.reply.send(result);
+                        job(&mut connection, &url);
                     }
                 })?;
         }
         Ok(Self { jobs })
     }
 
-    async fn dispatch(
+    async fn dispatch<T: Send + 'static>(
         &self,
-        token: &str,
-        action: SessionAction,
-    ) -> std::result::Result<Option<Principal>, StatusCode> {
+        action: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<T, StatusCode> {
         let (reply, result) = oneshot::channel();
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
         self.jobs
-            .try_send(Job {
-                token: token.to_owned(),
-                action,
-                reply,
-            })
+            .try_send(Box::new(move |connection, url| {
+                if reply.is_closed() {
+                    return;
+                }
+                let result = match connection.as_mut() {
+                    Some(store) => action(store),
+                    None => Store::connect_for_reads(url)
+                        .and_then(|store| action(connection.insert(store))),
+                };
+                if result.is_err() {
+                    *connection = None;
+                }
+                let _ = reply.send(result);
+            }))
             .map_err(|_| unavailable)?;
         match timeout(Duration::from_secs(30), result).await {
             Ok(Ok(Ok(principal))) => Ok(principal),
             _ => Err(unavailable),
         }
+    }
+
+    async fn dispatch_session(
+        &self,
+        token: &str,
+        action: SessionAction,
+    ) -> std::result::Result<Option<Principal>, StatusCode> {
+        let token = token.to_owned();
+        self.dispatch(move |store| action.execute(store, &token))
+            .await
+    }
+
+    pub(super) async fn dispatch_authenticated(
+        &self,
+        token: &str,
+        action: impl FnOnce(&mut Store, &Principal) -> Result<Response> + Send + 'static,
+    ) -> std::result::Result<Response, StatusCode> {
+        let token = token.to_owned();
+        self.dispatch(move |store| {
+            store
+                .session_principal(&token)?
+                .map(|principal| action(store, &principal))
+                .transpose()
+        })
+        .await?
+        .ok_or(StatusCode::UNAUTHORIZED)
     }
 }
 
@@ -172,7 +207,7 @@ pub(super) fn router() -> Router<WebState> {
         .route_layer(middleware::from_fn(no_store))
 }
 
-async fn no_store(request: Request, next: Next) -> Response {
+pub(super) async fn no_store(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response
         .headers_mut()
@@ -231,7 +266,11 @@ async fn logout(State(state): State<WebState>, headers: HeaderMap) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(token) = session_token(&headers) {
-        if let Err(status) = state.browser.dispatch(token, SessionAction::Revoke).await {
+        if let Err(status) = state
+            .browser
+            .dispatch_session(token, SessionAction::Revoke)
+            .await
+        {
             return status.into_response();
         }
     }
@@ -245,7 +284,11 @@ async fn bootstrap(State(state): State<WebState>, headers: HeaderMap) -> Respons
         SessionCookie::Missing => (None, false),
         SessionCookie::Invalid => (None, true),
         SessionCookie::Token(token) => {
-            match state.browser.dispatch(token, SessionAction::Inspect).await {
+            match state
+                .browser
+                .dispatch_session(token, SessionAction::Inspect)
+                .await
+            {
                 Ok(principal) => {
                     let clear = principal.is_none();
                     (principal, clear)
@@ -284,6 +327,39 @@ mod tests {
         headers.append(header::COOKIE, cookie);
         assert!(matches!(session_cookie(&headers), SessionCookie::Invalid));
         assert!(!valid_token(&format!("{}Z", &token[..42])));
+    }
+
+    #[test]
+    fn authenticated_writes_require_origin_for_cookie_and_reject_duplicate_bearer() {
+        let token = URL_SAFE_NO_PAD.encode([7; 32]);
+        let origin = HeaderValue::from_static("https://example.test");
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}")).unwrap(),
+        );
+        assert_eq!(
+            authenticated_token(&headers, &origin, &Method::POST),
+            Err(StatusCode::FORBIDDEN)
+        );
+        headers.insert(header::ORIGIN, origin.clone());
+        assert_eq!(
+            authenticated_token(&headers, &origin, &Method::POST),
+            Ok(token.as_str())
+        );
+        headers.remove(header::ORIGIN);
+        let bearer = URL_SAFE_NO_PAD.encode([9; 32]);
+        let authorization = HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap();
+        headers.append(header::AUTHORIZATION, authorization.clone());
+        assert_eq!(
+            authenticated_token(&headers, &origin, &Method::POST),
+            Ok(bearer.as_str())
+        );
+        headers.append(header::AUTHORIZATION, authorization);
+        assert_eq!(
+            authenticated_token(&headers, &origin, &Method::POST),
+            Err(StatusCode::UNAUTHORIZED)
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
+    routing::{get, post},
     Router,
 };
 use codenexus_core::runtime::Result;
@@ -21,14 +22,18 @@ use url::{Host, Url};
 
 #[path = "shared/admission.rs"]
 mod admission;
+#[path = "web/api_errors.rs"]
+mod api_errors;
 #[path = "web/browser.rs"]
 mod browser;
+#[path = "web/personal.rs"]
+mod personal;
 #[path = "web/proxy.rs"]
 mod proxy;
 
 use admission::{Admission, IpAdmission};
 use browser::BrowserService;
-use proxy::Proxy;
+use proxy::{Proxy, SampleProxy};
 
 const CLIENT_IP_HEADER: &str = "x-codenexus-client-ip";
 
@@ -36,6 +41,7 @@ const CLIENT_IP_HEADER: &str = "x-codenexus-client-ip";
 struct WebState {
     browser: BrowserService,
     proxy: Proxy,
+    samples: Option<SampleProxy>,
     origin: HeaderValue,
     static_files: ServeDir,
 }
@@ -89,6 +95,21 @@ fn empty(status: StatusCode) -> Response {
 fn same_origin(headers: &HeaderMap, trusted: &HeaderValue) -> bool {
     let mut origins = headers.get_all(header::ORIGIN).iter();
     origins.next() == Some(trusted) && origins.next().is_none()
+}
+
+async fn sample_request(State(state): State<WebState>, request: Request) -> Response {
+    let Some(samples) = state.samples else {
+        return empty(StatusCode::NOT_FOUND);
+    };
+    if request.uri().query().is_some() {
+        return empty(StatusCode::BAD_REQUEST);
+    }
+    let token =
+        match browser::authenticated_token(request.headers(), &state.origin, request.method()) {
+            Ok(token) => token.to_owned(),
+            Err(status) => return empty(status),
+        };
+    samples.forward(request, &token).await
 }
 
 async fn legacy_or_static(State(mut state): State<WebState>, mut request: Request) -> Response {
@@ -246,6 +267,27 @@ fn static_files(path: &Path) -> Result<ServeDir> {
     Ok(ServeDir::new(path))
 }
 
+fn sample_proxy() -> Result<Option<SampleProxy>> {
+    let Some(upstream) = optional_setting("CODENEXUS_WEB_SAMPLES_UPSTREAM")? else {
+        return Ok(None);
+    };
+    let upstream: SocketAddr = upstream.parse()?;
+    if !upstream.ip().is_loopback() || upstream.port() == 0 {
+        return Err("CODENEXUS_WEB_SAMPLES_UPSTREAM must be a loopback socket address".into());
+    }
+    let token = env::var("CODENEXUS_SAMPLES_TOKEN")?;
+    if !(32..=256).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(
+            "CODENEXUS_SAMPLES_TOKEN must contain 32 to 256 visible ASCII characters".into(),
+        );
+    }
+    Ok(Some(SampleProxy::new(
+        upstream,
+        &token,
+        setting("CODENEXUS_WEB_SAMPLES_UPSTREAM_LIMIT", 32, 1024)?,
+    )?))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let bind = socket("CODENEXUS_WEB_BIND", "127.0.0.1:8080")?;
@@ -290,13 +332,25 @@ async fn main() -> Result<()> {
         setting("CODENEXUS_WEB_STORE_WORKERS", 2, 32)?,
         setting("CODENEXUS_WEB_STORE_QUEUE", 64, 4096)?,
     )?;
-    let router = Router::new()
+    let samples = sample_proxy()?;
+    let mut router = personal::router();
+    if samples.is_some() {
+        router = router.merge(
+            Router::new()
+                .route("/v2/sample-runs", post(sample_request))
+                .route("/v2/sample-runs/{job_id}", get(sample_request))
+                .route_layer(middleware::from_fn(browser::no_store)),
+        );
+    }
+    let router = router
+        .layer(middleware::from_fn(api_errors::format_response))
         .merge(browser::router())
         .fallback(legacy_or_static)
         .layer(middleware::from_fn_with_state(limits, admit))
         .with_state(WebState {
             browser,
             proxy,
+            samples,
             origin,
             static_files: files,
         });

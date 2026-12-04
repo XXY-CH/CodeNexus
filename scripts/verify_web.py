@@ -26,7 +26,7 @@ BOB = {"id": "web-bob", "password": "bob-acceptance"}
 
 
 @contextmanager
-def web_fixture(database_url, upstream):
+def web_fixture(database_url, upstream, overrides=None):
     address = loopback_binds()[0]
     origin = "http://" + address
     env = os.environ | {
@@ -37,6 +37,8 @@ def web_fixture(database_url, upstream):
         "CODENEXUS_WEB_STATIC_DIR": str(ROOT / "prototype"),
     }
     env.pop("CODENEXUS_WEB_TRUSTED_PROXY", None)
+    if overrides:
+        env.update(overrides)
     process = subprocess.Popen([ROOT / "target/release/codenexus-web"], cwd=ROOT, env=env)
     try:
         wait_server(process, [address])
@@ -69,7 +71,7 @@ def run_worker(database_url):
     )
 
 
-def verify(address, origin, database_url, sql):
+def http_requests(address):
     def request(method, path, status=200, *, payload=None, cookie=None, headers=None):
         headers = dict(headers or {})
         if cookie is not None:
@@ -85,6 +87,11 @@ def verify(address, origin, database_url, sql):
             return response.headers, body
         finally:
             conn.close()
+    return request
+
+
+def verify(address, origin, database_url, sql):
+    request = http_requests(address)
 
     def get(path, cookie=None, *, status=200, headers=None):
         response, body = request("GET", path, status, cookie=cookie, headers=headers)

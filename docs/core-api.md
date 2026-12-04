@@ -1,6 +1,6 @@
 # CodeNexus Rust API 参考
 
-后端通过 `codenexus_core::runtime::store::Store` 读写 PostgreSQL。状态服务提供学生注册、登录、公开题库、公开交题、本人状态及判题详情、个人历史、个人档案和语言查询。浏览器网关另提供浏览器会话、注册和注销。`Store` 中的收藏、题单、源码回访、样例试跑、出题、课堂、比赛及运维可由 Rust 后端直接调用，接入浏览器时需要扩展路由、请求类型和响应映射。[HTTP 契约](openapi.yaml) · [公开刷题验收](practice-acceptance.md) · [后端启动和部署](backend-integration.md)
+后端通过 `codenexus_core::runtime::store::Store` 读写 PostgreSQL。状态服务承接注册、登录和公开刷题。浏览器网关另提供 Cookie 会话、本人提交源码及编译诊断、收藏和题单，并将公开样例试跑转发给专用执行进程。出题、课堂、比赛管理与站点运维由 Rust 后端调用。HTTP 客户端的接入方式见 [浏览器 HTTP 接入](backend-api.md) · [OpenAPI](openapi.yaml)。
 
 方法表省略 `&mut self` 和返回值外层的 `runtime::Result<T>`。类型名默认位于 `runtime::store`，除非另有标注。仓库内运行 `cargo doc --locked --no-deps --open` 可查看完整类型和签名。下面的 `actor`、`viewer`、`principal` 均为 `&identity::Principal`，ID、版本和键的只读参数均为 `&str`。
 
@@ -42,7 +42,7 @@
 | `status(principal, id)`、`status_batch(requests: &[(&str, &str)])` | 单项返回 `Option<Status>`。合批传令牌与编号，按输入顺序返回 `Vec<runtime::poll::PollOutcome>`，每项为 `Unauthorized`、`NotFound` 或 `Found(Status)`，上限为 `runtime::poll::MAX_BATCH_SIZE`。 |
 | `submission_history(principal, before: Option<&HistoryCursor>, limit: u16)` | `HistoryPage { entries, next }`。用 `next` 继续向较旧记录翻页。游标包含 `received_at` 和 `submission_id`。 |
 | `own_submission_source(principal, id)` | `Option<SubmissionSource>`，含原始源码、语言、题目和原绑定版本。 |
-| `own_judge_details(principal, id)`、`own_compilation_diagnostic(principal, id)` | 当前尝试的 `Option<JudgeAttemptDetails>` 或编译诊断 `Option<TextPreview>`。详情包含实际评测版本、组和用例分项。比赛逐用例详情按赛程可见性开放。诊断限收件人本人当前的编译错误。 |
+| `own_judge_details(principal, id)`、`own_compilation_diagnostic(principal, id)` | 当前尝试的 `Option<JudgeAttemptDetails>` 或编译诊断 `Option<TextPreview>`。详情包含实际评测版本、组和用例分项。诊断限收件人本人当前的编译错误，HTTP 编译诊断沿用赛事详情的可见性规则。 |
 
 正式提交和对应语言的任务原子写入。公开练习首次接收返回 `Queued(id)`，相同账号、键及内容重试仍返回相同编号，即使版本后来下架或语言被禁用。改变题目、版本、语言或源码后需换键。批量练习逐项分类，调用因连接故障丢失响应时可以复用原键重试。课堂和比赛复用原客户端动作对应的服务端收件编号，课堂重试也复用原收件时间。场景接口每次入队前检查权限，内容与范围一致的既有编号可重试。比赛重试保留首次收件信息。
 
@@ -109,7 +109,7 @@ fn scoped_submit(
 2. 释放数据库连接，在独立有界执行池调用 `PreparedSample::execute(self, image: &str)`。镜像由服务端按语言配置。得到的 `CompletedSample::feedback()` 返回可序列化的 `runtime::runner::SampleExecution`。
 3. 调用 `save_sample_result(&completed)` 保存结果，再由 `sample_result(principal, job_id)` 读取本人的 `Option<SampleExecution>`。重复写入完全相同的结果可成功，同编号不同拥有者或结果会失败。重复执行可能产生不同的反馈，重试保存时复用第一次执行结果。
 
-试跑使用公开样例，并与正式任务、通过数、比赛榜单和课堂成绩独立。展示可使用有限长的输入、预期输出和实际输出预览；编译或运行失败有单独判定。
+试跑使用公开样例，并与正式任务、通过数、比赛榜单和课堂成绩独立。展示可使用有限长的输入、预期输出和实际输出预览，编译或运行失败有单独判定。网关中的学生试跑请求由独立进程同步完成并保存，按服务端编号回查。请求和反馈字段见 [公开样例试跑](backend-api.md#公开样例试跑)。
 
 ## 教师出题
 

@@ -1,0 +1,459 @@
+//! Loopback-only execution and owner-scoped retrieval of public sample runs.
+use std::{
+    collections::HashSet,
+    env,
+    error::Error,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    body::to_bytes,
+    extract::{ConnectInfo, Path, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use codenexus_core::{
+    ide::{IdeError, JobReceipt, Language, MAX_SOURCE_BYTES},
+    identity::{Principal, Role},
+    judging::SubmissionContext,
+    runtime::{
+        runner::{validate_cpp_image, SampleExecution},
+        store::{SampleRequest, Store},
+        Result,
+    },
+};
+use rand_core::{OsRng, RngCore};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task,
+    time::timeout,
+};
+
+const BODY_LIMIT: usize = 400 * 1024;
+const BODY_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
+const SESSION: &str = "x-codenexus-session";
+
+type HttpResult<T> = std::result::Result<T, StatusCode>;
+
+struct Service {
+    credential: [u8; 32],
+    database: String,
+    db_slots: Arc<Semaphore>,
+    request_slots: Semaphore,
+    execution_slots: Arc<Semaphore>,
+    active_accounts: Arc<Mutex<HashSet<String>>>,
+    python: Option<String>,
+    cpp: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunInput {
+    problem_id: String,
+    revision: String,
+    sample_id: String,
+    language: RunLanguage,
+    source: String,
+    scope: Scope,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+enum RunLanguage {
+    #[serde(rename = "python3")]
+    Python3,
+    #[serde(rename = "cpp")]
+    Cpp,
+}
+
+impl RunLanguage {
+    fn core(self) -> Language {
+        match self {
+            Self::Python3 => Language::Python3,
+            Self::Cpp => Language::Cpp,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Python3 => "python3",
+            Self::Cpp => "cpp",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Scope {
+    Practice {},
+    Assignment {
+        class_id: String,
+        assignment_id: String,
+    },
+    Contest {
+        contest_id: String,
+    },
+}
+
+impl Scope {
+    fn context(self) -> HttpResult<SubmissionContext> {
+        match self {
+            Self::Practice {} => Ok(SubmissionContext::PublicPractice),
+            Self::Assignment {
+                class_id,
+                assignment_id,
+            } if identifier(&class_id) && identifier(&assignment_id) => {
+                Ok(SubmissionContext::ClassAssignment {
+                    class_id,
+                    assignment_id,
+                })
+            }
+            Self::Contest { contest_id } if identifier(&contest_id) => {
+                Ok(SubmissionContext::Contest { contest_id })
+            }
+            _ => Err(StatusCode::BAD_REQUEST),
+        }
+    }
+}
+
+fn identifier(value: &str) -> bool {
+    !value.trim().is_empty() && !value.contains('\0')
+}
+
+struct Execution {
+    id: String,
+    accounts: Arc<Mutex<HashSet<String>>>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Drop for Execution {
+    fn drop(&mut self) {
+        self.accounts.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl Service {
+    fn authorize(&self, peer: SocketAddr, headers: &HeaderMap) -> HttpResult<String> {
+        let authenticated = single_header(headers, header::AUTHORIZATION.as_str())
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|token| {
+                Sha256::digest(token.as_bytes())
+                    .iter()
+                    .zip(self.credential)
+                    .fold(0, |diff, (actual, expected)| diff | (*actual ^ expected))
+                    == 0
+            });
+        if !peer.ip().is_loopback() || !authenticated {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        single_header(headers, SESSION)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or(StatusCode::UNAUTHORIZED)
+    }
+
+    fn reserve_execution(&self, principal: &Principal) -> HttpResult<Execution> {
+        let mut active = self.active_accounts.lock().unwrap();
+        if active.contains(principal.id()) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let slot = self
+            .execution_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let id = principal.id().to_owned();
+        active.insert(id.clone());
+        Ok(Execution {
+            id,
+            accounts: self.active_accounts.clone(),
+            _slot: slot,
+        })
+    }
+
+    fn image(&self, language: RunLanguage) -> Option<&str> {
+        match language {
+            RunLanguage::Python3 => self.python.as_deref(),
+            RunLanguage::Cpp => self.cpp.as_deref(),
+        }
+    }
+
+    async fn database<T: Send + 'static>(
+        &self,
+        wait_for_slot: bool,
+        operation: impl FnOnce(&mut Store) -> HttpResult<T> + Send + 'static,
+    ) -> HttpResult<T> {
+        let slots = self.db_slots.clone();
+        let slot = if wait_for_slot {
+            // Only already-admitted executions wait to persist their results.
+            slots
+                .acquire_owned()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        } else {
+            slots
+                .try_acquire_owned()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        };
+        let database = self.database.clone();
+        task::spawn_blocking(move || {
+            let _slot = slot;
+            let mut store = Store::connect_for_reads(&database).map_err(backend_error)?;
+            operation(&mut store)
+        })
+        .await
+        .map_err(backend_error)?
+    }
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
+}
+
+fn backend_error(error: impl std::fmt::Display) -> StatusCode {
+    eprintln!("sample service error: {error}");
+    StatusCode::SERVICE_UNAVAILABLE
+}
+
+fn student(store: &mut Store, token: &str) -> HttpResult<Principal> {
+    let principal = store
+        .session_principal(token)
+        .map_err(backend_error)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if principal.role() != Role::Student {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(principal)
+}
+
+fn preparation_error(error: codenexus_core::runtime::RuntimeError) -> StatusCode {
+    match error.downcast_ref::<IdeError>() {
+        Some(IdeError::UnknownSample) => StatusCode::NOT_FOUND,
+        Some(IdeError::LanguageDisabled) => StatusCode::UNPROCESSABLE_ENTITY,
+        Some(IdeError::EmptySource) => StatusCode::BAD_REQUEST,
+        Some(IdeError::SourceTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
+        _ => backend_error(error),
+    }
+}
+
+fn new_receipt() -> Result<JobReceipt> {
+    let mut id = [0; 24];
+    OsRng.try_fill_bytes(&mut id)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    Ok(JobReceipt::new(
+        URL_SAFE_NO_PAD.encode(id),
+        i64::try_from(now.as_secs())?,
+    )?)
+}
+
+async fn run(
+    State(service): State<Arc<Service>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> HttpResult<Response> {
+    let token = service.authorize(peer, request.headers())?;
+    let _admission = service
+        .request_slots
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let body = timeout(BODY_TIMEOUT, to_bytes(request.into_body(), BODY_LIMIT))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|error| {
+            if error
+                .source()
+                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+            {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        })?;
+    let input: RunInput = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !identifier(&input.problem_id)
+        || !identifier(&input.revision)
+        || !identifier(&input.sample_id)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let scope = input.scope.context()?;
+    if input.source.len() > MAX_SOURCE_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let receipt = new_receipt().map_err(backend_error)?;
+    let prepare_service = service.clone();
+    let result = timeout(REQUEST_TIMEOUT, async {
+        let (prepared, image, admission) = service
+            .database(false, move |store| {
+                let principal = student(store, &token)?;
+                let image = prepare_service
+                    .image(input.language)
+                    .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+                let enabled = store.enabled_judge_languages().map_err(backend_error)?;
+                if !enabled.contains(&input.language.name()) {
+                    return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                }
+                let language = input.language.core();
+                let admission = prepare_service.reserve_execution(&principal)?;
+                let prepared = store
+                    .prepare_scoped_sample(
+                        &principal,
+                        &scope,
+                        &[language],
+                        SampleRequest {
+                            problem_id: &input.problem_id,
+                            revision: &input.revision,
+                            sample_id: &input.sample_id,
+                            language,
+                            source: input.source,
+                            receipt,
+                        },
+                    )
+                    .map_err(preparation_error)?
+                    .ok_or(StatusCode::NOT_FOUND)?;
+                Ok((prepared, image.to_owned(), admission))
+            })
+            .await?;
+        // Keep ownership of the execution slot through cleanup and persistence,
+        // even if the gateway stops waiting for the result.
+        let service = service.clone();
+        task::spawn(async move {
+            let completed = task::spawn_blocking(move || prepared.execute(&image))
+                .await
+                .map_err(backend_error)?
+                .map_err(backend_error)?;
+            service
+                .database(true, move |store| {
+                    let _admission = admission;
+                    store
+                        .save_sample_result(&completed)
+                        .map_err(backend_error)?;
+                    Ok(Json(completed.feedback()).into_response())
+                })
+                .await
+        })
+        .await
+        .map_err(backend_error)?
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    result
+}
+
+async fn result(
+    State(service): State<Arc<Service>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(job_id): Path<String>,
+    request: Request,
+) -> HttpResult<Json<SampleExecution>> {
+    let token = service.authorize(peer, request.headers())?;
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    timeout(
+        REQUEST_TIMEOUT,
+        service.database(false, move |store| {
+            let principal = student(store, &token)?;
+            if job_id.len() != 32 || URL_SAFE_NO_PAD.decode(&job_id).is_err() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            store
+                .sample_result(&principal, &job_id)
+                .map_err(backend_error)?
+                .map(Json)
+                .ok_or(StatusCode::NOT_FOUND)
+        }),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+async fn response_policy(request: Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(request).await.into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn optional_env(name: &str) -> Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+        Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn capacity(name: &str, default: usize) -> Result<usize> {
+    let count = optional_env(name)?
+        .map(|value| value.parse::<usize>())
+        .transpose()?
+        .unwrap_or(default);
+    if !(1..=64).contains(&count) {
+        return Err(format!("{name} must be between 1 and 64").into());
+    }
+    Ok(count)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let address: SocketAddr = optional_env("CODENEXUS_SAMPLES_ADDR")?
+        .unwrap_or_else(|| "127.0.0.1:3013".into())
+        .parse()?;
+    if !address.ip().is_loopback() {
+        return Err("CODENEXUS_SAMPLES_ADDR must be a loopback socket address".into());
+    }
+    let secret = env::var("CODENEXUS_SAMPLES_TOKEN")?;
+    if !(32..=256).contains(&secret.len()) || !secret.bytes().all(|byte| (33..=126).contains(&byte))
+    {
+        return Err(
+            "CODENEXUS_SAMPLES_TOKEN must contain 32 to 256 visible ASCII bytes without spaces"
+                .into(),
+        );
+    }
+    let database = env::var("CODENEXUS_DATABASE_URL")?;
+    let python = optional_env("CODENEXUS_PYTHON_IMAGE")?;
+    let cpp = optional_env("CODENEXUS_CPP_IMAGE")?;
+    if let Some(image) = &cpp {
+        validate_cpp_image(image)?;
+    }
+    let db_slots = capacity("CODENEXUS_SAMPLES_DB_CONCURRENCY", 4)?;
+    let execution_slots = capacity("CODENEXUS_SAMPLES_CONCURRENCY", 2)?;
+    let service = Arc::new(Service {
+        credential: Sha256::digest(secret.as_bytes()).into(),
+        database,
+        db_slots: Arc::new(Semaphore::new(db_slots)),
+        request_slots: Semaphore::new(db_slots + execution_slots),
+        execution_slots: Arc::new(Semaphore::new(execution_slots)),
+        active_accounts: Arc::new(Mutex::new(HashSet::new())),
+        python,
+        cpp,
+    });
+    let app = Router::new()
+        .route("/v2/sample-runs", post(run))
+        .route("/v2/sample-runs/{job_id}", get(result))
+        .layer(axum::middleware::from_fn(response_policy))
+        .with_state(service);
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}

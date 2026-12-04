@@ -4,11 +4,12 @@
 import argparse
 from contextlib import ExitStack
 import os
+import secrets
 import signal
 import subprocess
 import threading
 
-from bench_status_http import ROOT, stop_process, wait_server
+from bench_status_http import ROOT, loopback_binds, stop_process, wait_server
 from practice_fixture import practice_fixture
 
 
@@ -39,9 +40,16 @@ def main():
                             "CODENEXUS_WEB_ORIGIN": origin, "CODENEXUS_DATABASE_URL": url,
                             "CODENEXUS_WEB_STATIC_DIR": str(ROOT / "prototype")}
         env.setdefault("CODENEXUS_PYTHON_IMAGE", "public.ecr.aws/docker/library/python:3.12-alpine")
+        sample_addr = next(addr for addr in loopback_binds() if addr not in (bind, upstream))
+        sample_env = {
+            "CODENEXUS_SAMPLES_ADDR": sample_addr,
+            "CODENEXUS_WEB_SAMPLES_UPSTREAM": sample_addr,
+            "CODENEXUS_SAMPLES_TOKEN": secrets.token_urlsafe(32),
+        }
         children = []
-        for binary in ("codenexus-worker", "codenexus-web"):
-            child = subprocess.Popen([ROOT / "target/release" / binary], cwd=ROOT, env=env)
+        for binary in ("codenexus-worker", "codenexus-samples", "codenexus-web"):
+            child_env = env if binary == "codenexus-worker" else env | sample_env
+            child = subprocess.Popen([ROOT / "target/release" / binary], cwd=ROOT, env=child_env)
             cleanup.callback(stop_process, child)
             children.append(child)
         wait_server(children[-1], [bind])

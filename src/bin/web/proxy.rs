@@ -7,8 +7,11 @@ use std::{
 };
 
 use axum::{
-    body::Body,
-    http::{header, uri::Authority, HeaderMap, HeaderName, Request, Response, StatusCode, Uri},
+    body::{to_bytes, Body},
+    http::{
+        header, uri::Authority, HeaderMap, HeaderName, HeaderValue, Method, Request, Response,
+        StatusCode, Uri,
+    },
 };
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -19,6 +22,10 @@ use hyper_util::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{empty, legacy_route, LegacyRoute};
+
+const SAMPLE_BODY_LIMIT: usize = 400 * 1024;
+const SAMPLE_RESPONSE_LIMIT: usize = 512 * 1024;
+const SAMPLE_SESSION_HEADER: &str = "x-codenexus-session";
 
 #[derive(Clone)]
 struct Pool {
@@ -90,6 +97,7 @@ impl Proxy {
         strip_hop_headers(&mut parts.headers);
         parts.headers.remove(header::HOST);
         parts.headers.remove(header::COOKIE);
+        parts.headers.remove(SAMPLE_SESSION_HEADER);
         strip_forwarding_headers(&mut parts.headers);
         let request = Request::from_parts(parts, Body::new(StreamBody { body, _slot: None }));
         let response =
@@ -105,6 +113,99 @@ impl Proxy {
             _slot: Some(slot),
         });
         Response::from_parts(parts, body)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SampleProxy {
+    authority: Authority,
+    authorization: HeaderValue,
+    pool: Pool,
+}
+
+impl SampleProxy {
+    pub(super) fn new(
+        upstream: SocketAddr,
+        token: &str,
+        capacity: usize,
+    ) -> codenexus_core::runtime::Result<Self> {
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))?;
+        authorization.set_sensitive(true);
+        Ok(Self {
+            authority: upstream
+                .to_string()
+                .parse()
+                .expect("socket address authority"),
+            authorization,
+            pool: Pool::new(capacity),
+        })
+    }
+
+    pub(super) async fn forward(&self, request: Request<Body>, session: &str) -> Response<Body> {
+        let mut session = HeaderValue::from_str(session).expect("validated session token");
+        session.set_sensitive(true);
+        let Ok(_slot) = self.pool.slots.try_acquire() else {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let (parts, body) = request.into_parts();
+        let Ok(uri) = Uri::builder()
+            .scheme("http")
+            .authority(self.authority.clone())
+            .path_and_query(parts.uri.path())
+            .build()
+        else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        let mut request = Request::builder()
+            .method(parts.method.clone())
+            .uri(uri)
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .header(SAMPLE_SESSION_HEADER, session);
+        let body = if parts.method == Method::POST {
+            if let Some(content_type) = parts.headers.get(header::CONTENT_TYPE) {
+                request = request.header(header::CONTENT_TYPE, content_type);
+            }
+            match tokio::time::timeout(Duration::from_secs(5), to_bytes(body, SAMPLE_BODY_LIMIT))
+                .await
+            {
+                Ok(Ok(bytes)) => Body::from(bytes),
+                Ok(Err(error))
+                    if std::error::Error::source(&error)
+                        .is_some_and(|source| source.is::<http_body_util::LengthLimitError>()) =>
+                {
+                    return empty(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                Ok(Err(_)) => return empty(StatusCode::BAD_REQUEST),
+                Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
+            }
+        } else {
+            Body::empty()
+        };
+        let request = request.body(body).expect("validated sample request");
+        let result = tokio::time::timeout(Duration::from_secs(40), async {
+            let response = self.pool.client.request(request).await.ok()?;
+            let (parts, body) = response.into_parts();
+            let body = to_bytes(Body::new(body), SAMPLE_RESPONSE_LIMIT)
+                .await
+                .ok()?;
+            let mut response = empty(parts.status);
+            for name in [header::CONTENT_TYPE, header::RETRY_AFTER] {
+                if let Some(value) = parts.headers.get(&name) {
+                    response.headers_mut().insert(name, value.clone());
+                }
+            }
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            *response.body_mut() = Body::from(body);
+            Some(response)
+        })
+        .await;
+        match result {
+            Ok(Some(response)) => response,
+            _ => empty(StatusCode::SERVICE_UNAVAILABLE),
+        }
     }
 }
 
@@ -177,5 +278,68 @@ fn strip_forwarding_headers(headers: &mut HeaderMap) {
         .collect();
     for name in names {
         headers.remove(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::post, Router};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn sample_proxy_rebuilds_headers_and_bounds_uploads() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = SampleProxy::new(listener.local_addr().unwrap(), "service-token", 1).unwrap();
+        let upstream = post(|request: Request<Body>| async move {
+            let headers = request.headers();
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer service-token");
+            assert_eq!(headers[SAMPLE_SESSION_HEADER], "student-token");
+            assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+            for name in ["cookie", "origin", "x-forwarded-for", "x-client-secret"] {
+                assert!(!headers.contains_key(name), "{name}");
+            }
+            assert_eq!(to_bytes(request.into_body(), 2).await.unwrap(), "{}");
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::SET_COOKIE, "upstream=secret")
+                .header(SAMPLE_SESSION_HEADER, "student-token")
+                .body(Body::from("{}"))
+                .unwrap()
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/v2/sample-runs", upstream))
+                .await
+                .unwrap();
+        });
+        let request = |body: Body| {
+            Request::post("/v2/sample-runs")
+                .header(header::AUTHORIZATION, "Bearer client-token")
+                .header(header::COOKIE, "some=secret")
+                .header(header::ORIGIN, "https://example.test")
+                .header("x-forwarded-for", "192.0.2.1")
+                .header("x-client-secret", "must-not-forward")
+                .header(SAMPLE_SESSION_HEADER, "forged-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap()
+        };
+        let response = proxy
+            .forward(request(Body::from("{}")), "student-token")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert!(!response.headers().contains_key(SAMPLE_SESSION_HEADER));
+        assert_eq!(to_bytes(response.into_body(), 2).await.unwrap(), "{}");
+
+        let response = proxy
+            .forward(
+                request(Body::from(vec![b'x'; SAMPLE_BODY_LIMIT + 1])),
+                "student-token",
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        server.abort();
     }
 }

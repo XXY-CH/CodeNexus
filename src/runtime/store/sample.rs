@@ -127,10 +127,32 @@ impl Store {
         principal: &Principal,
         submission_id: &str,
     ) -> Result<Option<crate::runtime::runner::TextPreview>> {
+        self.compilation_diagnostic(principal, submission_id, false)
+    }
+
+    /// Apply the same contest release rule as owner-facing judge details.
+    pub fn visible_own_compilation_diagnostic(
+        &mut self,
+        principal: &Principal,
+        submission_id: &str,
+    ) -> Result<Option<crate::runtime::runner::TextPreview>> {
+        self.compilation_diagnostic(principal, submission_id, true)
+    }
+
+    fn compilation_diagnostic(
+        &mut self,
+        principal: &Principal,
+        submission_id: &str,
+        respect_contest_visibility: bool,
+    ) -> Result<Option<crate::runtime::runner::TextPreview>> {
         let row = self.client.query_opt("SELECT d.message,d.truncated FROM public.codenexus_v2_compile_diagnostics d
             JOIN public.codenexus_v2_all_tasks t USING(submission_id,attempt)
             JOIN public.codenexus_v2_submissions s ON s.id=t.submission_id
-            WHERE d.submission_id=$1 AND s.learner_id=$2 AND t.result='\"compilation_error\"'::jsonb", &[&submission_id,&principal.id()])?;
+            LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=s.contest_id
+            WHERE d.submission_id=$1 AND s.learner_id=$2 AND t.result='\"compilation_error\"'::jsonb
+                AND (NOT $3 OR s.contest_id IS NULL OR (extract(epoch from statement_timestamp()) >= c.ends_at
+                    AND (c.freeze_at IS NULL OR c.unfrozen)))",
+            &[&submission_id, &principal.id(), &respect_contest_visibility])?;
         row.map(|r| {
             Ok(crate::runtime::runner::TextPreview {
                 text: String::from_utf8(r.get(0))?,
@@ -138,5 +160,82 @@ impl Store {
             })
         })
         .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a dedicated empty PostgreSQL database"]
+    fn compilation_diagnostic_obeys_contest_release() {
+        let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
+        let mut store = Store::connect(&url).unwrap();
+        store.init().unwrap();
+        let mut student = |id| {
+            store.register_student(id, "contest-test").unwrap();
+            store.open_session(id, "contest-test").unwrap().principal
+        };
+        let owner = student("contest-owner");
+        let other = student("contest-other");
+        store.client.batch_execute(
+            r#"
+            INSERT INTO public.codenexus_v2_problem_versions(problem_id,revision,cases)
+                VALUES ('compile','v1','[]');
+            INSERT INTO public.codenexus_v2_contests(contest_id,organizer_id,starts_at,ends_at,freeze_at)
+                VALUES ('compile-contest','organizer',1,4102444800,2);
+            INSERT INTO public.codenexus_v2_contest_problems(contest_id,problem_id,revision)
+                VALUES ('compile-contest','compile','v1');
+            INSERT INTO public.codenexus_v2_contest_registrations(contest_id,learner_id)
+                VALUES ('compile-contest','contest-owner');
+            INSERT INTO public.codenexus_v2_submissions(
+                id,learner_id,problem_id,revision,received_at,source,contest_id,contest_official,contest_received_at_us
+            ) VALUES ('compile-receipt','contest-owner','compile','v1',3,'print('::bytea,'compile-contest',true,3000000);
+            INSERT INTO public.codenexus_v2_tasks(submission_id,attempt,result)
+                VALUES ('compile-receipt',1,'"compilation_error"');
+            INSERT INTO public.codenexus_v2_compile_diagnostics(submission_id,attempt,message,truncated)
+                VALUES ('compile-receipt',1,'SyntaxError'::bytea,false);
+            "#,
+        ).unwrap();
+        let receipt = "compile-receipt";
+        assert!(store
+            .own_submission_source(&owner, receipt)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .own_compilation_diagnostic(&owner, receipt)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .visible_own_compilation_diagnostic(&owner, receipt)
+            .unwrap()
+            .is_none());
+        store.client.execute(
+            "UPDATE public.codenexus_v2_contests SET ends_at=4 WHERE contest_id='compile-contest'",
+            &[],
+        ).unwrap();
+        assert!(store
+            .visible_own_compilation_diagnostic(&owner, receipt)
+            .unwrap()
+            .is_none());
+        store.client.execute(
+            "UPDATE public.codenexus_v2_contests SET unfrozen=true WHERE contest_id='compile-contest'",
+            &[],
+        ).unwrap();
+        let diagnostic = store
+            .visible_own_compilation_diagnostic(&owner, receipt)
+            .unwrap()
+            .unwrap();
+        assert_eq!(diagnostic.text, "SyntaxError");
+        assert!(!diagnostic.truncated);
+        assert!(store
+            .visible_own_compilation_diagnostic(&other, receipt)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .own_submission_source(&other, receipt)
+            .unwrap()
+            .is_none());
     }
 }

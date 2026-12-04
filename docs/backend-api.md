@@ -1,6 +1,6 @@
 # CodeNexus HTTP 接入
 
-网页从同源的 `codenexus-web` 加载。使用 `/v2/browser/*` 管理登录状态，使用现有 `/v2/*` 读取题库、提交和查分。机器可读的接口规格见 [OpenAPI 3.1](openapi.yaml)。
+网页从同源的 `codenexus-web` 加载。使用 `/v2/browser/*` 管理登录状态，使用 `/v2/*` 读题、试跑、交题、恢复源码及管理个人收藏和题单。机器可读的接口规格见 [OpenAPI 3.1](openapi.yaml)。
 
 ## 运行
 
@@ -24,7 +24,7 @@ cargo run --locked --bin codenexus-web
 | `POST /v2/browser/session` | 发送相同结构的凭据，返回 `204`，设置会话 Cookie。再读取 bootstrap 获取身份。 |
 | `DELETE /v2/browser/session` | 返回 `204`，撤销当前 Cookie 对应会话并清除 Cookie。重复注销仍可成功。 |
 
-浏览器使用相对 URL 和同源凭据。登录设置 `__Host-codenexus_session`，属性为 `Secure; HttpOnly; SameSite=Lax; Path=/`。数据库中的会话有效期为 12 小时。使用浏览器自动附带的 `Origin`，浏览器会话写请求和使用 Cookie 鉴权的交题请求要求它与配置完全匹配。前端直接使用浏览器管理的 Cookie。对网关发送显式 `Authorization` 时，旧接口优先使用该请求头，即使其值无效。
+浏览器使用相对 URL 和同源凭据。登录设置 `__Host-codenexus_session`，属性为 `Secure; HttpOnly; SameSite=Lax; Path=/`。数据库中的会话有效期为 12 小时。浏览器会话写请求以及使用 Cookie 鉴权的交题、试跑、收藏和题单写请求，均要求浏览器自动附带的 `Origin` 与配置完全匹配。前端直接使用浏览器管理的 Cookie。对网关发送显式 `Authorization` 时，`/v2/browser/*` 以外的路由优先使用该请求头，即使其值无效。
 
 `viewer.role` 取 `student` 或 `teacher`。学生可自助注册，教师账号由可信配置流程创建。游客可读公开题面和语言配置。个人状态、详情、历史和进度以当前账号为准，教师身份自身不授予读取别人的提交的权限。站点运维与校级权限由服务端另行判定。当前唯一入口为 `practice`，游客也会收到该值。
 
@@ -61,8 +61,14 @@ async function api(path, { method = "GET", json } = {}) {
   });
   if (!response.ok) {
     const body = await response.text();
+    let error = null;
+    if (body && response.headers.get("Content-Type")?.includes("application/json")) {
+      try { error = JSON.parse(body)?.error ?? null; } catch {}
+    }
     throw Object.assign(new Error(`HTTP ${response.status}`), {
       status: response.status,
+      code: error,
+      requestId: response.headers.get("x-request-id"),
       retryAfter: response.headers.get("Retry-After"),
       body,
     });
@@ -96,24 +102,93 @@ const firstStatus = await api(statusUrl);
 
 每次主动提交创建一个请求 ID，例如 `crypto.randomUUID()`。当网络结果不确定时，保留已经发送的整个 payload 供重试，以免重读题面后把新版本和旧请求 ID 混用。
 
+## 公开样例试跑
+
+通过网关调用 `POST /v2/sample-runs`，登录身份须为学生。请求包含 `problem_id`、`revision`、`sample_id`、`language`、`source` 和 `scope`。公开练习使用 `{"kind":"practice"}`。课堂使用 `{"kind":"assignment","class_id":"…","assignment_id":"…"}`，比赛使用 `{"kind":"contest","contest_id":"…"}`。服务按当前会话和场景资格选择授权版本、公开样例和题目限额。
+
+成功时同步返回 `200`，字段为 `job_id`、`sample_id`、`result`、`input`、`expected`、`actual`、`first_different_line`、`diagnostic`。结果已持久化，可用同一账号调用 `GET /v2/sample-runs/{job_id}` 回查。文本预览为 `{text,truncated}`，最多 4096 UTF-8 字节。`actual`、`first_different_line` 和 `diagnostic` 可为 `null`。首个差异行从 1 起算，在截断预览前计算。编译错误、运行时错误和超时属于执行反馈，前端应读取 `result`。样例比较使用文本输出，正式交题可按题目的评测规则判定。试跑独立于正式队列、通过数、课堂成绩和比赛榜单。
+
+请求体上限 400 KiB，源码和执行输出上限各为 64 KiB。请求体读取限时 5 秒，网关等待执行服务响应最多 40 秒。单个账号同时执行一个试跑。失败或断线后可以再次发起请求，每次试跑使用新的服务端编号。网关未配置执行服务时返回 `404`。
+
+试跑服务用 `cargo run --locked --bin codenexus-samples` 启动，使用与网关相同的 `CODENEXUS_DATABASE_URL`。服务仅监听回环地址，`CODENEXUS_SAMPLES_ADDR` 默认 `127.0.0.1:3013`，网关的 `CODENEXUS_WEB_SAMPLES_UPSTREAM` 填写该地址。两个进程通过部署环境注入相同的 `CODENEXUS_SAMPLES_TOKEN`，长度为 32–256 个无空格的可见 ASCII 字符。配置 `CODENEXUS_PYTHON_IMAGE` 或 `CODENEXUS_CPP_IMAGE` 后，对应语言仍须在数据库中启用。全局执行位和数据库并发分别由 `CODENEXUS_SAMPLES_CONCURRENCY`、`CODENEXUS_SAMPLES_DB_CONCURRENCY` 控制，默认分别是 2 和 4。
+
+## 源码、编译诊断和个人题单
+
+通过网关读取本人源码和编译诊断，以及管理当前账号的收藏和题单。收藏和题单保存公开题目 ID，列表返回各题当前公开版本。所有题目 ID、提交 ID 和题单键均用 `encodeURIComponent` 编码成单个路径段。题单键由客户端在账号内选择，改名后仍使用原键。键和标题最多 256 UTF-8 字节，必须包含非空白内容且不能含控制字符。创建及改名使用 `Content-Type: application/json`，请求体上限 4 KiB。
+
+| 请求 | 成功响应 |
+|---|---|
+| `GET /v2/submissions/{id}/source` | `200 {problem_id,revision,language,source}`，源码和版本均来自原提交，仅本人可读。 |
+| `GET /v2/submissions/{id}/compilation-diagnostic` | `200 {text,truncated}`，仅本人当前编译失败尝试可用，赛事可见性规则仍适用。诊断缺失或不可见时返回 `404`。 |
+| `GET /v2/me/favorites` | `200 {problems,next}`。 |
+| `PUT /v2/me/favorites/{problem_id}` | `204`，重复收藏可成功。题目不可用时返回 `404`。 |
+| `DELETE /v2/me/favorites/{problem_id}` | `204`，重复移除可成功。 |
+| `GET /v2/me/problem-lists` | `200 {lists,next}`，每项为 `{key,title}`。 |
+| `POST /v2/me/problem-lists` | 发送 `{key,title}`，返回 `201 {key,title}`，键已存在时返回 `409`。 |
+| `PUT /v2/me/problem-lists/{key}` | 发送 `{title}`，返回 `204`，没有相应的本人题单时返回 `404`。 |
+| `DELETE /v2/me/problem-lists/{key}` | `204`，删除题单及其收藏关系，没有相应的本人题单时返回 `404`。 |
+| `GET /v2/me/problem-lists/{key}/problems` | `200 {problems,next}`。题单不存在或不可访问时返回空页。 |
+| `PUT /v2/me/problem-lists/{key}/problems/{problem_id}` | `204`，重复保存可成功。题单或题目不可用时返回 `404`。 |
+| `DELETE /v2/me/problem-lists/{key}/problems/{problem_id}` | `204`，重复移除可成功。 |
+
+收藏和题单列表使用 `limit` 和 `after`。`limit` 范围 1–100，默认 20。题目按 ID 升序，题单按键升序。用上一页的 `next` 作为下一页的 `after`，`null` 表示到末页。
+
+### Gemini 前端接入示例
+
+下面的代码使用前面的 `api` 帮助函数，在已经登录的同源页面中调用。选择样例后只发送题号、版本和样例 ID，页面用文本节点呈现反馈。正式提交成功后将 `submission_id` 用于恢复源码或读取编译诊断。
+
+```js
+const problem = await api("/v2/problems/plus-one");
+const sample = problem.samples[0];
+const source = "print(int(input()) + 1)\n";
+if (sample) {
+  const run = await api("/v2/sample-runs", {
+    method: "POST",
+    json: {
+      scope: { kind: "practice" },
+      problem_id: problem.problem_id,
+      revision: problem.revision,
+      sample_id: sample.id,
+      language: "python3",
+      source,
+    },
+  });
+  const savedRun = await api(`/v2/sample-runs/${encodeURIComponent(run.job_id)}`);
+  const output = document.createElement("pre");
+  output.textContent = savedRun.diagnostic?.text ?? savedRun.actual?.text ?? "";
+  document.body.append(output);
+}
+
+const favoriteUrl = `/v2/me/favorites/${encodeURIComponent(problem.problem_id)}`;
+await api(favoriteUrl, { method: "PUT" });
+const firstFavorites = await api("/v2/me/favorites?limit=20");
+
+async function restoreSubmission(submissionId) {
+  const path = `/v2/submissions/${encodeURIComponent(submissionId)}`;
+  return api(`${path}/source`);
+}
+```
+
 ## 错误处理
 
-客户端先检查 HTTP 状态。大多数错误响应为空，即使响应声明了 `application/json`，`204` 成功响应也为空。
+客户端先检查 HTTP 状态。`204` 成功响应为空。试跑、源码回访、编译诊断、收藏和题单路由在网关处理后返回 `x-request-id`。这些路由的错误体为 `{"error":"not_found","request_id":"0123456789abcdef-0000000000000001"}` 一类 JSON，`request_id` 与响应头一致。进入路由前的网关限流、容量拒绝、可信代理头校验失败，以及试跑服务未配置时的 `404` 可返回空体。旧接口的大多数错误响应为空。
 
-| 状态 | 含义 |
-|---|---|
-| `400` | 非法请求参数、JSON 或提交字段。登录和注册 JSON 上限 8 KiB，交题 JSON 上限 400 KiB，源码上限 64 KiB，按 UTF-8 字节计算。 |
-| `401` | 登录凭据错误、缺少会话，或会话无效。浏览器可以再次读取 bootstrap 更新本地身份。 |
-| `403` | 要求同源的写请求缺少正确的 `Origin`。 |
-| `404` | 题目、指定提交版本或本人记录不可见，或详情还不可用。 |
-| `408` / `413` | 读请求体超时或请求体过大。 |
-| `409` | 注册账号 ID 不可用，或交题请求 ID 已用于不同的内容。 |
-| `422` | `{"error":"language_disabled"}`。刷新语言列表。 |
-| `429` | 请求达到流量配额。按照 `Retry-After` 的秒数重试。网关分别给认证、查分和其他请求分配额度。 |
-| `502` / `503` | 网关收到了不符合登录协议的上游成功响应，或队列、数据库、上游服务暂不可用。 |
+| 状态 | 新路由错误码 | 含义 |
+|---|---|---|
+| `400` | `invalid_request` | 非法参数、JSON 或提交字段。登录和注册 JSON 上限 8 KiB，正式交题 JSON 上限 400 KiB，源码上限 64 KiB。 |
+| `401` | `unauthorized` | 登录凭据错误、缺少会话，或会话无效。浏览器可以再次读取 bootstrap 更新本地身份。 |
+| `403` | `forbidden` | 要求同源的写请求缺少正确的 `Origin`，或教师账号调用仅向学生开放的试跑接口。 |
+| `404` | `not_found` | 题目、绑定版本、公开样例或本人记录不可见，或详情及诊断尚不可用。 |
+| `405` | `method_not_allowed` | 请求方法与路由不匹配。 |
+| `408` / `413` | `request_timeout` / `payload_too_large` | 读请求体超时，或请求体或试跑源码过大。 |
+| `409` | `conflict` | 注册账号 ID 不可用、交题请求 ID 已用于不同的内容，或同账号已有相同题单键。 |
+| `415` | `unsupported_media_type` | 创建或改名题单时请求缺少 JSON 媒体类型。 |
+| `422` | `unprocessable` | 语言未启用。正式交题使用 `{"error":"language_disabled"}`。 |
+| `429` | `rate_limited` | 网关流量达到配额时按 `Retry-After` 的秒数重试。账号已有试跑正在执行时，也可等当前试跑结束再发起。 |
+| `502` / `503` | `request_failed` / `unavailable` | 网关收到了不符合登录协议的上游成功响应，或队列、数据库、上游服务暂不可用。 |
 
 API 响应使用 `Cache-Control: no-store`。若入口按真实客户端地址执行认证限流，网关只在 TCP 对端匹配 `CODENEXUS_WEB_TRUSTED_PROXY` 时信任 `X-CodeNexus-Client-IP`，该代理应覆盖客户端传入的同名请求头。
 
 ## 当前 HTTP 范围
 
-收藏和个人题单、源码回访、编译诊断、公开样例试跑、课堂、比赛管理及站点运维仍通过 Rust 内核能力接入，当前没有对应的浏览器 HTTP 契约。个人历史可出现课堂或比赛场景的记录。相关内核能力见 [Rust 后端集成](backend-integration.md#可调用入口)。
+课堂与比赛的管理、场景读题与正式交题、站点运维及历史导入由 Rust 内核提供。个人提交历史可包含课堂或比赛场景的记录。相关内核能力见 [Rust 后端集成](backend-integration.md#可调用入口)。

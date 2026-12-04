@@ -289,6 +289,198 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
+  /v2/sample-runs:
+    post:
+      operationId: runPublicSample
+      description: Runs a public sample in the authorized revision and returns persisted feedback synchronously. Student accounts only. Available through the gateway with the sample service configured.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody: { $ref: '#/components/requestBodies/SampleInput' }
+      responses:
+        '200': { $ref: '#/components/responses/SampleFeedback' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewaySampleForbidden' }
+        '404': { $ref: '#/components/responses/GatewaySampleNotFound' }
+        '408': { $ref: '#/components/responses/GatewayReadTimeout' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '422': { $ref: '#/components/responses/GatewaySampleLanguageDisabled' }
+        '429': { $ref: '#/components/responses/GatewaySampleRateLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/sample-runs/{job_id}:
+    get:
+      operationId: getOwnSampleRun
+      description: Reads persisted sample feedback for the authenticated student and owner. Available through the gateway with the sample service configured.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/SampleJobId' }]
+      responses:
+        '200': { $ref: '#/components/responses/SampleFeedback' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayStudentOnly' }
+        '404': { $ref: '#/components/responses/GatewaySampleNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/submissions/{id}/source:
+    get:
+      operationId: getOwnSubmissionSource
+      description: Returns the original source and revision for the submission owner.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/SubmissionId' }]
+      responses:
+        '200': { $ref: '#/components/responses/SubmissionSource' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/submissions/{id}/compilation-diagnostic:
+    get:
+      operationId: getOwnCompilationDiagnostic
+      description: Returns the current compilation error for the owner when visible under the contest detail policy.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/SubmissionId' }]
+      responses:
+        '200': { $ref: '#/components/responses/CompilationDiagnostic' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/me/favorites:
+    get:
+      operationId: listOwnFavorites
+      description: Lists current public revisions of saved problems in ascending problem ID order.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/After' }, { $ref: '#/components/parameters/CollectionLimit' }]
+      responses:
+        '200': { $ref: '#/components/responses/SavedProblems' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/me/favorites/{problem_id}:
+    put:
+      operationId: addOwnFavorite
+      description: Saves an available public problem. Repeating the operation succeeds.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/ShelfProblemId' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayOriginRejected' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    delete:
+      operationId: removeOwnFavorite
+      description: Removes the favorite. Repeating the operation succeeds.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/ShelfProblemId' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayOriginRejected' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/me/problem-lists:
+    get:
+      operationId: listOwnProblemLists
+      description: Lists the current account’s lists in ascending key order.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/After' }, { $ref: '#/components/parameters/CollectionLimit' }]
+      responses:
+        '200': { $ref: '#/components/responses/PersonalLists' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    post:
+      operationId: createOwnProblemList
+      description: Creates a problem list with an account-local stable key.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody: { $ref: '#/components/requestBodies/CreatePersonalList' }
+      responses:
+        '201': { $ref: '#/components/responses/ProblemListCreated' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayOriginRejected' }
+        '409': { $ref: '#/components/responses/GatewayListConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/me/problem-lists/{key}:
+    put:
+      operationId: renameOwnProblemList
+      description: Changes the title of the owner’s problem list.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/ProblemListKey' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody: { $ref: '#/components/requestBodies/RenamePersonalList' }
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayOriginRejected' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    delete:
+      operationId: deleteOwnProblemList
+      description: Deletes the owner’s problem list and its saved associations.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/ProblemListKey' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayOriginRejected' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/me/problem-lists/{key}/problems:
+    get:
+      operationId: listOwnProblemListProblems
+      description: Lists current public revisions in ascending problem ID order. Missing and inaccessible lists yield an empty page.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/ProblemListKey' }, { $ref: '#/components/parameters/After' }, { $ref: '#/components/parameters/CollectionLimit' }]
+      responses:
+        '200': { $ref: '#/components/responses/SavedProblems' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/me/problem-lists/{key}/problems/{problem_id}:
+    put:
+      operationId: addOwnProblemListProblem
+      description: Adds an available public problem to the owner’s problem list. Repeating the operation succeeds.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/ProblemListKey' }, { $ref: '#/components/parameters/ShelfProblemId' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayOriginRejected' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    delete:
+      operationId: removeOwnProblemListProblem
+      description: Removes the association. Repeating the operation succeeds.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/ProblemListKey' }, { $ref: '#/components/parameters/ShelfProblemId' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayOriginRejected' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
 components:
   securitySchemes:
     BrowserSession:
@@ -300,6 +492,38 @@ components:
       type: http
       scheme: bearer
   parameters:
+    CookieWriteOrigin:
+      name: Origin
+      in: header
+      description: Required and matched exactly when the gateway authenticates with the browser cookie.
+      schema: { type: string }
+    SampleJobId:
+      name: job_id
+      in: path
+      required: true
+      description: Server-issued ID returned by a successful sample run.
+      schema: { type: string, pattern: '^[A-Za-z0-9_-]{32}$' }
+    ShelfProblemId:
+      name: problem_id
+      in: path
+      required: true
+      description: Public problem ID encoded as one URL path segment.
+      schema: { type: string, minLength: 1, maxLength: 4096 }
+    ProblemListKey:
+      name: key
+      in: path
+      required: true
+      description: Account-local list key encoded as one URL path segment.
+      schema: { $ref: '#/components/schemas/ListText' }
+    After:
+      name: after
+      in: query
+      description: Previous page next value.
+      schema: { type: string }
+    CollectionLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
     Origin:
       name: Origin
       in: header
@@ -322,10 +546,44 @@ components:
       description: A submission_id returned by the API, encoded as a single URL path segment.
       schema: { type: string, minLength: 1 }
   headers:
+    GatewayRequestId:
+      description: Server request ID on matched sample, submission recovery, and personal collection routes. An early rejection may omit this header.
+      schema: { $ref: '#/components/schemas/GatewayRequestId' }
     SessionCookie:
       description: The __Host-codenexus_session cookie uses Secure, HttpOnly, SameSite=Lax and Path=/. Clearing it uses Max-Age=0.
       schema: { type: string }
   requestBodies:
+    SampleInput:
+      required: true
+      description: UTF-8 JSON up to 400 KiB. Source is limited to 64 KiB in UTF-8.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SampleInput' }
+          example:
+            scope: { kind: practice }
+            problem_id: plus-one
+            revision: r1
+            sample_id: example-1
+            language: python3
+            source: "print(int(input()) + 1)\n"
+    CreatePersonalList:
+      required: true
+      description: UTF-8 JSON up to 4 KiB.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PersonalList' }
+          example: { key: review, title: Review this week }
+    RenamePersonalList:
+      required: true
+      description: UTF-8 JSON up to 4 KiB.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [title]
+            properties:
+              title: { $ref: '#/components/schemas/ListText' }
     Credentials:
       required: true
       description: UTF-8 JSON up to 8 KiB.
@@ -334,6 +592,182 @@ components:
           schema: { $ref: '#/components/schemas/Credentials' }
           example: { id: demo-student, password: demo-password }
   responses:
+    SampleFeedback:
+      description: Completed public sample feedback.
+      headers: &gatewayHeaders
+        x-request-id: { $ref: '#/components/headers/GatewayRequestId' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SampleExecution' }
+    GatewaySampleRateLimited:
+      description: An active run already exists for the account. Early gateway rate limiting returns an empty body with Retry-After.
+      headers:
+        x-request-id: { $ref: '#/components/headers/GatewayRequestId' }
+        Retry-After:
+          description: Seconds until retry when the gateway rate limit was reached.
+          schema: { type: integer, minimum: 0 }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: rate_limited }
+    GatewayAdmissionLimited:
+      description: Early gateway rate limit reached. Empty body.
+      headers:
+        Retry-After:
+          description: Seconds until retry.
+          schema: { type: integer, minimum: 0 }
+    GatewayInvalid:
+      description: Invalid input. Early gateway rejection for an invalid trusted proxy client IP may return an empty body.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: invalid_request }
+    GatewayUnauthorized:
+      description: Missing or invalid session.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: unauthorized }
+    GatewaySampleForbidden:
+      description: Student account and configured Origin for cookie-authenticated writes required.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: forbidden }
+    GatewayStudentOnly:
+      description: Student accounts only.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: forbidden }
+    GatewayOriginRejected:
+      description: Missing or mismatched Origin.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: forbidden }
+    GatewayNotFound:
+      description: Resource does not exist or is inaccessible.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: not_found }
+    GatewaySampleNotFound:
+      description: Resource does not exist or is inaccessible. An unconfigured sample service returns an empty body.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: not_found }
+    GatewayReadTimeout:
+      description: Request body read timed out.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: request_timeout }
+    GatewayBodyTooLarge:
+      description: Request body or sample source exceeds the applicable limit.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: payload_too_large }
+    GatewayUnavailable:
+      description: Service temporarily unavailable or overloaded. Early gateway admission rejection returns an empty body.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: unavailable }
+    GatewaySampleLanguageDisabled:
+      description: Language disabled in the database or unavailable on the sample executor.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: unprocessable }
+    GatewayListConflict:
+      description: The account already has a list with that key.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: conflict }
+    GatewayJsonRequired:
+      description: A JSON Content-Type is required.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+            properties:
+              error: { const: unsupported_media_type }
+    SubmissionSource:
+      description: Original source of the owner's submission.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SubmissionSource' }
+    CompilationDiagnostic:
+      description: Visible compiler diagnostic of the current attempt.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/TextPreview' }
+    SavedProblems:
+      description: Current public revisions of saved problems.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CatalogPage' }
+    PersonalLists:
+      description: The current account's problem lists.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PersonalListsPage' }
+    ProblemListCreated:
+      description: Problem list created.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/PersonalList' }
+    NoContent:
+      description: Operation succeeded. Empty body.
+      headers: *gatewayHeaders
     EmptyObject:
       description: Success.
       content:
@@ -361,6 +795,103 @@ components:
           schema: { type: integer, minimum: 0 }
     Unavailable: { description: Temporarily unavailable or overloaded. Empty body. }
   schemas:
+    GatewayRequestId:
+      type: string
+      pattern: '^[0-9a-f]{16}-[0-9a-f]{16}$'
+    GatewayError:
+      type: object
+      additionalProperties: false
+      required: [error, request_id]
+      properties:
+        error:
+          type: string
+          enum: [invalid_request, unauthorized, forbidden, not_found, conflict, method_not_allowed, payload_too_large, request_timeout, unsupported_media_type, unprocessable, rate_limited, unavailable, request_failed]
+        request_id:
+          $ref: '#/components/schemas/GatewayRequestId'
+          description: Same value as the x-request-id response header.
+    ListText:
+      type: string
+      minLength: 1
+      maxLength: 256
+      description: Contains non-whitespace text without control characters. Up to 256 UTF-8 bytes.
+    PersonalList:
+      type: object
+      additionalProperties: false
+      required: [key, title]
+      properties:
+        key: { $ref: '#/components/schemas/ListText' }
+        title: { $ref: '#/components/schemas/ListText' }
+    PersonalListsPage:
+      type: object
+      required: [lists, next]
+      properties:
+        lists: { type: array, items: { $ref: '#/components/schemas/PersonalList' } }
+        next: { type: [string, 'null'] }
+    SubmissionSource:
+      type: object
+      required: [problem_id, revision, language, source]
+      properties:
+        problem_id: { type: string }
+        revision: { type: string }
+        language: { $ref: '#/components/schemas/Language' }
+        source: { type: string }
+    SampleIdentifier:
+      type: string
+      minLength: 1
+      description: Contains non-whitespace text without NUL.
+    SampleScope:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind: { const: practice }
+        - type: object
+          additionalProperties: false
+          required: [kind, class_id, assignment_id]
+          properties:
+            kind: { const: assignment }
+            class_id: { $ref: '#/components/schemas/SampleIdentifier' }
+            assignment_id: { $ref: '#/components/schemas/SampleIdentifier' }
+        - type: object
+          additionalProperties: false
+          required: [kind, contest_id]
+          properties:
+            kind: { const: contest }
+            contest_id: { $ref: '#/components/schemas/SampleIdentifier' }
+    SampleInput:
+      type: object
+      additionalProperties: false
+      required: [problem_id, revision, sample_id, language, source, scope]
+      properties:
+        problem_id: { $ref: '#/components/schemas/SampleIdentifier' }
+        revision: { $ref: '#/components/schemas/SampleIdentifier' }
+        sample_id: { $ref: '#/components/schemas/SampleIdentifier' }
+        language: { $ref: '#/components/schemas/Language' }
+        source: { type: string, minLength: 1, description: Nonblank source with a maximum of 64 KiB in UTF-8. }
+        scope: { $ref: '#/components/schemas/SampleScope' }
+    TextPreview:
+      type: object
+      required: [text, truncated]
+      properties:
+        text: { type: string, maxLength: 4096, description: Up to 4096 UTF-8 bytes. }
+        truncated: { type: boolean }
+    NullableTextPreview:
+      oneOf:
+        - $ref: '#/components/schemas/TextPreview'
+        - type: 'null'
+    SampleExecution:
+      type: object
+      required: [job_id, sample_id, result, input, expected, actual, first_different_line, diagnostic]
+      properties:
+        job_id: { type: string }
+        sample_id: { type: string }
+        result: { $ref: '#/components/schemas/RunResult' }
+        input: { $ref: '#/components/schemas/TextPreview' }
+        expected: { $ref: '#/components/schemas/TextPreview' }
+        actual: { $ref: '#/components/schemas/NullableTextPreview' }
+        first_different_line: { type: [integer, 'null'], minimum: 1, description: One-based line number before preview truncation. }
+        diagnostic: { $ref: '#/components/schemas/NullableTextPreview' }
     Credentials:
       type: object
       additionalProperties: false
