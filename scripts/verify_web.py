@@ -157,7 +157,7 @@ def verify(address, origin, database_url, sql):
     request("POST", SESSION, 401, payload=ALICE | {"password": "incorrect"}, headers=same_origin)
     alice = login(ALICE)
     bob = login(BOB)
-    viewer = {"viewer": {"id": ALICE["id"], "role": "student"}, "entries": ["practice"]}
+    viewer = {"viewer": {"id": ALICE["id"], "role": "student"}, "entries": ["practice", "classroom"]}
     assert get(BOOTSTRAP, alice) == viewer
 
     wrong = {

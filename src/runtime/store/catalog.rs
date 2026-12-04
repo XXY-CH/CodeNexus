@@ -52,9 +52,9 @@ pub(super) fn entry(row: &postgres::Row) -> Result<CatalogEntry> {
 }
 
 mod authoring;
-pub(crate) use authoring::authorize_problem_binding;
 use authoring::lock_problem;
-pub use authoring::{DraftDetail, ProblemPublication, TeacherRevision};
+pub(crate) use authoring::{authorize_problem_binding, ProblemBindingUnavailable};
+pub use authoring::{AuthoringError, DraftDetail, ProblemPublication, TeacherRevision};
 
 fn detail(row: &postgres::Row) -> Result<ProblemDetail> {
     Ok(ProblemDetail {

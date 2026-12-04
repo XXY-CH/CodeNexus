@@ -180,7 +180,7 @@ async fn body<T: serde::de::DeserializeOwned>(state: &WebState, request: Request
         })
 }
 
-fn valid_escapes(value: &str) -> bool {
+pub(super) fn valid_escapes(value: &str) -> bool {
     value.bytes().enumerate().all(|(index, byte)| {
         byte != b'%'
             || value

@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_assignments (
 
 ALTER TABLE public.codenexus_v2_submissions
     ADD COLUMN IF NOT EXISTS class_id text,
-    ADD COLUMN IF NOT EXISTS assignment_id text;
+    ADD COLUMN IF NOT EXISTS assignment_id text,
+    ADD COLUMN IF NOT EXISTS assignment_request_key text;
 
 -- The original public rows have NULL scope in both columns.
 DO $$
@@ -75,6 +76,10 @@ $$;
 CREATE INDEX IF NOT EXISTS codenexus_v2_assignment_submissions
     ON public.codenexus_v2_submissions (class_id, assignment_id, learner_id)
     WHERE class_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS codenexus_v2_assignment_request
+    ON public.codenexus_v2_submissions (class_id, assignment_id, learner_id, assignment_request_key)
+    WHERE assignment_request_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS public.codenexus_v2_contests (
     contest_id text PRIMARY KEY,

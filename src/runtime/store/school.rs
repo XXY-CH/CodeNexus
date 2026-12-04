@@ -23,6 +23,26 @@ pub struct MyClass {
     pub teachers: Vec<String>,
 }
 
+#[derive(Debug)]
+pub enum SchoolRosterError {
+    AccessDenied,
+    InvalidMembers,
+    Publication(RosterError),
+}
+
+impl std::fmt::Display for SchoolRosterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AccessDenied => formatter.write_str("school access denied"),
+            Self::InvalidMembers => formatter
+                .write_str("school members must be enabled accounts with the expected roles"),
+            Self::Publication(error) => write!(formatter, "roster publication rejected: {error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for SchoolRosterError {}
+
 enum Publication {
     Initialize(Vec<ClassRoster>),
     Regroup(Vec<ClassRoster>),
@@ -103,9 +123,40 @@ impl Store {
         let mut rosters = SchoolRosters::default();
         rosters
             .initialize(scope.clone(), decode_classes(row.get(0))?)
-            .map_err(roster_error)?;
+            .map_err(|error| format!("roster publication rejected: {error:?}"))?;
         let snapshot = rosters.snapshot(scope).ok_or("missing published roster")?;
         self.publish_assignment(actor, snapshot, label, assignment)
+    }
+
+    /// Resolve an opaque class ID through the teacher's actual roster membership.
+    pub fn publish_roster_assignment_in_class(
+        &mut self,
+        actor: &Principal,
+        class_id: &str,
+        assignment: super::AssignmentDefinition<'_>,
+    ) -> Result<super::AssignmentDetail> {
+        if actor.role() != crate::identity::Role::Teacher {
+            return Err(super::AssignmentPublishError::ClassNotFound.into());
+        }
+        let class = self
+            .my_classes(actor, None)?
+            .into_iter()
+            .find(|class| class.class_id == class_id)
+            .ok_or(super::AssignmentPublishError::ClassNotFound)?;
+        let scope = RosterScope {
+            school_id: class.school_id,
+            academic_year: class.academic_year,
+            grade: stored_grade(class.grade.into())?,
+        };
+        let published_id =
+            self.publish_roster_assignment(actor, &scope, parse_label(&class.label)?, assignment)?;
+        Ok(super::AssignmentDetail {
+            class_id: published_id,
+            assignment_id: assignment.assignment_id.into(),
+            problem_id: assignment.problem_id.into(),
+            revision: assignment.revision.into(),
+            deadline: assignment.deadline,
+        })
     }
 
     /// Trusted provisioning entry point. An empty list revokes the school's grants.
@@ -150,7 +201,7 @@ impl Store {
         lock_school(&mut tx, &scope.school_id)?;
         let grants = load_grants(&mut tx, &scope.school_id)?;
         if !grants.can_administer(actor, &scope.school_id) {
-            return Err("school access denied".into());
+            return Err(SchoolRosterError::AccessDenied.into());
         }
         let snapshot = load_rosters(&mut tx, &scope.school_id)?
             .snapshot(scope)
@@ -200,7 +251,7 @@ impl Store {
         lock_school(&mut tx, &scope.school_id)?;
         let grants = load_grants(&mut tx, &scope.school_id)?;
         if !grants.can_administer(actor, &scope.school_id) {
-            return Err("school access denied".into());
+            return Err(SchoolRosterError::AccessDenied.into());
         }
         // Keep account role/enabled changes ordered with publication.
         verify_accounts(
@@ -211,7 +262,7 @@ impl Store {
         let mut rosters = load_rosters(&mut tx, &scope.school_id)?;
         let administration = rosters
             .administer(actor, &grants, scope)
-            .map_err(|_| "school access denied")?;
+            .map_err(|_| SchoolRosterError::AccessDenied)?;
         let (operation, next_grade, validation) = match publication {
             Publication::Initialize(classes) => {
                 ("initialize", None, administration.initialize(classes))
@@ -225,7 +276,7 @@ impl Store {
                 administration.promote(teachers),
             ),
         };
-        validation.map_err(roster_error)?;
+        validation.map_err(SchoolRosterError::Publication)?;
         let destination = match next_grade {
             Some(grade) => RosterScope {
                 school_id: scope.school_id.clone(),
@@ -251,7 +302,7 @@ impl Store {
         )?;
         if let Some(existing) = existing {
             if existing.get::<_, &str>(0) != operation {
-                return Err(roster_error(RosterError::PublishedConflict));
+                return Err(SchoolRosterError::Publication(RosterError::PublishedConflict).into());
             }
         } else {
             let students = snapshot
@@ -326,7 +377,7 @@ fn verify_accounts(
         }
     }
     if valid_students != *students || valid_teachers != *teachers {
-        return Err("school members must be enabled accounts with the expected roles".into());
+        return Err(SchoolRosterError::InvalidMembers.into());
     }
     Ok(())
 }
@@ -361,7 +412,7 @@ fn load_rosters(tx: &mut Transaction<'_>, school_id: &str) -> Result<SchoolRoste
             ),
             _ => return Err("invalid stored roster publication".into()),
         }
-        .map_err(roster_error)?;
+        .map_err(|error| format!("roster publication rejected: {error:?}"))?;
         let snapshot = rosters.snapshot(&scope).ok_or("stored roster missing")?;
         if encode_classes(snapshot)? != encode_class_rows(classes)? {
             return Err("stored roster does not match its publication".into());
@@ -440,8 +491,4 @@ fn parse_label(label: &str) -> Result<ClassLabel> {
     } else {
         ClassLabel::Numeric(label.parse()?)
     })
-}
-
-fn roster_error(error: RosterError) -> crate::runtime::RuntimeError {
-    format!("roster publication rejected: {error:?}").into()
 }

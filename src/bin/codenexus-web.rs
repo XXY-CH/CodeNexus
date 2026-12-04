@@ -24,12 +24,20 @@ use url::{Host, Url};
 mod admission;
 #[path = "web/api_errors.rs"]
 mod api_errors;
+#[path = "web/authoring.rs"]
+mod authoring;
 #[path = "web/browser.rs"]
 mod browser;
+#[path = "web/operations.rs"]
+mod operations;
 #[path = "web/personal.rs"]
 mod personal;
 #[path = "web/proxy.rs"]
 mod proxy;
+#[path = "web/rosters.rs"]
+mod rosters;
+#[path = "web/teaching.rs"]
+mod teaching;
 
 use admission::{Admission, IpAdmission};
 use browser::BrowserService;
@@ -333,7 +341,11 @@ async fn main() -> Result<()> {
         setting("CODENEXUS_WEB_STORE_QUEUE", 64, 4096)?,
     )?;
     let samples = sample_proxy()?;
-    let mut router = personal::router();
+    let mut router = personal::router()
+        .merge(authoring::router())
+        .merge(rosters::router())
+        .merge(teaching::router())
+        .merge(operations::router());
     if samples.is_some() {
         router = router.merge(
             Router::new()

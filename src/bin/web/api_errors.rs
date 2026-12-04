@@ -14,6 +14,9 @@ use serde_json::json;
 static INSTANCE: LazyLock<u64> = LazyLock::new(|| OsRng.next_u64());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone)]
+pub(super) struct ErrorCode(pub(super) &'static str);
+
 /// Keep the v1-compatible proxy responses intact and give new handlers one error contract.
 pub(super) async fn format_response(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
@@ -24,7 +27,7 @@ pub(super) async fn format_response(request: Request, next: Next) -> Response {
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     );
     if status.is_client_error() || status.is_server_error() {
-        let code = match status {
+        let fallback = match status {
             StatusCode::BAD_REQUEST => "invalid_request",
             StatusCode::UNAUTHORIZED => "unauthorized",
             StatusCode::FORBIDDEN => "forbidden",
@@ -39,6 +42,10 @@ pub(super) async fn format_response(request: Request, next: Next) -> Response {
             StatusCode::SERVICE_UNAVAILABLE => "unavailable",
             _ => "request_failed",
         };
+        let code = response
+            .extensions()
+            .get::<ErrorCode>()
+            .map_or(fallback, |code| code.0);
         let body = Json(json!({"error":code,"request_id":id}))
             .into_response()
             .into_body();

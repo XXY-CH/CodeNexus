@@ -481,6 +481,529 @@ paths:
         '403': { $ref: '#/components/responses/GatewayOriginRejected' }
         '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
         '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/teacher/problems:
+    get:
+      operationId: listAuthoredProblems
+      description: Lists problem IDs owned by the authenticated teacher.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/After' }, { $ref: '#/components/parameters/CollectionLimit' }]
+      responses:
+        '200':
+          description: Successful response.
+          headers: &gatewayHeaders
+            x-request-id: { $ref: '#/components/headers/GatewayRequestId' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthoredProblemsPage' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/teacher/problems/{id}/revisions:
+    parameters: [{ $ref: '#/components/parameters/ProblemId' }]
+    get:
+      operationId: listAuthoredRevisions
+      description: Lists revisions owned by the authenticated teacher.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/After' }, { $ref: '#/components/parameters/CollectionLimit' }]
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthoredRevisionsPage' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/teacher/problems/{id}/draft:
+    parameters: [{ $ref: '#/components/parameters/ProblemId' }]
+    get:
+      operationId: getProblemDraft
+      description: Reads the teacher's own draft including hidden cases.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/AuthorRevision' }]
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthoredProblemDetail' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    put:
+      operationId: saveProblemDraft
+      description: Saves a text-judged problem draft.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/AuthorRevision' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProblemDraftInput' }
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '408': { $ref: '#/components/responses/GatewayReadTimeout' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/teacher/problems/{id}/revisions/{revision}:
+    parameters: [{ $ref: '#/components/parameters/ProblemId' }, { $ref: '#/components/parameters/RevisionId' }]
+    get:
+      operationId: getAuthoredRevision
+      description: Reads the teacher's own published revision including hidden cases.
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthoredProblemDetail' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/teacher/problems/{id}/publish:
+    parameters: [{ $ref: '#/components/parameters/ProblemId' }]
+    post:
+      operationId: publishProblemDraft
+      description: Publishes the draft with the requested visibility.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/AuthorRevision' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PublicationInput' }
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/teacher/problems/{id}/publication:
+    parameters: [{ $ref: '#/components/parameters/ProblemId' }]
+    put:
+      operationId: setProblemPublication
+      description: Changes visibility of an already published revision.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/AuthorRevision' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PublicationInput' }
+      responses:
+        '204': { $ref: '#/components/responses/NoContent' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/schools/{school_id}/rosters/{academic_year}/{grade}:
+    parameters: [{ $ref: '#/components/parameters/SchoolId' }, { $ref: '#/components/parameters/RosterYear' }, { $ref: '#/components/parameters/GradeLevel' }]
+    get:
+      operationId: getRoster
+      description: Reads a published roster snapshot as a school administrator.
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RosterSnapshot' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    post:
+      operationId: initializeRoster
+      description: Publishes the initial roster snapshot.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RosterInput' }
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RosterSnapshot' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/schools/{school_id}/rosters/{academic_year}/{grade}/regroup:
+    parameters: [{ $ref: '#/components/parameters/SchoolId' }, { $ref: '#/components/parameters/RosterYear' }, { $ref: '#/components/parameters/GradeLevel' }]
+    post:
+      operationId: regroupRoster
+      description: Reads a grade 10 source and publishes a grade 11 roster for the following academic year.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RosterInput' }
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RosterSnapshot' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/schools/{school_id}/rosters/{academic_year}/{grade}/promote:
+    parameters: [{ $ref: '#/components/parameters/SchoolId' }, { $ref: '#/components/parameters/RosterYear' }, { $ref: '#/components/parameters/GradeLevel' }]
+    post:
+      operationId: promoteRoster
+      description: Reads a grade 11 source and publishes a grade 12 roster for the following academic year.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PromotionInput' }
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RosterSnapshot' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/me/classes:
+    get:
+      operationId: listMyClasses
+      description: Lists classes where the current account is a student or teacher.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/ClassYear' }]
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MyClasses' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }]
+    get:
+      operationId: listClassAssignments
+      description: Lists assignments visible to the current account in the class.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/After' }, { $ref: '#/components/parameters/CollectionLimit' }]
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentPage' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    post:
+      operationId: publishAssignment
+      description: Publishes a version-bound assignment as a teacher in the class roster.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssignmentInput' }
+      responses:
+        '201':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentDetail' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
+    get:
+      operationId: getAssignment
+      description: Reads metadata from the assignment snapshot.
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentDetail' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}/problem:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
+    get:
+      operationId: getAssignmentProblem
+      description: Reads the bound problem revision with public samples.
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemDetail' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}/grade:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
+    get:
+      operationId: getMyAssignmentGrade
+      description: Reads the student's own assignment grade.
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LearnerAssignmentReport' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}/report:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
+    get:
+      operationId: getAssignmentReport
+      description: Reads the assignment's learner grades as an authorized teacher.
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentReport' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}/report.csv:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
+    get:
+      operationId: getAssignmentReportCsv
+      description: Downloads grades as CSV as an authorized teacher.
+      security: *requiredAuth
+      responses:
+        '200': { $ref: '#/components/responses/AssignmentCsv' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}/learners/{learner}/submissions:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }, { $ref: '#/components/parameters/LearnerId' }]
+    get:
+      operationId: getAssignmentSubmissionHistory
+      description: Reads submission history as the learner or an authorized teacher in the assignment snapshot.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/BeforeAt' }, { $ref: '#/components/parameters/BeforeId' }, { $ref: '#/components/parameters/CollectionLimit' }]
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentHistoryPage' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}/submissions:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
+    post:
+      operationId: submitAssignment
+      description: Queues a student submission against the bound assignment revision and reuses the receipt on a matching retry.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssignmentSubmissionInput' }
+      responses:
+        '202':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentReceipt' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '422': { $ref: '#/components/responses/ClassroomLanguageDisabled' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}/submissions/{id}/source:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }, { $ref: '#/components/parameters/SubmissionId' }]
+    get:
+      operationId: getAssignmentSubmissionSource
+      description: Reads the original source for a submission in the assignment as an authorized teacher.
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentSubmissionSource' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/ops/submissions/{id}:
+    parameters: [{ $ref: '#/components/parameters/SubmissionId' }]
+    get:
+      operationId: getOperationalSubmission
+      description: Queries a submission under an explicit school scope or the default site scope.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/OperationSchool' }]
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperationalSubmission' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/ops/submissions/{id}/rejudge:
+    parameters: [{ $ref: '#/components/parameters/SubmissionId' }]
+    post:
+      operationId: rejudgeSubmission
+      description: Requeues the existing submission or confirms a matching prior request.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/OperationSchool' }, { $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RejudgeInput' }
+      responses:
+        '200':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RejudgeReceipt' }
+        '202':
+          description: Successful response.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RejudgeReceipt' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '408': { $ref: '#/components/responses/GatewayReadTimeout' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+        '415': { $ref: '#/components/responses/GatewayJsonRequired' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
 components:
   securitySchemes:
     BrowserSession:
@@ -492,6 +1015,70 @@ components:
       type: http
       scheme: bearer
   parameters:
+    AuthorRevision:
+      name: revision
+      in: query
+      required: true
+      schema: { type: string, minLength: 1 }
+    RevisionId:
+      name: revision
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
+    SchoolId:
+      name: school_id
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
+    OperationSchool:
+      name: school_id
+      in: query
+      description: Limits operation to classroom submissions in this school. Omission selects site scope.
+      schema: { type: string, minLength: 1 }
+    RosterYear:
+      name: academic_year
+      in: path
+      required: true
+      schema: &academicYear { type: integer, minimum: 1, maximum: 4294967295 }
+    ClassYear:
+      name: academic_year
+      in: query
+      schema: *academicYear
+    GradeLevel:
+      name: grade
+      in: path
+      required: true
+      schema: &grade { type: integer, enum: [10, 11, 12] }
+    ClassId:
+      name: class
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
+    AssignmentId:
+      name: assignment
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
+    LearnerId:
+      name: learner
+      in: path
+      required: true
+      schema: { type: string, minLength: 1 }
+    BeforeAt:
+      name: before_at
+      in: query
+      description: Previous page next.received_at. Supply with before_id.
+      schema: &unixSeconds { type: integer, format: int64 }
+    BeforeId:
+      name: before_id
+      in: query
+      description: Previous page next.submission_id. Supply with before_at.
+      schema: { type: string, minLength: 1 }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: &requestKey { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9._-]+$' }
     CookieWriteOrigin:
       name: Origin
       in: header
@@ -592,10 +1179,37 @@ components:
           schema: { $ref: '#/components/schemas/Credentials' }
           example: { id: demo-student, password: demo-password }
   responses:
+    GatewayForbidden:
+      description: The account lacks the required role or grant, or the gateway rejected the Origin.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/GatewayError' }
+    GatewayConflict:
+      description: The requested write conflicts with stored state or a prior request.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/GatewayError' }
+    ClassroomLanguageDisabled:
+      description: The selected submission language is disabled.
+      headers: *gatewayHeaders
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/GatewayError' }
+    AssignmentCsv:
+      description: UTF-8 grades export.
+      headers:
+        <<: *gatewayHeaders
+        Content-Disposition:
+          schema: { type: string }
+          example: 'attachment; filename="assignment-grades.csv"'
+      content:
+        text/csv:
+          schema: { type: string }
     SampleFeedback:
       description: Completed public sample feedback.
-      headers: &gatewayHeaders
-        x-request-id: { $ref: '#/components/headers/GatewayRequestId' }
+      headers: *gatewayHeaders
       content:
         application/json:
           schema: { $ref: '#/components/schemas/SampleExecution' }
@@ -795,6 +1409,255 @@ components:
           schema: { type: integer, minimum: 0 }
     Unavailable: { description: Temporarily unavailable or overloaded. Empty body. }
   schemas:
+    AuthoredProblemsPage:
+      type: object
+      required: [problems, next]
+      properties:
+        problems: { type: array, items: { type: string } }
+        next: &nextId { type: [string, 'null'] }
+    AuthoredRevisionsPage:
+      type: object
+      required: [revisions, next]
+      properties:
+        revisions:
+          type: array
+          items:
+            type: object
+            required: [revision, title, published, public_at]
+            properties:
+              revision: { type: string }
+              title: { type: string }
+              published: { type: boolean }
+              public_at: { type: [integer, 'null'], format: int64 }
+        next: *nextId
+    TestCase:
+      type: object
+      required: [input, expected]
+      properties:
+        input: { type: string }
+        expected: { type: string }
+    Sample:
+      type: object
+      required: [id, input, expected]
+      properties:
+        id: { type: string }
+        input: { type: string }
+        expected: { type: string }
+    ProblemLimits:
+      type: object
+      required: [time_ms, memory_mib]
+      properties:
+        time_ms: { type: integer, minimum: 50, maximum: 10000 }
+        memory_mib: { type: integer, minimum: 16, maximum: 512 }
+    Subtask:
+      type: object
+      required: [case_count, score_basis_points]
+      properties:
+        case_count: { type: integer, minimum: 1, maximum: 256 }
+        score_basis_points: { type: integer, minimum: 1, maximum: 10000 }
+    AuthoredProblemDetail:
+      type: object
+      required: [problem, hidden_cases, subtasks]
+      properties:
+        problem: { $ref: '#/components/schemas/ProblemDetail' }
+        hidden_cases: &hiddenCases { type: array, maxItems: 256, items: { $ref: '#/components/schemas/TestCase' } }
+        subtasks: &subtasks { type: array, items: { $ref: '#/components/schemas/Subtask' } }
+    ProblemDraftInput:
+      type: object
+      additionalProperties: false
+      required: [title, statement, difficulty]
+      properties:
+        title: { type: string }
+        statement: { type: string }
+        difficulty: { $ref: '#/components/schemas/Difficulty' }
+        tags: { type: array, items: { type: string } }
+        samples: { type: array, items: { $ref: '#/components/schemas/Sample' } }
+        hidden_cases: *hiddenCases
+        limits:
+          default: { time_ms: 2000, memory_mib: 128 }
+          oneOf:
+            - $ref: '#/components/schemas/ProblemLimits'
+            - type: 'null'
+        subtasks: *subtasks
+    PublicationInput:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [visibility]
+          properties:
+            visibility: { enum: [scoped, public_now] }
+        - type: object
+          additionalProperties: false
+          required: [visibility, public_at]
+          properties:
+            visibility: { const: public_at }
+            public_at: *unixSeconds
+    RosterClassInput:
+      type: object
+      required: [label, students, teachers]
+      properties:
+        label: &classLabel { type: string, description: Numeric for grade 10 and stream-prefixed for grades 11 and 12. }
+        students: &accountIds { type: array, items: { type: string } }
+        teachers: *accountIds
+    RosterInput:
+      type: object
+      required: [classes]
+      properties:
+        classes: { type: array, items: { $ref: '#/components/schemas/RosterClassInput' } }
+    PromotionInput:
+      type: object
+      required: [teachers]
+      properties:
+        teachers:
+          type: array
+          items:
+            type: object
+            required: [label, teachers]
+            properties:
+              label: *classLabel
+              teachers: *accountIds
+    RosterSnapshot:
+      type: object
+      required: [school_id, academic_year, grade, classes]
+      properties:
+        school_id: { type: string }
+        academic_year: *academicYear
+        grade: *grade
+        classes:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/RosterClassInput'
+              - type: object
+                required: [class_id]
+                properties:
+                  class_id: { type: string }
+    MyClasses:
+      type: object
+      required: [classes]
+      properties:
+        classes:
+          type: array
+          items:
+            type: object
+            required: [class_id, school_id, academic_year, grade, label, teachers]
+            properties:
+              class_id: { type: string }
+              school_id: { type: string }
+              academic_year: *academicYear
+              grade: *grade
+              label: *classLabel
+              teachers: *accountIds
+    AssignmentInput:
+      type: object
+      required: [assignment_id, problem_id, revision, deadline]
+      properties:
+        assignment_id: { type: string }
+        problem_id: { type: string }
+        revision: { type: string }
+        deadline: { type: integer, format: int64, minimum: 0, maximum: 253402300799, description: Unix epoch seconds. }
+    AssignmentDetail:
+      allOf:
+        - $ref: '#/components/schemas/AssignmentInput'
+        - type: object
+          required: [class_id]
+          properties:
+            class_id: { type: string }
+    AssignmentPage:
+      type: object
+      required: [assignments, next]
+      properties:
+        assignments: { type: array, items: { $ref: '#/components/schemas/AssignmentDetail' } }
+        next: *nextId
+    AssignmentGrade:
+      type: object
+      required: [submission_id, received_at, result, score_basis_points]
+      properties:
+        submission_id: { type: string }
+        received_at: *unixSeconds
+        result: { $ref: '#/components/schemas/RunResult' }
+        score_basis_points: { type: integer, minimum: 0, maximum: 10000 }
+    LearnerAssignmentReport:
+      type: object
+      required: [learner_id, has_submission, has_pending, has_system_error, on_time, late]
+      properties:
+        learner_id: { type: string }
+        has_submission: { type: boolean }
+        has_pending: { type: boolean }
+        has_system_error: { type: boolean }
+        on_time: &optionalAssignmentGrade
+          oneOf:
+            - $ref: '#/components/schemas/AssignmentGrade'
+            - type: 'null'
+        late: *optionalAssignmentGrade
+    AssignmentReport:
+      allOf:
+        - $ref: '#/components/schemas/AssignmentDetail'
+        - type: object
+          required: [learners]
+          properties:
+            learners: { type: array, items: { $ref: '#/components/schemas/LearnerAssignmentReport' } }
+    AssignmentHistoryPage:
+      type: object
+      required: [entries, next]
+      properties:
+        entries: { type: array, items: { $ref: '#/components/schemas/HistoryEntry' } }
+        next:
+          type: [object, 'null']
+          required: [received_at, submission_id]
+          properties:
+            received_at: *unixSeconds
+            submission_id: { type: string }
+    AssignmentSubmissionSource:
+      type: object
+      required: [submission_id, learner_id, received_at, language, source]
+      properties:
+        submission_id: { type: string }
+        learner_id: { type: string }
+        received_at: *unixSeconds
+        language: { $ref: '#/components/schemas/Language' }
+        source: { type: string }
+    AssignmentSubmissionInput:
+      type: object
+      additionalProperties: false
+      required: [language, source]
+      properties:
+        language: { $ref: '#/components/schemas/Language' }
+        source: { type: string, minLength: 1, description: Nonblank source with a maximum of 64 KiB in UTF-8. }
+    AssignmentReceipt:
+      type: object
+      required: [submission_id]
+      properties:
+        submission_id: { type: string }
+    OperationalSubmission:
+      allOf:
+        - $ref: '#/components/schemas/SubmissionStatus'
+        - type: object
+          required: [judge_revision, language, attempts, rejudge_count, fault_count, last_fault]
+          properties:
+            judge_revision: { type: string }
+            language: { $ref: '#/components/schemas/Language' }
+            attempts: { type: integer, format: int64 }
+            rejudge_count: { type: integer, format: int64 }
+            fault_count: { type: integer, format: int64 }
+            last_fault:
+              type: [object, 'null']
+              required: [attempt, reason, recorded_at]
+              properties:
+                attempt: { type: integer, format: int64 }
+                reason: { type: string }
+                recorded_at: { type: [integer, 'null'], format: int64 }
+    RejudgeInput:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id: *requestKey
+    RejudgeReceipt:
+      type: object
+      required: [outcome]
+      properties:
+        outcome: { enum: [requeued, already_requested] }
     GatewayRequestId:
       type: string
       pattern: '^[0-9a-f]{16}-[0-9a-f]{16}$'
@@ -805,7 +1668,7 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unauthorized, forbidden, not_found, conflict, method_not_allowed, payload_too_large, request_timeout, unsupported_media_type, unprocessable, rate_limited, unavailable, request_failed]
+          enum: [invalid_request, unauthorized, forbidden, not_found, conflict, method_not_allowed, payload_too_large, request_timeout, unsupported_media_type, unprocessable, language_disabled, rate_limited, unavailable, request_failed]
         request_id:
           $ref: '#/components/schemas/GatewayRequestId'
           description: Same value as the x-request-id response header.
@@ -913,7 +1776,7 @@ components:
                 role: { type: string, enum: [student, teacher] }
         entries:
           type: array
-          items: { const: practice }
+          items: { enum: [practice, classroom, authoring] }
     Language:
       type: string
       enum: [python3, cpp]
@@ -958,19 +1821,8 @@ components:
             statement: { type: string }
             samples:
               type: array
-              items:
-                type: object
-                required: [id, input, expected]
-                properties:
-                  id: { type: string }
-                  input: { type: string }
-                  expected: { type: string }
-            limits:
-              type: object
-              required: [time_ms, memory_mib]
-              properties:
-                time_ms: { type: integer, minimum: 50, maximum: 10000 }
-                memory_mib: { type: integer, minimum: 16, maximum: 512 }
+              items: { $ref: '#/components/schemas/Sample' }
+            limits: { $ref: '#/components/schemas/ProblemLimits' }
     RunResult:
       type: string
       enum: [accepted, wrong_answer, time_limit_exceeded, memory_limit_exceeded, runtime_error, compilation_error, output_limit_exceeded, system_error]
@@ -1021,21 +1873,22 @@ components:
               verdict: { $ref: '#/components/schemas/NullableResult' }
               elapsed_ms: { type: [integer, 'null'], minimum: 0 }
               peak_memory_bytes: { type: [integer, 'null'], minimum: 0 }
+    HistoryEntry:
+      allOf:
+        - $ref: '#/components/schemas/SubmissionStatus'
+        - type: object
+          required: [received_at, language, context]
+          properties:
+            received_at: { type: integer, format: int64, description: Unix epoch seconds. }
+            language: { $ref: '#/components/schemas/Language' }
+            context: { type: string, enum: [public, assignment, contest] }
     HistoryPage:
       type: object
       required: [entries, next]
       properties:
         entries:
           type: array
-          items:
-            allOf:
-              - $ref: '#/components/schemas/SubmissionStatus'
-              - type: object
-                required: [received_at, language, context]
-                properties:
-                  received_at: { type: integer, format: int64, description: Unix epoch seconds. }
-                  language: { $ref: '#/components/schemas/Language' }
-                  context: { type: string, enum: [public, assignment, contest] }
+          items: { $ref: '#/components/schemas/HistoryEntry' }
         next: { type: [string, 'null'] }
     Profile:
       type: object

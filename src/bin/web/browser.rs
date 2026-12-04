@@ -297,6 +297,11 @@ async fn bootstrap(State(state): State<WebState>, headers: HeaderMap) -> Respons
             }
         }
     };
+    let entries: &[&str] = match principal.as_ref().map(Principal::role) {
+        Some(Role::Teacher) => &["practice", "classroom", "authoring"],
+        Some(Role::Student) => &["practice", "classroom"],
+        None => &["practice"],
+    };
     let viewer = principal.map(|viewer| {
         let role = match viewer.role() {
             Role::Student => "student",
@@ -304,7 +309,7 @@ async fn bootstrap(State(state): State<WebState>, headers: HeaderMap) -> Respons
         };
         json!({"id": viewer.id(), "role": role})
     });
-    let mut response = Json(json!({"viewer": viewer, "entries": ["practice"]})).into_response();
+    let mut response = Json(json!({"viewer": viewer, "entries": entries})).into_response();
     if clear {
         set_session_cookie(&mut response, None);
     }

@@ -10,11 +10,24 @@ pub enum Grade {
 }
 
 impl Grade {
-    fn number(self) -> u8 {
+    pub fn number(self) -> u8 {
         match self {
             Self::G10 => 10,
             Self::G11 => 11,
             Self::G12 => 12,
+        }
+    }
+}
+
+impl TryFrom<u8> for Grade {
+    type Error = &'static str;
+
+    fn try_from(number: u8) -> Result<Self, Self::Error> {
+        match number {
+            10 => Ok(Self::G10),
+            11 => Ok(Self::G11),
+            12 => Ok(Self::G12),
+            _ => Err("invalid grade"),
         }
     }
 }
@@ -43,6 +56,28 @@ impl ClassLabel {
             | (Grade::G11 | Grade::G12, Self::Elective(n) | Self::Academic(n)) => n > 0,
             _ => false,
         }
+    }
+}
+
+impl std::str::FromStr for ClassLabel {
+    type Err = &'static str;
+
+    fn from_str(label: &str) -> Result<Self, Self::Err> {
+        let (number, constructor): (&str, fn(u32) -> Self) =
+            if let Some(number) = label.strip_prefix('A') {
+                (number, Self::Elective)
+            } else if let Some(number) = label.strip_prefix('B') {
+                (number, Self::Academic)
+            } else {
+                (label, Self::Numeric)
+            };
+        if number.starts_with('0') || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("invalid class label");
+        }
+        number
+            .parse()
+            .map(constructor)
+            .map_err(|_| "invalid class label")
     }
 }
 

@@ -1,6 +1,6 @@
 # CodeNexus HTTP 接入
 
-网页从同源的 `codenexus-web` 加载。使用 `/v2/browser/*` 管理登录状态，使用 `/v2/*` 读题、试跑、交题、恢复源码及管理个人收藏和题单。机器可读的接口规格见 [OpenAPI 3.1](openapi.yaml)。
+网页从同源的 `codenexus-web` 加载。使用 `/v2/browser/*` 管理登录状态，使用 `/v2/*` 读题、试跑、交题、管理题单、教师出题和发布课堂作业。机器可读的接口规格见 [OpenAPI 3.1](openapi.yaml)。
 
 ## 运行
 
@@ -19,14 +19,14 @@ cargo run --locked --bin codenexus-web
 
 | 请求 | 成功响应 |
 |---|---|
-| `GET /v2/browser/bootstrap` | `200`，`{"viewer":null,"entries":["practice"]}` 或 `{"viewer":{"id":"demo-student","role":"student"},"entries":["practice"]}`。无效 Cookie 会被清除。 |
+| `GET /v2/browser/bootstrap` | `200`，`{"viewer":null,"entries":["practice"]}` 或 `{"viewer":{"id":"demo-student","role":"student"},"entries":["practice","classroom"]}`。无效 Cookie 会被清除。 |
 | `POST /v2/browser/students` | 发送 `{"id":"demo-student","password":"demo-password"}`，返回 `201 {}`。随后调用登录。 |
 | `POST /v2/browser/session` | 发送相同结构的凭据，返回 `204`，设置会话 Cookie。再读取 bootstrap 获取身份。 |
 | `DELETE /v2/browser/session` | 返回 `204`，撤销当前 Cookie 对应会话并清除 Cookie。重复注销仍可成功。 |
 
 浏览器使用相对 URL 和同源凭据。登录设置 `__Host-codenexus_session`，属性为 `Secure; HttpOnly; SameSite=Lax; Path=/`。数据库中的会话有效期为 12 小时。浏览器会话写请求以及使用 Cookie 鉴权的交题、试跑、收藏和题单写请求，均要求浏览器自动附带的 `Origin` 与配置完全匹配。前端直接使用浏览器管理的 Cookie。对网关发送显式 `Authorization` 时，`/v2/browser/*` 以外的路由优先使用该请求头，即使其值无效。
 
-`viewer.role` 取 `student` 或 `teacher`。学生可自助注册，教师账号由可信配置流程创建。游客可读公开题面和语言配置。个人状态、详情、历史和进度以当前账号为准，教师身份自身不授予读取别人的提交的权限。站点运维与校级权限由服务端另行判定。当前唯一入口为 `practice`，游客也会收到该值。
+`viewer.role` 取 `student` 或 `teacher`。学生可自助注册，教师账号由可信配置流程创建。游客可读公开题面和语言配置。个人状态、详情、历史和进度以当前账号为准，教师身份自身不授予读取别人的提交的权限。站点运维与校级权限由服务端另行判定。导航入口向游客提供 `practice`，对已登录账号增加 `classroom`，对教师再增加 `authoring`。各接口独立校验权限。
 
 直接接入 `codenexus-status` 的客户端向 `POST /v2/sessions` 发送同样的登录 JSON，读取 `200 {"token":"…"}`，再以 `Authorization: Bearer <token>` 调用个人接口。`POST /v2/students` 提供相同的注册操作。旧路由也可经网关使用，浏览器登录和注销使用上表的会话路由。
 
@@ -50,14 +50,15 @@ cargo run --locked --bin codenexus-web
 以下代码可从网关提供的页面调用。先读取 bootstrap，注册后登录，再读取当前题面的版本。保留传入 `submit` 的对象，网络结果不确定时用同一个对象重试。
 
 ```js
-async function api(path, { method = "GET", json } = {}) {
+async function api(path, { method = "GET", json, headers = {} } = {}) {
   const response = await fetch(path, {
     method,
     credentials: "same-origin",
-    ...(json === undefined ? {} : {
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(json),
-    }),
+    headers: {
+      ...(json === undefined ? {} : { "Content-Type": "application/json" }),
+      ...headers,
+    },
+    body: json === undefined ? undefined : JSON.stringify(json),
   });
   if (!response.ok) {
     const body = await response.text();
@@ -169,21 +170,123 @@ async function restoreSubmission(submissionId) {
 }
 ```
 
+## 教师出题
+
+下表路径相对于 `/v2/teacher/problems`。以教师会话调用，只可管理本人的题目和版本。路径段与查询值分别编码。
+
+| 请求 | 请求体与成功响应 |
+|---|---|
+| `GET` | `200 {problems,next}`，`problems` 是题目 ID 数组。 |
+| `GET /{id}/revisions` | `200 {revisions,next}`，每项包含 `revision`、`title`、`published` 和 `public_at`。 |
+| `GET /{id}/draft?revision=v1` | `200 {problem,hidden_cases,subtasks}`，读取本人草稿。 |
+| `PUT /{id}/draft?revision=v1` | 发送草稿内容，返回 `204`。 |
+| `GET /{id}/revisions/{revision}` | `200 {problem,hidden_cases,subtasks}`，读取本人已发布版本。 |
+| `POST /{id}/publish?revision=v1` | 发送公开范围，发布草稿并返回 `204`。 |
+| `PUT /{id}/publication?revision=v1` | 发送公开范围，调整已发布版本的可见时间并返回 `204`。 |
+
+列表使用 `after` 和 `limit`，每页默认 20 条，可取 1–100。草稿示例使用普通文本判题。省略 `limits` 时使用 2000 ms、128 MiB。分组的总分以 10000 基点为满分。
+
+```js
+const authorProblem = "/v2/teacher/problems/double";
+const revisionQuery = new URLSearchParams({ revision: "v1" });
+await api(`${authorProblem}/draft?${revisionQuery}`, {
+  method: "PUT",
+  json: {
+    title: "翻倍",
+    statement: "读入一个整数并输出它的两倍。",
+    difficulty: "introductory",
+    tags: ["arithmetic"],
+    samples: [{ id: "sample-1", input: "2\n", expected: "4\n" }],
+    hidden_cases: [{ input: "9\n", expected: "18\n" }],
+    subtasks: [{ case_count: 1, score_basis_points: 10000 }],
+  },
+});
+await api(`${authorProblem}/publish?${revisionQuery}`, {
+  method: "POST",
+  json: { visibility: "scoped" },
+});
+```
+
+`scoped` 用于班级等授权场景，`public_now` 立即公开，`public_at` 需附上同名字段 `public_at`（Unix 秒）。教师编辑数据可见隐藏用例，课堂题面和公开题面仅提供公开样例。
+
+## 校级名册
+
+校级管理员通过 `/v2/schools/{school_id}/rosters/{academic_year}/{grade}` 读取和发布学年快照。年级参数为 `10`、`11` 或 `12`。写请求使用 JSON。
+
+| 请求 | 行为 |
+|---|---|
+| `GET` | 读取指定快照，缺失返回 `404`。 |
+| `POST` | 初始化指定快照。发送 `{"classes":[{"label":"1","students":["student-a"],"teachers":["teacher-a"]}]}`。 |
+| `POST …/regroup` | 从十年级创建下一学年的十一年级快照，发送完整分班。十一及十二年级使用 `A1`、`B1` 等班名。 |
+| `POST …/promote` | 从十一年级升入下一学年的十二年级，发送 `{"teachers":[{"label":"A1","teachers":["teacher-a"]}]}`。列出所有班级，可以给某班传空的教师数组。 |
+
+成功返回 `200 {school_id,academic_year,grade,classes}`，每个班级包含 `class_id`、`label`、`students` 和 `teachers`。使用返回的 `class_id` 调用课堂接口。无本校管理权限返回 `403`，快照冲突返回 `409`。
+
+## 课堂作业
+
+`GET /v2/me/classes` 返回 `{classes}`，可传 `academic_year` 筛选。条目包含 `class_id`、`school_id`、`academic_year`、`grade`、`label` 和 `teachers`。教师发布作业时固定题目版本、学生和任课教师名单。作业权限以发布快照为准，受权成员仍可读取原作业。
+
+| 请求 | 请求体与成功响应 |
+|---|---|
+| `GET /v2/classes/{class}/assignments` | `200 {assignments,next}`。使用 `after` 和 `limit`。 |
+| `POST /v2/classes/{class}/assignments` | 发送 `{assignment_id,problem_id,revision,deadline}`，`deadline` 为 Unix 秒。返回 `201 {class_id,assignment_id,problem_id,revision,deadline}`。一致重试返回相同结果，冲突返回 `409`。 |
+| `GET /v2/classes/{class}/assignments/{assignment}` | `200`，返回相同的作业详情结构。 |
+
+以下请求都追加到单个作业 URL。
+
+| 请求 | 请求体与成功响应 |
+|---|---|
+| `GET /problem` | `200`，绑定版本的题面，与公开题面结构相同。 |
+| `POST /submissions` | 学生发送 `{language,source}` 和 `Idempotency-Key` 请求头，返回 `202 {submission_id}`。 |
+| `GET /grade` | 学生读取本人的作业成绩，结构与报告中单条 `learners` 记录一致。 |
+| `GET /report` | 作业教师读取作业详情及 `learners`。每行含 `learner_id`、`has_submission`、`has_pending`、`has_system_error`、`on_time`、`late`。 |
+| `GET /report.csv` | 作业教师导出该作业报告，返回 UTF-8 CSV 附件 `assignment-grades.csv`。 |
+| `GET /learners/{learner}/submissions` | 作业教师读取指定学生的历史，学生可读取自己的历史。返回 `{entries,next}`。后续页同时发送 `before_at=next.received_at` 和 `before_id=next.submission_id`，`next: null` 表示到末页。 |
+| `GET /submissions/{id}/source` | 作业教师读取该作业内指定提交的 `{submission_id,learner_id,received_at,language,source}`。 |
+
+课堂列表默认每页 20 条，`limit` 可取 1–100。报告的 `on_time` 和 `late` 分别保存按时和迟交的最好结果，每项是 `null` 或 `{submission_id,received_at,result,score_basis_points}`。同分按服务端收件时间排序。端点与登录角色不匹配返回 `403`，作业或关联记录不可见返回 `404`。
+
+学生提交后使用现有 `/v2/submissions/{id}/status` 查询判题。网络结果不确定时用原键及原提交内容重试。改动源码或语言时生成新键，同键改内容返回 `409`。
+
+```js
+const assignmentUrl = `/v2/classes/${encodeURIComponent(classId)}/assignments/${encodeURIComponent(assignmentId)}`;
+const attempt = {
+  method: "POST",
+  headers: { "Idempotency-Key": crypto.randomUUID() },
+  json: { language: "python3", source: "print(int(input()) * 2)\n" },
+};
+const { submission_id } = await api(`${assignmentUrl}/submissions`, attempt);
+const status = await api(`/v2/submissions/${encodeURIComponent(submission_id)}/status`);
+```
+
+使用 Cookie 写入草稿、发布范围、名册、作业和课堂提交时，浏览器自动附带的 `Origin` 必须匹配网关配置。
+
+## 判题运维
+
+获授权的运维教师可调用下表接口。追加 `?school_id=...` 时仅操作指定学校的课堂提交，省略该参数时使用站点运维授权。
+
+| 请求 | 请求体与成功响应 |
+|---|---|
+| `GET /v2/ops/submissions/{id}` | `200`，包含 `submission_id`、`problem_id`、`revision`、`judge_revision`、`language`、`state`、`attempts`、`result`、`score_basis_points`、`rejudge_count`、`fault_count` 和 `last_fault`。 |
+| `POST /v2/ops/submissions/{id}/rejudge` | 发送 `{request_id}`，新请求返回 `202 {"outcome":"requeued"}`，已受理的相同请求返回 `200 {"outcome":"already_requested"}`。 |
+
+`last_fault` 为 `null` 或 `{attempt,reason,recorded_at}`。重判保留原提交编号、源码和收件时间。运维授权缺失返回 `403`，授权范围内找不到对应记录返回 `404`。Cookie 重判同样要求匹配的 `Origin`。
+
 ## 错误处理
 
-客户端先检查 HTTP 状态。`204` 成功响应为空。试跑、源码回访、编译诊断、收藏和题单路由在网关处理后返回 `x-request-id`。这些路由的错误体为 `{"error":"not_found","request_id":"0123456789abcdef-0000000000000001"}` 一类 JSON，`request_id` 与响应头一致。进入路由前的网关限流、容量拒绝、可信代理头校验失败，以及试跑服务未配置时的 `404` 可返回空体。旧接口的大多数错误响应为空。
+客户端先检查 HTTP 状态。`204` 成功响应为空。试跑、源码回访、编译诊断、收藏、题单、教师出题、校级名册、课堂和判题运维路由在网关处理后返回 `x-request-id`。这些路由的错误体为 `{"error":"not_found","request_id":"0123456789abcdef-0000000000000001"}` 一类 JSON，`request_id` 与响应头一致。进入路由前的网关限流、容量拒绝、可信代理头校验失败，以及试跑服务未配置时的 `404` 可返回空体。旧接口的大多数错误响应为空。
 
 | 状态 | 新路由错误码 | 含义 |
 |---|---|---|
 | `400` | `invalid_request` | 非法参数、JSON 或提交字段。登录和注册 JSON 上限 8 KiB，正式交题 JSON 上限 400 KiB，源码上限 64 KiB。 |
 | `401` | `unauthorized` | 登录凭据错误、缺少会话，或会话无效。浏览器可以再次读取 bootstrap 更新本地身份。 |
-| `403` | `forbidden` | 要求同源的写请求缺少正确的 `Origin`，或教师账号调用仅向学生开放的试跑接口。 |
+| `403` | `forbidden` | 要求同源的写请求缺少正确的 `Origin`，或账号缺少路由所需角色或授权。 |
 | `404` | `not_found` | 题目、绑定版本、公开样例或本人记录不可见，或详情及诊断尚不可用。 |
 | `405` | `method_not_allowed` | 请求方法与路由不匹配。 |
 | `408` / `413` | `request_timeout` / `payload_too_large` | 读请求体超时，或请求体或试跑源码过大。 |
-| `409` | `conflict` | 注册账号 ID 不可用、交题请求 ID 已用于不同的内容，或同账号已有相同题单键。 |
-| `415` | `unsupported_media_type` | 创建或改名题单时请求缺少 JSON 媒体类型。 |
-| `422` | `unprocessable` | 语言未启用。正式交题使用 `{"error":"language_disabled"}`。 |
+| `409` | `conflict` | 请求内容与原幂等请求或已存业务对象冲突。 |
+| `415` | `unsupported_media_type` | 要求 JSON 的请求缺少对应媒体类型。 |
+| `422` | `unprocessable` / `language_disabled` | 语言未启用。课堂交题返回 `language_disabled` 和请求 ID，公开练习交题返回 `{"error":"language_disabled"}`。 |
 | `429` | `rate_limited` | 网关流量达到配额时按 `Retry-After` 的秒数重试。账号已有试跑正在执行时，也可等当前试跑结束再发起。 |
 | `502` / `503` | `request_failed` / `unavailable` | 网关收到了不符合登录协议的上游成功响应，或队列、数据库、上游服务暂不可用。 |
 
@@ -191,4 +294,4 @@ API 响应使用 `Cache-Control: no-store`。若入口按真实客户端地址�
 
 ## 当前 HTTP 范围
 
-课堂与比赛的管理、场景读题与正式交题、站点运维及历史导入由 Rust 内核提供。个人提交历史可包含课堂或比赛场景的记录。相关内核能力见 [Rust 后端集成](backend-integration.md#可调用入口)。
+浏览器 HTTP 已覆盖公开刷题、教师出题、校级名册、单题课堂作业和单条提交重判。比赛管理和正式交题、教学分析、校正重判及历史导入通过 Rust 内核提供。个人提交历史可包含课堂或比赛场景的记录。相关内核能力见 [Rust 后端集成](backend-integration.md#可调用入口)。

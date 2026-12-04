@@ -10,12 +10,34 @@ use crate::roster::{ClassLabel, RosterSnapshot};
 
 mod reporting;
 
+#[derive(Clone, Copy)]
 pub struct AssignmentDefinition<'a> {
     pub assignment_id: &'a str,
     pub problem_id: &'a str,
     pub revision: &'a str,
     pub deadline: i64,
 }
+
+#[derive(Debug)]
+pub enum AssignmentPublishError {
+    ClassNotFound,
+    ProblemNotFound,
+    Invalid,
+    Conflict,
+}
+
+impl std::fmt::Display for AssignmentPublishError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::ClassNotFound => "class is unavailable for assignment publication",
+            Self::ProblemNotFound => "problem revision is unavailable for publication",
+            Self::Invalid => "assignment, problem and revision are required",
+            Self::Conflict => "assignment already exists with different data",
+        })
+    }
+}
+
+impl std::error::Error for AssignmentPublishError {}
 
 /// Assignment metadata, with the exact problem revision selected at publication.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -96,14 +118,16 @@ impl Store {
         let Some(members) = members.filter(|members| {
             principal.role() == Role::Teacher && members.teachers.contains(principal.id())
         }) else {
-            return Err("assignment publication requires an assigned teacher".into());
+            return Err(AssignmentPublishError::ClassNotFound.into());
         };
-        let class_id = snapshot.class_id(class).ok_or("class does not exist")?;
+        let class_id = snapshot
+            .class_id(class)
+            .ok_or(AssignmentPublishError::ClassNotFound)?;
         if assignment.assignment_id.trim().is_empty()
             || assignment.problem_id.trim().is_empty()
             || assignment.revision.trim().is_empty()
         {
-            return Err("assignment, problem and revision are required".into());
+            return Err(AssignmentPublishError::Invalid.into());
         }
 
         let students: Vec<&str> = members.students.iter().map(String::as_str).collect();
@@ -128,14 +152,27 @@ impl Store {
              VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (class_id, assignment_id) DO NOTHING",
             params,
-        )?;
+        );
+        let inserted = match inserted {
+            Err(error)
+                if error.code() == Some(&postgres::error::SqlState::FOREIGN_KEY_VIOLATION) =>
+            {
+                return Err(AssignmentPublishError::ProblemNotFound.into());
+            }
+            result => result?,
+        };
         if inserted == 1 {
-            super::catalog::authorize_problem_binding(
+            if let Err(error) = super::catalog::authorize_problem_binding(
                 &mut transaction,
                 principal,
                 assignment.problem_id,
                 assignment.revision,
-            )?;
+            ) {
+                if error.is::<super::catalog::ProblemBindingUnavailable>() {
+                    return Err(AssignmentPublishError::ProblemNotFound.into());
+                }
+                return Err(error);
+            }
         } else {
             let identical: bool = transaction
                 .query_one(
@@ -147,7 +184,7 @@ impl Store {
                 )?
                 .get(0);
             if !identical {
-                return Err("assignment already exists with different data".into());
+                return Err(AssignmentPublishError::Conflict.into());
             }
         }
         transaction.commit()?;

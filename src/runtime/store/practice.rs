@@ -76,14 +76,18 @@ const PRACTICE_INSERT: &str = "WITH inserted AS (
 ) SELECT EXISTS(SELECT 1 FROM inserted), public.codenexus_v2_language_enabled($6)";
 
 pub(super) fn valid_input(problem: &str, revision: &str, key: &str, source: &str) -> bool {
+    [problem, revision]
+        .iter()
+        .all(|v| !v.is_empty() && v.len() <= 256 && !v.contains('\0'))
+        && valid_key_and_source(key, source)
+}
+
+pub(super) fn valid_key_and_source(key: &str, source: &str) -> bool {
     !(key.is_empty()
         || key.len() > 128
         || !key
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        || [problem, revision]
-            .iter()
-            .any(|v| v.is_empty() || v.len() > 256 || v.contains('\0'))
         || source.trim().is_empty()
         || source.len() > MAX_SOURCE_BYTES)
 }

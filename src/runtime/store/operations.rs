@@ -222,6 +222,23 @@ impl Store {
     }
 }
 
+#[derive(Debug)]
+pub enum OperationError {
+    InvalidKey,
+    AccessDenied,
+}
+
+impl std::fmt::Display for OperationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidKey => "invalid rejudge request key",
+            Self::AccessDenied => "operations access denied",
+        })
+    }
+}
+
+impl std::error::Error for OperationError {}
+
 fn validate_rejudge_key(key: &str) -> Result<()> {
     if key.is_empty()
         || key.len() > 128
@@ -229,7 +246,7 @@ fn validate_rejudge_key(key: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     {
-        return Err("invalid rejudge request key".into());
+        return Err(OperationError::InvalidKey.into());
     }
     Ok(())
 }
@@ -240,7 +257,7 @@ pub(super) fn authorize(
     scope: OperationScope<'_>,
 ) -> Result<Option<String>> {
     if actor.role() != Role::Teacher {
-        return Err("operations access denied".into());
+        return Err(OperationError::AccessDenied.into());
     }
     // Row locks serialize revocation or account disable with the operation.
     match scope {
@@ -252,7 +269,7 @@ pub(super) fn authorize(
                  FOR SHARE OF g,a",
                 &[&id, &actor.id()],
             )?
-            .ok_or("operations access denied")?;
+            .ok_or(OperationError::AccessDenied)?;
             Ok(Some(format!("roster:{}:{}:", id.len(), id)))
         }
         OperationScope::Site => {
@@ -262,7 +279,7 @@ pub(super) fn authorize(
                  WHERE a.id=$1 AND a.role='teacher' AND a.enabled FOR SHARE OF g,a",
                 &[&actor.id()],
             )?
-            .ok_or("operations access denied")?;
+            .ok_or(OperationError::AccessDenied)?;
             Ok(None)
         }
     }

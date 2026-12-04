@@ -1,6 +1,6 @@
 # CodeNexus Rust API 参考
 
-后端通过 `codenexus_core::runtime::store::Store` 读写 PostgreSQL。状态服务承接注册、登录和公开刷题。浏览器网关另提供 Cookie 会话、本人提交源码及编译诊断、收藏和题单，并将公开样例试跑转发给专用执行进程。出题、课堂、比赛管理与站点运维由 Rust 后端调用。HTTP 客户端的接入方式见 [浏览器 HTTP 接入](backend-api.md) · [OpenAPI](openapi.yaml)。
+后端通过 `codenexus_core::runtime::store::Store` 读写 PostgreSQL。浏览器网关提供 Cookie 会话、公开刷题、教师出题、校级名册、课堂作业和单条重判，并将公开样例试跑转发给专用执行进程。赛事、教学分析、校正重判和可信授权入口可从 Rust 调用。HTTP 客户端的接入方式见 [浏览器 HTTP 接入](backend-api.md) · [OpenAPI](openapi.yaml)。
 
 方法表省略 `&mut self` 和返回值外层的 `runtime::Result<T>`。类型名默认位于 `runtime::store`，除非另有标注。仓库内运行 `cargo doc --locked --no-deps --open` 可查看完整类型和签名。下面的 `actor`、`viewer`、`principal` 均为 `&identity::Principal`，ID、版本和键的只读参数均为 `&str`。
 
@@ -126,6 +126,8 @@ fn scoped_submit(
 
 `ProblemPublication`、`DraftDetail`、`TeacherRevision` 从 `runtime::store::catalog` 导入。可信导入端调用 `publish(problem, revision, cases)` 或 `publish_judge_package(problem, revision, cases, limits, subtasks)` 写不可变题包，再用 `publish_public_problem(PublicProblem)` 发布公开题面。
 
+浏览器支持作者草稿、版本和可见性管理。HTTP 作者响应提供隐藏用例和子任务，评测程序配置及源码使用 Rust 入口。[教师出题 HTTP](backend-api.md#教师出题)
+
 ## 分班、作业与教学分析
 
 | 调用 | 参数及返回 |
@@ -137,7 +139,7 @@ fn scoped_submit(
 | `publish_roster_assignment(actor, scope, label: ClassLabel, assignment: AssignmentDefinition)` | 返回班级 ID。传 `assignment_id, problem_id, revision, deadline`。发布时固定题目版本、学生和教师。后端从持久化名册起步，也可用 `publish_assignment(actor, &RosterSnapshot, label, assignment)` 接入可信名册快照。 |
 | `my_assignments(principal, class_id, after: Option<&str>, limit: u16)`、`assignment_detail(principal, class_id, assignment_id)` | `AssignmentPage` 或 `Option<AssignmentDetail>`。按发布时授权返回班级作业。 |
 | `my_assignment_grade(principal, class_id, assignment_id)`、`assignment_report(actor, class_id, assignment_id)` | `Option<LearnerAssignmentReport>` 或 `Option<AssignmentReport>`。学生看本人，教师看发布范围内全班。按时和迟交取各自最高分，同分取最早提交，并有待判和系统失败标识。 |
-| `assignment_submission_history(actor, class_id, assignment_id, learner_id, before: Option<&HistoryCursor>, limit: u16)`、`assignment_submission_source(actor, class_id, assignment_id, submission_id)` | `Option<HistoryPage>`、`Option<AssignmentSubmissionSource>`。作业教师查询该范围的历史和原始源码。 |
+| `assignment_submission_history(actor, class_id, assignment_id, learner_id, before: Option<&HistoryCursor>, limit: u16)`、`assignment_submission_source(actor, class_id, assignment_id, submission_id)` | `Option<HistoryPage>`、`Option<AssignmentSubmissionSource>`。作业教师查询该范围的历史和原始源码，学生可查本人的作业历史。 |
 | `assignment_judge_history(actor, class_id, assignment_id, submission_id)` | `Vec<JudgeAttemptDetails>`。作业教师查询该提交已记录的判题尝试。 |
 | `export_assignment_grades_csv(actor, class_id, assignment_id: Option<&str>)` | `Option<String>`，教师导出一个作业或本人有权访问的该班作业 CSV。 |
 | `assignment_analysis(actor, class_id, assignment_id, provider: Option<&dyn InsightProvider>)` | `Option<ClassroomAnalysis>`。`classroom` 提供确定性聚合、可选 `InsightProvider` 和阻塞的 `OpenAiProvider`；外部建议的缺失或失败由结果枚举表达。 |

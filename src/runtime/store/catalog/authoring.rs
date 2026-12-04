@@ -16,6 +16,24 @@ pub enum ProblemPublication {
     PublicAt(i64),
 }
 
+#[derive(Debug)]
+pub enum AuthoringError {
+    Invalid(&'static str),
+    Missing(&'static str),
+    Conflict(&'static str),
+}
+
+impl std::fmt::Display for AuthoringError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Invalid(message) | Self::Missing(message) | Self::Conflict(message) => message,
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for AuthoringError {}
+
 /// Private author response. Use `ProblemDetail` for learners.
 #[derive(Serialize)]
 pub struct DraftDetail {
@@ -52,13 +70,31 @@ fn require_teacher(principal: &Principal) -> Result<()> {
 fn lock_owner(tx: &mut Transaction<'_>, principal: &Principal, problem: &str) -> Result<()> {
     require_teacher(principal)?;
     lock_problem(tx, problem)?;
-    if tx.query_opt("SELECT 1 FROM public.codenexus_v2_problem_authors WHERE problem_id=$1 AND teacher_id=$2", &[&problem,&principal.id()])?.is_none() {
-        return Err("teacher does not own this problem".into());
+    if !is_owner(tx, principal, problem)? {
+        return Err(AuthoringError::Missing("teacher does not own this problem").into());
     }
     Ok(())
 }
 
+fn is_owner(tx: &mut Transaction<'_>, principal: &Principal, problem: &str) -> Result<bool> {
+    Ok(tx.query_opt(
+        "SELECT 1 FROM public.codenexus_v2_problem_authors WHERE problem_id=$1 AND teacher_id=$2",
+        &[&problem, &principal.id()],
+    )?.is_some())
+}
+
 /// A new binding requires a public revision, ownership, or a trusted legacy grant.
+#[derive(Debug)]
+pub(crate) struct ProblemBindingUnavailable;
+
+impl std::fmt::Display for ProblemBindingUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("problem revision is unavailable for publication")
+    }
+}
+
+impl std::error::Error for ProblemBindingUnavailable {}
+
 pub(crate) fn authorize_problem_binding(
     tx: &mut Transaction<'_>,
     principal: &Principal,
@@ -77,7 +113,7 @@ pub(crate) fn authorize_problem_binding(
             OR EXISTS (SELECT FROM public.codenexus_v2_visible_catalog c WHERE c.problem_id=$1 AND c.revision=$2)
         ))", &[&problem,&revision,&principal.id()])?.get(0);
     if !allowed {
-        return Err("problem revision is unavailable for publication".into());
+        return Err(ProblemBindingUnavailable.into());
     }
     Ok(())
 }
@@ -147,9 +183,12 @@ impl Store {
         subtasks: &[Subtask],
     ) -> Result<()> {
         require_teacher(principal)?;
-        crate::runtime::subtasks::validate_subtasks(subtasks, cases.len())?;
-        validate_metadata(&problem, true)?;
-        validate_judge_cases(cases)?;
+        crate::runtime::subtasks::validate_subtasks(subtasks, cases.len())
+            .map_err(|_| AuthoringError::Invalid("invalid subtasks"))?;
+        validate_metadata(&problem, true)
+            .map_err(|_| AuthoringError::Invalid("invalid public problem metadata"))?;
+        validate_judge_cases(cases)
+            .map_err(|_| AuthoringError::Invalid("invalid hidden test cases"))?;
         let mut tx = self.client.transaction()?;
         lock_problem(&mut tx, problem.problem_id)?;
         tx.execute("INSERT INTO public.codenexus_v2_problem_authors (problem_id,teacher_id)
@@ -180,7 +219,12 @@ impl Store {
             ],
         )?;
         if saved != 1 {
-            return Err("problem is unavailable or revision already published".into());
+            return Err(if is_owner(&mut tx, principal, problem.problem_id)? {
+                AuthoringError::Conflict("revision already published")
+            } else {
+                AuthoringError::Missing("problem is unavailable")
+            }
+            .into());
         }
         tx.commit()?;
         Ok(())
@@ -305,14 +349,25 @@ impl Store {
                  FROM public.codenexus_v2_problem_statements WHERE problem_id=$1 AND revision=$2",
                 &[&problem, &revision],
             )?;
-            if row.is_some_and(|r| match visibility {
+            if row.as_ref().is_some_and(|r| match visibility {
                 ProblemPublication::Scoped => r.get(0),
                 ProblemPublication::PublicNow => r.get::<_, Option<bool>>(1) == Some(true),
                 ProblemPublication::PublicAt(t) => r.get::<_, Option<f64>>(2) == Some(t as f64),
             }) {
                 return Ok(());
             }
-            return Err("publish requires a draft with a statement and hidden cases".into());
+            if row.is_none()
+                && tx.query_opt(
+                    "SELECT 1 FROM public.codenexus_v2_problem_drafts WHERE problem_id=$1 AND revision=$2",
+                    &[&problem, &revision],
+                )?.is_none()
+            {
+                return Err(AuthoringError::Missing("editable draft not found").into());
+            }
+            return Err(AuthoringError::Conflict(
+                "publish requires a draft with a statement and hidden cases",
+            )
+            .into());
         }
         tx.execute("INSERT INTO public.codenexus_v2_problem_statements
             (problem_id,revision,title,statement,difficulty,tags,samples)
@@ -412,7 +467,9 @@ fn update_visibility(
 ) -> Result<()> {
     let at = match visibility {
         ProblemPublication::PublicAt(t) if (0..=253_402_300_799).contains(&t) => Some(t),
-        ProblemPublication::PublicAt(_) => return Err("public release time is out of range".into()),
+        ProblemPublication::PublicAt(_) => {
+            return Err(AuthoringError::Invalid("public release time is out of range").into())
+        }
         _ => None,
     };
     let now = visibility == ProblemPublication::PublicNow;
@@ -420,7 +477,7 @@ fn update_visibility(
         CASE WHEN $3 THEN COALESCE(LEAST(public_at, statement_timestamp()), statement_timestamp()) ELSE to_timestamp($4::bigint::double precision) END
         WHERE problem_id=$1 AND revision=$2", &[&problem,&revision,&now,&at])?;
     if updated != 1 {
-        return Err("published problem revision not found".into());
+        return Err(AuthoringError::Missing("published problem revision not found").into());
     }
     Ok(())
 }

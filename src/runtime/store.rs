@@ -8,6 +8,8 @@ use crate::identity::Principal;
 use crate::judging::SubmissionContext;
 
 mod accounts;
+mod assignment_receipt;
+pub use assignment_receipt::AssignmentReceipt;
 pub mod catalog;
 pub use catalog::{CatalogEntry, CatalogPage, ProblemDetail, PublicProblem};
 mod collections;
@@ -25,7 +27,7 @@ pub use legacy_history::LegacyReceipt;
 mod operations;
 pub use operations::{
     CorrectionContext, CorrectionOutcome, CorrectionRequest, JudgeFault, JudgeFaultRecord,
-    OperationScope, OperationalSubmission, RejudgeOutcome,
+    OperationError, OperationScope, OperationalSubmission, RejudgeOutcome,
 };
 mod poll;
 mod practice;
@@ -38,7 +40,7 @@ mod submission_source;
 pub use submission_source::SubmissionSource;
 mod school;
 pub use accounts::{Registration, Session};
-pub use school::MyClass;
+pub use school::{MyClass, SchoolRosterError};
 mod standings;
 mod teaching;
 pub use contest::{
@@ -47,8 +49,8 @@ pub use contest::{
     ContestScoreboard, ContestScoreboardRow,
 };
 pub use teaching::{
-    AssignmentDefinition, AssignmentDetail, AssignmentGrade, AssignmentPage, AssignmentReport,
-    AssignmentSubmissionSource, LearnerAssignmentReport,
+    AssignmentDefinition, AssignmentDetail, AssignmentGrade, AssignmentPage,
+    AssignmentPublishError, AssignmentReport, AssignmentSubmissionSource, LearnerAssignmentReport,
 };
 
 pub const MAX_TEST_CASES: usize = 256;
