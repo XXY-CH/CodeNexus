@@ -1,27 +1,50 @@
 # 在后端使用 CodeNexus V2 Core
 
-把 `codenexus-core` 作为 Rust 依赖。HTTP 服务 `codenexus-status` 已提供公开刷题和本人查分路由。课堂、比赛及管理路由可直接调用下表中的 Rust 接口。UI 可以独立开发。
+现有 HTTP 服务 `codenexus-status` 提供学生注册、登录、公开题库、公开交题、本人查分与判题详情、个人历史与等级，以及启用语言查询。[公开刷题验收](practice-acceptance.md#学生刷题)列出了请求参数和响应。注销、收藏与题单、源码回访、IDE 试跑、课堂、比赛和管理由后端通过 Rust 接口接入。
 
 ```toml
 [dependencies]
 codenexus-core = { path = "../CodeNexus" }
 ```
 
-## 启动和登录
+## 本地启动与验收
 
-准备一个 PostgreSQL 16 数据库，并在环境中提供 `CODENEXUS_DATABASE_URL`。在内核仓库运行以下命令。`codenexus-init` 会在同一事务中升级 schema，可重复运行。
+在内核仓库使用稳定版 Rust、Python 3 和运行中的 Docker，先拉取两个验收所需的本地镜像。验收脚本会创建临时 PostgreSQL 16 容器、初始化数据库、启动 HTTP 服务，使用真实 Python Worker 验证错误答案和正确答案，退出时清理容器。题目和账号由测试准备，无需手工录入。
 
 ```sh
+docker pull postgres:16-alpine
+docker pull public.ecr.aws/docker/library/python:3.12-alpine
 cargo build --locked --release --bins
+python3 scripts/verify_personal_http.py
+```
+
+开发后端时，准备一个自己的 PostgreSQL 16 数据库，将 `CODENEXUS_DATABASE_URL` 设置为该数据库的连接串。初始化可重复运行，每次在同一事务中升级 schema。服务默认监听 `127.0.0.1:8081`，可用 `CODENEXUS_STATUS_BIND` 修改。
+
+```sh
+: "${CODENEXUS_DATABASE_URL:?请先设置开发数据库连接串}"
+export CODENEXUS_DATABASE_URL
 target/release/codenexus-init
 target/release/codenexus-status
 ```
 
-另起进程运行 `target/release/codenexus-worker`。它从相同数据库接任务。`CODENEXUS_PYTHON_IMAGE` 指向本地 Python 镜像。负责 C++ 的 Worker 还需设置 `CODENEXUS_CPP_IMAGE`，值为本地镜像 ID 或带摘要的镜像引用。`CODENEXUS_WORKER_CONCURRENCY` 控制判题并发。运行 Docker 的权限只需授予实际执行程序的进程。
+在另一个终端向 Worker 提供同一个 `CODENEXUS_DATABASE_URL`，再运行以下命令。
+
+```sh
+CODENEXUS_PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.12-alpine \
+  target/release/codenexus-worker
+```
+
+默认地址下，`curl -fsS http://127.0.0.1:8081/healthz` 检查 HTTP 进程，`curl -fsS http://127.0.0.1:8081/v2/judge/languages` 检查服务能读取数据库语言配置。全新库默认返回 `{"languages":["python3"]}`，题库需由可信配置端发布后才能交题。确认 Worker 可消费任务时，按[公开交题请求](practice-acceptance.md#学生刷题)向已发布题目提交已知答案，凭回执的 `submission_id` 查到终态和预期得分。
+
+## 判题语言
+
+负责 C++ 的 Worker 还需设置 `CODENEXUS_CPP_IMAGE`，值为本地镜像 ID 或带摘要的镜像引用。`CODENEXUS_WORKER_CONCURRENCY` 控制判题并发。执行容器的 Worker 需要访问 Docker daemon。
 
 数据库保存正式提交语言配置。新数据库和首次迁移到该配置的数据库默认启用 Python。部署 C++ Worker 后，在同一数据库运行 `codenexus-init --enable-cpp`，随后用该 Worker 的环境运行 `codenexus-worker --check-languages` 来编译及执行探针。探针检查指定 Worker 环境覆盖当前启用的语言。要同时验证运行中的消费者和队列链路，通过公开 API 提交一份针对已知题目的 C++ 答案并等待判定。可在升级已有 C++ 部署时随迁移运行 `codenexus-init --enable-cpp`，继续接收新 C++ 提交。
 
 `GET /v2/judge/languages` 和 `Store::enabled_judge_languages` 读取当前配置。公开练习、课堂、比赛及批量正式提交均使用该配置。运行 `codenexus-init --disable-cpp` 后，C++ 新提交立即停止受理，原请求可用同一收件信息重试。已有任务及重判依旧由配置了 C++ 镜像的 Worker 处理。
+
+## 会话与 Rust 调用
 
 `Store` 使用同步 PostgreSQL 连接。异步后端可在有界阻塞线程池内复用连接，把容器执行和外部模型调用放在独立任务中。下面的例子演示处理一个已经携带会话令牌的请求。
 
@@ -34,7 +57,7 @@ fn my_catalog(store: &mut Store, bearer: &str) -> Result<Option<CatalogPage>> {
 }
 ```
 
-学生自助注册走 `register_student`，登录走 `open_session`，退出走 `close_session`。每次用户请求都从令牌解析 `Principal`。教师建号、设置校级管理员和授予站点运维权限属于可信配置操作。所有普通教师、校级管理员和站点运维教师在登录层都使用 `Role::Teacher`。
+学生自助注册走 `register_student`，登录走 `open_session`，退出走 `close_session`。每次用户请求都用 `session_principal` 从令牌解析 `Principal`，身份、角色或权限均以服务端查询结果为准。教师建号、设置校级管理员和授予站点运维权限属于可信配置操作。所有普通教师、校级管理员和站点运维教师在登录层都使用 `Role::Teacher`。[认证并发及反代配额](practice-acceptance.md#登录与注册流量)适用于现有 HTTP 的注册和登录入口。
 
 ## 可调用入口
 
@@ -59,7 +82,9 @@ fn my_catalog(store: &mut Store, bearer: &str) -> Result<Option<CatalogPage>> {
 
 `GET /v2/submissions/{id}/details` 返回本人的当前判题明细，包括实际评测版本、逐组得分、测试点判定和可获得的耗时、峰值内存。详情尚未生成、旧版记录缺少逐点数据，或调用人没有查看权限时返回 404。比赛期间按赛事可见性规则控制。批量校正接口及指标口径见[判题运维](judge-operations.md)，限定参赛范围见[赛事接口](contest-core.md)。
 
-升级上一交付版可在构建 release 二进制后运行 `python3 scripts/verify_v2_upgrade.py`。脚本需要 Git 中的 `ae659f2` 历史，使用临时 PostgreSQL 验证重复升级、旧成绩与排队任务。
+新赛事的逐名邀请须对应已启用的学生账号。升级后，旧赛事的逐名邀请资格进入待确认状态，既有报名、提交和成绩仍保存在数据库中。赛事组织者用 `pending_contest_invitations` 获取待确认者，核实身份后用 `confirm_contest_invitation` 恢复资格。挂起期间，按当前有效资格计算参赛访问和正式榜单。[赛事资格与可见性](contest-core.md)列出了名册及旁观等情况。
+
+构建 release 二进制后，运行 `python3 scripts/verify_v2_upgrade.py` 从 `ae659f2` 和 `c047cce` 的历史 schema 复跑升级。脚本需要这两个 Git 对象、临时 PostgreSQL 和本地 Python 判题镜像，验证重复初始化、旧判定保留、旧任务出分，以及旧邀请挂起且报名记录保留。使用 `python3 scripts/verify_core.py --only contest_eligibility` 验证邀请确认后的资格恢复。
 
 `session_principal` 返回 `None` 时答 401。按身份读取对象返回 `Ok(None)` 时答 404。公开交题 `PracticeReceipt::Queued` 对应 202，`Conflict` 对应 409，`Invalid` 对应 400，`Unpublished` 对应 404，`LanguageDisabled` 对应 422。数据库连接故障或服务过载可答 503。部分教师写接口当前使用 `runtime::Result` 报告校验和授权失败，错误文本是诊断信息。后端对外定义自己的稳定错误码。
 

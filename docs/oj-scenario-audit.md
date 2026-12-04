@@ -15,4 +15,14 @@
 
 浏览器的编辑器草稿保留、改码重试和切换视图需在 UI 与后端接好后验收。IDE 公开样例目前按文本比对，多解及交互题的最终结果以正式 Worker 为准。AI 适配器使用本地 HTTP 测试服务验收，真实模型服务和题目相似性阈值仍需实际供应商与标注题库验证。旧站切换仍需生产快照及题包对账。
 
+## 升级与权限回归
+
+| 后端需要保留的行为 | 验收入口 |
+|---|---|
+| 认证请求限速时返回 429；认证队列满时返回 503，同期交题仍能取得 202 和持久化任务。 | `python3 scripts/verify_auth_http.py`，也由完整的 `verify_core.py` 调用。 |
+| 限定参赛使用学年名册或已启用的学生账号。升级前无法证实归属的明确邀请进入待确认，组织者核实后可恢复；已报名的学生在确认前仍受赛题和非公开榜单的权限检查。 | `python3 scripts/verify_core.py --only contest_eligibility`。升级前后数据用 `python3 scripts/verify_v2_upgrade.py` 核对。 |
+| 旧版无作者私题需要按教师、题号和版本显式授权，撤权后既有课堂和比赛仍可读原绑定。按新版本批量校正后，重判保留旧结果。 | `python3 scripts/verify_core.py --only classroom_runtime`、`--only contest_runtime` 和 `--only judge_corrections`。 |
+
+独立运行 HTTP 或升级脚本前，先执行 `cargo build --release --locked --bins`。镜像和数据库要求见[后端接入说明](backend-integration.md)。
+
 并发验收另见[公开练习性能](practice-acceptance.md)和[查分容量](status-http-benchmark.md)。3 万连接的本人查分与全站混合业务容量是两项独立指标。全部非判题操作在 300 并发下提升 100 倍仍未实证。

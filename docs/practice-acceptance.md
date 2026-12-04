@@ -6,17 +6,22 @@
 
 学生可以自助注册，无须绑定班级。教师账号由可信配置端调用 `Store::create_account` 创建。配置端可调用 `Store::publish` 固定测试数据，再用 `Store::publish_public_problem` 指定公开版本、题面、难度、标签和样例。旧库激活的判题版本也须显式选择公开题面。公开样例由发布者单独提供，数据库中的判题用例仅供 Worker 使用。
 
+启动命令及 Python 判题验收见[本地启动与验收](backend-integration.md#本地启动与验收)。正式交题、本人提交状态与判题详情、个人历史与等级需使用 `Authorization: Bearer <token>`。公开目录的个人进度筛选也需要登录。
+
 | HTTP 接口 | 客户端行为 |
 |---|---|
 | `POST /v2/students` | 发送 `id`、`password` 创建个人学生账号，成功返回 201，ID 已占用返回 409。 |
-| `POST /v2/sessions` | 发送 JSON 字段 `id`、`password`，用返回的 `token` 设置后续请求的 Bearer 头。 |
+| `POST /v2/sessions` | 发送 JSON 字段 `id`、`password`，成功返回 200 和 `{"token":"…"}`，凭据无效返回 401。 |
 | `GET /v2/problems` | 游客可组合 `id`、`title`（忽略大小写的字面子串）、`tag`、`difficulty`。登录后可追加 `progress=unattempted/attempted/solved`，或使用旧参数 `solved=true/false`。`limit` 为 1–100。把 `next` 的值 URL 编码后传给 `after` 取下一页。 |
 | `GET /v2/problems/{id}` | 取得题面、当前版本、公开样例和难度颜色。 |
 | `GET /v2/judge/languages` | 公开读取本部署接受的新提交语言。响应形如 `{"languages":["python3","cpp"]}`。 |
-| `POST /v2/practice/submissions` | 发送 `problem_id`、题面返回的 `revision`、`language`、`source`、`request_id`。收到 202 表示提交和任务已经持久化。一次提交的重试复用同一 `request_id`，改码重新提交使用新值。相同键对应不同内容返回 409，未公开版本返回 404。使用停用语言发起新提交时返回 422 和 `{"error":"language_disabled"}`。 |
-| `GET /v2/submissions/{id}/status` | 查看本人提交的状态与分数。 |
+| `POST /v2/practice/submissions` | 发送 JSON 字段 `problem_id`、题面返回的 `revision`、`language`、`source`、`request_id`。收到 202 和 `{"submission_id":"…"}` 表示提交和任务已经持久化。同一账号重试同一提交时复用 `request_id`，收到原提交编号。改码重新提交使用新值。相同键对应不同内容返回 409，未公开版本返回 404。使用停用语言发起新提交时返回 422 和 `{"error":"language_disabled"}`。 |
+| `GET /v2/submissions/{id}/status` | 用回执的 `submission_id` 查看本人提交。`state` 取 `queued`、`running` 或 `finished`。读取 `result` 和 `score_basis_points` 获取可用的判定及分数，满分为 10000 基点。 |
+| `GET /v2/submissions/{id}/details` | 读取本人当前已有的逐点判题明细。尚未生成、旧记录缺少逐点数据或没有权限时返回 404。参见[判题详情规则](backend-integration.md#应答与验收)。 |
 | `GET /v2/me/submissions` | 本人各场景的提交按接收时间倒序，同秒按提交 ID 倒序。传入 `limit` 和上一页 `next` 对应的 `before` 游标可继续翻页。 |
 | `GET /v2/me/profile` | 返回当前公开练习的去重通过数、等级、颜色、距下一级的题数，以及 `solved_by_difficulty` 各难度通过数。缺省难度计为零。按 `progress=solved` 可回访已通过的题。 |
+
+交题的 `language` 使用语言接口给出的值。`source` 最多 64 KiB，交题 JSON 请求体最多 400 KiB，注册与登录的 JSON 请求体最多 8 KiB。HTTP 服务对请求体过大返回 413，读取请求体超时返回 408。业务错误响应可能为空，客户端先根据 HTTP 状态处理。
 
 后端以当前会话的 `Principal` 调用 `Store::create_problem_list`、`rename_problem_list`、`delete_problem_list` 和 `my_problem_lists` 管理个人题单。题单键在本人账户内唯一。`save_problem`、`remove_saved_problem` 和 `saved_problems` 接受 `ProblemShelf::Favorites` 或 `ProblemShelf::List(key)`。重复保存返回成功，题目或题单不可见时返回 `false`。读取使用当前公开版本，收藏中的题目下架后随即从结果和游标中消失。`python3 scripts/verify_core.py --only collections` 使用 PostgreSQL 验证这组接口。
 
@@ -73,6 +78,7 @@
 ```sh
 cargo build --release --locked --bins
 python3 scripts/verify_personal_http.py
+python3 scripts/verify_auth_http.py
 python3 scripts/bench_practice_http.py
 python3 scripts/bench_nonjudge.py
 python3 scripts/bench_status_http.py --connections 300 30000 --rounds 3 --sustained-reads 100 --poll-rounds 24

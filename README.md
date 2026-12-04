@@ -1,6 +1,8 @@
 # CodeNexus V2 内核
 
-后端从[内核接入说明](docs/backend-integration.md)开始，包含数据库升级、会话、公开刷题、课堂、比赛、IDE、运维和迁移的调用入口，以及可复跑的集成验收。
+CodeNexus V2 Core 提供 Rust 领域库、PostgreSQL 初始化工具、判题 Worker 和面向公开刷题的 HTTP 服务。后端开发可从[本地启动与验收](docs/backend-integration.md#本地启动与验收)跑通注册、交题和判分，再按[内核接口](docs/backend-integration.md#可调用入口)接入课堂、比赛、IDE 和管理功能。
+
+首个后端 PR 的路由、Gemini 原型页面与 API 的对应关系、后续依赖和验收条件见[后端构建计划](docs/backend-build-plan.md)。
 
 学生可通过 HTTP 登录、筛选公开题库、阅读题面、交题、查分和翻看个人记录。接口参数、复跑命令和各项 100 倍目标的实测进度见[公开刷题验收](docs/practice-acceptance.md)。
 
