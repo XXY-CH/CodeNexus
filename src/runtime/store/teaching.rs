@@ -122,12 +122,6 @@ impl Store {
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
-        super::catalog::authorize_problem_binding(
-            &mut transaction,
-            principal,
-            assignment.problem_id,
-            assignment.revision,
-        )?;
         let inserted = transaction.execute(
             "INSERT INTO public.codenexus_v2_assignments
                  (class_id, assignment_id, problem_id, revision, deadline, students, teachers)
@@ -135,7 +129,14 @@ impl Store {
              ON CONFLICT (class_id, assignment_id) DO NOTHING",
             params,
         )?;
-        if inserted == 0 {
+        if inserted == 1 {
+            super::catalog::authorize_problem_binding(
+                &mut transaction,
+                principal,
+                assignment.problem_id,
+                assignment.revision,
+            )?;
+        } else {
             let identical: bool = transaction
                 .query_one(
                     "SELECT problem_id = $3 AND revision = $4 AND deadline = $5

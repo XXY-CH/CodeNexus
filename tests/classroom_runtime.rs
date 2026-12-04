@@ -77,6 +77,9 @@ fn classroom_runtime_postgres_docker() {
     };
     let admin = authenticate("admin", "admin");
     let teacher = authenticate("teacher", "teacher");
+    store
+        .create_account(teacher.id(), teacher.role(), password)
+        .unwrap();
     let grade_teacher = authenticate("grade-teacher", "teacher");
     let school_teacher = authenticate("school-teacher", "teacher");
     let unassigned_teacher = authenticate("unassigned-teacher", "teacher");
@@ -162,6 +165,12 @@ fn classroom_runtime_postgres_docker() {
             }],
         )
         .unwrap();
+    assert!(store
+        .publish_assignment(&teacher, snapshot, label, definition(REVISION))
+        .is_err());
+    store
+        .set_legacy_problem_grant(PROBLEM, REVISION, teacher.id(), true)
+        .unwrap();
     for unauthorized in [
         &unassigned_teacher,
         &grade_teacher,
@@ -175,6 +184,26 @@ fn classroom_runtime_postgres_docker() {
     let class_id = store
         .publish_assignment(&teacher, snapshot, label, definition(REVISION))
         .unwrap();
+    store
+        .set_legacy_problem_grant(PROBLEM, REVISION, teacher.id(), false)
+        .unwrap();
+    assert_eq!(
+        store
+            .publish_assignment(&teacher, snapshot, label, definition(REVISION))
+            .unwrap(),
+        class_id
+    );
+    assert!(store
+        .publish_assignment(
+            &teacher,
+            snapshot,
+            label,
+            AssignmentDefinition {
+                assignment_id: "new-assignment",
+                ..definition(REVISION)
+            },
+        )
+        .is_err());
     assert_eq!(snapshot.class_id(label).as_deref(), Some(class_id.as_str()));
     assert!(store
         .publish_assignment(&teacher, snapshot, label, definition("second"))

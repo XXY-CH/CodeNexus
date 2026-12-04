@@ -62,6 +62,7 @@ def main():
         run(['cargo', 'build', '--release', '--locked', '--bins'], env)
         run(cargo, env)
         run([sys.executable, 'scripts/verify_personal_http.py'], env)
+        run([sys.executable, 'scripts/verify_auth_http.py'], env)
     targets = [args.only] if args.only else PG_TESTS + ['--lib']
     with database('verify', env.get('CODENEXUS_POSTGRES_IMAGE', 'postgres:16-alpine')) as (pg, url):
         for target in targets:

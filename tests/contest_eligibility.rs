@@ -1,10 +1,11 @@
 use codenexus_core::ide::{submit, AuthorizedProblem, JobReceipt, Language};
 use codenexus_core::identity::{hash_password, login, AccountRecord, Role};
 use codenexus_core::judging::SubmissionContext;
+use codenexus_core::progression::Difficulty;
 use codenexus_core::roster::{ClassLabel, ClassRoster, Grade, RosterScope};
 use codenexus_core::runtime::store::{
-    ContestDefinition, ContestEligibility, ContestOptions, ContestProblem, ContestRosterAudience,
-    Store,
+    catalog::ProblemPublication, ContestDefinition, ContestEligibility, ContestOptions,
+    ContestProblem, ContestRosterAudience, PublicProblem, Store,
 };
 use codenexus_core::runtime::TestCase;
 use postgres::{Client, NoTls};
@@ -49,6 +50,8 @@ fn restricted_enrollment_uses_authorized_private_roster_snapshots() {
     let invite = actor("explicit-invite", Role::Student);
     let newcomer = actor("new-year-member", Role::Student);
     let older_student = actor("grade-eleven-member", Role::Student);
+    let disabled = actor("disabled-student", Role::Student);
+    store.set_account_enabled(disabled.id(), false).unwrap();
     store
         .set_school_admins("school", &[admin.id().to_owned()])
         .unwrap();
@@ -82,6 +85,11 @@ fn restricted_enrollment_uses_authorized_private_roster_snapshots() {
             }],
         )
         .unwrap();
+    for actor in [&teacher, &admin, &outsider] {
+        store
+            .set_legacy_problem_grant("eligible-problem", "first", actor.id(), true)
+            .unwrap();
+    }
     let problems = [ContestProblem {
         problem_id: "eligible-problem",
         revision: "first",
@@ -105,6 +113,24 @@ fn restricted_enrollment_uses_authorized_private_roster_snapshots() {
         academic_year: 2026,
     });
     let options = ContestOptions::default();
+
+    for ineligible in ["unprovisioned-student", disabled.id(), outsider.id()] {
+        assert!(store
+            .publish_contest_with_eligibility(
+                &teacher,
+                definition("invalid-invite"),
+                options,
+                ContestEligibility::Restricted {
+                    roster: Some(ContestRosterAudience::Class(&grade, ClassLabel::Numeric(1))),
+                    invited_students: &[invite.id(), ineligible],
+                },
+            )
+            .is_err());
+        assert!(store
+            .contest_info(&teacher, "invalid-invite")
+            .unwrap()
+            .is_none());
+    }
 
     assert!(store
         .publish_contest_with_eligibility(&outsider, definition("class"), options, class_policy)
@@ -155,10 +181,46 @@ fn restricted_enrollment_uses_authorized_private_roster_snapshots() {
     store
         .publish_contest_with_eligibility(&admin, definition("new-school"), options, school_policy)
         .unwrap();
+    let restricted_problem = [ContestProblem {
+        problem_id: "private-problem",
+        revision: "first",
+    }];
+    let invited_scope = SubmissionContext::Contest {
+        contest_id: "invited".into(),
+    };
+    store
+        .save_problem_draft(
+            &teacher,
+            PublicProblem {
+                problem_id: "private-problem",
+                revision: "first",
+                title: "Private problem",
+                statement: "Print the input.",
+                difficulty: Difficulty::Basic,
+                tags: &[],
+                samples: &[],
+            },
+            &[TestCase {
+                input: "private".into(),
+                expected: "private".into(),
+            }],
+        )
+        .unwrap();
+    store
+        .publish_problem_draft(
+            &teacher,
+            "private-problem",
+            "first",
+            ProblemPublication::Scoped,
+        )
+        .unwrap();
     store
         .publish_contest_with_eligibility(
             &teacher,
-            definition("invited"),
+            ContestDefinition {
+                problems: &restricted_problem,
+                ..definition("invited")
+            },
             options,
             ContestEligibility::Restricted {
                 roster: None,
@@ -250,4 +312,108 @@ fn restricted_enrollment_uses_authorized_private_roster_snapshots() {
         .unwrap();
     store.register_contest(&invite, "class").unwrap();
     store.register_contest(&newcomer, "open").unwrap();
+
+    store.register_contest(&invite, "invited").unwrap();
+    assert!(store
+        .scoped_problem(&invite, &invited_scope, "private-problem")
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        store
+            .contest_scoreboard(&teacher, "class")
+            .unwrap()
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+
+    // Load the pre-upgrade snapshot shape. It recorded learner IDs only.
+    db.batch_execute(
+        "ALTER TABLE public.codenexus_v2_contest_eligible_students DROP COLUMN invitation_pending;",
+    )
+    .unwrap();
+    store.init().unwrap();
+    assert!(eligible(&mut store, &member, "class"));
+    assert!(eligible(&mut store, &newcomer, "open"));
+    let pending = store.contest_info(&invite, "class").unwrap().unwrap();
+    assert!(!pending.registration_eligible && !pending.registered);
+    assert_eq!(
+        store
+            .pending_contest_invitations(&teacher, "class")
+            .unwrap(),
+        [invite.id()]
+    );
+    assert!(store
+        .pending_contest_invitations(&outsider, "class")
+        .unwrap()
+        .is_empty());
+    assert!(store.register_contest(&invite, "class").is_err());
+    assert!(store
+        .enqueue_contest(&invite, &job(&invite, "pending-job"))
+        .is_err());
+    assert!(store.contest_problems(&invite, "class").unwrap().is_empty());
+    assert!(store
+        .scoped_problem(&invite, &invited_scope, "private-problem")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .contest_scoreboard(&invite, "class")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .contest_scoreboard(&teacher, "class")
+            .unwrap()
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    let boards = store
+        .contest_scoreboard_batch("class", &[&invite, &member])
+        .unwrap();
+    assert!(boards[0].is_none() && boards[1].is_some());
+    assert!(store
+        .confirm_contest_invitation(&outsider, "class", invite.id())
+        .is_err());
+    assert!(store
+        .confirm_contest_invitation(&teacher, "class", member.id())
+        .is_err());
+    store.set_account_enabled(invite.id(), false).unwrap();
+    assert!(store
+        .confirm_contest_invitation(&teacher, "class", invite.id())
+        .is_err());
+    store.set_account_enabled(invite.id(), true).unwrap();
+    store
+        .confirm_contest_invitation(&teacher, "class", invite.id())
+        .unwrap();
+    store
+        .confirm_contest_invitation(&teacher, "class", invite.id())
+        .unwrap();
+    store.init().unwrap();
+    let restored = store.contest_info(&invite, "class").unwrap().unwrap();
+    assert!(restored.registration_eligible && restored.registered);
+    assert!(store
+        .pending_contest_invitations(&teacher, "class")
+        .unwrap()
+        .is_empty());
+    assert!(!eligible(&mut store, &invite, "invited"));
+    store
+        .confirm_contest_invitation(&teacher, "invited", invite.id())
+        .unwrap();
+    assert!(store
+        .scoped_problem(&invite, &invited_scope, "private-problem")
+        .unwrap()
+        .is_some());
+    assert_eq!(store.contest_problems(&invite, "class").unwrap().len(), 1);
+    assert_eq!(
+        store
+            .contest_scoreboard(&invite, "class")
+            .unwrap()
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
 }

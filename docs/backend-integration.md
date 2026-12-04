@@ -53,6 +53,8 @@ fn my_catalog(store: &mut Store, bearer: &str) -> Result<Option<CatalogPage>> {
 
 课堂和比赛正式交题时，后端按会话身份和场景取固定版本，构造 `AuthorizedProblem`，再用 `ide::submit` 生成 `FormalSubmission`。课堂收件时间和 `JobReceipt` 编号由可信后端确定，重试复用同一收件信息。分别交给 `enqueue_assignment` 或 `enqueue_contest` 再次核验成员、场景和版本。公开 HTTP 请求始终使用带当前发布检查的 `submit_public_practice` 或其合批入口。`enqueue`、`enqueue_public_batch` 则接收由可信服务完成授权的任务。
 
+新作业或比赛只能绑定当前公开版本、教师本人已发布的版本，或可信后端通过 `set_legacy_problem_grant(problem, revision, teacher, true)` 授权的无作者旧版本。该配置仅用于运维，按教师和版本授权，同时允许具备原有校级校正权限的教师选择该版本作为判题版本。用 `false` 撤销授权。授权或撤销都不会修改题目作者、公开目录和已有绑定。已有绑定仍按原场景控制读题与提交，原样重试发布仍可成功。
+
 ## 应答与验收
 
 `GET /v2/submissions/{id}/details` 返回本人的当前判题明细，包括实际评测版本、逐组得分、测试点判定和可获得的耗时、峰值内存。详情尚未生成、旧版记录缺少逐点数据，或调用人没有查看权限时返回 404。比赛期间按赛事可见性规则控制。批量校正接口及指标口径见[判题运维](judge-operations.md)，限定参赛范围见[赛事接口](contest-core.md)。

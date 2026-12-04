@@ -129,6 +129,9 @@ impl Store {
             "SELECT 1 FROM public.codenexus_v2_problem_versions WHERE problem_id=$1 AND revision=$2
              AND ($3 OR revision=$4
                   OR EXISTS (SELECT 1 FROM public.codenexus_v2_problem_authors WHERE problem_id=$1 AND teacher_id=$5)
+                  OR (NOT EXISTS (SELECT 1 FROM public.codenexus_v2_problem_authors WHERE problem_id=$1)
+                      AND EXISTS (SELECT 1 FROM public.codenexus_v2_legacy_problem_grants
+                                  WHERE problem_id=$1 AND revision=$2 AND teacher_id=$5))
                   OR EXISTS (SELECT 1 FROM public.codenexus_v2_problem_statements
                              WHERE problem_id=$1 AND revision=$2 AND public_at<=statement_timestamp())
                   OR EXISTS (SELECT 1 FROM public.codenexus_v2_visible_catalog WHERE problem_id=$1 AND revision=$2))",

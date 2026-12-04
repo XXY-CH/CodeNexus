@@ -179,6 +179,9 @@ fn mixed_runtime_postgres_worker() {
     };
     let admin = authenticate("mixed-admin", "admin");
     let teacher = authenticate("mixed-teacher", "teacher");
+    store
+        .create_account(teacher.id(), teacher.role(), password)
+        .unwrap();
     let outsider = authenticate("mixed-outsider", "student");
     let students: Vec<_> = (0..STUDENTS)
         .map(|index| authenticate(&format!("mixed-student-{index:03}"), "student"))
@@ -211,6 +214,9 @@ fn mixed_runtime_postgres_worker() {
                 expected: "6\n".into(),
             }],
         )
+        .unwrap();
+    store
+        .set_legacy_problem_grant(PROBLEM, REVISION, teacher.id(), true)
         .unwrap();
     let anchor = wall_us() / 1_000_000;
     let class_id = store

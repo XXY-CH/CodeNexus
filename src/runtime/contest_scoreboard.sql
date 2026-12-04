@@ -85,17 +85,3 @@ ALTER TABLE public.codenexus_v2_contests
 
 CREATE INDEX IF NOT EXISTS codenexus_v2_contest_directory
     ON public.codenexus_v2_contests (contest_id COLLATE "C");
-
--- Shared by the contest problem list and scoped statement lookup.
-CREATE OR REPLACE FUNCTION public.codenexus_v2_visible_contest_problems(
-    contest_key text, viewer_id text, is_teacher boolean
-) RETURNS TABLE (problem_id text, revision text) LANGUAGE sql STABLE AS $$
-    SELECT p.problem_id, p.revision
-    FROM public.codenexus_v2_contests AS c
-    JOIN public.codenexus_v2_contest_problems AS p USING (contest_id)
-    WHERE c.contest_id = contest_key AND (
-        (is_teacher AND c.organizer_id = viewer_id) OR
-        (NOT is_teacher AND extract(epoch FROM statement_timestamp()) >= c.starts_at
-         AND EXISTS (SELECT FROM public.codenexus_v2_contest_registrations AS r
-                     WHERE r.contest_id = c.contest_id AND r.learner_id = viewer_id)))
-$$;

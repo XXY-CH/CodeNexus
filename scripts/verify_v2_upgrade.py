@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upgrade the last shipped schema with a finished and a pending legacy submission."""
+"""Upgrade released V2 schemas and verify existing receipts and enrollment policy."""
 
 import os
 import subprocess
@@ -9,20 +9,33 @@ from practice_fixture import database
 
 
 BASELINE = "ae659f26798ac0c9c2db744696ce960022dfc057"
-# Store::init bootstrap order in this specific release.
+INVITATION_RELEASE = "c047ccedd9516a15f75614438c22befb7bbd9270"
+# Store::init bootstrap order in each release.
 SCHEMAS = ("schema", "contest_scoreboard", "accounts", "school", "store/catalog/authoring",
            "store/legacy_history", "operations", "store/collections", "store/practice_evidence")
+INVITATION_SCHEMAS = ("schema", "store/judge_cases", "store/judge_languages", "contest_scoreboard",
+                      "accounts", "school", "store/contest/eligibility", *SCHEMAS[4:])
 
 
-def main():
+def verify_release(revision, schemas):
     with database("upgrade", os.environ.get("CODENEXUS_POSTGRES_IMAGE", "postgres:16-alpine")) as (pg, url):
         def sql(statement):
             return docker("exec", "-i", pg, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
                           "-U", "postgres", "-d", "bench", input=statement)
 
-        for schema in SCHEMAS:
+        for schema in schemas:
             sql(subprocess.check_output(
-                ["git", "show", f"{BASELINE}:src/runtime/{schema}.sql"], cwd=ROOT, text=True))
+                ["git", "show", f"{revision}:src/runtime/{schema}.sql"], cwd=ROOT, text=True))
+        if revision == INVITATION_RELEASE:
+            sql("""
+                INSERT INTO codenexus_v2_accounts(id,role,password_hash)
+                  VALUES ('organizer','teacher',''),('student','student','');
+                INSERT INTO codenexus_v2_contests(contest_id,organizer_id,starts_at,ends_at,eligibility_policy)
+                  VALUES ('legacy','organizer',1,100,'{"roster":null,"invited_students":["student","unassigned"]}');
+                INSERT INTO codenexus_v2_contest_eligible_students(contest_id,learner_id)
+                  VALUES ('legacy','student'),('legacy','unassigned');
+                INSERT INTO codenexus_v2_contest_registrations(contest_id,learner_id) VALUES ('legacy','student');
+            """)
         sql("""
             INSERT INTO codenexus_v2_problem_versions(problem_id,revision,cases)
               VALUES ('sum','r1','[{"input":"1","expected":"2"}]');
@@ -42,8 +55,20 @@ def main():
             ORDER BY s.id
         """).splitlines()
         assert receipts == ['done|r1|1|"accepted"|10000', 'pending|r1|1|"accepted"|10000'], receipts
-        print("Upgrade preserved both receipts and judged the original queued submission.")
+        if revision == INVITATION_RELEASE:
+            preserved = sql("""
+                SELECT count(*) FROM codenexus_v2_contest_registrations
+                WHERE contest_id='legacy' AND learner_id='student'
+            """)
+            assert preserved == "1", preserved
+            eligible = sql("""
+                SELECT public.codenexus_v2_contest_eligible('legacy', false, id)
+                FROM unnest(ARRAY['student','unassigned']) id
+            """).splitlines()
+            assert eligible == ["f", "f"], eligible
+        print(f"Upgrade from {revision[:7]} passed.")
 
 
 if __name__ == "__main__":
-    main()
+    verify_release(BASELINE, SCHEMAS)
+    verify_release(INVITATION_RELEASE, INVITATION_SCHEMAS)

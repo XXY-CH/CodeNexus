@@ -208,7 +208,7 @@ impl Store {
         )?;
         if transaction
             .query_opt(
-                "SELECT 1 FROM public.codenexus_v2_contest_registrations
+                "SELECT 1 FROM public.codenexus_v2_active_contest_registrations
                  WHERE contest_id = $1 AND learner_id = $2",
                 &[&contest_id, &principal.id()],
             )?
@@ -238,11 +238,10 @@ impl Store {
             "SELECT (EXTRACT(EPOCH FROM statement_timestamp()) * 1000000)::bigint,
                     EXTRACT(EPOCH FROM statement_timestamp()) < contest.ends_at
              FROM public.codenexus_v2_contests AS contest
-             JOIN public.codenexus_v2_contest_registrations AS registration USING (contest_id)
+             JOIN public.codenexus_v2_active_contest_registrations AS registration USING (contest_id)
              JOIN public.codenexus_v2_contest_problems AS problem USING (contest_id)
              WHERE contest_id = $1 AND registration.learner_id = $2 AND problem.problem_id = $3
                AND problem.revision = $4
-               AND public.codenexus_v2_contest_eligible(contest_id, contest.eligibility_policy IS NULL, $2)
                AND EXTRACT(EPOCH FROM statement_timestamp()) >= contest.starts_at",
             &[
                 contest_id,

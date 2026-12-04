@@ -13,7 +13,7 @@ const ACCESS_SQL: &str = "SELECT starts_at, standings_revision,
      FROM public.codenexus_v2_contests
      WHERE contest_id = $1 AND (
          spectator_scoreboard OR ($3 AND organizer_id = $2) OR ($4 AND EXISTS (
-              SELECT 1 FROM public.codenexus_v2_contest_registrations
+              SELECT 1 FROM public.codenexus_v2_active_contest_registrations
               WHERE contest_id = $1 AND learner_id = $2)))";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,7 +114,7 @@ const BATCH_ACCESS_SQL: &str = "SELECT c.starts_at, c.standings_revision,
     FROM unnest($2::text[], $3::boolean[]) WITH ORDINALITY AS v(id, teacher, ord)
     LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=$1 AND (
         c.spectator_scoreboard OR (v.teacher AND c.organizer_id=v.id) OR (NOT v.teacher AND EXISTS (
-            SELECT 1 FROM public.codenexus_v2_contest_registrations r
+            SELECT 1 FROM public.codenexus_v2_active_contest_registrations r
             WHERE r.contest_id=c.contest_id AND r.learner_id=v.id)))
     ORDER BY v.ord";
 
@@ -256,7 +256,7 @@ fn calculate(
              ), totals AS (
                  SELECT registration.learner_id, COUNT(solves.problem_id) AS solved,
                         COALESCE(SUM(solves.penalty_minutes), 0)::bigint AS penalty_minutes
-                 FROM public.codenexus_v2_contest_registrations AS registration
+                 FROM public.codenexus_v2_active_contest_registrations AS registration
                  LEFT JOIN solves USING (learner_id)
                  WHERE registration.contest_id = $1
                  GROUP BY registration.learner_id

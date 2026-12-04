@@ -121,7 +121,7 @@ const CONTEST_INFO: &str = "SELECT c.contest_id, coalesce(c.title, c.contest_id)
         extract(epoch FROM statement_timestamp()) < coalesce(c.registration_closes_at, c.ends_at) AS registration_open,
     NOT $2 AND public.codenexus_v2_contest_eligible(
         c.contest_id, c.eligibility_policy IS NULL, $1) AS registration_eligible,
-    NOT $2 AND EXISTS (SELECT FROM public.codenexus_v2_contest_registrations r
+    NOT $2 AND EXISTS (SELECT FROM public.codenexus_v2_active_contest_registrations r
         WHERE r.contest_id=c.contest_id AND r.learner_id=$1) AS registered,
     $2 AND c.organizer_id=$1 AS organizer, c.spectator_scoreboard
     FROM public.codenexus_v2_contests c";

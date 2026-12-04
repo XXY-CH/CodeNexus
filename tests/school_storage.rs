@@ -140,6 +140,9 @@ fn school_grants_and_rosters_survive_reconnection_and_concurrent_publication() {
         deadline: 100,
     };
     let teacher = principal("teacher-a", "teacher");
+    publisher
+        .set_legacy_problem_grant("published-problem", "v1", teacher.id(), true)
+        .unwrap();
     assert!(publisher
         .publish_roster_assignment(&other_admin, &first, first_label, assignment())
         .is_err());

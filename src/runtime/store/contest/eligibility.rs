@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use postgres::Transaction;
 use serde_json::{json, Value};
 
-use super::{Principal, Result};
+use super::{Principal, Result, Role, Store};
 use crate::roster::{ClassLabel, RosterScope};
 use crate::runtime::store::school::{grade_number, lock_school};
 
@@ -78,8 +78,9 @@ impl<'a> ContestRosterAudience<'a> {
         }
         tx.execute(
             &format!(
-                "INSERT INTO public.codenexus_v2_contest_eligible_students (contest_id, learner_id)
-                 SELECT $5, learner.id
+                "INSERT INTO public.codenexus_v2_contest_eligible_students
+                     (contest_id, learner_id, invitation_pending)
+                 SELECT $5, learner.id, false
                  FROM (SELECT c.members->1 AS students {candidates}) AS classes
                  CROSS JOIN LATERAL jsonb_array_elements_text(classes.students) learner(id)
                  ON CONFLICT DO NOTHING"
@@ -124,15 +125,100 @@ impl ContestEligibility<'_> {
             invited_students,
         } = self
         {
+            let invitations: Vec<_> = invited_students
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let accounts = tx.query(
+                "SELECT id FROM public.codenexus_v2_accounts
+                 WHERE id = ANY($1) AND enabled AND role = 'student' ORDER BY id FOR SHARE",
+                &[&invitations],
+            )?;
+            if accounts.len() != invitations.len() {
+                return Err("contest invitations require existing enabled student accounts".into());
+            }
             if let Some(audience) = roster {
                 audience.snapshot(tx, organizer, contest_id)?;
             }
             tx.execute(
-                "INSERT INTO public.codenexus_v2_contest_eligible_students (contest_id, learner_id)
-                 SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING",
-                &[&contest_id, &invited_students],
+                "INSERT INTO public.codenexus_v2_contest_eligible_students
+                     (contest_id, learner_id, invitation_pending)
+                 SELECT $1, invite.id, false FROM unnest($2::text[]) invite(id)
+                 ON CONFLICT DO NOTHING",
+                &[&contest_id, &invitations],
             )?;
         }
+        Ok(())
+    }
+}
+
+impl Store {
+    /// List the legacy explicit invites that require this organizer's confirmation.
+    pub fn pending_contest_invitations(
+        &mut self,
+        organizer: &Principal,
+        contest_id: &str,
+    ) -> Result<Vec<String>> {
+        if organizer.role() != Role::Teacher {
+            return Err("contest invitation review is unavailable".into());
+        }
+        let rows = self.client.query(
+            "SELECT s.learner_id FROM public.codenexus_v2_contests c
+             JOIN public.codenexus_v2_accounts a ON a.id = c.organizer_id
+             JOIN public.codenexus_v2_contest_eligible_students s USING (contest_id)
+             WHERE c.contest_id = $1 AND a.id = $2 AND a.role = 'teacher' AND a.enabled
+               AND s.invitation_pending AND (c.eligibility_policy->'invited_students') ? s.learner_id
+             ORDER BY s.learner_id",
+            &[&contest_id, &organizer.id()],
+        )?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// Restore a legacy invitation after verifying that the account belongs to the intended student.
+    pub fn confirm_contest_invitation(
+        &mut self,
+        organizer: &Principal,
+        contest_id: &str,
+        learner_id: &str,
+    ) -> Result<()> {
+        if organizer.role() != Role::Teacher || learner_id.contains('\0') {
+            return Err("contest invitation confirmation is unavailable".into());
+        }
+        let mut tx = self.client.transaction()?;
+        let accounts = tx.query(
+            "SELECT id FROM public.codenexus_v2_accounts
+             WHERE enabled AND ((id = $1 AND role = 'teacher') OR (id = $2 AND role = 'student'))
+             ORDER BY id FOR SHARE",
+            &[&organizer.id(), &learner_id],
+        )?;
+        if accounts.len() != 2 {
+            return Err("contest invitation confirmation is unavailable".into());
+        }
+        let invitation = tx
+            .query_opt(
+                "SELECT s.invitation_pending FROM public.codenexus_v2_contests c
+             JOIN public.codenexus_v2_contest_eligible_students s USING (contest_id)
+             WHERE c.contest_id = $1 AND c.organizer_id = $2 AND s.learner_id = $3
+               AND (c.eligibility_policy->'invited_students') ? s.learner_id
+             FOR UPDATE OF s",
+                &[&contest_id, &organizer.id(), &learner_id],
+            )?
+            .ok_or("contest invitation confirmation is unavailable")?;
+        if invitation.get::<_, bool>(0) {
+            tx.execute(
+                "UPDATE public.codenexus_v2_contest_eligible_students SET invitation_pending = false
+                 WHERE contest_id = $1 AND learner_id = $2",
+                &[&contest_id, &learner_id],
+            )?;
+            tx.execute(
+                "UPDATE public.codenexus_v2_contests SET standings_revision = standings_revision + 1
+                 WHERE contest_id = $1",
+                &[&contest_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 }

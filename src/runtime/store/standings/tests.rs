@@ -48,6 +48,9 @@ fn scoreboard_postgres() {
     reader.init().unwrap();
     writer.init().unwrap();
     let owner = principal("organizer", "teacher");
+    writer
+        .create_account(owner.id(), owner.role(), "fixture organizer password")
+        .unwrap();
     let learner = principal("entrant-1", "student");
     let newcomer = principal("newcomer", "student");
     let now: i64 = writer
@@ -69,6 +72,9 @@ fn scoreboard_postgres() {
                     expected: "".into(),
                 }],
             )
+            .unwrap();
+        writer
+            .set_legacy_problem_grant(problem, "v1", owner.id(), true)
             .unwrap();
     }
     writer

@@ -10,7 +10,7 @@ WITH best AS (
     SELECT r.learner_id, count(*) FILTER (WHERE b.points = 10000) AS solved,
            coalesce(sum(b.points), 0)::bigint AS total,
            coalesce(jsonb_object_agg(b.problem_id, b.points) FILTER (WHERE b.problem_id IS NOT NULL), '{}'::jsonb) AS by_problem
-    FROM public.codenexus_v2_contest_registrations AS r
+    FROM public.codenexus_v2_active_contest_registrations AS r
     LEFT JOIN best AS b USING (learner_id)
     WHERE r.contest_id = $1
     GROUP BY r.learner_id

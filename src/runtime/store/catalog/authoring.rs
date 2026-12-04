@@ -58,8 +58,7 @@ fn lock_owner(tx: &mut Transaction<'_>, principal: &Principal, problem: &str) ->
     Ok(())
 }
 
-/// Trusted unowned imports retain their existing assignment/contest semantics.
-/// Only the owner may attach a private authored revision to a new audience.
+/// A new binding requires a public revision, ownership, or a trusted legacy grant.
 pub(crate) fn authorize_problem_binding(
     tx: &mut Transaction<'_>,
     principal: &Principal,
@@ -70,9 +69,13 @@ pub(crate) fn authorize_problem_binding(
     let allowed: bool = tx.query_one("SELECT EXISTS (
         SELECT FROM public.codenexus_v2_problem_versions v
         LEFT JOIN public.codenexus_v2_problem_authors a USING(problem_id)
-        WHERE v.problem_id=$1 AND v.revision=$2 AND (a.teacher_id IS NULL OR (a.teacher_id=$3
-        AND EXISTS (SELECT FROM public.codenexus_v2_problem_statements s WHERE s.problem_id=$1 AND s.revision=$2))
-        OR EXISTS (SELECT FROM public.codenexus_v2_visible_catalog c WHERE c.problem_id=$1 AND c.revision=$2)))", &[&problem,&revision,&principal.id()])?.get(0);
+        WHERE v.problem_id=$1 AND v.revision=$2 AND (
+            (a.teacher_id=$3 AND EXISTS (SELECT FROM public.codenexus_v2_problem_statements s
+                WHERE s.problem_id=$1 AND s.revision=$2))
+            OR (a.teacher_id IS NULL AND EXISTS (SELECT FROM public.codenexus_v2_legacy_problem_grants g
+                WHERE g.problem_id=$1 AND g.revision=$2 AND g.teacher_id=$3))
+            OR EXISTS (SELECT FROM public.codenexus_v2_visible_catalog c WHERE c.problem_id=$1 AND c.revision=$2)
+        ))", &[&problem,&revision,&principal.id()])?.get(0);
     if !allowed {
         return Err("problem revision is unavailable for publication".into());
     }
@@ -80,6 +83,41 @@ pub(crate) fn authorize_problem_binding(
 }
 
 impl Store {
+    /// Trusted configuration for an individual legacy revision and teacher.
+    pub fn set_legacy_problem_grant(
+        &mut self,
+        problem: &str,
+        revision: &str,
+        teacher: &str,
+        granted: bool,
+    ) -> Result<()> {
+        let mut tx = self.client.transaction()?;
+        lock_problem(&mut tx, problem)?;
+        let params: &[&(dyn postgres::types::ToSql + Sync)] = &[&problem, &revision, &teacher];
+        if granted {
+            let count = tx.execute(
+                "INSERT INTO public.codenexus_v2_legacy_problem_grants (problem_id,revision,teacher_id)
+                 SELECT v.problem_id,v.revision,t.id FROM public.codenexus_v2_problem_versions v
+                 JOIN public.codenexus_v2_accounts t ON t.id=$3 AND t.role='teacher' AND t.enabled
+                 WHERE v.problem_id=$1 AND v.revision=$2 AND NOT EXISTS
+                       (SELECT FROM public.codenexus_v2_problem_authors a WHERE a.problem_id=$1)
+                 ON CONFLICT (problem_id,revision,teacher_id) DO UPDATE SET teacher_id=excluded.teacher_id",
+                params,
+            )?;
+            if count != 1 {
+                return Err("legacy revision or enabled teacher not found".into());
+            }
+        } else {
+            tx.execute(
+                "DELETE FROM public.codenexus_v2_legacy_problem_grants
+                 WHERE problem_id=$1 AND revision=$2 AND teacher_id=$3",
+                params,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// An owner can save a draft with an empty statement or zero hidden cases.
     pub fn save_problem_draft(
         &mut self,
@@ -349,11 +387,8 @@ impl Store {
                 AND (( $5 AND $4=ANY(a.teachers)) OR (NOT $5 AND $4=ANY(a.students)))", &[&problem,class_id,assignment_id,&principal.id(),&teacher])?,
             SubmissionContext::Contest{contest_id} => self.client.query_opt("SELECT s.*,v.time_limit_ms,v.memory_limit_mib FROM public.codenexus_v2_scoped_statements s
                 JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
-                JOIN public.codenexus_v2_contest_problems p USING(problem_id,revision)
-                JOIN public.codenexus_v2_contests c USING(contest_id)
-                WHERE s.problem_id=$1 AND c.contest_id=$2 AND (($4 AND c.organizer_id=$3) OR
-                  (NOT $4 AND extract(epoch from statement_timestamp()) >= c.starts_at AND EXISTS
-                  (SELECT FROM public.codenexus_v2_contest_registrations r WHERE r.contest_id=c.contest_id AND r.learner_id=$3)))", &[&problem,contest_id,&principal.id(),&teacher])?,
+                JOIN public.codenexus_v2_visible_contest_problems($2,$3,$4) p USING(problem_id,revision)
+                WHERE s.problem_id=$1", &[&problem,contest_id,&principal.id(),&teacher])?,
         };
         row.as_ref().map(detail).transpose()
     }

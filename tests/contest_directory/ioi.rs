@@ -46,6 +46,9 @@ fn ioi_best_scores_freeze_rejudge_and_upsolving() {
         .unwrap()
     };
     let host = principal("ioi-host", "teacher");
+    store
+        .create_account(host.id(), host.role(), password)
+        .unwrap();
     let student = principal("Amy", "student");
     let problems = ["ioi-a", "ioi-b"].map(|problem_id| ContestProblem {
         problem_id,
@@ -61,6 +64,9 @@ fn ioi_best_scores_freeze_rejudge_and_upsolving() {
                     expected: "x".into(),
                 }],
             )
+            .unwrap();
+        store
+            .set_legacy_problem_grant(p.problem_id, p.revision, host.id(), true)
             .unwrap();
     }
     let definition = || ContestDefinition {

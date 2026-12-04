@@ -211,17 +211,32 @@ struct Job {
 }
 
 #[derive(Clone)]
-pub(super) struct PracticeService(mpsc::SyncSender<Job>);
+pub(super) struct PracticeService {
+    practice: mpsc::SyncSender<Job>,
+    credentials: mpsc::SyncSender<Job>,
+}
 
 impl PracticeService {
-    pub(super) fn new(url: &str) -> Result<Self> {
-        let (send, receive) = mpsc::sync_channel::<Job>(512);
+    pub(super) fn new(url: &str, auth_workers: usize, auth_queue: usize) -> Result<Self> {
+        Ok(Self {
+            practice: Self::start_pool(url, "practice-http", 4, 512)?,
+            credentials: Self::start_pool(url, "auth-http", auth_workers, auth_queue)?,
+        })
+    }
+
+    fn start_pool(
+        url: &str,
+        name: &str,
+        workers: usize,
+        queue: usize,
+    ) -> Result<mpsc::SyncSender<Job>> {
+        let (send, receive) = mpsc::sync_channel::<Job>(queue);
         let receive = Arc::new(Mutex::new(receive));
-        for i in 0..4 {
+        for i in 0..workers {
             let receive = receive.clone();
             let url = url.to_owned();
             thread::Builder::new()
-                .name(format!("practice-http-{i}"))
+                .name(format!("{name}-{i}"))
                 .spawn(move || {
                     let mut connection = None;
                     let mut pending = None;
@@ -268,7 +283,7 @@ impl PracticeService {
                     }
                 })?;
         }
-        Ok(Self(send))
+        Ok(send)
     }
 
     pub(super) async fn dispatch(&self, token: &str, read: Action) -> (StatusCode, Bytes) {
@@ -281,8 +296,12 @@ impl PracticeService {
             return (StatusCode::UNAUTHORIZED, Bytes::new());
         }
         let (reply, result) = oneshot::channel();
-        if self
-            .0
+        let queue = if matches!(read, Action::Login(_) | Action::Register(_)) {
+            &self.credentials
+        } else {
+            &self.practice
+        };
+        if queue
             .try_send(Job {
                 token: token.to_owned(),
                 read,

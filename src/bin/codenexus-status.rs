@@ -1,8 +1,17 @@
 //! HTTP/1.1 practice and owner status API behind a TLS proxy.
-use std::{convert::Infallible, env, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    env,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
+#[path = "status/auth.rs"]
+mod auth;
 #[path = "status/practice.rs"]
 mod practice;
+use auth::{Admission, AuthAdmission};
 use bytes::Bytes;
 use codenexus_core::runtime::{
     poll::{PollConfig, PollDispatcher, PollOutcome},
@@ -37,6 +46,8 @@ async fn route(
     pool: &PollDispatcher,
     personal: &PracticeService,
     uploads: &Semaphore,
+    auth: &AuthAdmission,
+    peer: IpAddr,
 ) -> Response<Full<Bytes>> {
     let empty = |status| reply(status, Bytes::new());
     let path = request.uri().path();
@@ -61,9 +72,29 @@ async fn route(
             (false, Some(token)) if token.len() == 43 => token.to_owned(),
             _ => return empty(StatusCode::UNAUTHORIZED),
         };
-        let Ok(Ok(permit)) = tokio::time::timeout(Duration::from_secs(2), uploads.acquire()).await
-        else {
-            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        let permit = if credentials {
+            match auth.admit(peer) {
+                Admission::Allowed => {}
+                Admission::RateLimited(seconds) => {
+                    let mut response = empty(StatusCode::TOO_MANY_REQUESTS);
+                    response
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+                    return response;
+                }
+                Admission::AtCapacity => return empty(StatusCode::SERVICE_UNAVAILABLE),
+            }
+            let Ok(permit) = auth.uploads.try_acquire() else {
+                return empty(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            permit
+        } else {
+            let Ok(Ok(permit)) =
+                tokio::time::timeout(Duration::from_secs(2), uploads.acquire()).await
+            else {
+                return empty(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            permit
         };
         let max_bytes = if credentials { 8192 } else { 400 * 1024 };
         let body = match tokio::time::timeout(
@@ -187,6 +218,14 @@ fn setting(name: &str, default: usize) -> Result<usize> {
     }
 }
 
+fn auth_setting(name: &str, default: usize, max: usize) -> Result<usize> {
+    let value = setting(name, default)?;
+    if !(1..=max).contains(&value) {
+        return Err(format!("{name} must be between 1 and {max}").into());
+    }
+    Ok(value)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = PollConfig {
@@ -196,7 +235,17 @@ async fn main() -> Result<()> {
         ..PollConfig::default()
     };
     let url = env::var("CODENEXUS_DATABASE_URL")?;
-    let personal = PracticeService::new(&url)?;
+    let personal = PracticeService::new(
+        &url,
+        auth_setting("CODENEXUS_AUTH_WORKERS", 2, 32)?,
+        auth_setting("CODENEXUS_AUTH_QUEUE", 64, 4096)?,
+    )?;
+    let auth = Arc::new(AuthAdmission::new(
+        auth_setting("CODENEXUS_AUTH_RATE", 16, 10_000)?,
+        auth_setting("CODENEXUS_AUTH_BURST", 64, 100_000)?,
+        auth_setting("CODENEXUS_AUTH_PEERS", 16_384, 100_000)?,
+        auth_setting("CODENEXUS_AUTH_UPLOADS", 16, 4096)?,
+    ));
     let pool =
         Arc::new(tokio::task::spawn_blocking(move || PollDispatcher::new(&url, config)).await??);
     let limit = setting("CODENEXUS_STATUS_CONNECTIONS", 40000)?;
@@ -213,9 +262,10 @@ async fn main() -> Result<()> {
         let slots = Arc::clone(&slots);
         let personal = personal.clone();
         let uploads = uploads.clone();
+        let auth = auth.clone();
         listeners.spawn(async move {
             loop {
-                let (stream, _) = listener.accept().await?;
+                let (stream, peer) = listener.accept().await?;
                 let Ok(permit) = slots.clone().try_acquire_owned() else {
                     continue;
                 };
@@ -223,10 +273,14 @@ async fn main() -> Result<()> {
                 let pool = Arc::clone(&pool);
                 let personal = personal.clone();
                 let uploads = uploads.clone();
+                let auth = auth.clone();
+                let peer = peer.ip().to_canonical();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let service = service_fn(|request| async {
-                        Ok::<_, Infallible>(route(request, &pool, &personal, &uploads).await)
+                        Ok::<_, Infallible>(
+                            route(request, &pool, &personal, &uploads, &auth, peer).await,
+                        )
                     });
                     let _ = http1::Builder::new()
                         .timer(TokioTimer::new())

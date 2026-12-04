@@ -75,6 +75,51 @@ fn correction_requeues_only_matching_receipts_and_routes_new_ones() {
     assert_eq!(store.claim_case(&old, 0).unwrap().input, "r1");
 
     let mut db = Client::connect(&url, NoTls).unwrap();
+    for revision in ["original", "corrected"] {
+        store
+            .publish(
+                "legacy",
+                revision,
+                &[TestCase {
+                    input: revision.into(),
+                    expected: revision.into(),
+                }],
+            )
+            .unwrap();
+    }
+    db.execute(
+        "INSERT INTO public.codenexus_v2_assignments
+            (class_id,assignment_id,problem_id,revision,deadline,students,teachers)
+         VALUES ('roster:1:a:2026:10:1','legacy','legacy','original',100,ARRAY['student'],ARRAY['admin'])",
+        &[],
+    )
+    .unwrap();
+    let legacy = CorrectionRequest {
+        context: CorrectionContext::Assignment {
+            class_id: "roster:1:a:2026:10:1",
+            assignment_id: "legacy",
+        },
+        problem_id: "legacy",
+        original_revision: "original",
+        expected_judge_revision: "original",
+        judge_revision: "corrected",
+        key: "legacy",
+    };
+    assert_eq!(
+        store
+            .rejudge_with_correction(&admin, school, legacy)
+            .unwrap(),
+        CorrectionOutcome::NotFound
+    );
+    store
+        .set_legacy_problem_grant("legacy", "corrected", admin.id(), true)
+        .unwrap();
+    assert_eq!(
+        store
+            .rejudge_with_correction(&admin, school, legacy)
+            .unwrap(),
+        CorrectionOutcome::Requeued { submissions: 0 }
+    );
     db.batch_execute(r#"
         INSERT INTO public.codenexus_v2_assignments(class_id,assignment_id,problem_id,revision,deadline,students,teachers)
             VALUES ('roster:1:a:2026:10:1','assignment','p','r1',100,ARRAY['student'],ARRAY['admin']);

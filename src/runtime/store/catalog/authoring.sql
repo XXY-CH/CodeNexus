@@ -5,6 +5,15 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_problem_authors (
 CREATE INDEX IF NOT EXISTS codenexus_v2_teacher_problems
     ON public.codenexus_v2_problem_authors(teacher_id, problem_id);
 
+CREATE TABLE IF NOT EXISTS public.codenexus_v2_legacy_problem_grants (
+    problem_id text NOT NULL,
+    revision text NOT NULL,
+    teacher_id text NOT NULL REFERENCES public.codenexus_v2_accounts(id) ON DELETE CASCADE,
+    PRIMARY KEY (problem_id, revision, teacher_id),
+    FOREIGN KEY (problem_id, revision) REFERENCES public.codenexus_v2_problem_versions
+        (problem_id, revision) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS public.codenexus_v2_problem_drafts (
     problem_id text NOT NULL REFERENCES public.codenexus_v2_problem_authors(problem_id),
     revision text NOT NULL,

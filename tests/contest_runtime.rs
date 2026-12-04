@@ -143,6 +143,9 @@ fn contest_runtime_postgres_docker() {
         .unwrap()
     };
     let owner = principal("contest-owner", "teacher");
+    store
+        .create_account(owner.id(), owner.role(), password)
+        .unwrap();
     let teacher = principal("other-teacher", "teacher");
     let admin = principal("contest-admin", "admin");
     let learner = principal("contest-learner", "student");
@@ -186,6 +189,16 @@ fn contest_runtime_postgres_docker() {
             .unwrap();
     }
     assert!(store.publish_contest(&learner, definition()).is_err());
+    assert!(store.publish_contest(&owner, definition()).is_err());
+    for problem in &problems {
+        store
+            .set_legacy_problem_grant(problem.problem_id, problem.revision, owner.id(), true)
+            .unwrap();
+    }
+    store.publish_contest(&owner, definition()).unwrap();
+    store
+        .set_legacy_problem_grant(SUM, REVISION, owner.id(), false)
+        .unwrap();
     store.publish_contest(&owner, definition()).unwrap();
     assert!(store.publish_contest(&teacher, definition()).is_err());
 
@@ -408,6 +421,9 @@ fn weighted_ioi_worker(
     });
     store
         .publish_judge_package(problem, "first", &cases, Default::default(), &groups)
+        .unwrap();
+    store
+        .set_legacy_problem_grant(problem, "first", owner.id(), true)
         .unwrap();
     store
         .publish_contest_with_options(
