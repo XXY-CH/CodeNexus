@@ -25,7 +25,12 @@ def docker(*args, **kwargs):
     ).stdout.strip()
 
 
-def seed(container, count):
+def seed(container, count, mixed=False):
+    # In mixed mode the live Python worker consumes the measured submissions.
+    # Keep the fixed HTTP verification records on the inactive C++ queue.
+    language = "'cpp'" if mixed else "CASE WHEN i % 2 = 0 THEN 'python3' ELSE 'cpp' END"
+    python_rows = "false" if mixed else "i % 2 = 0"
+    cpp_rows = "true" if mixed else "i % 2 = 1"
     docker("exec", "-i", container, "psql", "-X", "-U", "postgres", "-d", "bench",
            "-v", "ON_ERROR_STOP=1", input=f"""
 BEGIN;
@@ -40,18 +45,18 @@ SELECT sha256(decode(lpad(to_hex(i), 64, '0'), 'hex')),
 FROM generate_series(1, {count}) AS i;
 INSERT INTO public.codenexus_v2_submissions (id, learner_id, problem_id, revision, received_at, source, language)
 SELECT 'bench-sub-' || i, 'bench-student-' || i, 'bench-problem', 'r1', 0,
-    convert_to('fixture', 'UTF8'), CASE WHEN i % 2 = 0 THEN 'python3' ELSE 'cpp' END
+    convert_to('fixture', 'UTF8'), {language}
 FROM generate_series(1, {count}) AS i;
 INSERT INTO public.codenexus_v2_tasks (submission_id, attempt, lease_until, result)
 SELECT 'bench-sub-' || i, (i % 3 != 0)::integer,
     CASE WHEN i % 3 = 1 THEN statement_timestamp() + INTERVAL '12 hours' END,
     CASE WHEN i % 3 = 2 THEN '"accepted"'::jsonb END
-FROM generate_series(1, {count}) AS i WHERE i % 2 = 0;
+FROM generate_series(1, {count}) AS i WHERE {python_rows};
 INSERT INTO public.codenexus_v2_cpp_tasks (submission_id, attempt, lease_until, result)
 SELECT 'bench-sub-' || i, (i % 3 != 0)::integer,
     CASE WHEN i % 3 = 1 THEN statement_timestamp() + INTERVAL '12 hours' END,
     CASE WHEN i % 3 = 2 THEN '"accepted"'::jsonb END
-FROM generate_series(1, {count}) AS i WHERE i % 2 = 1;
+FROM generate_series(1, {count}) AS i WHERE {cpp_rows};
 COMMIT;
 ANALYZE;
 """)
@@ -115,7 +120,12 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--batch", type=int, default=256)
     parser.add_argument("--queue", type=int, default=40_000)
+    parser.add_argument("--mixed", action="store_true", help="run concurrent classroom, contest and Python judging workload during the polling interval")
+    parser.add_argument("--python-image", default="public.ecr.aws/docker/library/python:3.12-alpine")
+    parser.add_argument("--judge-workers", type=int, default=4, choices=range(1, 65), metavar="1..64")
     args = parser.parse_args()
+    if args.mixed and (len(args.connections) != 1 or args.poll_rounds < 1):
+        parser.error("mixed load needs one connection count and positive poll rounds")
     if min(args.connections) < 2 or min(args.rounds, args.workers, args.batch, args.queue) < 1:
         parser.error("use at least two connections and positive rounds, workers, batch, and queue")
     if min(args.sustained_reads, args.poll_rounds) < 0:
@@ -135,12 +145,13 @@ def main():
         docker("run", "--detach", "--rm", "--pull=never", "--name", container,
                "--publish", "127.0.0.1::5432", "--env", "POSTGRES_PASSWORD",
                "--env", "POSTGRES_DB=bench", args.postgres_image,
+               *(["-c", "track_commit_timestamp=on"] if args.mixed else []),
                env=os.environ | {"POSTGRES_PASSWORD": password})
         wait_database(container)
         for name in ("schema.sql", "contest_scoreboard.sql", "accounts.sql", "school.sql"):
             docker("exec", "-i", container, "psql", "-X", "-U", "postgres", "-d", "bench",
                    "-v", "ON_ERROR_STOP=1", input=(ROOT / "src/runtime" / name).read_text())
-        seed(container, max(args.connections))
+        seed(container, max(args.connections), mixed=args.mixed)
         port = docker("port", container, "5432/tcp").rsplit(":", 1)[-1]
         binds = loopback_binds()
         env = os.environ | {
@@ -153,19 +164,45 @@ def main():
         with subprocess.Popen([binary], env=env) as server:
             try:
                 wait_server(server, binds)
+                if args.mixed:
+                    env.update({
+                        "CODENEXUS_TEST_DATABASE_URL": env["CODENEXUS_DATABASE_URL"],
+                        "CODENEXUS_PYTHON_IMAGE": docker("image", "inspect", "--format", "{{index .RepoDigests 0}}", args.python_image),
+                        "CODENEXUS_WORKER_CONCURRENCY": str(args.judge_workers),
+                        **{f"CN_MIXED_{s.upper()}": str(temporary / s) for s in ("start", "stop", "ready")},
+                    })
+                    env.pop("CODENEXUS_CPP_IMAGE", None)
+                    worker = subprocess.Popen([ROOT / "target/release/codenexus-worker"], env=env)
+                    stack.callback(stop_process, worker)
+                    build = subprocess.check_output(["cargo", "test", "--release", "--locked",
+                        "--test", "mixed_runtime", "--no-run", "--message-format=json"],
+                        cwd=ROOT, text=True, timeout=180)
+                    driver = next(msg["executable"] for msg in map(json.loads, build.splitlines())
+                                  if msg.get("target", {}).get("name") == "mixed_runtime" and msg.get("executable"))
+                    workload = subprocess.Popen([driver, "--ignored", "--exact",
+                        "mixed_runtime_postgres_worker", "--nocapture"], cwd=ROOT, env=env)
+                    stack.callback(stop_process, workload)
+                    deadline = time.monotonic() + 180
+                    while not (temporary / "ready").exists():
+                        if workload.poll() is not None or worker.poll() is not None or time.monotonic() > deadline:
+                            raise RuntimeError("mixed workload failed to initialize")
+                        time.sleep(0.1)
                 print(json.dumps({"phase": "config", "postgres_image": args.postgres_image,
                                   "postgres_version": docker("exec", container, "postgres", "--version"),
                                   "host_cpus": os.cpu_count(),
                                   "docker_cpus": int(docker("info", "--format", "{{.NCPU}}")),
                                   "listeners": len(binds), "workers": args.workers,
-                                  "batch": args.batch, "queue": args.queue}), flush=True)
+                                  "batch": args.batch, "queue": args.queue,
+                                  "judge_workers": args.judge_workers if args.mixed else 0}), flush=True)
                 for count in args.connections:
                     sustained = args.sustained_reads if count <= 300 else 0
                     poll_rounds = args.poll_rounds if count == max(args.connections) else 0
                     subprocess.run([client, "--binds", ",".join(binds), "--connections", str(count),
                                     "--rounds", str(args.rounds), "--sustained", str(sustained),
                                     "--poll-rounds", str(poll_rounds)],
-                                   check=True, timeout=300 + 2.5 * poll_rounds)
+                                   check=True, timeout=300 + 2.5 * poll_rounds, env=env)
+                if args.mixed and (workload.wait(timeout=180) != 0 or worker.poll() is not None):
+                    raise RuntimeError("mixed workload failed")
             finally:
                 stop_process(server)
 

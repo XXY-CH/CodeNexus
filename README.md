@@ -8,6 +8,8 @@
 
 实测条件与验收范围见[HTTP 连接压测](docs/status-http-benchmark.md)、[内核性能对照](docs/performance.md)和[用户场景缺口](docs/oj-scenario-audit.md)。
 
+课堂集中交题、比赛刷榜和 3 万连接同时查分的时延见[混合负载验收](docs/mixed-load.md)。
+
 `codenexus-core` 是服务端可直接调用的 Rust 库。用 `cargo test --locked` 验证领域规则、Python/C++ 解析器和模型适配器的本地 HTTP 通信。
 
 ## 年级、分班与任课老师

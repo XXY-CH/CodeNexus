@@ -10,11 +10,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,6 +68,14 @@ func open(address string, index int, sourcePort *atomic.Int32) (*client, error) 
 		var err error
 		conn, err = dialer.Dial("tcp4", address)
 		if err == nil {
+			// This loopback client closes only after validating the final reply.
+			// Release its dedicated source ports for back-to-back large cohorts.
+			if tcp, ok := conn.(*net.TCPConn); ok && sourcePort != nil {
+				if err := tcp.SetLinger(0); err != nil {
+					conn.Close()
+					return nil, err
+				}
+			}
 			break
 		}
 		if sourcePort == nil || !errors.Is(err, syscall.EADDRINUSE) {
@@ -150,6 +160,7 @@ type metrics struct {
 type sample struct {
 	elapsed time.Duration
 	err     error
+	group   int
 }
 
 func millis(duration time.Duration) float64 {
@@ -176,9 +187,9 @@ func measure(clients []*client, phase string, round, reads int, interval time.Du
 				if read > 0 && interval > 0 {
 					time.Sleep(time.Until(begin.Add(offset + time.Duration(read)*interval)))
 				}
-				begin := time.Now()
+				sent := time.Now()
 				err := c.read(c.request, http.StatusOK)
-				samples[index*reads+read] = sample{time.Since(begin), err}
+				samples[index*reads+read] = sample{time.Since(sent), err, int(sent.Sub(begin) / (5 * time.Second))}
 				if err != nil {
 					for missed := read + 1; missed < reads; missed++ {
 						samples[index*reads+missed].err = err
@@ -219,6 +230,24 @@ func measure(clients []*client, phase string, round, reads int, interval time.Du
 		result.P50, result.P95, result.P99 = percentile(.50), percentile(.95), percentile(.99)
 	}
 	emit(result)
+	if interval > 0 && os.Getenv("CN_MIXED_START") != "" {
+		windows := make(map[int][]time.Duration)
+		failures := make(map[int]int)
+		for _, s := range samples {
+			if s.err != nil {
+				failures[s.group]++
+			} else {
+				windows[s.group] = append(windows[s.group], s.elapsed)
+			}
+		}
+		for _, group := range slices.Sorted(maps.Keys(windows)) {
+			data := windows[group]
+			slices.Sort(data)
+			emit(map[string]any{"phase": "poll_window", "from_unix_us": begin.Add(time.Duration(group) * 5 * time.Second).UnixMicro(),
+				"duration_seconds": 5, "ok": len(data), "errors": failures[group], "p95_ms": millis(data[(95*len(data)-1)/100]),
+				"p99_ms": millis(data[(99*len(data)-1)/100])})
+		}
+	}
 	return result.Errors == 0
 }
 
@@ -279,8 +308,18 @@ func run(addresses []string, count, rounds, sustained, pollRounds int) error {
 	if sustained > 0 && !measure(clients, "sustained", 1, sustained, 0) {
 		return fmt.Errorf("sustained round failed")
 	}
-	if pollRounds > 0 && !measure(clients, "staggered_polling", 1, pollRounds, 2500*time.Millisecond) {
-		return fmt.Errorf("staggered polling failed")
+	if pollRounds > 0 {
+		if marker := os.Getenv("CN_MIXED_START"); marker != "" {
+			if err := os.WriteFile(marker, []byte(strconv.FormatInt(time.Now().UnixMicro(), 10)), 0600); err != nil {
+				return err
+			}
+		}
+		if !measure(clients, "staggered_polling", 1, pollRounds, 2500*time.Millisecond) {
+			return fmt.Errorf("staggered polling failed")
+		}
+		if marker := os.Getenv("CN_MIXED_STOP"); marker != "" {
+			return os.WriteFile(marker, []byte(strconv.FormatInt(time.Now().UnixMicro(), 10)), 0600)
+		}
 	}
 	return nil
 }
