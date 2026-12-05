@@ -11,6 +11,7 @@ import {
   resolveUserLevel,
 } from "./data.js";
 import { mountCodeEditor } from "./ide-editor.js";
+import * as API from "./api.js";
 
 // ─── SVG Icon Helpers (single 16px stroke icon set, always aria-hidden) ───
 const ICONS = {
@@ -26,6 +27,7 @@ const ICONS = {
   moon: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M13 9.7A5.2 5.2 0 1 1 6.3 3a4.3 4.3 0 0 0 6.7 6.7Z"/></svg>`,
   close: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>`,
   chevron: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>`,
+  star: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m8 2.1 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4-2.9-2.8 4-.6L8 2.1Z"/></svg>`,
   sidebarCollapse: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M11 6 9 8l2 2"/></svg>`,
   sidebarExpand: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M9.5 6 11.5 8l-2 2"/></svg>`,
 };
@@ -75,6 +77,7 @@ const VALID_VIEWS = [
 
 // ─── Reactive State Synced With URL Hash ─────────────────────────────────
 const state = {
+  backendMode: "demo", // "live" | "demo"
   view: "home",
   persona: "teacher",
   dataState: "full",
@@ -85,6 +88,63 @@ const state = {
   personaPopoverOpen: false,
   cmdQuery: "",
   cmdActiveIndex: 0,
+
+  // Live backend cache & async workflow state (active when backendMode === "live")
+  live: {
+    viewer: null,
+    entries: ["practice"],
+    languages: ["python3", "cpp"],
+    profile: null,
+    problems: [],
+    problemsNext: null,
+    problemsLoading: false,
+    problemsError: null,
+    problemDetails: {},
+    problemLoading: false,
+    problemError: null,
+    ideClassId: null,
+    ideAssignmentId: null,
+    selectedSampleId: null,
+    sampleRunBusy: false,
+    sampleRunResult: null,
+    sampleRunError: null,
+    activeSubmission: null,
+    pendingSubmit: null,
+    submissions: [],
+    submissionsNext: null,
+    favorites: [],
+    favoriteIds: new Set(),
+    rankings: [],
+    rankingsNextOffset: null,
+    rankingsLoading: false,
+    rankingsError: null,
+    rankingDisplayName: null,
+    rankingPrefInput: "",
+    rankingPrefBusy: false,
+    rankingPrefNotice: "",
+    classes: [],
+    assignmentsByClass: {},
+    activeAssignmentKind: "single", // "single" | "homework"
+    classroomLoading: false,
+    classroomError: null,
+    assignmentReport: null,
+    assignmentGrade: null,
+    assignmentAnalysis: null,
+    analysisBusy: false,
+    contests: [],
+    contestsNext: null,
+    contestsLoading: false,
+    contestsError: null,
+    contestDetail: null,
+    contestProblems: [],
+    contestScoreboard: null,
+    contestRoomError: null,
+    teacherProblems: [],
+    teacherLoading: false,
+    authBusy: false,
+    authRequestId: null,
+    globalError: null,
+  },
 
   // Mutable prototype stores (allow creating contests/assignments/problems locally)
   problems: PUBLIC_PROBLEMS.map((p) => ({ ...p, tags: [...p.tags], statement: [...p.statement] })),
@@ -177,6 +237,9 @@ const state = {
     statement: "输入正整数 N 与长度为 N 的数组，输出满足条件的子区间计数。",
     sampleIn: "4\n1 2 3 4",
     sampleOut: "4",
+    hiddenCases: [
+      { input: "5\n1 2 3 4 5\n", expected: "5\n" },
+    ],
     error: "",
     createdId: null,
   },
@@ -215,8 +278,8 @@ function readUrlState() {
 function writeUrlState() {
   const params = new URLSearchParams();
   params.set("view", state.view);
-  params.set("persona", state.persona);
-  if (state.dataState !== "full") params.set("state", state.dataState);
+  if (!isLive()) params.set("persona", state.persona);
+  if (!isLive() && state.dataState !== "full") params.set("state", state.dataState);
   if (state.view === "ide") params.set("problem", state.problemId);
   if (state.view === "contest-room") {
     params.set("contest", state.activeContestId);
@@ -236,6 +299,16 @@ function writeUrlState() {
   }
 }
 
+function parseLocalDateTimeToUnix(str) {
+  const cleaned = String(str || "").trim();
+  if (!cleaned) return null;
+  if (/^\d{9,12}$/.test(cleaned)) return Number(cleaned);
+  const iso = cleaned.includes("T") ? cleaned : cleaned.replace(" ", "T");
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  return Math.floor(ms / 1000);
+}
+
 function escapeHtml(str) {
   return String(str)
     .replaceAll("&", "&amp;")
@@ -244,15 +317,203 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
+function isLive() {
+  return state.backendMode === "live";
+}
+
+function formatApiErr(err) {
+  if (!err) return { message: "请求失败", requestId: null };
+  if (err instanceof API.ApiError) {
+    return { message: err.userMessage || err.message, requestId: err.requestId || null };
+  }
+  return { message: err.message || "网络请求失败", requestId: null };
+}
+
+function renderApiBanner(errOrMsg, kind = "error") {
+  if (!errOrMsg) return "";
+  const msg = typeof errOrMsg === "string" ? errOrMsg : errOrMsg.message;
+  const reqId = typeof errOrMsg === "string" ? null : errOrMsg.requestId;
+  const cls = kind === "ok" ? "api-banner api-banner--ok" : "api-banner api-banner--error";
+  return `
+    <div class="${cls}" role="${kind === "error" ? "alert" : "status"}">
+      <span>${escapeHtml(msg)}</span>
+      ${reqId ? `<span class="api-banner__code">${escapeHtml(reqId)}</span>` : ""}
+    </div>
+  `;
+}
+
+function toEditorLang(lang) {
+  return lang === "cpp" ? "cpp" : "python";
+}
+
+function toApiLang(lang) {
+  if (!isLive()) return lang;
+  const enabled = state.live.languages.length ? state.live.languages : ["python3", "cpp"];
+  if (enabled.includes(lang)) return lang;
+  if (lang === "python" && enabled.includes("python3")) return "python3";
+  if (lang === "python3" && enabled.includes("python")) return "python";
+  return enabled[0];
+}
+
+function formatLangLabel(lang) {
+  if (lang === "python3" || lang === "python") return "Python 3";
+  if (lang === "cpp") return "C++20";
+  return String(lang || "Python 3");
+}
+
+function normalizeLiveProblemSummary(p) {
+  const pid = p.problem_id || p.id;
+  const mySubs = state.live.submissions.filter((s) => s.problemId === pid);
+  let status = "NONE";
+  if (mySubs.some((s) => s.verdict === "AC")) status = "AC";
+  else if (mySubs.some((s) => s.verdict !== "NONE" && s.verdict !== "SYS")) status = "WA";
+  return {
+    id: pid,
+    version: p.revision || "v1",
+    title: p.title || pid,
+    difficulty: DIFFICULTIES[p.difficulty] ? p.difficulty : "unrated",
+    tags: Array.isArray(p.tags) ? p.tags : [],
+    status,
+    timeLimitMs: p.limits?.time_ms ?? 1000,
+    memoryLimitMb: p.limits?.memory_mib ?? 256,
+    acceptedCount: p.accepted_count ?? null,
+    attemptCount: p.attempt_count ?? null,
+    statement: typeof p.statement === "string"
+      ? p.statement.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean)
+      : Array.isArray(p.statement)
+      ? p.statement
+      : ["暂无题面说明。"],
+    samples: Array.isArray(p.samples)
+      ? p.samples.map((s, idx) => ({
+          id: s.id || `sample-${idx + 1}`,
+          input: s.input ?? "",
+          expected: s.expected ?? "",
+        }))
+      : [],
+    sampleIn: p.samples?.[0]?.input ?? "",
+    sampleOut: p.samples?.[0]?.expected ?? "",
+    starterPython: "# 在此编写你的 Python 3 代码\n",
+    starterCpp: "#include <iostream>\nusing namespace std;\n\nint main() {\n    ios::sync_with_stdio(false);\n    cin.tie(nullptr);\n    return 0;\n}\n",
+  };
+}
+
+function normalizeLiveSubmission(s) {
+  const verdict = s.state === "finished"
+    ? API.mapBackendVerdict(s.result, s.score_basis_points)
+    : "NONE";
+  const ctxMap = { public: "公开练习", assignment: "班级作业", contest: "竞赛" };
+  return {
+    id: s.submission_id || s.id,
+    problemId: s.problem_id || s.problemId,
+    version: s.revision || "v1",
+    context: ctxMap[s.context] || s.context || "公开练习",
+    language: formatLangLabel(s.language),
+    rawLanguage: s.language || "python3",
+    state: s.state || "finished",
+    rawResult: s.result,
+    verdict,
+    score: API.formatBasisPoints(s.score_basis_points),
+    scoreBasisPoints: s.score_basis_points ?? null,
+    timeMs: s.time_ms ?? null,
+    memoryKb: s.memory_kb ?? null,
+    receivedAt: s.received_at ? API.formatUnixTime(s.received_at, { includeYear: true, includeSeconds: true }) : "—",
+    note: s.state === "queued"
+      ? "排队中…"
+      : s.state === "running"
+      ? "正在沙箱评测…"
+      : API.formatBackendVerdictLabel(s.result),
+    testcases: [],
+  };
+}
+
 function getPersona() {
+  if (isLive()) {
+    const v = state.live.viewer;
+    if (!v) {
+      return {
+        id: "guest",
+        label: "游客",
+        username: "访客",
+        handle: "guest",
+        initials: "访",
+        org: null,
+        classLabel: null,
+        publicSolved: 0,
+        canSubmit: false,
+        hasClassroom: false,
+        isTeacher: false,
+      };
+    }
+    const isTeacher = v.role === "teacher";
+    const hasClassroom = state.live.entries.includes("classroom");
+    const solved = state.live.profile?.public_solved ?? 0;
+    const firstCls = state.live.classes[0];
+    return {
+      id: isTeacher ? "teacher" : "student",
+      label: isTeacher ? "任课教师" : "学生",
+      username: v.id,
+      handle: v.id,
+      initials: String(v.id || "U").slice(0, 1).toUpperCase(),
+      org: isTeacher ? "教师账号" : "学生账号",
+      classLabel: firstCls ? `${firstCls.academic_year} ${firstCls.grade}年级 ${firstCls.label}` : "",
+      publicSolved: solved,
+      canSubmit: true,
+      hasClassroom,
+      isTeacher,
+    };
+  }
   return PERSONAS[state.persona] || PERSONAS.teacher;
 }
 
+function getActiveProblemsList() {
+  return isLive() ? state.live.problems : state.problems;
+}
+
 function getProblem(id) {
+  if (isLive()) {
+    const detailKey = getIdeDetailCacheKey(id);
+    if (state.live.problemDetails[detailKey]) return state.live.problemDetails[detailKey];
+    if (state.live.problemDetails[`public:${id}`]) return state.live.problemDetails[`public:${id}`];
+    const found = state.live.problems.find((p) => p.id === id);
+    if (found) return found;
+    if (state.live.problems.length > 0) return state.live.problems[0];
+    return {
+      id: id || "loading",
+      version: "v1",
+      title: id || "加载中",
+      difficulty: "unrated",
+      tags: [],
+      status: "NONE",
+      timeLimitMs: 1000,
+      memoryLimitMb: 256,
+      acceptedCount: null,
+      attemptCount: null,
+      statement: ["正在从服务端加载题面…"],
+      samples: [],
+      sampleIn: "",
+      sampleOut: "",
+      starterPython: "",
+      starterCpp: "",
+    };
+  }
   return state.problems.find((p) => p.id === id) || state.problems[0];
 }
 
+function getIdeDetailCacheKey(pid = state.problemId) {
+  if (state.ideContext === "assignment" && state.live.ideClassId && state.live.ideAssignmentId) {
+    return `assignment:${state.live.ideClassId}:${state.live.ideAssignmentId}`;
+  }
+  if (state.ideContext === "contest" && state.activeContestId) {
+    return `contest:${state.activeContestId}:${pid}`;
+  }
+  return `public:${pid}`;
+}
+
 function getContest(id) {
+  if (isLive()) {
+    if (state.live.contestDetail && state.live.contestDetail.id === id) return state.live.contestDetail;
+    return state.live.contests.find((c) => c.id === id) || state.live.contests[0] || null;
+  }
   return state.contests.find((c) => c.id === id) || state.contests[0];
 }
 
@@ -265,9 +526,10 @@ function getAssignment(classroom) {
 }
 
 function getCodeFor(problem, lang) {
-  const key = `${problem.id}:${lang}`;
+  const editorLang = toEditorLang(lang);
+  const key = `${problem.id}:${editorLang}`;
   if (state.codeDrafts[key] !== undefined) return state.codeDrafts[key];
-  return lang === "python" ? problem.starterPython : problem.starterCpp;
+  return editorLang === "python" ? (problem.starterPython || "") : (problem.starterCpp || "");
 }
 
 function renderDifficultyBadge(diffKey) {
@@ -290,6 +552,706 @@ function renderContestStatusBadge(status, label) {
       ? "verdict--partial"
       : "verdict--none";
   return `<span class="rule-badge ${cls}">${escapeHtml(label)}</span>`;
+}
+
+// ─── Live Backend Synchronization Engine ─────────────────────────────────
+function normalizeLiveContest(c) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const startsAt = c.starts_at ?? 0;
+  const endsAt = c.ends_at ?? 0;
+  const freezeAt = c.freeze_at ?? null;
+  let status = "upcoming";
+  let statusLabel = "报名中";
+  if (nowSec >= endsAt && endsAt > 0) {
+    status = "ended";
+    statusLabel = "已结束";
+  } else if (nowSec >= startsAt && startsAt > 0) {
+    if (freezeAt && nowSec >= freezeAt && !c.unfrozen) {
+      status = "frozen";
+      statusLabel = "封榜中";
+    } else {
+      status = "running";
+      statusLabel = "进行中";
+    }
+  }
+  return {
+    id: c.contest_id || c.id,
+    title: c.title || c.contest_id,
+    format: c.format || "ACM",
+    visibility: c.eligibility?.kind === "restricted" ? "受限报名" : "公开报名",
+    status,
+    statusLabel,
+    startsAt,
+    freezeAt,
+    endsAt,
+    startTime: startsAt ? API.formatUnixTime(startsAt, { includeSeconds: true }) : "—",
+    freezeTime: freezeAt ? API.formatUnixTime(freezeAt, { includeSeconds: true }) : "—",
+    endTime: endsAt ? API.formatUnixTime(endsAt, { includeSeconds: true }) : "—",
+    penaltyMinutes: c.rules?.penalty_minutes_per_wrong_before_first_ac ?? 20,
+    allowUpsolving: true,
+    registeredCount: c.registered_count ?? "—",
+    isRegistered: Boolean(c.registered),
+    registrationOpen: Boolean(c.registration_open),
+    registrationEligible: Boolean(c.registration_eligible),
+    isOrganizer: Boolean(c.organizer),
+    frozen: Boolean(c.frozen),
+    ruleSummary: `${c.format || "ACM"} 赛制`,
+    problems: [],
+    scoreboard: [],
+    mySubmissions: [],
+  };
+}
+
+function applyBootstrap(bs) {
+  state.live.viewer = bs?.viewer || null;
+  state.live.entries = Array.isArray(bs?.entries) ? bs.entries : ["practice"];
+  state.live.globalError = null;
+}
+
+function clearLiveUserCaches() {
+  state.live.profile = null;
+  state.live.submissions = [];
+  state.live.submissionsNext = null;
+  state.live.favorites = [];
+  state.live.favoriteIds = new Set();
+  state.live.rankingDisplayName = null;
+  state.live.rankingPrefInput = "";
+  state.live.rankingPrefNotice = "";
+  state.live.classes = [];
+  state.live.assignmentsByClass = {};
+  state.live.assignmentReport = null;
+  state.live.assignmentGrade = null;
+  state.live.assignmentAnalysis = null;
+  state.live.contests = [];
+  state.live.contestDetail = null;
+  state.live.contestProblems = [];
+  state.live.contestScoreboard = null;
+  state.live.teacherProblems = [];
+  state.live.sampleRunResult = null;
+  state.live.sampleRunError = null;
+  state.live.activeSubmission = null;
+  state.live.pendingSubmit = null;
+}
+
+async function hydrateLiveInitialData() {
+  if (!isLive()) return;
+  const tasks = [
+    API.getEnabledLanguages()
+      .then((res) => {
+        if (Array.isArray(res?.languages) && res.languages.length > 0) {
+          state.live.languages = res.languages;
+          if (!res.languages.includes(toApiLang(state.language))) {
+            state.language = toEditorLang(res.languages[0]);
+          }
+        }
+      })
+      .catch(() => {}),
+    loadLiveProblems({ append: false, silent: true }),
+    loadLiveRankings({ silent: true }),
+  ];
+
+  if (state.live.viewer) {
+    tasks.push(
+      API.getMyProfile()
+        .then((p) => { state.live.profile = p; })
+        .catch(() => {}),
+      API.listMySubmissions({ limit: 25 })
+        .then((res) => {
+          state.live.submissions = (res?.entries || []).map(normalizeLiveSubmission);
+          state.live.submissionsNext = res?.next ?? null;
+          refreshLiveProblemStatuses();
+        })
+        .catch(() => {}),
+      API.listFavorites({ limit: 100 })
+        .then((res) => {
+          state.live.favorites = (res?.problems || []).map(normalizeLiveProblemSummary);
+          state.live.favoriteIds = new Set(state.live.favorites.map((p) => p.id));
+        })
+        .catch(() => {}),
+      API.getRankingPreferences()
+        .then((res) => {
+          state.live.rankingDisplayName = res?.display_name ?? null;
+          state.live.rankingPrefInput = state.live.rankingDisplayName || state.live.viewer?.id || "";
+        })
+        .catch(() => {})
+    );
+    if (state.live.entries.includes("classroom")) {
+      tasks.push(
+        API.listMyClasses()
+          .then((res) => {
+            state.live.classes = res?.classes || [];
+            if (state.live.classes.length > 0 && !state.live.classes.some((c) => c.class_id === state.classroomId)) {
+              state.classroomId = state.live.classes[0].class_id;
+            }
+          })
+          .catch(() => {})
+      );
+    }
+    if (state.live.entries.includes("contests")) {
+      tasks.push(loadLiveContests({ silent: true }));
+    }
+  }
+
+  await Promise.all(tasks);
+  if (state.live.problems.length > 0 && !state.live.problems.some((p) => p.id === state.problemId)) {
+    state.problemId = state.live.problems[0].id;
+  }
+}
+
+function refreshLiveProblemStatuses() {
+  if (!isLive()) return;
+  for (const p of state.live.problems) {
+    const subs = state.live.submissions.filter((s) => s.problemId === p.id);
+    if (subs.some((s) => s.verdict === "AC")) p.status = "AC";
+    else if (subs.some((s) => s.verdict !== "NONE" && s.verdict !== "SYS")) p.status = "WA";
+    else p.status = "NONE";
+  }
+}
+
+async function loadLiveProblems({ append = false, silent = false } = {}) {
+  if (!isLive()) return;
+  state.live.problemsLoading = true;
+  state.live.problemsError = null;
+  if (!silent) render();
+
+  const params = { limit: 25 };
+  if (state.difficulty !== "all") params.difficulty = state.difficulty;
+  if (state.tagFilter !== "all") params.tag = state.tagFilter;
+  const q = state.search.trim();
+  if (q) params.title = q;
+  if (state.live.viewer && state.statusFilter !== "all") {
+    if (state.statusFilter === "AC") params.progress = "solved";
+    else if (state.statusFilter === "WA") params.progress = "attempted";
+    else if (state.statusFilter === "NONE") params.progress = "unattempted";
+  }
+  if (append && state.live.problemsNext) {
+    params.after = state.live.problemsNext;
+  }
+
+  try {
+    let res = await API.listPublicProblems(params);
+    // If title search returned 0 items and query looks like an exact ID, also try exact id lookup
+    if (!append && q && (!res.problems || res.problems.length === 0)) {
+      const byId = await API.listPublicProblems({ ...params, title: undefined, id: q }).catch(() => null);
+      if (byId && Array.isArray(byId.problems) && byId.problems.length > 0) {
+        res = byId;
+      }
+    }
+    const items = (res?.problems || []).map(normalizeLiveProblemSummary);
+    state.live.problems = append ? [...state.live.problems, ...items] : items;
+    state.live.problemsNext = res?.next ?? null;
+  } catch (err) {
+    state.live.problemsError = formatApiErr(err);
+  } finally {
+    state.live.problemsLoading = false;
+    if (!silent) render();
+  }
+}
+
+async function loadLiveProblemDetail(problemId = state.problemId) {
+  if (!isLive() || !problemId) return;
+  const cacheKey = getIdeDetailCacheKey(problemId);
+  state.live.problemLoading = true;
+  state.live.problemError = null;
+  render();
+
+  try {
+    let raw;
+    if (state.ideContext === "assignment" && state.live.ideClassId && state.live.ideAssignmentId) {
+      raw = await API.getAssignmentProblem(state.live.ideClassId, state.live.ideAssignmentId);
+    } else if (state.ideContext === "contest" && state.activeContestId) {
+      raw = await API.getContestProblem(state.activeContestId, problemId);
+    } else {
+      raw = await API.getPublicProblem(problemId);
+    }
+    const norm = normalizeLiveProblemSummary(raw);
+    state.live.problemDetails[cacheKey] = norm;
+    if (norm.samples.length > 0 && !norm.samples.some((s) => s.id === state.live.selectedSampleId)) {
+      state.live.selectedSampleId = norm.samples[0].id;
+    }
+  } catch (err) {
+    state.live.problemError = formatApiErr(err);
+  } finally {
+    state.live.problemLoading = false;
+    render();
+  }
+}
+
+async function loadLiveRankings({ silent = false } = {}) {
+  if (!isLive()) return;
+  state.live.rankingsLoading = true;
+  state.live.rankingsError = null;
+  if (!silent) render();
+
+  try {
+    const res = await API.listPracticeRankings({ offset: 0, limit: 50 });
+    state.live.rankings = res?.entries || [];
+    state.live.rankingsNextOffset = res?.next_offset ?? null;
+    if (state.live.viewer) {
+      const pref = await API.getRankingPreferences().catch(() => null);
+      if (pref) {
+        state.live.rankingDisplayName = pref.display_name ?? null;
+        if (!state.live.rankingPrefInput) {
+          state.live.rankingPrefInput = state.live.rankingDisplayName || state.live.viewer.id;
+        }
+      }
+    }
+  } catch (err) {
+    state.live.rankingsError = formatApiErr(err);
+  } finally {
+    state.live.rankingsLoading = false;
+    if (!silent) render();
+  }
+}
+
+async function loadLiveContests({ silent = false } = {}) {
+  if (!isLive() || !state.live.viewer) return;
+  state.live.contestsLoading = true;
+  state.live.contestsError = null;
+  if (!silent) render();
+
+  try {
+    const res = await API.listContests({ limit: 50 });
+    state.live.contests = (res?.contests || []).map(normalizeLiveContest);
+    state.live.contestsNext = res?.next ?? null;
+    if (state.live.contests.length > 0 && !state.live.contests.some((c) => c.id === state.activeContestId)) {
+      state.activeContestId = state.live.contests[0].id;
+    }
+  } catch (err) {
+    state.live.contestsError = formatApiErr(err);
+  } finally {
+    state.live.contestsLoading = false;
+    if (!silent) render();
+  }
+}
+
+async function loadLiveContestRoom(contestId = state.activeContestId) {
+  if (!isLive() || !state.live.viewer || !contestId) return;
+  state.live.contestRoomError = null;
+  render();
+  try {
+    const detailRaw = await API.getContest(contestId);
+    const detail = normalizeLiveContest(detailRaw);
+    const [rulesRes, probsRes, sbRes] = await Promise.all([
+      API.getContestRules(contestId).catch(() => null),
+      API.listContestProblems(contestId).catch(() => ({ problems: [] })),
+      API.getContestScoreboard(contestId).catch(() => null),
+    ]);
+    if (rulesRes) {
+      detail.format = rulesRes.format || detail.format;
+      detail.penaltyMinutes = rulesRes.penalty_minutes_per_wrong_before_first_ac ?? detail.penaltyMinutes;
+    }
+    state.live.contestDetail = detail;
+    state.live.contestProblems = (probsRes?.problems || []).map((p, idx) => ({
+      letter: String.fromCharCode(65 + idx),
+      problemId: p.problem_id,
+      version: p.revision || "v1",
+      title: p.title || p.problem_id,
+    }));
+    state.live.contestScoreboard = sbRes;
+  } catch (err) {
+    state.live.contestRoomError = formatApiErr(err);
+  }
+  render();
+}
+
+async function loadLiveClassesAndAssignments() {
+  if (!isLive() || !state.live.viewer) return;
+  state.live.classroomLoading = true;
+  state.live.classroomError = null;
+  render();
+  try {
+    const clsRes = await API.listMyClasses();
+    state.live.classes = clsRes?.classes || [];
+    if (state.live.classes.length === 0) {
+      state.live.classroomLoading = false;
+      render();
+      return;
+    }
+    if (!state.live.classes.some((c) => c.class_id === state.classroomId)) {
+      state.classroomId = state.live.classes[0].class_id;
+    }
+    await loadLiveClassItems(state.classroomId);
+  } catch (err) {
+    state.live.classroomError = formatApiErr(err);
+  } finally {
+    state.live.classroomLoading = false;
+    render();
+  }
+}
+
+async function loadLiveClassItems(classId) {
+  if (!isLive() || !classId) return;
+  const [singleRes, hwRes] = await Promise.all([
+    API.listClassAssignments(classId, { limit: 50 }).catch(() => ({ assignments: [] })),
+    API.listHomework(classId).catch(() => ({ homework: [] })),
+  ]);
+  const singles = (singleRes?.assignments || []).map((a) => ({
+    kind: "single",
+    id: a.assignment_id,
+    classId: a.class_id || classId,
+    title: `${a.assignment_id} (${a.problem_id})`,
+    problemId: a.problem_id,
+    revision: a.revision,
+    deadline: a.deadline ? API.formatUnixTime(a.deadline, { includeSeconds: true }) : "—",
+    raw: a,
+  }));
+  const homeworks = (hwRes?.homework || []).map((h) => ({
+    kind: "homework",
+    id: `hw:${h.homework_id}`,
+    homeworkId: h.homework_id,
+    classId: h.class_id || classId,
+    title: h.definition?.title || h.homework_id,
+    published: Boolean(h.published),
+    questions: h.questions || [],
+    problems: h.definition?.problems || [],
+    deadline: h.definition?.deadline ? API.formatUnixTime(h.definition.deadline, { includeSeconds: true }) : "—",
+    raw: h,
+  }));
+  const combined = [...homeworks, ...singles];
+  state.live.assignmentsByClass[classId] = combined;
+  if (combined.length > 0 && !combined.some((x) => x.id === state.assignmentId)) {
+    state.assignmentId = combined[0].id;
+  }
+  await loadLiveSelectedAssignmentData(classId, state.assignmentId);
+}
+
+async function loadLiveSelectedAssignmentData(classId, itemId) {
+  const list = state.live.assignmentsByClass[classId] || [];
+  const item = list.find((x) => x.id === itemId) || list[0];
+  state.live.assignmentReport = null;
+  state.live.assignmentGrade = null;
+  state.live.assignmentAnalysis = null;
+  if (!item) return;
+
+  const isTeacher = state.live.viewer?.role === "teacher";
+  try {
+    if (item.kind === "homework") {
+      if (isTeacher) {
+        state.live.assignmentReport = await API.getHomeworkReport(classId, item.homeworkId).catch(() => null);
+        const firstAid = item.questions?.[0]?.assignment_id;
+        if (firstAid) {
+          state.live.assignmentAnalysis = await API.getHomeworkAnalysis(classId, firstAid).catch(() => null);
+        }
+      } else {
+        state.live.assignmentGrade = await API.getHomeworkGrade(classId, item.homeworkId).catch(() => null);
+      }
+    } else {
+      if (isTeacher) {
+        const [rep, ana] = await Promise.all([
+          API.getAssignmentReport(classId, item.id).catch(() => null),
+          API.getAssignmentAnalysis(classId, item.id).catch(() => null),
+        ]);
+        state.live.assignmentReport = rep;
+        state.live.assignmentAnalysis = ana;
+      } else {
+        state.live.assignmentGrade = await API.getAssignmentGrade(classId, item.id).catch(() => null);
+      }
+    }
+  } catch (err) {
+    state.live.classroomError = formatApiErr(err);
+  }
+}
+
+async function loadLiveTeacherProblems() {
+  if (!isLive() || state.live.viewer?.role !== "teacher") return;
+  state.live.teacherLoading = true;
+  render();
+  try {
+    const res = await API.listTeacherProblems({ limit: 50 });
+    state.live.teacherProblems = res?.problems || [];
+  } catch {}
+  state.live.teacherLoading = false;
+  render();
+}
+
+async function loadLiveDataForCurrentView() {
+  if (!isLive()) return;
+  if (state.view === "problems") {
+    await loadLiveProblems({ append: false });
+  } else if (state.view === "ide") {
+    await loadLiveProblemDetail(state.problemId);
+  } else if (state.view === "leaderboard") {
+    await loadLiveRankings();
+  } else if (state.view === "contests") {
+    await loadLiveContests();
+  } else if (state.view === "contest-room") {
+    await loadLiveContestRoom(state.activeContestId);
+  } else if (state.view === "classroom" || state.view === "create-assignment") {
+    await loadLiveClassesAndAssignments();
+  } else if (state.view === "create-problem") {
+    await loadLiveTeacherProblems();
+  } else if (state.view === "profile" && state.live.viewer) {
+    const [prof, subs, favs, pref] = await Promise.all([
+      API.getMyProfile().catch(() => null),
+      API.listMySubmissions({ limit: 25 }).catch(() => null),
+      API.listFavorites({ limit: 100 }).catch(() => null),
+      API.getRankingPreferences().catch(() => null),
+    ]);
+    if (prof) state.live.profile = prof;
+    if (subs) {
+      state.live.submissions = (subs.entries || []).map(normalizeLiveSubmission);
+      state.live.submissionsNext = subs.next ?? null;
+    }
+    if (favs) {
+      state.live.favorites = (favs.problems || []).map(normalizeLiveProblemSummary);
+      state.live.favoriteIds = new Set(state.live.favorites.map((p) => p.id));
+    }
+    if (pref) {
+      state.live.rankingDisplayName = pref.display_name ?? null;
+      state.live.rankingPrefInput = state.live.rankingDisplayName || state.live.viewer.id;
+    }
+    render();
+  } else if (state.view === "home") {
+    await hydrateLiveInitialData();
+    render();
+  }
+}
+
+async function toggleLiveFavorite(problemId) {
+  if (!isLive() || !state.live.viewer || !problemId) return;
+  const currentlyFav = state.live.favoriteIds.has(problemId);
+  try {
+    if (currentlyFav) {
+      await API.removeFavorite(problemId);
+      state.live.favoriteIds.delete(problemId);
+      state.live.favorites = state.live.favorites.filter((p) => p.id !== problemId);
+    } else {
+      await API.addFavorite(problemId);
+      state.live.favoriteIds.add(problemId);
+      const p = getProblem(problemId);
+      if (p && !state.live.favorites.some((x) => x.id === problemId)) {
+        state.live.favorites.unshift(p);
+      }
+    }
+    render();
+  } catch (err) {
+    state.live.globalError = formatApiErr(err);
+    render();
+  }
+}
+
+async function runLiveSample() {
+  if (!isLive() || !state.live.viewer || state.live.sampleRunBusy) return;
+  const problem = getProblem(state.problemId);
+  const sampleId = state.live.selectedSampleId || problem.samples?.[0]?.id;
+  if (!sampleId) {
+    state.live.sampleRunError = { message: "当前题目无公开样例可试跑", requestId: null };
+    state.drawerCollapsed = false;
+    render();
+    return;
+  }
+  const source = ideEditor ? ideEditor.getValue() : getCodeFor(problem, state.language);
+  const apiLang = toApiLang(state.language);
+  let scope = { kind: "practice" };
+  if (state.ideContext === "assignment" && state.live.ideClassId && state.live.ideAssignmentId) {
+    scope = { kind: "assignment", class_id: state.live.ideClassId, assignment_id: state.live.ideAssignmentId };
+  } else if (state.ideContext === "contest" && state.activeContestId) {
+    scope = { kind: "contest", contest_id: state.activeContestId };
+  }
+
+  state.live.sampleRunBusy = true;
+  state.live.sampleRunError = null;
+  state.drawerCollapsed = false;
+  render();
+
+  try {
+    const res = await API.runSample({
+      scope,
+      problem_id: problem.id,
+      revision: problem.version,
+      sample_id: sampleId,
+      language: apiLang,
+      source,
+    });
+    state.live.sampleRunResult = res;
+  } catch (err) {
+    state.live.sampleRunError = formatApiErr(err);
+  } finally {
+    state.live.sampleRunBusy = false;
+    render();
+  }
+}
+
+async function runLiveSubmission() {
+  if (!isLive() || !state.live.viewer || state.isJudging) return;
+  const problem = getProblem(state.problemId);
+  const source = ideEditor ? ideEditor.getValue() : getCodeFor(problem, state.language);
+  const apiLang = toApiLang(state.language);
+  const submitKey = `${state.ideContext}:${problem.id}:${problem.version}:${apiLang}:${source}`;
+
+  let pending = state.live.pendingSubmit;
+  if (!pending || pending.key !== submitKey) {
+    pending = {
+      key: submitKey,
+      requestId: API.createRequestId(),
+      payload: {
+        problem_id: problem.id,
+        revision: problem.version,
+        language: apiLang,
+        source,
+      },
+    };
+    state.live.pendingSubmit = pending;
+  }
+
+  state.isJudging = true;
+  state.drawerCollapsed = false;
+  state.live.activeSubmission = {
+    id: null,
+    state: "queued",
+    verdict: "NONE",
+    score: null,
+    scoreBasisPoints: null,
+    note: "正在提交至评测队列…",
+    details: null,
+    diagnostic: null,
+    source,
+    error: null,
+  };
+  render();
+
+  try {
+    let receipt;
+    if (state.ideContext === "assignment" && state.live.ideClassId && state.live.ideAssignmentId) {
+      receipt = await API.submitAssignment(state.live.ideClassId, state.live.ideAssignmentId, {
+        language: apiLang,
+        source,
+        idempotencyKey: pending.requestId,
+      });
+    } else if (state.ideContext === "contest" && state.activeContestId) {
+      receipt = await API.submitContestProblem(state.activeContestId, problem.id, {
+        revision: problem.version,
+        language: apiLang,
+        source,
+        idempotencyKey: pending.requestId,
+      });
+    } else {
+      receipt = await API.submitPractice({
+        ...pending.payload,
+        request_id: pending.requestId,
+      });
+    }
+
+    // 202 accepted: clear pending retry key
+    state.live.pendingSubmit = null;
+    const subId = receipt.submission_id;
+    state.latestJudgeId = subId;
+    state.live.activeSubmission = {
+      id: subId,
+      problemId: problem.id,
+      version: problem.version,
+      language: formatLangLabel(apiLang),
+      context: state.ideContext === "assignment" ? "班级作业" : state.ideContext === "contest" ? `竞赛 ${state.activeContestId}` : "公开练习",
+      state: "queued",
+      verdict: "NONE",
+      score: null,
+      scoreBasisPoints: null,
+      receivedAt: API.formatUnixTime(Math.floor(Date.now() / 1000), { includeSeconds: true }),
+      note: "已进入队列，等待沙箱评测…",
+      details: null,
+      diagnostic: null,
+      source,
+      error: null,
+    };
+    render();
+
+    const finalStatus = await API.pollSubmission(subId, {
+      onTick: (st) => {
+        if (!state.live.activeSubmission || state.live.activeSubmission.id !== subId) return;
+        state.live.activeSubmission.state = st.state;
+        state.live.activeSubmission.note = st.state === "running" ? "沙箱评测运行中…" : "排队中…";
+        render();
+      },
+    });
+
+    const finalVerdict = API.mapBackendVerdict(finalStatus.result, finalStatus.score_basis_points);
+    const [details, diag] = await Promise.all([
+      API.getSubmissionDetails(subId).catch(() => null),
+      finalVerdict === "CE" ? API.getCompilationDiagnostic(subId).catch(() => null) : Promise.resolve(null),
+    ]);
+
+    state.live.activeSubmission = {
+      ...state.live.activeSubmission,
+      state: finalStatus.state,
+      rawResult: finalStatus.result,
+      verdict: finalVerdict,
+      score: API.formatBasisPoints(finalStatus.score_basis_points),
+      scoreBasisPoints: finalStatus.score_basis_points,
+      note: API.formatBackendVerdictLabel(finalStatus.result),
+      details,
+      diagnostic: diag,
+      error: null,
+    };
+
+    // Refresh user history, profile, and rankings in background
+    Promise.all([
+      API.listMySubmissions({ limit: 25 }).then((res) => {
+        state.live.submissions = (res?.entries || []).map(normalizeLiveSubmission);
+        state.live.submissionsNext = res?.next ?? null;
+        refreshLiveProblemStatuses();
+      }).catch(() => {}),
+      API.getMyProfile().then((p) => { state.live.profile = p; }).catch(() => {}),
+      loadLiveRankings({ silent: true }),
+    ]).then(() => {
+      if (state.view === "ide") updateIdeInPlace();
+    });
+  } catch (err) {
+    state.live.activeSubmission = {
+      ...(state.live.activeSubmission || {}),
+      state: "error",
+      verdict: "SYS",
+      error: formatApiErr(err),
+      note: formatApiErr(err).message,
+    };
+  } finally {
+    state.isJudging = false;
+    render();
+  }
+}
+
+async function inspectLiveSubmission(subId) {
+  if (!isLive() || !subId) return;
+  const sub = state.live.submissions.find((s) => s.id === subId);
+  state.latestJudgeId = subId;
+  state.drawerCollapsed = false;
+  state.live.activeSubmission = {
+    ...(sub || { id: subId, problemId: state.problemId, version: "v1", language: "Python 3", context: "公开练习", verdict: "NONE", receivedAt: "—" }),
+    details: null,
+    diagnostic: null,
+    source: null,
+    loadingDetails: true,
+    error: null,
+  };
+  render();
+
+  try {
+    const [status, details, diag, srcRes] = await Promise.all([
+      API.getSubmissionStatus(subId).catch(() => null),
+      API.getSubmissionDetails(subId).catch(() => null),
+      API.getCompilationDiagnostic(subId).catch(() => null),
+      API.getSubmissionSource(subId).catch(() => null),
+    ]);
+    const verdict = status ? API.mapBackendVerdict(status.result, status.score_basis_points) : (sub?.verdict || "NONE");
+    state.live.activeSubmission = {
+      ...state.live.activeSubmission,
+      state: status?.state || "finished",
+      rawResult: status?.result ?? sub?.rawResult,
+      verdict,
+      score: status ? API.formatBasisPoints(status.score_basis_points) : sub?.score ?? null,
+      scoreBasisPoints: status?.score_basis_points ?? sub?.scoreBasisPoints ?? null,
+      note: status ? API.formatBackendVerdictLabel(status.result) : sub?.note || "",
+      details,
+      diagnostic: diag,
+      source: srcRes?.source ?? null,
+      rawLanguage: srcRes?.language ?? sub?.rawLanguage,
+      loadingDetails: false,
+    };
+  } catch (err) {
+    state.live.activeSubmission.loadingDetails = false;
+    state.live.activeSubmission.error = formatApiErr(err);
+  }
+  render();
 }
 
 function renderUserLevel(name, publicSolved) {
@@ -333,13 +1295,17 @@ function renderDataStatePanel(screenLabel) {
 // ─── View 0: Persona-Aware OJ Home ───────────────────────────────────────
 function renderHomeView() {
   const persona = getPersona();
-  const statePanel = renderDataStatePanel("首页");
+  const statePanel = isLive() ? null : renderDataStatePanel("首页");
   const lvl = resolveUserLevel(persona.publicSolved);
   const learners = getSortedLearners();
   const topFive = learners.slice(0, 5);
+  const activeProblems = getActiveProblemsList();
+  const activeContests = isLive() ? state.live.contests : state.contests;
+  const activeSubmissions = isLive() ? state.live.submissions : state.submissions;
+  const firstProbId = activeProblems[0]?.id || "P1014";
 
   const diffCounts = Object.fromEntries(DIFF_ORDER.map((k) => [k, 0]));
-  for (const p of state.problems) {
+  for (const p of activeProblems) {
     if (diffCounts[p.difficulty] !== undefined) diffCounts[p.difficulty] += 1;
   }
 
@@ -355,30 +1321,30 @@ function renderHomeView() {
     `;
   } else if (persona.isTeacher) {
     heading = `欢迎回来，${persona.username}`;
-    subtitle = `${persona.org} / ${persona.classLabel}`;
+    subtitle = persona.classLabel ? `${persona.org} / ${persona.classLabel}` : `${persona.org}`;
     headActions = `
       <button class="btn" type="button" data-nav="create-assignment">新建作业</button>
       <button class="btn btn--primary" type="button" data-open-classroom-tab="grading">作业核分</button>
     `;
-  } else if (persona.hasClassroom) {
+  } else if (persona.hasClassroom && (!isLive() || state.live.classes.length > 0)) {
     heading = `欢迎回来，${persona.username}`;
-    subtitle = `${persona.classLabel} / ${lvl.name}`;
+    subtitle = persona.classLabel ? `${persona.classLabel} / ${lvl.name}` : `学生 / ${lvl.name}`;
     headActions = `
       <button class="btn" type="button" data-nav="contests">进入竞赛</button>
-      <button class="btn btn--primary" type="button" data-open-problem="P1014" data-context="public">继续 P1014</button>
+      <button class="btn btn--primary" type="button" data-open-problem="${escapeHtml(firstProbId)}" data-context="public">开始做题</button>
     `;
   } else {
     heading = `欢迎回来，${persona.username}`;
-    subtitle = `独立刷题 / ${lvl.name}`;
+    subtitle = `公开刷题 / ${lvl.name}`;
     headActions = `
       <button class="btn" type="button" data-nav="contests">进入竞赛</button>
-      <button class="btn btn--primary" type="button" data-open-problem="P1014" data-context="public">继续 P1014</button>
+      <button class="btn btn--primary" type="button" data-open-problem="${escapeHtml(firstProbId)}" data-context="public">开始做题</button>
     `;
   }
 
   // Left Col Section 1: Role-Aware Focus
   let focusSectionHtml = "";
-  if (persona.isTeacher) {
+  if (persona.isTeacher && !isLive()) {
     const cls = getClassroom("2027-g11-a1");
     const asgn = cls.assignments[0];
     const totalStu = asgn.gradeRows.length;
@@ -421,7 +1387,7 @@ function renderHomeView() {
         </div>
       </section>
     `;
-  } else if (persona.hasClassroom) {
+  } else if (persona.hasClassroom && !isLive()) {
     const cls = getClassroom("2027-g11-a1");
     const asgn = cls.assignments[0];
     const myRow = asgn.gradeRows.find((r) => r.handle === persona.handle);
@@ -457,33 +1423,40 @@ function renderHomeView() {
       </section>
     `;
   } else {
-    const featuredIds = ["P1014", "P1001", "P1028", "P1042", "P1067"];
-    const featuredProbs = featuredIds.map((id) => getProblem(id)).filter(Boolean);
+    const featuredProbs = isLive()
+      ? activeProblems.slice(0, 5)
+      : ["P1014", "P1001", "P1028", "P1042", "P1067"].map((id) => getProblem(id)).filter(Boolean);
     focusSectionHtml = `
-      <section class="home-section" aria-label="继续练习与精选公开题">
+      <section class="home-section" aria-label="公开练习题目">
         <div class="home-section__head">
-          <h2>继续练习与精选公开题</h2>
+          <h2>${isLive() ? "公开题库精选" : "继续练习与精选公开题"}</h2>
           <button class="home-link" type="button" data-nav="problems">全部题库</button>
         </div>
-        <div class="home-list">
-          ${featuredProbs
-            .map((p) => {
-              const rate = p.attemptCount > 0 ? ((p.acceptedCount / p.attemptCount) * 100).toFixed(1) : "0.0";
-              return `
-                <button class="home-row" type="button" data-open-problem="${escapeHtml(p.id)}" data-context="public">
-                  <span class="home-row__left">
-                    <span class="cell-code">${escapeHtml(p.id)}</span>
-                    <span class="home-row__title">${escapeHtml(p.title)}</span>
-                  </span>
-                  <span class="home-row__right">
-                    ${renderDifficultyBadge(p.difficulty)}
-                    ${persona.canSubmit ? renderVerdictBadge(p.status) : `<span class="cell-code hide-sm">${rate}%</span>`}
-                  </span>
-                </button>
-              `;
-            })
-            .join("")}
-        </div>
+        ${
+          featuredProbs.length === 0
+            ? `<p class="page-head__sub">暂无已发布的公开题目。</p>`
+            : `
+          <div class="home-list">
+            ${featuredProbs
+              .map((p) => {
+                const rate = p.attemptCount ? ((p.acceptedCount / p.attemptCount) * 100).toFixed(1) : null;
+                return `
+                  <button class="home-row" type="button" data-open-problem="${escapeHtml(p.id)}" data-context="public">
+                    <span class="home-row__left">
+                      <span class="cell-code">${escapeHtml(p.id)}</span>
+                      <span class="home-row__title">${escapeHtml(p.title)}</span>
+                    </span>
+                    <span class="home-row__right">
+                      ${renderDifficultyBadge(p.difficulty)}
+                      ${persona.canSubmit ? renderVerdictBadge(p.status) : rate !== null ? `<span class="cell-code hide-sm">${rate}%</span>` : `<span class="cell-code hide-sm">${escapeHtml(p.version)}</span>`}
+                    </span>
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>
+        `
+        }
       </section>
     `;
   }
@@ -495,34 +1468,40 @@ function renderHomeView() {
         <h2>近期竞赛</h2>
         <button class="home-link" type="button" data-nav="contests">全部竞赛</button>
       </div>
-      <div class="home-list">
-        ${state.contests
-          .slice(0, 3)
-          .map((c) => {
-            const actionBtn =
-              c.status === "upcoming" && !c.isRegistered
-                ? `<button class="btn" type="button" data-register-contest="${escapeHtml(c.id)}">报名</button>`
-                : `<button class="btn btn--quiet" type="button" data-open-contest="${escapeHtml(c.id)}">${c.status === "ended" ? "补题" : "进入"}</button>`;
-            return `
-              <div class="home-row">
-                <div class="home-row__left">
-                  ${renderContestStatusBadge(c.status, c.statusLabel)}
-                  <span class="cell-code hide-sm">${escapeHtml(c.id)}</span>
-                  <a class="problem-link home-row__title" href="#view=contest-room&contest=${escapeHtml(c.id)}" data-open-contest="${escapeHtml(c.id)}">${escapeHtml(c.title)}</a>
+      ${
+        activeContests.length === 0
+          ? `<p class="page-head__sub">${isLive() && !persona.canSubmit ? "登录后可查看并报名 ACM / IOI 竞赛。" : "当前暂无进行中或可报名的竞赛。"}</p>`
+          : `
+        <div class="home-list">
+          ${activeContests
+            .slice(0, 3)
+            .map((c) => {
+              const actionBtn =
+                c.status === "upcoming" && !c.isRegistered
+                  ? `<button class="btn" type="button" data-register-contest="${escapeHtml(c.id)}">报名</button>`
+                  : `<button class="btn btn--quiet" type="button" data-open-contest="${escapeHtml(c.id)}">${c.status === "ended" ? "补题" : "进入"}</button>`;
+              return `
+                <div class="home-row">
+                  <div class="home-row__left">
+                    ${renderContestStatusBadge(c.status, c.statusLabel)}
+                    <span class="cell-code hide-sm">${escapeHtml(c.id)}</span>
+                    <a class="problem-link home-row__title" href="#view=contest-room&contest=${escapeHtml(c.id)}" data-open-contest="${escapeHtml(c.id)}">${escapeHtml(c.title)}</a>
+                  </div>
+                  <div class="home-row__right">
+                    ${
+                      c.status === "frozen"
+                        ? `<span class="home-row__progress hide-sm" aria-hidden="true"><span class="home-row__progress-fill" style="width: 89%;"></span></span>`
+                        : `<span class="cell-code hide-sm">${escapeHtml(String(c.startTime).slice(5, 16))}</span>`
+                    }
+                    ${actionBtn}
+                  </div>
                 </div>
-                <div class="home-row__right">
-                  ${
-                    c.status === "frozen"
-                      ? `<span class="home-row__progress hide-sm" aria-hidden="true"><span class="home-row__progress-fill" style="width: 89%;"></span></span>`
-                      : `<span class="cell-code hide-sm">${escapeHtml(c.startTime.slice(5, 16))}</span>`
-                  }
-                  ${actionBtn}
-                </div>
-              </div>
-            `;
-          })
-          .join("")}
-      </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `
+      }
     </section>
   `;
 
@@ -534,27 +1513,33 @@ function renderHomeView() {
           <h2>最近提交</h2>
           <button class="home-link" type="button" data-nav="ide">打开做题区</button>
         </div>
-        <div class="home-list">
-          ${state.submissions
-            .slice(0, 3)
-            .map((s) => {
-              const prob = getProblem(s.problemId);
-              return `
-                <button class="home-row" type="button" data-open-problem="${escapeHtml(s.problemId)}" data-context="public">
-                  <span class="home-row__left">
-                    <span class="cell-code">${escapeHtml(s.problemId)}</span>
-                    <span class="home-row__title">${escapeHtml(prob ? prob.title : s.problemId)}</span>
-                    <span class="home-row__sub hide-sm">${escapeHtml(s.language)}</span>
-                  </span>
-                  <span class="home-row__right">
-                    ${renderVerdictBadge(s.verdict)}
-                    <span class="cell-code hide-sm">${escapeHtml(s.receivedAt.slice(5, 16))}</span>
-                  </span>
-                </button>
-              `;
-            })
-            .join("")}
-        </div>
+        ${
+          activeSubmissions.length === 0
+            ? `<p class="page-head__sub">暂无个人提交记录，打开任意题目开始提交。</p>`
+            : `
+          <div class="home-list">
+            ${activeSubmissions
+              .slice(0, 3)
+              .map((s) => {
+                const prob = getProblem(s.problemId);
+                return `
+                  <button class="home-row" type="button" data-open-problem="${escapeHtml(s.problemId)}" data-context="public">
+                    <span class="home-row__left">
+                      <span class="cell-code">${escapeHtml(s.problemId)}</span>
+                      <span class="home-row__title">${escapeHtml(prob && prob.id === s.problemId ? prob.title : s.problemId)}</span>
+                      <span class="home-row__sub hide-sm">${escapeHtml(s.language)}</span>
+                    </span>
+                    <span class="home-row__right">
+                      ${renderVerdictBadge(s.verdict)}
+                      <span class="cell-code hide-sm">${escapeHtml(String(s.receivedAt).slice(5, 16))}</span>
+                    </span>
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>
+        `
+        }
       </section>
     `
     : `
@@ -565,21 +1550,21 @@ function renderHomeView() {
         <div class="home-list">
           <div class="home-row">
             <span class="home-row__left">
-              <span class="home-row__title">Python 3.12 与 C++20 独立沙箱评测已开放</span>
+              <span class="home-row__title">${isLive() ? `已开放评测语言：${state.live.languages.map(formatLangLabel).join(" / ")}` : "Python 3.12 与 C++20 独立沙箱评测已开放"}</span>
             </span>
-            <span class="home-row__right"><span class="cell-code">12-03</span></span>
+            <span class="home-row__right"><span class="cell-code">LIVE</span></span>
           </div>
           <div class="home-row">
             <span class="home-row__left">
-              <span class="home-row__title">2026 冬季校内算法邀请赛（C-2026-01）封榜进行中</span>
+              <span class="home-row__title">支持公开样例在线试跑与逐点判题详情</span>
             </span>
-            <span class="home-row__right"><span class="cell-code">12-03</span></span>
+            <span class="home-row__right"><span class="cell-code">V2</span></span>
           </div>
           <div class="home-row">
             <span class="home-row__left">
               <span class="home-row__title">公开练习排名仅统计学习者账号，按去重 AC 排序</span>
             </span>
-            <span class="home-row__right"><span class="cell-code">12-01</span></span>
+            <span class="home-row__right"><span class="cell-code">TOP</span></span>
           </div>
         </div>
       </section>
@@ -620,7 +1605,7 @@ function renderHomeView() {
           </button>
           <button class="home-quick-btn" type="button" data-open-classroom-tab="roster">
             <span>班级名册</span>
-            <span class="cell-code">${state.classrooms.length}</span>
+            <span class="cell-code">${isLive() ? state.live.classes.length : state.classrooms.length}</span>
           </button>
         </div>
       </section>
@@ -628,7 +1613,7 @@ function renderHomeView() {
   } else {
     const promoPct = lvl.next ? Math.min(100, Math.round((persona.publicSolved / lvl.next) * 100)) : 100;
     const nextTier = lvl.next ? USER_LEVELS.find((u) => u.tier === lvl.tier + 1) : null;
-    const myRankIdx = learners.findIndex((e) => e.handle === persona.handle);
+    const myRankIdx = learners.findIndex((e) => e.handle === persona.handle || e.name === state.live.rankingDisplayName);
     railPanel1Html = `
       <section class="home-panel" aria-label="个人成长进度">
         <div class="home-panel__head">
@@ -669,19 +1654,25 @@ function renderHomeView() {
         <h2 class="home-panel__title">公开练习榜 Top 5</h2>
         <button class="home-link" type="button" data-nav="leaderboard">完整排名</button>
       </div>
-      <div class="home-top-list">
-        ${topFive
-          .map(
-            (entry) => `
-          <button class="home-top-row" type="button" data-open-learner="${escapeHtml(entry.handle)}">
-            <span class="rank-num ${entry.rank <= 3 ? "is-top" : ""}">#${entry.rank}</span>
-            ${renderUserLevel(entry.name, entry.publicSolved)}
-            <span class="home-top-row__ac">${entry.publicSolved}</span>
-          </button>
-        `
-          )
-          .join("")}
-      </div>
+      ${
+        topFive.length === 0
+          ? `<p class="home-panel__copy">暂无上榜学习者，通过公开题并开启展示昵称后即可上榜。</p>`
+          : `
+        <div class="home-top-list">
+          ${topFive
+            .map(
+              (entry) => `
+            <button class="home-top-row" type="button" data-open-learner="${escapeHtml(entry.handle)}">
+              <span class="rank-num ${entry.rank <= 3 ? "is-top" : ""}">#${entry.rank}</span>
+              ${renderUserLevel(entry.name, entry.publicSolved)}
+              <span class="home-top-row__ac">${entry.publicSolved}</span>
+            </button>
+          `
+            )
+            .join("")}
+        </div>
+      `
+      }
     </section>
   `;
 
@@ -717,6 +1708,8 @@ function renderHomeView() {
       </div>
     </header>
 
+    ${renderApiBanner(state.live.globalError)}
+
     ${
       statePanel ||
       `
@@ -740,40 +1733,46 @@ function renderHomeView() {
 // ─── View 1: Public Problem Bank ──────────────────────────────────────────
 function renderProblemsView() {
   const persona = getPersona();
-  const statePanel = renderDataStatePanel("公开题库");
+  const statePanel = isLive() ? null : renderDataStatePanel("公开题库");
+  const allProblems = getActiveProblemsList();
 
-  const allTags = Array.from(new Set(state.problems.flatMap((p) => p.tags)));
-  const filtered = state.problems.filter((p) => {
-    const q = state.search.trim().toLowerCase();
-    if (q && !p.id.toLowerCase().includes(q) && !p.title.toLowerCase().includes(q) && !p.tags.some((t) => t.toLowerCase().includes(q))) {
-      return false;
-    }
-    if (state.difficulty !== "all" && p.difficulty !== state.difficulty) return false;
-    if (state.tagFilter !== "all" && !p.tags.includes(state.tagFilter)) return false;
-    if (persona.canSubmit && state.statusFilter !== "all") {
-      if (state.statusFilter === "AC" && p.status !== "AC") return false;
-      if (state.statusFilter === "WA" && p.status !== "WA") return false;
-      if (state.statusFilter === "NONE" && p.status !== "NONE") return false;
-    }
-    return true;
-  });
+  const allTags = Array.from(new Set(allProblems.flatMap((p) => p.tags)));
+  const filtered = isLive()
+    ? allProblems
+    : allProblems.filter((p) => {
+        const q = state.search.trim().toLowerCase();
+        if (q && !p.id.toLowerCase().includes(q) && !p.title.toLowerCase().includes(q) && !p.tags.some((t) => t.toLowerCase().includes(q))) {
+          return false;
+        }
+        if (state.difficulty !== "all" && p.difficulty !== state.difficulty) return false;
+        if (state.tagFilter !== "all" && !p.tags.includes(state.tagFilter)) return false;
+        if (persona.canSubmit && state.statusFilter !== "all") {
+          if (state.statusFilter === "AC" && p.status !== "AC") return false;
+          if (state.statusFilter === "WA" && p.status !== "WA") return false;
+          if (state.statusFilter === "NONE" && p.status !== "NONE") return false;
+        }
+        return true;
+      });
 
   const diffCounts = Object.fromEntries(DIFF_ORDER.map((k) => [k, 0]));
-  for (const p of state.problems) {
+  for (const p of allProblems) {
     if (diffCounts[p.difficulty] !== undefined) diffCounts[p.difficulty] += 1;
   }
+  const firstProbId = allProblems[0]?.id || "P1014";
 
   return `
     <header class="page-head">
       <div class="page-head__title">
         <h1>题库</h1>
-        <p class="page-head__sub">公开题目 <span class="cell-code">${state.problems.length}</span></p>
+        <p class="page-head__sub">公开题目 <span class="cell-code">${allProblems.length}</span></p>
       </div>
       <div class="page-head__actions">
         ${persona.isTeacher ? `<button class="btn" type="button" data-nav="create-problem">新建题目</button>` : ""}
-        <button class="btn btn--primary" type="button" data-open-problem="P1014" data-context="public">做题 P1014</button>
+        ${allProblems.length > 0 ? `<button class="btn btn--primary" type="button" data-open-problem="${escapeHtml(firstProbId)}" data-context="public">做题 ${escapeHtml(firstProbId)}</button>` : ""}
       </div>
     </header>
+
+    ${renderApiBanner(state.live.problemsError || state.live.globalError)}
 
     <div class="diff-strip" role="group" aria-label="按难度快速筛选">
       <button
@@ -784,7 +1783,7 @@ function renderProblemsView() {
       >
         <span class="diff-chip__bar" aria-hidden="true"></span>
         <span class="diff-chip__label">全部</span>
-        <span class="diff-chip__count">${state.problems.length}</span>
+        <span class="diff-chip__count">${allProblems.length}</span>
       </button>
       ${DIFF_ORDER.map((key) => {
         const d = DIFFICULTIES[key];
@@ -829,12 +1828,20 @@ function renderProblemsView() {
         }
       </div>
 
-      <span class="toolbar__meta">${statePanel ? 0 : filtered.length} / ${state.problems.length}</span>
+      <span class="toolbar__meta">${statePanel ? 0 : filtered.length} / ${allProblems.length}</span>
     </div>
 
     ${
       statePanel ||
-      (filtered.length === 0
+      (isLive() && state.live.problemsLoading && filtered.length === 0
+        ? `
+      <section aria-label="题库加载中" class="skeleton-stack">
+        <div class="skeleton-row"></div>
+        <div class="skeleton-row"></div>
+        <div class="skeleton-row"></div>
+      </section>
+    `
+        : filtered.length === 0
         ? `
       <section class="state-panel" role="status">
         <h2>无匹配题目</h2>
@@ -852,20 +1859,24 @@ function renderProblemsView() {
               <th>难度</th>
               <th class="hide-sm">标签</th>
               ${persona.canSubmit ? "<th>状态</th>" : ""}
-              <th class="num hide-sm">通过率</th>
-              <th class="num hide-sm">通过 / 提交</th>
+              ${
+                isLive()
+                  ? `<th class="num hide-sm">版本</th>`
+                  : `<th class="num hide-sm">通过率</th><th class="num hide-sm">通过 / 提交</th>`
+              }
               <th class="num">操作</th>
             </tr>
           </thead>
           <tbody>
             ${filtered
               .map((p) => {
-                const rate = p.attemptCount > 0 ? ((p.acceptedCount / p.attemptCount) * 100).toFixed(1) : "0.0";
+                const rate = p.attemptCount ? ((p.acceptedCount / p.attemptCount) * 100).toFixed(1) : "0.0";
+                const isFav = isLive() && state.live.favoriteIds.has(p.id);
                 return `
               <tr>
                 <td class="cell-code">${escapeHtml(p.id)}</td>
                 <td>
-                  <a class="problem-link" href="#view=ide&problem=${p.id}" data-open-problem="${p.id}" data-context="public">
+                  <a class="problem-link" href="#view=ide&problem=${encodeURIComponent(p.id)}" data-open-problem="${escapeHtml(p.id)}" data-context="public">
                     <span>${escapeHtml(p.title)}</span>
                   </a>
                 </td>
@@ -876,10 +1887,20 @@ function renderProblemsView() {
                   </div>
                 </td>
                 ${persona.canSubmit ? `<td>${renderVerdictBadge(p.status)}</td>` : ""}
-                <td class="num cell-code hide-sm">${rate}%</td>
-                <td class="num cell-code hide-sm">${p.acceptedCount} / ${p.attemptCount}</td>
+                ${
+                  isLive()
+                    ? `<td class="num cell-code hide-sm">${escapeHtml(p.version)}</td>`
+                    : `<td class="num cell-code hide-sm">${rate}%</td><td class="num cell-code hide-sm">${p.acceptedCount} / ${p.attemptCount}</td>`
+                }
                 <td class="num">
-                  <button class="btn btn--quiet" type="button" data-open-problem="${p.id}" data-context="public">进入</button>
+                  <span style="display: inline-flex; align-items: center; gap: var(--space-2xs);">
+                    ${
+                      isLive() && persona.canSubmit
+                        ? `<button class="fav-btn" type="button" data-toggle-fav="${escapeHtml(p.id)}" aria-pressed="${isFav}" aria-label="${isFav ? "取消收藏" : "收藏题目"}" title="${isFav ? "取消收藏" : "收藏题目"}">${ICONS.star}</button>`
+                        : ""
+                    }
+                    <button class="btn btn--quiet" type="button" data-open-problem="${escapeHtml(p.id)}" data-context="public">进入</button>
+                  </span>
                 </td>
               </tr>
             `;
@@ -888,6 +1909,16 @@ function renderProblemsView() {
           </tbody>
         </table>
       </div>
+      ${
+        isLive() && state.live.problemsNext
+          ? `
+        <div class="pager-bar">
+          <span class="pager-bar__meta">${filtered.length}</span>
+          <button class="btn" type="button" data-action="load-more-problems" ${state.live.problemsLoading ? "disabled" : ""}>${state.live.problemsLoading ? "加载中…" : "加载更多"}</button>
+        </div>
+      `
+          : ""
+      }
     `)
     }
   `;
@@ -897,8 +1928,11 @@ function renderProblemsView() {
 function getIdeViewModel() {
   const persona = getPersona();
   const problem = getProblem(state.problemId);
-  const problemSubs = state.submissions.filter((s) => s.problemId === problem.id);
-  const activeJudge = state.submissions.find((s) => s.id === state.latestJudgeId) || problemSubs[0] || state.submissions[0];
+  const subsSource = isLive() ? state.live.submissions : state.submissions;
+  const problemSubs = subsSource.filter((s) => s.problemId === problem.id);
+  const activeJudge = isLive()
+    ? state.live.activeSubmission || problemSubs[0] || null
+    : state.submissions.find((s) => s.id === state.latestJudgeId) || problemSubs[0] || state.submissions[0];
   const isAssignment = state.ideContext === "assignment" && persona.hasClassroom;
   const isContest = state.ideContext === "contest";
   const activeContest = getContest(state.activeContestId);
@@ -909,9 +1943,11 @@ function renderIdeContextBannerHtml({ persona, activeContest, isAssignment, isCo
   let ctxTitle = "公开练习";
   let ctxDesc = "按公开题去重计入成长";
   if (isAssignment) {
-    ctxTitle = "高二 A1 班 第 6 周作业";
-    ctxDesc = "已过截止，当前提交计为补交";
-  } else if (isContest) {
+    ctxTitle = isLive()
+      ? `班级作业 ${state.live.ideAssignmentId || ""}`
+      : "高二 A1 班 第 6 周作业";
+    ctxDesc = isLive() ? "按服务端接收时间计分" : "已过截止，当前提交计为补交";
+  } else if (isContest && activeContest) {
     ctxTitle = `${activeContest.format} ${activeContest.id} 题 ${state.ideContestLetter}`;
     ctxDesc = activeContest.status === "ended" ? "赛后补题，不改正式终榜" : "封榜期按服务端接收时间冻结";
   }
@@ -924,9 +1960,11 @@ function renderIdeContextBannerHtml({ persona, activeContest, isAssignment, isCo
       </div>
       <div class="context-banner__meta">
         ${
-          isContest
+          isContest && activeContest
             ? `<button class="btn btn--quiet" type="button" data-open-contest="${escapeHtml(activeContest.id)}">返回赛场</button>`
-            : persona.hasClassroom
+            : isAssignment && isLive()
+            ? `<button class="btn btn--quiet" type="button" data-nav="classroom">返回作业</button>`
+            : !isLive() && persona.hasClassroom
             ? `<button class="btn btn--quiet" type="button" data-action="toggle-ide-context">${isAssignment ? "切回公开练习" : "切换作业上下文"}</button>`
             : ""
         }
@@ -937,6 +1975,12 @@ function renderIdeContextBannerHtml({ persona, activeContest, isAssignment, isCo
 }
 
 function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, isContest }) {
+  const isFav = isLive() && state.live.favoriteIds.has(problem.id);
+  const samples =
+    Array.isArray(problem.samples) && problem.samples.length > 0
+      ? problem.samples
+      : [{ id: "sample-1", input: problem.sampleIn || "", expected: problem.sampleOut || "" }];
+
   return `
     <div class="ide-left__tabs">
       <div class="tablist" role="tablist" aria-label="做题区左侧视图">
@@ -947,6 +1991,7 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
     </div>
 
     <div class="ide-left__body">
+      ${renderApiBanner(state.live.problemError)}
       ${
         state.ideLeftTab === "statement"
           ? `
@@ -957,12 +2002,23 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
             ${persona.canSubmit ? renderVerdictBadge(problem.status) : ""}
             <span>时限 <span class="cell-code">${problem.timeLimitMs}&nbsp;ms</span></span>
             <span>内存 <span class="cell-code">${problem.memoryLimitMb}&nbsp;MB</span></span>
+            ${
+              isLive() && persona.canSubmit && state.ideContext === "public"
+                ? `<button class="fav-btn" type="button" data-toggle-fav="${escapeHtml(problem.id)}" aria-pressed="${isFav}" aria-label="${isFav ? "取消收藏" : "收藏题目"}">${ICONS.star}<span>${isFav ? "已收藏" : "收藏"}</span></button>`
+                : ""
+            }
           </div>
         </div>
 
-        <div class="tag-list">
-          ${problem.tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("")}
-        </div>
+        ${
+          problem.tags.length > 0
+            ? `
+          <div class="tag-list">
+            ${problem.tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("")}
+          </div>
+        `
+            : ""
+        }
 
         <div class="statement-section">
           <h2>题目描述</h2>
@@ -973,22 +2029,28 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
 
         <div class="statement-section">
           <h2>公开样例</h2>
-          <div class="sample-grid">
-            <div class="sample-box">
-              <div class="sample-box__head">
-                <span>标准输入</span>
-                <button class="sample-copy-btn" type="button" data-copy-sample="in">复制</button>
+          ${samples
+            .map(
+              (s, idx) => `
+            <div class="sample-grid" ${idx > 0 ? 'style="margin-top: var(--space-sm);"' : ""}>
+              <div class="sample-box">
+                <div class="sample-box__head">
+                  <span>标准输入${samples.length > 1 ? ` #${idx + 1}` : ""}</span>
+                  <button class="sample-copy-btn" type="button" data-copy-sample="in:${idx}">复制</button>
+                </div>
+                <pre>${escapeHtml(s.input)}</pre>
               </div>
-              <pre>${escapeHtml(problem.sampleIn)}</pre>
-            </div>
-            <div class="sample-box">
-              <div class="sample-box__head">
-                <span>标准输出</span>
-                <button class="sample-copy-btn" type="button" data-copy-sample="out">复制</button>
+              <div class="sample-box">
+                <div class="sample-box__head">
+                  <span>标准输出${samples.length > 1 ? ` #${idx + 1}` : ""}</span>
+                  <button class="sample-copy-btn" type="button" data-copy-sample="out:${idx}">复制</button>
+                </div>
+                <pre>${escapeHtml(s.expected)}</pre>
               </div>
-              <pre>${escapeHtml(problem.sampleOut)}</pre>
             </div>
-          </div>
+          `
+            )
+            .join("")}
         </div>
       `
           : `
@@ -999,7 +2061,7 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
                 <th>提交编号</th>
                 <th>判定</th>
                 <th>来源</th>
-                <th class="num">耗时</th>
+                <th class="num">${isLive() ? "得分" : "耗时"}</th>
                 <th class="num">接收时间</th>
               </tr>
             </thead>
@@ -1012,12 +2074,12 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
                         (s) => `
                 <tr class="${s.id === activeJudge?.id ? "is-highlighted" : ""}">
                   <td class="cell-code">
-                    <button class="score-btn" type="button" data-select-judge="${s.id}">${escapeHtml(s.id)}</button>
+                    <button class="score-btn" type="button" data-select-judge="${escapeHtml(s.id)}">${escapeHtml(s.id)}</button>
                   </td>
                   <td>${renderVerdictBadge(s.verdict)}</td>
                   <td>${escapeHtml(s.context)}</td>
-                  <td class="num cell-code">${s.timeMs !== null ? `${s.timeMs}&nbsp;ms` : "—"}</td>
-                  <td class="num cell-code">${escapeHtml(s.receivedAt.slice(5))}</td>
+                  <td class="num cell-code">${isLive() ? (s.score !== null && s.score !== undefined ? `${s.score}` : "—") : (s.timeMs !== null ? `${s.timeMs}&nbsp;ms` : "—")}</td>
+                  <td class="num cell-code">${escapeHtml(String(s.receivedAt).slice(5))}</td>
                 </tr>
               `
                       )
@@ -1032,23 +2094,54 @@ function renderIdeLeftPaneInner({ persona, problem, problemSubs, activeJudge, is
   `;
 }
 
-function renderIdeEditorBarInner({ persona }) {
+function renderIdeEditorBarInner({ persona, problem }) {
+  const apiLang = toApiLang(state.language);
+  const liveLangs = state.live.languages.length ? state.live.languages : ["python3", "cpp"];
+  const samples = Array.isArray(problem.samples) ? problem.samples : [];
+  const activeSampleId = state.live.selectedSampleId || samples[0]?.id || "";
+
   return `
     <div class="editor-bar__left">
       <label class="visually-hidden" for="ide-lang">选择编程语言</label>
       <select id="ide-lang" class="editor-select">
-        <option value="python" ${state.language === "python" ? "selected" : ""}>Python 3.12</option>
-        <option value="cpp" ${state.language === "cpp" ? "selected" : ""}>C++20 (g++ -O2)</option>
+        ${
+          isLive()
+            ? liveLangs
+                .map(
+                  (lang) =>
+                    `<option value="${escapeHtml(lang)}" ${apiLang === lang ? "selected" : ""}>${escapeHtml(formatLangLabel(lang))}</option>`
+                )
+                .join("")
+            : `
+          <option value="python" ${state.language === "python" ? "selected" : ""}>Python 3.12</option>
+          <option value="cpp" ${state.language === "cpp" ? "selected" : ""}>C++20 (g++ -O2)</option>
+        `
+        }
       </select>
 
-      <label class="visually-hidden" for="ide-sim">本地判题模拟结果</label>
-      <select id="ide-sim" class="editor-select" title="本地判题模拟结果">
-        <option value="AC" ${state.simOutcome === "AC" ? "selected" : ""}>结果：已通过</option>
-        <option value="WA" ${state.simOutcome === "WA" ? "selected" : ""}>结果：答案错误</option>
-        <option value="TLE" ${state.simOutcome === "TLE" ? "selected" : ""}>结果：运行超时</option>
-        <option value="CE" ${state.simOutcome === "CE" ? "selected" : ""}>结果：编译错误</option>
-        <option value="SYS" ${state.simOutcome === "SYS" ? "selected" : ""}>结果：系统异常</option>
-      </select>
+      ${
+        isLive()
+          ? samples.length > 1
+            ? `
+          <label class="visually-hidden" for="ide-sample-select">选择试跑样例</label>
+          <select id="ide-sample-select" class="editor-select">
+            ${samples
+              .map((s, idx) => `<option value="${escapeHtml(s.id)}" ${activeSampleId === s.id ? "selected" : ""}>样例 ${idx + 1} (${escapeHtml(s.id)})</option>`)
+              .join("")}
+          </select>
+        `
+            : ""
+          : `
+        <label class="visually-hidden" for="ide-sim">本地判题模拟结果</label>
+        <select id="ide-sim" class="editor-select" title="本地判题模拟结果">
+          <option value="AC" ${state.simOutcome === "AC" ? "selected" : ""}>结果：已通过</option>
+          <option value="WA" ${state.simOutcome === "WA" ? "selected" : ""}>结果：答案错误</option>
+          <option value="TLE" ${state.simOutcome === "TLE" ? "selected" : ""}>结果：运行超时</option>
+          <option value="CE" ${state.simOutcome === "CE" ? "selected" : ""}>结果：编译错误</option>
+          <option value="SYS" ${state.simOutcome === "SYS" ? "selected" : ""}>结果：系统异常</option>
+        </select>
+      `
+      }
     </div>
 
     <div class="editor-bar__right">
@@ -1056,6 +2149,21 @@ function renderIdeEditorBarInner({ persona }) {
         !persona.canSubmit
           ? `<button class="btn btn--primary" type="button" data-nav="auth">登录</button>`
           : `
+        ${
+          isLive() && samples.length > 0 && state.live.viewer?.role === "student"
+            ? `
+          <button
+            class="btn"
+            type="button"
+            id="btn-run-sample"
+            data-action="run-sample"
+            ${state.live.sampleRunBusy ? 'aria-busy="true" disabled' : ""}
+          >
+            ${state.live.sampleRunBusy ? "试跑中…" : "运行样例"}
+          </button>
+        `
+            : ""
+        }
         <button
           class="btn btn--primary"
           type="button"
@@ -1070,30 +2178,95 @@ function renderIdeEditorBarInner({ persona }) {
   `;
 }
 
+function renderLiveSampleRunHtml() {
+  if (!isLive()) return "";
+  if (state.live.sampleRunBusy) {
+    return `
+      <div class="sample-run-box" role="status" aria-live="polite">
+        <div class="sample-run-box__head">
+          <span class="sample-run-box__meta">正在运行公开样例…</span>
+        </div>
+        <div class="skeleton-row"></div>
+      </div>
+    `;
+  }
+  if (state.live.sampleRunError) {
+    return renderApiBanner(state.live.sampleRunError);
+  }
+  const run = state.live.sampleRunResult;
+  if (!run) return "";
+
+  const vCode = API.mapBackendVerdict(run.result);
+  const vLabel = API.formatBackendVerdictLabel(run.result);
+  return `
+    <div class="sample-run-box" aria-label="公开样例试跑结果">
+      <div class="sample-run-box__head">
+        <div class="sample-run-box__meta">
+          <span>样例试跑 <span class="cell-code">${escapeHtml(run.sample_id || "")}</span></span>
+          <span class="rule-badge ${(VERDICTS[vCode] || VERDICTS.NONE).cls}">${escapeHtml(vLabel)}</span>
+          ${run.first_different_line ? `<span class="sample-run-box__diff-note">Line ${run.first_different_line}</span>` : ""}
+        </div>
+        ${run.job_id ? `<span class="cell-code">${escapeHtml(run.job_id)}</span>` : ""}
+      </div>
+      <div class="sample-diff-grid">
+        <div class="sample-diff-col">
+          <div class="sample-diff-col__head">输入</div>
+          <pre>${escapeHtml(run.input?.text ?? "")}</pre>
+        </div>
+        <div class="sample-diff-col">
+          <div class="sample-diff-col__head">期望输出</div>
+          <pre>${escapeHtml(run.expected?.text ?? "")}</pre>
+        </div>
+        <div class="sample-diff-col">
+          <div class="sample-diff-col__head">实际输出</div>
+          <pre>${escapeHtml(run.actual?.text ?? "—")}</pre>
+        </div>
+      </div>
+      ${run.diagnostic?.text ? `<pre class="diag-block">${escapeHtml(run.diagnostic.text)}</pre>` : ""}
+    </div>
+  `;
+}
+
 function renderIdeJudgeDrawerInner({ activeJudge }) {
+  const sampleHtml = renderLiveSampleRunHtml();
+  const isLiveMode = isLive();
+  const liveCases = isLiveMode && activeJudge?.details?.cases ? activeJudge.details.cases : [];
+  const demoCases = !isLiveMode && activeJudge?.testcases ? activeJudge.testcases : [];
+  const diagText = isLiveMode && activeJudge?.diagnostic?.text ? activeJudge.diagnostic.text : null;
+
   return `
     <div class="judge-drawer__bar">
       <div class="judge-drawer__title">
         <span>评测结果</span>
-        ${activeJudge ? `<span class="cell-code">${escapeHtml(activeJudge.id)}</span>` : ""}
-        ${activeJudge ? renderVerdictBadge(activeJudge.verdict) : ""}
+        ${activeJudge?.id ? `<span class="cell-code">${escapeHtml(activeJudge.id)}</span>` : ""}
+        ${activeJudge?.verdict && activeJudge.verdict !== "NONE" ? renderVerdictBadge(activeJudge.verdict) : ""}
+        ${isLiveMode && activeJudge?.score !== null && activeJudge?.score !== undefined ? `<span class="cell-code">${activeJudge.score} / 100</span>` : ""}
       </div>
-      <button class="btn btn--quiet" type="button" data-action="toggle-drawer" aria-expanded="${!state.drawerCollapsed}">
-        ${ICONS.chevron}
-        <span>${state.drawerCollapsed ? "展开" : "收起"}</span>
-      </button>
+      <div style="display: inline-flex; align-items: center; gap: var(--space-xs);">
+        ${
+          isLiveMode && activeJudge?.source
+            ? `<button class="btn btn--quiet" type="button" data-action="load-sub-source">载入到编辑器</button>`
+            : ""
+        }
+        <button class="btn btn--quiet" type="button" data-action="toggle-drawer" aria-expanded="${!state.drawerCollapsed}">
+          ${ICONS.chevron}
+          <span>${state.drawerCollapsed ? "展开" : "收起"}</span>
+        </button>
+      </div>
     </div>
 
     <div class="judge-drawer__body">
+      ${sampleHtml}
+      ${isLiveMode && activeJudge?.error ? renderApiBanner(activeJudge.error) : ""}
       ${
         state.isJudging
           ? `
         <div class="skeleton-stack" role="status" aria-live="polite">
-          <p class="page-head__sub">评测运行中…</p>
+          <p class="page-head__sub">${escapeHtml(activeJudge?.note || "评测运行中…")}</p>
           <div class="skeleton-row"></div>
         </div>
       `
-          : activeJudge
+          : activeJudge && !activeJudge.error
           ? `
         ${
           activeJudge.verdict === "SYS"
@@ -1106,16 +2279,42 @@ function renderIdeJudgeDrawerInner({ activeJudge }) {
             : `<p class="page-head__sub">${escapeHtml(activeJudge.note)}</p>`
         }
         <dl class="kv-list" style="margin-top: var(--space-sm);">
-          <div><dt>题目版本</dt><dd class="cell-code">${escapeHtml(activeJudge.version)}</dd></div>
-          <div><dt>语言与上下文</dt><dd>${escapeHtml(activeJudge.language)} / ${escapeHtml(activeJudge.context)}</dd></div>
-          <div><dt>接收时间</dt><dd class="cell-code">${escapeHtml(activeJudge.receivedAt)}</dd></div>
-          <div><dt>峰值资源</dt><dd class="cell-code">${activeJudge.timeMs !== null ? `${activeJudge.timeMs}&nbsp;ms / ${Math.round(activeJudge.memoryKb / 1024)}&nbsp;MB` : "—"}</dd></div>
+          <div><dt>题目版本</dt><dd class="cell-code">${escapeHtml(activeJudge.version || "v1")}</dd></div>
+          <div><dt>语言与上下文</dt><dd>${escapeHtml(activeJudge.language || "—")} / ${escapeHtml(activeJudge.context || "公开练习")}</dd></div>
+          <div><dt>接收时间</dt><dd class="cell-code">${escapeHtml(activeJudge.receivedAt || "—")}</dd></div>
+          <div><dt>${isLiveMode ? "得分（基点）" : "峰值资源"}</dt><dd class="cell-code">${
+            isLiveMode
+              ? (activeJudge.scoreBasisPoints !== null && activeJudge.scoreBasisPoints !== undefined ? `${activeJudge.score} (${activeJudge.scoreBasisPoints} bp)` : "—")
+              : (activeJudge.timeMs !== null ? `${activeJudge.timeMs}&nbsp;ms / ${Math.round(activeJudge.memoryKb / 1024)}&nbsp;MB` : "—")
+          }</dd></div>
         </dl>
+        ${diagText ? `<pre class="diag-block">${escapeHtml(diagText)}</pre>` : ""}
         ${
-          activeJudge.testcases.length > 0
+          liveCases.length > 0
             ? `
           <div class="testcase-grid">
-            ${activeJudge.testcases
+            ${liveCases
+              .map((tc, idx) => {
+                const vc = API.mapBackendVerdict(tc.verdict || tc.status);
+                const ms = tc.time_ms ?? tc.elapsed_ms;
+                const kb = tc.memory_bytes != null ? Math.round(tc.memory_bytes / 1024) : null;
+                return `
+                  <div class="tc-cell">
+                    <div class="tc-cell__top">
+                      <span>测试点 <span class="cell-code">#${tc.case_index ?? idx + 1}</span></span>
+                      ${renderVerdictBadge(vc)}
+                    </div>
+                    <span class="tc-cell__metrics">${ms != null ? `${ms}&nbsp;ms` : "—"}${kb != null ? ` / ${kb}&nbsp;KiB` : ""}</span>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        `
+            : demoCases.length > 0
+            ? `
+          <div class="testcase-grid">
+            ${demoCases
               .map(
                 (tc) => `
               <div class="tc-cell">
@@ -1132,16 +2331,18 @@ function renderIdeJudgeDrawerInner({ activeJudge }) {
         `
             : ""
         }
-        <p class="insight-note">当前为前端原型，未连接远端判题与持久层。</p>
+        ${!isLiveMode ? `<p class="insight-note">当前为前端原型，未连接远端判题与持久层。</p>` : ""}
       `
-          : `<p class="page-head__sub">提交代码后查看各测试点耗时与内存。</p>`
+          : !sampleHtml
+          ? `<p class="page-head__sub">${isLiveMode ? "可先点击「运行样例」验证输出，或点击「提交」进入评测队列。" : "提交代码后查看各测试点耗时与内存。"}</p>`
+          : ""
       }
     </div>
   `;
 }
 
 function renderIdeView() {
-  const statePanel = renderDataStatePanel("做题工作区");
+  const statePanel = isLive() ? null : renderDataStatePanel("做题工作区");
   if (statePanel) {
     return `<div class="workspace">${statePanel}</div>`;
   }
@@ -1187,24 +2388,29 @@ function mountOrSyncIdeEditor() {
     return;
   }
   const problem = getProblem(state.problemId);
-  const code = getCodeFor(problem, state.language);
-  const nextKey = `${problem.id}:${state.language}`;
+  const editorLang = toEditorLang(state.language);
+  const code = getCodeFor(problem, editorLang);
+  const nextKey = `${problem.id}:${editorLang}`;
 
   if (!ideEditor) {
     ideEditor = mountCodeEditor(mountEl, {
-      language: state.language,
+      language: editorLang,
       value: code,
       onChange: (nextCode) => {
         const curProb = getProblem(state.problemId);
-        state.codeDrafts[`${curProb.id}:${state.language}`] = nextCode;
+        state.codeDrafts[`${curProb.id}:${toEditorLang(state.language)}`] = nextCode;
+        state.live.pendingSubmit = null;
       },
       onSubmit: () => {
-        runSimulatedJudge();
+        if (isLive()) runLiveSubmission();
+        else runSimulatedJudge();
       },
       onReset: () => {
         const curProb = getProblem(state.problemId);
-        delete state.codeDrafts[`${curProb.id}:${state.language}`];
-        return state.language === "python" ? curProb.starterPython : curProb.starterCpp;
+        const eLang = toEditorLang(state.language);
+        delete state.codeDrafts[`${curProb.id}:${eLang}`];
+        state.live.pendingSubmit = null;
+        return eLang === "python" ? (curProb.starterPython || "") : (curProb.starterCpp || "");
       },
     });
     ideMountedKey = nextKey;
@@ -1212,7 +2418,7 @@ function mountOrSyncIdeEditor() {
   }
 
   if (ideMountedKey !== nextKey) {
-    ideEditor.setLanguage(state.language);
+    ideEditor.setLanguage(editorLang);
     ideEditor.setValue(code);
     ideMountedKey = nextKey;
   }
@@ -1236,6 +2442,25 @@ function updateIdeInPlace() {
 
 // ─── View 3: Leaderboard (Strictly Learners Only — Teachers Excluded!) ────
 function getSortedLearners() {
+  if (isLive()) {
+    return (state.live.rankings || []).map((entry, idx) => ({
+      id: `rank-${idx + 1}`,
+      name: entry.display_name || `用户 #${entry.rank ?? idx + 1}`,
+      handle: entry.display_name || `rank-${entry.rank ?? idx + 1}`,
+      role: "student",
+      org: null,
+      group: "公开练习",
+      publicSolved: entry.solved ?? 0,
+      attempts: null,
+      rate: null,
+      recentProblem: null,
+      lastAcAt: "",
+      diffBreakdown: null,
+      recentSolves: [],
+      rank: entry.rank ?? idx + 1,
+      level: resolveUserLevel(entry.solved ?? 0),
+    }));
+  }
   return LEADERBOARD_ENTRIES.filter((entry) => entry.role !== "teacher")
     .sort((a, b) => b.publicSolved - a.publicSolved || a.attempts - b.attempts)
     .map((entry, idx) => ({
@@ -1247,6 +2472,7 @@ function getSortedLearners() {
 }
 
 function renderSpecBar(breakdown, total) {
+  if (!breakdown) return `<span class="cell-code">—</span>`;
   const safeTotal = Math.max(total, 1);
   const parts = DIFF_ORDER.map((k) => {
     const count = breakdown?.[k] || 0;
@@ -1267,7 +2493,8 @@ function renderSpecBar(breakdown, total) {
 
 function renderLeaderboardView() {
   const persona = getPersona();
-  const statePanel = renderDataStatePanel("排名");
+  const statePanel = isLive() ? null : renderDataStatePanel("排名");
+  const liveMode = isLive();
 
   const learners = getSortedLearners();
   const tierCounts = Object.fromEntries(USER_LEVELS.map((u) => [String(u.tier), 0]));
@@ -1280,26 +2507,32 @@ function renderLeaderboardView() {
     if (q && !entry.name.toLowerCase().includes(q) && !entry.handle.toLowerCase().includes(q) && !entry.group.toLowerCase().includes(q)) {
       return false;
     }
-    if (state.lbScope === "solo" && entry.role !== "solo") return false;
-    if (state.lbScope === "school" && entry.role !== "student") return false;
+    if (!liveMode) {
+      if (state.lbScope === "solo" && entry.role !== "solo") return false;
+      if (state.lbScope === "school" && entry.role !== "student") return false;
+    }
     if (state.lbTier !== "all" && String(entry.level.tier) !== state.lbTier) return false;
     return true;
   });
 
-  if (state.lbSort === "rate") {
-    filtered = [...filtered].sort((a, b) => b.rate - a.rate || b.publicSolved - a.publicSolved);
-  } else if (state.lbSort === "recent") {
-    filtered = [...filtered].sort((a, b) => b.lastAcAt.localeCompare(a.lastAcAt) || b.publicSolved - a.publicSolved);
+  if (!liveMode) {
+    if (state.lbSort === "rate") {
+      filtered = [...filtered].sort((a, b) => (b.rate ?? 0) - (a.rate ?? 0) || b.publicSolved - a.publicSolved);
+    } else if (state.lbSort === "recent") {
+      filtered = [...filtered].sort((a, b) => b.lastAcAt.localeCompare(a.lastAcAt) || b.publicSolved - a.publicSolved);
+    }
   }
 
-  const myRow = learners.findIndex((e) => e.handle === persona.handle);
-  const defaultHandle = myRow >= 0 ? persona.handle : learners[0]?.handle || "shen_zx";
+  const myMatchName = liveMode ? (state.live.rankingDisplayName || persona.handle) : persona.handle;
+  const myRow = learners.findIndex((e) => e.handle === myMatchName || e.name === myMatchName);
+  const defaultHandle = myRow >= 0 ? learners[myRow].handle : learners[0]?.handle || null;
   const selected =
     filtered.find((e) => e.handle === state.lbSelectedHandle) ||
-    (!state.lbSelectedHandle ? filtered.find((e) => e.handle === defaultHandle) : null) ||
+    (!state.lbSelectedHandle && defaultHandle ? filtered.find((e) => e.handle === defaultHandle) : null) ||
     filtered[0] ||
     learners.find((e) => e.handle === state.lbSelectedHandle) ||
-    learners[0];
+    learners[0] ||
+    null;
 
   const nextLevel = selected?.level?.next
     ? USER_LEVELS.find((u) => u.tier === selected.level.tier + 1)
@@ -1310,6 +2543,18 @@ function renderLeaderboardView() {
       : 100
     : 0;
   const maxTierCount = Math.max(...Object.values(tierCounts), 1);
+
+  const rankPrefHtml =
+    liveMode && persona.canSubmit && !persona.isTeacher
+      ? `
+      <div style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs);">
+        <label class="visually-hidden" for="lb-pref-input">榜单展示昵称</label>
+        <input id="lb-pref-input" class="field-input" type="text" style="width: 150px; min-height: 32px;" value="${escapeHtml(state.live.rankingPrefInput || state.live.rankingDisplayName || persona.handle)}" placeholder="展示昵称">
+        <button class="btn" type="button" data-action="save-ranking-pref" ${state.live.rankingPrefBusy ? "disabled" : ""}>展示上榜</button>
+        ${state.live.rankingDisplayName ? `<button class="btn btn--quiet" type="button" data-action="hide-ranking-pref" ${state.live.rankingPrefBusy ? "disabled" : ""}>隐藏</button>` : ""}
+      </div>
+    `
+      : `<span class="rank-bar__rule">仅统计公开练习 AC，不含教师账号</span>`;
 
   const rankBarHtml = persona.isTeacher
     ? `
@@ -1335,11 +2580,12 @@ function renderLeaderboardView() {
     : `
       <div class="rank-bar" aria-label="我的公开排名">
         <div class="rank-bar__self">
-          <span class="rank-bar__pos">${myRow >= 0 ? `我的排名：#${myRow + 1}` : "暂未上榜"}</span>
+          <span class="rank-bar__pos">${myRow >= 0 ? `我的排名：#${learners[myRow].rank}` : "暂未上榜"}</span>
           ${renderUserLevel(persona.username, persona.publicSolved)}
           <span class="rank-bar__meta">AC ${persona.publicSolved}</span>
+          ${liveMode && state.live.rankingPrefNotice ? `<span class="rank-bar__rule">${escapeHtml(state.live.rankingPrefNotice)}</span>` : ""}
         </div>
-        <span class="rank-bar__rule">仅统计公开练习 AC，不含教师账号</span>
+        ${rankPrefHtml}
       </div>
     `;
 
@@ -1352,6 +2598,8 @@ function renderLeaderboardView() {
         <button class="btn btn--primary" type="button" data-nav="problems">题库</button>
       </div>
     </header>
+
+    ${renderApiBanner(state.live.rankingsError)}
 
     <div class="diff-strip" role="group" aria-label="按等级快速筛选">
       <button
@@ -1382,22 +2630,28 @@ function renderLeaderboardView() {
 
     <div class="toolbar" role="search" aria-label="排名筛选与排序">
       <label class="visually-hidden" for="lb-search">搜索选手姓名、账号或班级</label>
-      <input id="lb-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.lbSearch)}" placeholder="搜索姓名、账号或班级">
+      <input id="lb-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.lbSearch)}" placeholder="${liveMode ? "搜索展示昵称" : "搜索姓名、账号或班级"}">
 
-      <div class="toolbar__group">
-        <div class="seg-control" role="group" aria-label="范围筛选">
-          <button class="seg-control__btn" type="button" data-lb-scope="all" aria-pressed="${state.lbScope === "all"}">全部</button>
-          <button class="seg-control__btn" type="button" data-lb-scope="school" aria-pressed="${state.lbScope === "school"}">本校</button>
-          <button class="seg-control__btn" type="button" data-lb-scope="solo" aria-pressed="${state.lbScope === "solo"}">独立</button>
+      ${
+        !liveMode
+          ? `
+        <div class="toolbar__group">
+          <div class="seg-control" role="group" aria-label="范围筛选">
+            <button class="seg-control__btn" type="button" data-lb-scope="all" aria-pressed="${state.lbScope === "all"}">全部</button>
+            <button class="seg-control__btn" type="button" data-lb-scope="school" aria-pressed="${state.lbScope === "school"}">本校</button>
+            <button class="seg-control__btn" type="button" data-lb-scope="solo" aria-pressed="${state.lbScope === "solo"}">独立</button>
+          </div>
+
+          <label class="visually-hidden" for="lb-sort">排序方式</label>
+          <select id="lb-sort" class="field-select">
+            <option value="ac" ${state.lbSort === "ac" ? "selected" : ""}>按公开 AC</option>
+            <option value="rate" ${state.lbSort === "rate" ? "selected" : ""}>按通过率</option>
+            <option value="recent" ${state.lbSort === "recent" ? "selected" : ""}>按近期活跃</option>
+          </select>
         </div>
-
-        <label class="visually-hidden" for="lb-sort">排序方式</label>
-        <select id="lb-sort" class="field-select">
-          <option value="ac" ${state.lbSort === "ac" ? "selected" : ""}>按公开 AC</option>
-          <option value="rate" ${state.lbSort === "rate" ? "selected" : ""}>按通过率</option>
-          <option value="recent" ${state.lbSort === "recent" ? "selected" : ""}>按近期活跃</option>
-        </select>
-      </div>
+      `
+          : ""
+      }
 
       <span class="toolbar__meta">${statePanel ? 0 : filtered.length} / ${learners.length}</span>
     </div>
@@ -1406,16 +2660,24 @@ function renderLeaderboardView() {
 
     ${
       statePanel ||
-      `
+      (liveMode && state.live.rankingsLoading && learners.length === 0
+        ? `
+      <section aria-label="排名加载中" class="skeleton-stack">
+        <div class="skeleton-row"></div>
+        <div class="skeleton-row"></div>
+        <div class="skeleton-row"></div>
+      </section>
+    `
+        : `
       <div class="lb-layout">
         <div class="lb-main">
           ${
             filtered.length === 0
               ? `
             <section class="state-panel" role="status">
-              <h2>无匹配选手</h2>
-              <p>请调整搜索词或等级筛选条件。</p>
-              <button class="btn" type="button" data-action="reset-lb">清空筛选</button>
+              <h2>${learners.length === 0 ? "暂无上榜学习者" : "无匹配选手"}</h2>
+              <p>${learners.length === 0 ? "通过至少 1 道公开题并开启榜单昵称后即可上榜。" : "请调整搜索词或等级筛选条件。"}</p>
+              ${learners.length > 0 ? `<button class="btn" type="button" data-action="reset-lb">清空筛选</button>` : ""}
             </section>
           `
               : `
@@ -1425,31 +2687,36 @@ function renderLeaderboardView() {
                   <tr>
                     <th>排名</th>
                     <th>选手</th>
-                    <th class="hide-sm">难度构成</th>
+                    ${!liveMode ? `<th class="hide-sm">难度构成</th>` : ""}
                     <th class="num">公开 AC</th>
-                    <th class="num hide-sm">通过率</th>
-                    <th class="num hide-sm">近期通过</th>
+                    ${!liveMode ? `<th class="num hide-sm">通过率</th><th class="num hide-sm">近期通过</th>` : ""}
                   </tr>
                 </thead>
                 <tbody>
                   ${filtered
                     .map((entry) => {
                       const isSelected = selected && entry.handle === selected.handle;
-                      const isSelf = entry.handle === persona.handle;
+                      const isSelf = entry.handle === myMatchName || entry.name === myMatchName;
                       const rowCls = isSelected ? "is-selected" : isSelf ? "is-highlighted" : "";
                       return `
                       <tr class="${rowCls}" data-select-learner="${escapeHtml(entry.handle)}">
                         <td><span class="rank-num ${entry.rank <= 3 ? "is-top" : ""}">#${entry.rank}</span></td>
                         <td>
                           ${renderUserLevel(entry.name, entry.publicSolved)}
-                          <span class="lb-org-tag hide-sm">${escapeHtml(entry.group)}</span>
+                          ${!liveMode ? `<span class="lb-org-tag hide-sm">${escapeHtml(entry.group)}</span>` : ""}
                         </td>
-                        <td class="hide-sm">${renderSpecBar(entry.diffBreakdown, entry.publicSolved)}</td>
+                        ${!liveMode ? `<td class="hide-sm">${renderSpecBar(entry.diffBreakdown, entry.publicSolved)}</td>` : ""}
                         <td class="num rank-num">${entry.publicSolved}</td>
-                        <td class="num cell-code hide-sm">${entry.rate.toFixed(1)}%</td>
-                        <td class="num hide-sm">
-                          <button class="score-btn" type="button" data-open-problem="${escapeHtml(entry.recentProblem)}" data-context="public">${escapeHtml(entry.recentProblem)}</button>
-                        </td>
+                        ${
+                          !liveMode
+                            ? `
+                          <td class="num cell-code hide-sm">${entry.rate.toFixed(1)}%</td>
+                          <td class="num hide-sm">
+                            <button class="score-btn" type="button" data-open-problem="${escapeHtml(entry.recentProblem)}" data-context="public">${escapeHtml(entry.recentProblem)}</button>
+                          </td>
+                        `
+                            : ""
+                        }
                       </tr>
                     `;
                     })
@@ -1484,8 +2751,8 @@ function renderLeaderboardView() {
                   <span class="lb-stat__value">${selected.publicSolved}</span>
                 </div>
                 <div class="lb-stat">
-                  <span class="lb-stat__label">通过率</span>
-                  <span class="lb-stat__value">${selected.rate.toFixed(1)}%</span>
+                  <span class="lb-stat__label">${selected.rate !== null ? "通过率" : "当前排名"}</span>
+                  <span class="lb-stat__value">${selected.rate !== null ? `${selected.rate.toFixed(1)}%` : `#${selected.rank}`}</span>
                 </div>
                 <div class="lb-stat">
                   <span class="lb-stat__label">距下一档</span>
@@ -1503,40 +2770,52 @@ function renderLeaderboardView() {
                 </div>
               </div>
 
-              <div class="lb-inspector__section">
-                <div class="lb-section-title">难度通过构成</div>
-                <div class="lb-diff-grid">
-                  ${DIFF_ORDER.map((key) => {
-                    const d = DIFFICULTIES[key];
-                    const count = selected.diffBreakdown?.[key] || 0;
-                    return `
-                      <div class="lb-diff-item ${d.cls}">
-                        <span class="lb-diff-item__bar" aria-hidden="true"></span>
-                        <span class="lb-diff-item__label">${escapeHtml(d.label)}</span>
-                        <span class="lb-diff-item__count">${count}</span>
-                      </div>
-                    `;
-                  }).join("")}
-                </div>
-              </div>
-
-              <div class="lb-inspector__section">
-                <div class="lb-section-title">近期公开通过</div>
-                <div class="lb-recent-list">
-                  ${(selected.recentSolves || [])
-                    .map((rs) => {
-                      const prob = getProblem(rs.id);
+              ${
+                selected.diffBreakdown
+                  ? `
+                <div class="lb-inspector__section">
+                  <div class="lb-section-title">难度通过构成</div>
+                  <div class="lb-diff-grid">
+                    ${DIFF_ORDER.map((key) => {
+                      const d = DIFFICULTIES[key];
+                      const count = selected.diffBreakdown?.[key] || 0;
                       return `
-                        <button class="lb-recent__btn" type="button" data-open-problem="${escapeHtml(rs.id)}" data-context="public">
-                          <span class="lb-recent__id">${escapeHtml(rs.id)}</span>
-                          <span class="lb-recent__title">${escapeHtml(prob ? prob.title : rs.id)}</span>
-                          <span class="lb-recent__date">${escapeHtml(rs.at)}</span>
-                        </button>
+                        <div class="lb-diff-item ${d.cls}">
+                          <span class="lb-diff-item__bar" aria-hidden="true"></span>
+                          <span class="lb-diff-item__label">${escapeHtml(d.label)}</span>
+                          <span class="lb-diff-item__count">${count}</span>
+                        </div>
                       `;
-                    })
-                    .join("")}
+                    }).join("")}
+                  </div>
                 </div>
-              </div>
+              `
+                  : ""
+              }
+
+              ${
+                selected.recentSolves && selected.recentSolves.length > 0
+                  ? `
+                <div class="lb-inspector__section">
+                  <div class="lb-section-title">近期公开通过</div>
+                  <div class="lb-recent-list">
+                    ${selected.recentSolves
+                      .map((rs) => {
+                        const prob = getProblem(rs.id);
+                        return `
+                          <button class="lb-recent__btn" type="button" data-open-problem="${escapeHtml(rs.id)}" data-context="public">
+                            <span class="lb-recent__id">${escapeHtml(rs.id)}</span>
+                            <span class="lb-recent__title">${escapeHtml(prob ? prob.title : rs.id)}</span>
+                            <span class="lb-recent__date">${escapeHtml(rs.at)}</span>
+                          </button>
+                        `;
+                      })
+                      .join("")}
+                  </div>
+                </div>
+              `
+                  : ""
+              }
             </section>
           `
               : ""
@@ -1568,7 +2847,7 @@ function renderLeaderboardView() {
           </section>
         </aside>
       </div>
-    `
+    `)
     }
   `;
 }
@@ -1576,20 +2855,37 @@ function renderLeaderboardView() {
 // ─── View 4: Contests List ────────────────────────────────────────────────
 function renderContestsView() {
   const persona = getPersona();
-  const statePanel = renderDataStatePanel("竞赛列表");
+  const statePanel = isLive() ? null : renderDataStatePanel("竞赛列表");
 
-  const filtered = state.contests.filter((c) => {
+  if (isLive() && !persona.canSubmit) {
+    return `
+      <header class="page-head">
+        <div class="page-head__title">
+          <h1>竞赛</h1>
+        </div>
+      </header>
+      <section class="state-panel" role="status">
+        <h2>登录后查看竞赛</h2>
+        <p>赛事报名、赛题与榜单需要登录账号。</p>
+        <button class="btn btn--primary" type="button" data-nav="auth">登录 / 注册</button>
+      </section>
+    `;
+  }
+
+  const allContests = isLive() ? state.live.contests : state.contests;
+  const filtered = allContests.filter((c) => {
     if (state.contestFilter === "active") return c.status === "running" || c.status === "frozen";
     if (state.contestFilter === "upcoming") return c.status === "upcoming";
     if (state.contestFilter === "ended") return c.status === "ended";
     return true;
   });
 
-  const activeCount = state.contests.filter((c) => c.status === "running" || c.status === "frozen").length;
+  const activeCount = allContests.filter((c) => c.status === "running" || c.status === "frozen").length;
   const featured =
-    state.contests.find((c) => c.id === "C-2026-01") ||
-    state.contests.find((c) => c.status === "frozen" || c.status === "running") ||
-    state.contests[0];
+    allContests.find((c) => c.id === "C-2026-01") ||
+    allContests.find((c) => c.status === "frozen" || c.status === "running") ||
+    allContests[0] ||
+    null;
 
   return `
     <header class="page-head">
@@ -1600,10 +2896,14 @@ function renderContestsView() {
         ${
           persona.isTeacher
             ? `<button class="btn btn--primary" type="button" data-nav="create-contest">${ICONS.plus}<span>新建比赛</span></button>`
-            : `<button class="btn btn--primary" type="button" data-open-contest="${escapeHtml(featured.id)}">进入比赛</button>`
+            : featured
+            ? `<button class="btn btn--primary" type="button" data-open-contest="${escapeHtml(featured.id)}">进入比赛</button>`
+            : ""
         }
       </div>
     </header>
+
+    ${renderApiBanner(state.live.contestsError)}
 
     ${
       featured && !statePanel
@@ -1616,18 +2916,18 @@ function renderContestsView() {
             <h2 class="contest-strip__title">${escapeHtml(featured.title)}</h2>
           </div>
           <div class="contest-strip__progress">
-            <div class="contest-strip__track" role="progressbar" aria-valuenow="89" aria-valuemin="0" aria-valuemax="100" aria-label="比赛时间进度">
-              <div class="contest-strip__fill" style="width: 89%;"></div>
+            <div class="contest-strip__track" role="progressbar" aria-valuenow="${featured.status === "ended" ? 100 : featured.status === "upcoming" ? 0 : 89}" aria-valuemin="0" aria-valuemax="100" aria-label="比赛时间进度">
+              <div class="contest-strip__fill" style="width: ${featured.status === "ended" ? 100 : featured.status === "upcoming" ? 0 : 89}%;"></div>
             </div>
             <div class="contest-strip__times">
-              <span>${escapeHtml(featured.startTime.slice(11, 16))} <em style="font-family: var(--font-body); font-style: normal;">开赛</em></span>
-              <span class="is-freeze">${escapeHtml(featured.freezeTime.slice(11, 16))} <em style="font-family: var(--font-body); font-style: normal;">封榜</em></span>
-              <span>${escapeHtml(featured.endTime.slice(11, 16))} <em style="font-family: var(--font-body); font-style: normal;">结束</em></span>
+              <span>${escapeHtml(String(featured.startTime).slice(11, 16) || "—")} <em style="font-family: var(--font-body); font-style: normal;">开赛</em></span>
+              <span class="is-freeze">${escapeHtml(String(featured.freezeTime).slice(11, 16) || "—")} <em style="font-family: var(--font-body); font-style: normal;">封榜</em></span>
+              <span>${escapeHtml(String(featured.endTime).slice(11, 16) || "—")} <em style="font-family: var(--font-body); font-style: normal;">结束</em></span>
             </div>
           </div>
         </div>
         <div class="contest-strip__actions">
-          <span class="contest-strip__clock">21:34 / 22:00</span>
+          <span class="contest-strip__clock">${escapeHtml(String(featured.startTime).slice(11, 16) || "—")} / ${escapeHtml(String(featured.endTime).slice(11, 16) || "—")}</span>
           <button class="btn btn--primary" type="button" data-open-contest="${escapeHtml(featured.id)}">进入比赛</button>
         </div>
       </section>
@@ -1636,7 +2936,7 @@ function renderContestsView() {
     }
 
     <div class="tablist" role="tablist" aria-label="按比赛状态筛选">
-      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "all"}" data-contest-filter="all">全部 <span class="tab__count">${state.contests.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "all"}" data-contest-filter="all">全部 <span class="tab__count">${allContests.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "active"}" data-contest-filter="active">进行中 <span class="tab__count">${activeCount}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "upcoming"}" data-contest-filter="upcoming">报名中</button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "ended"}" data-contest-filter="ended">已结束</button>
@@ -1701,9 +3001,178 @@ function renderContestsView() {
 }
 
 // ─── View 5: Contest Room (Enter Contest — Problems / Frozen Scoreboard / My Subs) ──
+function renderLiveContestRoomView(contest) {
+  const probs = state.live.contestProblems || [];
+  const sb = state.live.contestScoreboard;
+  const rows = sb?.rows || [];
+  const isIoi = contest.format === "IOI";
+  const mySubs = state.live.submissions.filter((s) => s.context === "竞赛");
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title">
+        <h1>${escapeHtml(contest.id)} ${escapeHtml(contest.title)}</h1>
+        <p class="page-head__sub">${escapeHtml(contest.format)} / 封榜 ${escapeHtml(String(contest.freezeTime).slice(11, 16) || "—")}</p>
+      </div>
+      <div class="page-head__actions">
+        <button class="btn" type="button" data-nav="contests">竞赛列表</button>
+        ${
+          contest.isOrganizer && contest.frozen
+            ? `<button class="btn" type="button" data-action="unfreeze-contest" data-contest-id="${escapeHtml(contest.id)}">解除封榜</button>`
+            : ""
+        }
+        ${
+          contest.registrationOpen && contest.registrationEligible && !contest.isRegistered
+            ? `<button class="btn btn--primary" type="button" data-register-contest="${escapeHtml(contest.id)}">报名</button>`
+            : probs.length > 0
+            ? `<button class="btn btn--primary" type="button" data-open-contest-problem="${escapeHtml(probs[0].problemId)}" data-contest-letter="${escapeHtml(probs[0].letter)}">作答 ${escapeHtml(probs[0].letter)} 题</button>`
+            : ""
+        }
+      </div>
+    </header>
+
+    ${renderApiBanner(state.live.contestRoomError)}
+
+    <div class="scope-bar" role="region" aria-label="比赛时钟与赛制规则">
+      <div class="scope-field">
+        <label>状态</label>
+        <div class="scope-value">${renderContestStatusBadge(contest.status, contest.statusLabel)}</div>
+      </div>
+      <div class="scope-field">
+        <label>比赛时间</label>
+        <div class="scope-value"><span class="cell-code">${escapeHtml(contest.startTime)} ~ ${escapeHtml(String(contest.endTime).slice(11))}</span></div>
+      </div>
+      <div class="scope-field">
+        <label>赛制</label>
+        <div class="scope-value"><span class="cell-code">${escapeHtml(contest.format)}</span></div>
+      </div>
+    </div>
+
+    <div class="tablist" role="tablist" aria-label="比赛内功能视图">
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "problems"}" data-ctab="problems">赛题 <span class="tab__count">${probs.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "scoreboard"}" data-ctab="scoreboard">${sb?.frozen ? "榜单（封榜中）" : "榜单"} <span class="tab__count">${rows.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "submissions"}" data-ctab="submissions">我的提交 <span class="tab__count">${mySubs.length}</span></button>
+    </div>
+
+    ${
+      state.contestTab === "scoreboard"
+        ? rows.length === 0
+          ? `<section class="state-panel" role="status"><h2>暂无榜单记录</h2><p>开赛并产生有效提交后将实时更新。</p></section>`
+          : `
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名次</th>
+                <th>选手</th>
+                <th class="num">${isIoi ? "总分" : "过题"}</th>
+                <th class="num">${isIoi ? "基点" : "罚时"}</th>
+                ${isIoi ? probs.map((p) => `<th class="num hide-sm">${escapeHtml(p.letter)}</th>`).join("") : ""}
+              </tr>
+            </thead>
+            <tbody>
+              ${rows
+                .map((r, i) => {
+                  const totalScore = isIoi ? API.formatBasisPoints(r.total_basis_points) : r.solved;
+                  const pScores = r.problem_basis_points || {};
+                  return `
+                  <tr>
+                    <td class="rank-num">#${r.rank ?? i + 1}</td>
+                    <td>${escapeHtml(r.learner_id)}</td>
+                    <td class="num rank-num">${totalScore ?? 0}</td>
+                    <td class="num cell-code">${isIoi ? (r.total_basis_points ?? 0) : (r.penalty_minutes ?? 0)}</td>
+                    ${isIoi ? probs.map((p) => `<td class="num cell-code hide-sm">${API.formatBasisPoints(pScores[p.problemId]) ?? "—"}</td>`).join("") : ""}
+                  </tr>
+                `;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+        : state.contestTab === "submissions"
+        ? `
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>提交编号</th>
+              <th>题目</th>
+              <th>判定</th>
+              <th class="num">得分</th>
+              <th class="num hide-sm">接收时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              mySubs.length === 0
+                ? `<tr><td colspan="5">暂无个人竞赛提交。</td></tr>`
+                : mySubs
+                    .map(
+                      (s) => `
+                  <tr>
+                    <td class="cell-code">${escapeHtml(s.id)}</td>
+                    <td class="cell-code">${escapeHtml(s.problemId)}</td>
+                    <td>${renderVerdictBadge(s.verdict)}</td>
+                    <td class="num cell-code">${s.score ?? "—"}</td>
+                    <td class="num cell-code hide-sm">${escapeHtml(s.receivedAt)}</td>
+                  </tr>
+                `
+                    )
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+    `
+        : `
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>编号</th>
+              <th>题号</th>
+              <th class="hide-sm">版本</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              probs.length === 0
+                ? `<tr><td colspan="4">比赛未开始或当前账号尚未报名。</td></tr>`
+                : probs
+                    .map(
+                      (p) => `
+                  <tr>
+                    <td class="rank-num">${escapeHtml(p.letter)}</td>
+                    <td><a class="problem-link" href="#view=ide&problem=${encodeURIComponent(p.problemId)}" data-open-contest-problem="${escapeHtml(p.problemId)}" data-contest-letter="${escapeHtml(p.letter)}">${escapeHtml(p.title)}</a></td>
+                    <td class="cell-code hide-sm">${escapeHtml(p.version)}</td>
+                    <td class="num"><button class="btn btn--quiet" type="button" data-open-contest-problem="${escapeHtml(p.problemId)}" data-contest-letter="${escapeHtml(p.letter)}">${contest.status === "ended" ? "补题" : "进入"}</button></td>
+                  </tr>
+                `
+                    )
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+    `
+    }
+  `;
+}
+
 function renderContestRoomView() {
   const persona = getPersona();
   const contest = getContest(state.activeContestId);
+  if (isLive()) {
+    if (!contest) {
+      return `
+        <header class="page-head"><div class="page-head__title"><h1>竞赛</h1></div><div class="page-head__actions"><button class="btn" type="button" data-nav="contests">返回列表</button></div></header>
+        ${renderApiBanner(state.live.contestRoomError) || `<section class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></section>`}
+      `;
+    }
+    return renderLiveContestRoomView(contest);
+  }
   const statePanel = renderDataStatePanel("比赛工作台");
 
   const mode = contest.status === "frozen" ? state.scoreboardMode : "final";
@@ -1903,6 +3372,7 @@ function renderContestRoomView() {
 // ─── View 6: Create Contest Form ──────────────────────────────────────────
 function renderCreateContestView() {
   const persona = getPersona();
+  const liveMode = isLive();
   if (!persona.isTeacher) {
     return `
       <header class="page-head">
@@ -1913,14 +3383,15 @@ function renderCreateContestView() {
       </header>
       <section class="state-panel" role="status">
         <h2>无建赛权限</h2>
-        <p>请切换为「任课教师」视角。</p>
-        <button class="btn btn--primary" type="button" data-switch-persona="teacher">切换为教师视角</button>
+        <p>${liveMode ? "请使用教师账号登录后再发布比赛。" : "请切换为「任课教师」视角。"}</p>
+        ${liveMode ? `<button class="btn btn--primary" type="button" data-nav="auth">前往登录</button>` : `<button class="btn btn--primary" type="button" data-switch-persona="teacher">切换为教师视角</button>`}
       </section>
     `;
   }
 
-  const statePanel = renderDataStatePanel("新建比赛");
+  const statePanel = liveMode ? null : renderDataStatePanel("新建比赛");
   const f = state.contestForm;
+  const availableProblems = getActiveProblemsList();
   const selectedProblems = f.selectedProblemIds.map((id) => getProblem(id)).filter(Boolean);
 
   return `
@@ -1999,7 +3470,7 @@ function renderCreateContestView() {
           <section class="form-section" style="padding-top: var(--space-lg);">
             <h2>选入赛题（按勾选顺序自动编号 A、B、C…）</h2>
             <div class="picker-list">
-              ${state.problems
+              ${availableProblems
                 .map((p) => {
                   const idx = f.selectedProblemIds.indexOf(p.id);
                   const checked = idx >= 0;
@@ -2026,7 +3497,16 @@ function renderCreateContestView() {
           </section>
 
           <p class="form-help ${f.error ? "form-help--error" : ""}" role="status" aria-live="polite">
-            ${escapeHtml(f.error || (f.createdId ? `已新建 ${f.createdId}（当前为前端原型，刷新后恢复默认数据）。` : "当前为前端原型，未连接远端判题与持久层。"))}
+            ${escapeHtml(
+              f.error ||
+                (f.createdId
+                  ? liveMode
+                    ? `已发布比赛 ${f.createdId}，可在竞赛列表与赛场中查看。`
+                    : `已新建 ${f.createdId}（当前为前端原型，刷新后恢复默认数据）。`
+                  : liveMode
+                  ? "提交后立即发布到后端竞赛服务并锁定当前题目评测版本。"
+                  : "当前为前端原型，未连接远端判题与持久层。")
+            )}
           </p>
 
           <div class="form-actions">
@@ -2073,6 +3553,7 @@ function renderCreateContestView() {
 // ─── View 7: Create Assignment Form (with Live Tag-Bias Preview) ──────────
 function renderCreateAssignmentView() {
   const persona = getPersona();
+  const liveMode = isLive();
   if (!persona.isTeacher) {
     return `
       <header class="page-head">
@@ -2083,14 +3564,27 @@ function renderCreateAssignmentView() {
       </header>
       <section class="state-panel" role="status">
         <h2>无布置作业权限</h2>
-        <p>请切换为「任课教师」视角。</p>
-        <button class="btn btn--primary" type="button" data-switch-persona="teacher">切换为教师视角</button>
+        <p>${liveMode ? "请使用任课教师账号登录后再发布班级作业。" : "请切换为「任课教师」视角。"}</p>
+        ${liveMode ? `<button class="btn btn--primary" type="button" data-nav="auth">前往登录</button>` : `<button class="btn btn--primary" type="button" data-switch-persona="teacher">切换为教师视角</button>`}
       </section>
     `;
   }
 
-  const statePanel = renderDataStatePanel("新建作业");
+  const statePanel = liveMode ? null : renderDataStatePanel("新建作业");
   const f = state.assignmentForm;
+  const availableProblems = getActiveProblemsList();
+  const availableClasses = liveMode
+    ? state.live.classes.map((c) => ({
+        id: c.class_id,
+        label: `${c.academic_year || ""} ${c.grade ? `${c.grade}年级` : ""} ${c.label || c.class_id}`.trim(),
+      }))
+    : state.classrooms.map((c) => ({
+        id: c.id,
+        label: `${c.academicYear} ${c.grade} ${c.label}`,
+      }));
+  if (liveMode && availableClasses.length > 0 && !availableClasses.some((c) => c.id === f.classroomId)) {
+    f.classroomId = availableClasses[0].id;
+  }
   const selectedProblems = f.selectedProblemIds.map((id) => getProblem(id)).filter(Boolean);
 
   // Live tag-bias pre-check mirroring classroom.rs
@@ -2128,12 +3622,16 @@ function renderCreateAssignmentView() {
               <div class="form-field">
                 <label for="ca-class">目标学年与班级（仅限本人任课）</label>
                 <select id="ca-class" class="field-select">
-                  ${state.classrooms
-                    .map(
-                      (c) =>
-                        `<option value="${escapeHtml(c.id)}" ${f.classroomId === c.id ? "selected" : ""}>${escapeHtml(c.academicYear)} ${escapeHtml(c.grade)} ${escapeHtml(c.label)}</option>`
-                    )
-                    .join("")}
+                  ${
+                    availableClasses.length === 0
+                      ? `<option value="">暂无任课班级</option>`
+                      : availableClasses
+                          .map(
+                            (c) =>
+                              `<option value="${escapeHtml(c.id)}" ${f.classroomId === c.id ? "selected" : ""}>${escapeHtml(c.label)}</option>`
+                          )
+                          .join("")
+                  }
                 </select>
               </div>
 
@@ -2168,7 +3666,7 @@ function renderCreateAssignmentView() {
           <section class="form-section" style="padding-top: var(--space-lg);">
             <h2>选择作业题目（已选 ${selectedProblems.length} 题）</h2>
             <div class="picker-list">
-              ${state.problems
+              ${availableProblems
                 .map((p) => {
                   const checked = f.selectedProblemIds.includes(p.id);
                   return `
@@ -2192,7 +3690,16 @@ function renderCreateAssignmentView() {
           </section>
 
           <p class="form-help ${f.error ? "form-help--error" : ""}" role="status" aria-live="polite">
-            ${escapeHtml(f.error || (f.createdId ? "已发布作业，全体名册学生已初始化为未交（当前为前端原型）。" : "当前为前端原型，未连接远端判题与持久层。"))}
+            ${escapeHtml(
+              f.error ||
+                (f.createdId
+                  ? liveMode
+                    ? `已创建作业 ${f.createdId}，可在班级作业页查看按人核分表。`
+                    : "已发布作业，全体名册学生已初始化为未交（当前为前端原型）。"
+                  : liveMode
+                  ? "单题立即发布写入单题作业，多题或草稿写入组合作业（homework）。"
+                  : "当前为前端原型，未连接远端判题与持久层。")
+            )}
           </p>
 
           <div class="form-actions">
@@ -2349,8 +3856,43 @@ function renderCreateProblemView() {
             </div>
           </section>
 
+          <section class="form-section" style="padding-top: var(--space-lg);">
+            <div class="ai-action-row">
+              <h2>隐藏测试点（用于沙箱评测）</h2>
+              <button class="btn" type="button" data-action="add-hidden-case">+ 添加隐藏用例</button>
+            </div>
+            <div class="case-list">
+              ${(f.hiddenCases || [])
+                .map(
+                  (c, idx) => `
+                <div class="case-row">
+                  <div class="case-row__head">
+                    <span>隐藏用例 <span class="cell-code">#${idx + 1}</span></span>
+                    ${
+                      (f.hiddenCases || []).length > 1
+                        ? `<button class="case-row__remove" type="button" data-remove-hidden-case="${idx}">移除</button>`
+                        : ""
+                    }
+                  </div>
+                  <div class="case-row__grid">
+                    <div class="form-field">
+                      <label for="cp-hc-in-${idx}">输入</label>
+                      <textarea id="cp-hc-in-${idx}" class="field-textarea field-textarea--mono" data-hc-in="${idx}">${escapeHtml(c.input)}</textarea>
+                    </div>
+                    <div class="form-field">
+                      <label for="cp-hc-out-${idx}">期望输出</label>
+                      <textarea id="cp-hc-out-${idx}" class="field-textarea field-textarea--mono" data-hc-out="${idx}">${escapeHtml(c.expected)}</textarea>
+                    </div>
+                  </div>
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+          </section>
+
           <p class="form-help ${f.error ? "form-help--error" : ""}" role="status" aria-live="polite">
-            ${escapeHtml(f.error || (f.createdId ? `已新建 ${f.createdId}（v1.0，当前为前端原型）。` : "当前为前端原型，未连接远端判题与持久层。"))}
+            ${escapeHtml(f.error || (f.createdId ? (isLive() ? `已保存并发布 ${f.createdId}（v1）。` : `已新建 ${f.createdId}（v1.0，当前为前端原型）。`) : (isLive() ? "提交将写入服务端草稿并按所选可见性发布（自动按 10000 基点分配子任务）。" : "当前为前端原型，未连接远端判题与持久层。")))}
           </p>
 
           <div class="form-actions">
@@ -2363,10 +3905,31 @@ function renderCreateProblemView() {
           </div>
         </form>
 
-        <aside class="insight-panel" aria-label="版本锁定与隔离规范">
-          <h2>R2 题目版本与用例隔离规则</h2>
-          <p class="page-head__sub">题目每次修改并发布后递增版本号（如 v1.0 → v1.1）。已有提交永久关联提交当时的版本，便于老师与学生事后复盘判定。</p>
-          <p class="insight-note insight-note--divided">学生端任何 API 响应均不会下发隐藏输入文件与标准答案；测试数据仅挂载至只读判题沙箱。</p>
+        <aside class="insight-panel" aria-label="版本锁定与出题列表">
+          <h2>${isLive() ? `我的题目 (${state.live.teacherProblems.length})` : "R2 题目版本与用例隔离规则"}</h2>
+          ${
+            isLive()
+              ? state.live.teacherProblems.length === 0
+                ? `<p class="page-head__sub">尚未创建题目，提交左侧表单即可写入服务端。</p>`
+                : `
+              <div class="home-list">
+                ${state.live.teacherProblems
+                  .map(
+                    (pid) => `
+                  <button class="home-row" type="button" data-open-problem="${escapeHtml(pid)}" data-context="public">
+                    <span class="home-row__left"><span class="cell-code">${escapeHtml(pid)}</span></span>
+                    <span class="home-row__right"><span class="user-level__tier">查看</span></span>
+                  </button>
+                `
+                  )
+                  .join("")}
+              </div>
+            `
+              : `
+            <p class="page-head__sub">题目每次修改并发布后递增版本号（如 v1.0 → v1.1）。已有提交永久关联提交当时的版本，便于老师与学生事后复盘判定。</p>
+            <p class="insight-note insight-note--divided">学生端任何 API 响应均不会下发隐藏输入文件与标准答案；测试数据仅挂载至只读判题沙箱。</p>
+          `
+          }
         </aside>
       </div>
     `
@@ -2377,11 +3940,12 @@ function renderCreateProblemView() {
 // ─── View 9: Auth (Sign In / Register Personal Account) ───────────────────
 function renderAuthView() {
   const isReg = state.authTab === "register";
+  const liveMode = isLive();
   return `
     <header class="page-head">
       <div class="page-head__title">
         <h1>${isReg ? "注册账号" : "登录账号"}</h1>
-        <p class="page-head__sub">支持独立刷题与班级邀请接入</p>
+        <p class="page-head__sub">${liveMode ? "使用同源会话 Cookie 登录" : "支持独立刷题与班级邀请接入"}</p>
       </div>
       <div class="page-head__actions">
         <button class="btn" type="button" data-nav="problems">游客浏览</button>
@@ -2397,22 +3961,24 @@ function renderAuthView() {
 
         <div class="tablist" role="tablist" aria-label="登录或注册切换" style="margin-bottom: 0;">
           <button class="tab" type="button" role="tab" aria-selected="${!isReg}" data-auth-tab="login">账号登录</button>
-          <button class="tab" type="button" role="tab" aria-selected="${isReg}" data-auth-tab="register">注册个人账号</button>
+          <button class="tab" type="button" role="tab" aria-selected="${isReg}" data-auth-tab="register">注册学生账号</button>
         </div>
+
+        ${state.authError ? renderApiBanner({ message: state.authError, requestId: state.live.authRequestId }, "error") : ""}
 
         <form id="form-auth" novalidate style="display: flex; flex-direction: column; gap: var(--space-sm);">
           <div class="form-field">
-            <label for="auth-handle">用户名或邮箱（必填）</label>
-            <input id="auth-handle" class="field-input" type="text" autocomplete="username" required value="${escapeHtml(state.authHandle)}" placeholder="lin_shuo 或 name@example.com">
+            <label for="auth-handle">账号 ID（必填）</label>
+            <input id="auth-handle" class="field-input" type="text" autocomplete="username" required value="${escapeHtml(state.authHandle)}" placeholder="例如 e2e-stu-1">
           </div>
 
           <div class="form-field">
             <label for="auth-pass">密码（必填）</label>
-            <input id="auth-pass" class="field-input" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" required value="${escapeHtml(state.authPassword)}" placeholder="至少 8 位字符">
+            <input id="auth-pass" class="field-input" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" required value="${escapeHtml(state.authPassword)}" placeholder="请输入密码">
           </div>
 
           ${
-            isReg
+            isReg && !liveMode
               ? `
             <div class="form-field">
               <label for="auth-invite">班级邀请码（选填）</label>
@@ -2422,12 +3988,14 @@ function renderAuthView() {
               : ""
           }
 
-          <p class="form-help ${state.authError ? "form-help--error" : ""}" role="status" aria-live="polite">
-            ${escapeHtml(state.authError || state.authNotice || "当前为前端原型，未连接远端判题与持久层。")}
-          </p>
+          ${
+            !state.authError
+              ? `<p class="form-help" role="status" aria-live="polite">${escapeHtml(state.authNotice || (liveMode ? (isReg ? "注册成功后将自动登录并开启公开练习榜单展示。" : "输入已注册账号与密码即可登录。") : "当前为前端原型，未连接远端判题与持久层。"))}</p>`
+              : ""
+          }
 
           <div class="form-actions" style="padding-top: 0;">
-            <button class="btn btn--primary" type="submit">${isReg ? "注册" : "登录"}</button>
+            <button class="btn btn--primary" type="submit" ${state.live.authBusy ? 'aria-busy="true" disabled' : ""}>${state.live.authBusy ? "提交中…" : isReg ? "注册" : "登录"}</button>
           </div>
         </form>
       </div>
@@ -2441,7 +4009,7 @@ function renderAuthView() {
           </li>
           <li class="insight-item">
             <strong>学校与班级空间</strong>
-            <p>凭邀请码加入班级作业；私题与赛题记录与公开主页隔离。</p>
+            <p>入班学生与教师可访问授权班级作业；私题与赛题记录与公开主页隔离。</p>
           </li>
         </ul>
       </aside>
@@ -2452,47 +4020,55 @@ function renderAuthView() {
 // ─── View 10: Learner Profile (6-tier User Level & Public Progress) ───────
 function renderProfileView() {
   const persona = getPersona();
-  const statePanel = renderDataStatePanel("个人成长主页");
+  const liveMode = isLive();
+  const statePanel = liveMode ? null : renderDataStatePanel("个人成长主页");
 
   if (persona.id === "guest") {
     return `
       <header class="page-head">
         <div class="page-head__title">
-          <h1>个人成长主页</h1>
-          <p class="page-head__sub">注册个人账号后即可独立刷题并追踪各难度通过分布，无需加入学校或班级。</p>
+          <h1>个人主页</h1>
+          <p class="page-head__sub">登录后追踪公开通过分布、个人收藏与提交记录。</p>
         </div>
       </header>
       <section class="state-panel">
-        <h2>当前为游客视角</h2>
-        <p>你可以前往登录/注册页，或直接切换为「独立学生（无组织）」视角预览 6 档用户名等级色标与可回访题单。</p>
+        <h2>尚未登录</h2>
+        <p>个人账号无需加入学校或班级即可刷题与记录等级。</p>
         <div class="form-actions" style="padding-top: 0;">
-          <button class="btn btn--primary" type="button" data-nav="auth">登录或注册个人账号</button>
-          <button class="btn" type="button" data-switch-persona="solo">切换为独立学生视角</button>
+          <button class="btn btn--primary" type="button" data-nav="auth">登录或注册</button>
+          ${!liveMode ? `<button class="btn" type="button" data-switch-persona="solo">切换为独立学生视角</button>` : ""}
         </div>
       </section>
     `;
   }
 
-  const lvl = resolveUserLevel(persona.publicSolved);
-  const progressPct = lvl.next ? Math.min(100, Math.round((persona.publicSolved / lvl.next) * 100)) : 100;
+  const profile = liveMode ? state.live.profile : null;
+  const publicSolved = liveMode ? (profile?.public_solved ?? 0) : persona.publicSolved;
+  const lvl = resolveUserLevel(publicSolved);
+  const remaining = liveMode && profile && profile.remaining_to_next !== undefined ? profile.remaining_to_next : (lvl.next ? lvl.remaining : null);
+  const progressPct = lvl.next ? Math.min(100, Math.round((publicSolved / lvl.next) * 100)) : 100;
 
-  const breakdown = [
-    { key: "introductory", count: 8 },
-    { key: "basic", count: 11 },
-    { key: "intermediate", count: 9 },
-    { key: "advanced", count: 4 },
-    { key: "challenge", count: 2 },
-    { key: "elite", count: 0 },
-    { key: "extreme", count: 0 },
-    { key: "unrated", count: 0 },
-  ];
+  const breakdown = liveMode
+    ? DIFF_ORDER.map((key) => ({ key, count: profile?.solved_by_difficulty?.[key] ?? 0 }))
+    : [
+        { key: "introductory", count: 8 },
+        { key: "basic", count: 11 },
+        { key: "intermediate", count: 9 },
+        { key: "advanced", count: 4 },
+        { key: "challenge", count: 2 },
+        { key: "elite", count: 0 },
+        { key: "extreme", count: 0 },
+        { key: "unrated", count: 0 },
+      ];
   const maxBar = Math.max(...breakdown.map((b) => b.count), 1);
+  const favs = liveMode ? state.live.favorites : [];
+  const subs = liveMode ? state.live.submissions : state.problems.filter((p) => p.status !== "NONE");
 
   return `
     <header class="page-head">
       <div class="page-head__title">
-        <h1>${renderUserLevel(persona.username, persona.publicSolved)}</h1>
-        <p class="page-head__sub">@${escapeHtml(persona.handle)} / ${persona.org ? `${escapeHtml(persona.org)} ${escapeHtml(persona.classLabel)}` : "独立刷题账号"}</p>
+        <h1>${renderUserLevel(persona.username, publicSolved)}</h1>
+        <p class="page-head__sub">@${escapeHtml(persona.handle)} / ${persona.org ? `${escapeHtml(persona.org)} ${escapeHtml(persona.classLabel || "")}` : "独立刷题账号"}</p>
       </div>
       <div class="page-head__actions">
         <button class="btn btn--primary" type="button" data-nav="problems">公开题库</button>
@@ -2515,11 +4091,11 @@ function renderProfileView() {
               </div>
               <div class="stat-cell">
                 <span class="stat-cell__label">去重公开 AC</span>
-                <span class="stat-cell__value">${persona.publicSolved}</span>
+                <span class="stat-cell__value" id="profile-public-solved">${publicSolved}</span>
               </div>
               <div class="stat-cell">
                 <span class="stat-cell__label">距下一档</span>
-                <span class="stat-cell__value">${lvl.next ? `${lvl.remaining} 题` : "已达最高档"}</span>
+                <span class="stat-cell__value">${remaining !== null ? `${remaining} 题` : "已达最高档"}</span>
               </div>
             </div>
             <div class="meter-track" role="progressbar" aria-valuenow="${progressPct}" aria-valuemin="0" aria-valuemax="100" aria-label="距下一用户等级进度">
@@ -2530,7 +4106,7 @@ function renderProfileView() {
         </div>
 
         <div>
-          <h2>各难度公开通过分布（独立于用户等级色表）</h2>
+          <h2>各难度公开通过分布</h2>
           <div class="diff-bars" style="margin-top: var(--space-sm);">
             ${breakdown
               .map((b) => {
@@ -2551,46 +4127,434 @@ function renderProfileView() {
         </div>
       </section>
 
-      <section aria-label="最近可回访的公开练习题目">
-        <h2 style="margin-bottom: var(--space-sm);">可回访的公开题目与最近判定</h2>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>题号</th>
-                <th>题目名称</th>
-                <th class="hide-sm">难度</th>
-                <th class="hide-sm">当前状态</th>
-                <th class="num">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${state.problems
-                .filter((p) => p.status !== "NONE")
-                .map(
-                  (p) => `
+      ${
+        liveMode
+          ? `
+        <section aria-label="我的收藏" style="margin-bottom: var(--space-lg);">
+          <h2 style="margin-bottom: var(--space-sm);">我的收藏 (${favs.length})</h2>
+          ${
+            favs.length === 0
+              ? `<p class="page-head__sub">暂无收藏题目，可在题库或题面页点击星标收藏。</p>`
+              : `
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>题号</th>
+                    <th>题目名称</th>
+                    <th class="hide-sm">难度</th>
+                    <th class="num">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${favs
+                    .map(
+                      (p) => `
+                    <tr>
+                      <td class="cell-code">${escapeHtml(p.id)}</td>
+                      <td><a class="problem-link" href="#view=ide&problem=${encodeURIComponent(p.id)}" data-open-problem="${escapeHtml(p.id)}" data-context="public">${escapeHtml(p.title)}</a></td>
+                      <td class="hide-sm">${renderDifficultyBadge(p.difficulty)}</td>
+                      <td class="num">
+                        <span style="display: inline-flex; align-items: center; gap: var(--space-2xs);">
+                          <button class="fav-btn" type="button" data-toggle-fav="${escapeHtml(p.id)}" aria-pressed="true" aria-label="取消收藏">${ICONS.star}</button>
+                          <button class="btn btn--quiet" type="button" data-open-problem="${escapeHtml(p.id)}" data-context="public">进入</button>
+                        </span>
+                      </td>
+                    </tr>
+                  `
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>
+          `
+          }
+        </section>
+
+        <section aria-label="最近提交记录">
+          <h2 style="margin-bottom: var(--space-sm);">最近提交 (${subs.length})</h2>
+          ${
+            subs.length === 0
+              ? `<p class="page-head__sub">暂无提交记录。</p>`
+              : `
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>提交编号</th>
+                    <th>题号</th>
+                    <th>判定</th>
+                    <th class="hide-sm">语言</th>
+                    <th class="num hide-sm">接收时间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${subs
+                    .slice(0, 15)
+                    .map(
+                      (s) => `
+                    <tr>
+                      <td class="cell-code">${escapeHtml(s.id)}</td>
+                      <td><a class="problem-link cell-code" href="#view=ide&problem=${encodeURIComponent(s.problemId)}" data-open-problem="${escapeHtml(s.problemId)}" data-context="public">${escapeHtml(s.problemId)}</a></td>
+                      <td>${renderVerdictBadge(s.verdict)}</td>
+                      <td class="hide-sm">${escapeHtml(s.language)}</td>
+                      <td class="num cell-code hide-sm">${escapeHtml(s.receivedAt)}</td>
+                    </tr>
+                  `
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>
+          `
+          }
+        </section>
+      `
+          : `
+        <section aria-label="最近可回访的公开练习题目">
+          <h2 style="margin-bottom: var(--space-sm);">可回访的公开题目与最近判定</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
                 <tr>
-                  <td class="cell-code">${escapeHtml(p.id)}</td>
-                  <td><a class="problem-link" href="#view=ide&problem=${p.id}" data-open-problem="${p.id}" data-context="public">${escapeHtml(p.title)}</a></td>
-                  <td class="hide-sm">${renderDifficultyBadge(p.difficulty)}</td>
-                  <td class="hide-sm">${renderVerdictBadge(p.status)}</td>
-                  <td class="num"><button class="btn btn--quiet" type="button" data-open-problem="${p.id}" data-context="public">回看提交</button></td>
+                  <th>题号</th>
+                  <th>题目名称</th>
+                  <th class="hide-sm">难度</th>
+                  <th class="hide-sm">当前状态</th>
+                  <th class="num">操作</th>
                 </tr>
-              `
-                )
-                .join("")}
-            </tbody>
-          </table>
-        </div>
-      </section>
+              </thead>
+              <tbody>
+                ${subs
+                  .map(
+                    (p) => `
+                  <tr>
+                    <td class="cell-code">${escapeHtml(p.id)}</td>
+                    <td><a class="problem-link" href="#view=ide&problem=${p.id}" data-open-problem="${p.id}" data-context="public">${escapeHtml(p.title)}</a></td>
+                    <td class="hide-sm">${renderDifficultyBadge(p.difficulty)}</td>
+                    <td class="hide-sm">${renderVerdictBadge(p.status)}</td>
+                    <td class="num"><button class="btn btn--quiet" type="button" data-open-problem="${p.id}" data-context="public">回看提交</button></td>
+                  </tr>
+                `
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      `
+      }
     `
     }
   `;
 }
 
 // ─── View 11: Teacher Classroom Assignment & Report ───────────────────────
+function renderLiveClassroomView(persona) {
+  const classes = state.live.classes || [];
+  if (state.live.classroomLoading && classes.length === 0) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>${persona.isTeacher ? "班级作业" : "我的作业"}</h1></div></header>
+      <section class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></section>
+    `;
+  }
+  if (classes.length === 0) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>${persona.isTeacher ? "班级作业" : "我的作业"}</h1></div></header>
+      ${renderApiBanner(state.live.classroomError)}
+      <section class="state-panel" role="status">
+        <h2>暂无已加入的班级</h2>
+        <p>当前账号尚未关联任何学年班级名册。</p>
+      </section>
+    `;
+  }
+
+  const cls = classes.find((c) => c.class_id === state.classroomId) || classes[0];
+  const items = state.live.assignmentsByClass[cls.class_id] || [];
+  const activeItem = items.find((x) => x.id === state.assignmentId) || items[0] || null;
+  const rep = state.live.assignmentReport;
+  const grade = state.live.assignmentGrade;
+  const ana = state.live.assignmentAnalysis;
+
+  const modelStatusLabel = {
+    not_requested: "尚未生成",
+    disabled: "未配置模型",
+    no_evidence: "暂无标签证据",
+    available: "已生成建议",
+    failed: "模型调用失败",
+  };
+  const modelStatus = ana?.model?.status || "not_requested";
+  const csvUrl = activeItem && activeItem.kind === "single"
+    ? API.getAssignmentReportCsvUrl(cls.class_id, activeItem.id)
+    : null;
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title">
+        <h1>${persona.isTeacher ? "班级作业" : "我的作业"}</h1>
+        <p class="page-head__sub">${escapeHtml(cls.academic_year)} ${escapeHtml(cls.grade)}年级 ${escapeHtml(cls.label)} / ${escapeHtml((cls.teachers || []).join("、"))}</p>
+      </div>
+      <div class="page-head__actions">
+        ${csvUrl && persona.isTeacher ? `<a class="btn" href="${escapeHtml(csvUrl)}" download>导出 CSV</a>` : ""}
+        ${persona.isTeacher ? `<button class="btn btn--primary" type="button" data-nav="create-assignment">${ICONS.plus}<span>新建作业</span></button>` : ""}
+        ${
+          !persona.isTeacher && activeItem && activeItem.kind === "single"
+            ? `<button class="btn btn--primary" type="button" data-open-live-assignment="${escapeHtml(activeItem.id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(activeItem.problemId)}">进入作业</button>`
+            : ""
+        }
+      </div>
+    </header>
+
+    ${renderApiBanner(state.live.classroomError)}
+
+    <div class="scope-bar" role="region" aria-label="班级与作业选择">
+      <div class="scope-field">
+        <label for="scope-class">学年与班级</label>
+        <select id="scope-class" class="field-select">
+          ${classes
+            .map(
+              (c) =>
+                `<option value="${escapeHtml(c.class_id)}" ${c.class_id === cls.class_id ? "selected" : ""}>${escapeHtml(c.academic_year)} ${escapeHtml(c.grade)}年级 ${escapeHtml(c.label)}</option>`
+            )
+            .join("")}
+        </select>
+      </div>
+      <div class="scope-field">
+        <label for="scope-assignment">当前作业</label>
+        <select id="scope-assignment" class="field-select">
+          ${
+            items.length === 0
+              ? `<option value="">暂无作业</option>`
+              : items
+                  .map(
+                    (a) =>
+                      `<option value="${escapeHtml(a.id)}" ${activeItem && a.id === activeItem.id ? "selected" : ""}>${escapeHtml(a.title)}</option>`
+                  )
+                  .join("")
+          }
+        </select>
+      </div>
+      ${
+        activeItem
+          ? `
+        <div class="scope-field" style="margin-left: auto;">
+          <label>截止时间</label>
+          <div class="scope-value"><span class="cell-code">${escapeHtml(activeItem.deadline)}</span></div>
+        </div>
+      `
+          : ""
+      }
+    </div>
+
+    ${
+      !activeItem
+        ? `<section class="state-panel" role="status"><h2>当前班级暂无作业</h2><p>教师可点击右上角「新建作业」布置题目。</p></section>`
+        : `
+      ${
+        persona.isTeacher
+          ? `
+        <div class="tablist" role="tablist" aria-label="教师报告子视图">
+          <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "grading"}" data-class-tab="grading">按人核分</button>
+          <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "analytics"}" data-class-tab="analytics">标签分析</button>
+        </div>
+      `
+          : ""
+      }
+
+      ${
+        persona.isTeacher && state.classroomTab === "analytics"
+          ? `
+        <div class="analytics-grid">
+          <div>
+            <h2 style="margin-bottom: var(--space-xs);">标签分布与通过统计</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>证据编号</th>
+                    <th>算法标签</th>
+                    <th class="num">题数</th>
+                    <th class="num">尝试次数</th>
+                    <th class="num">有判定人数</th>
+                    <th class="num">人题通过 / 尝试</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    (ana?.aggregate?.tags || []).length === 0
+                      ? `<tr><td colspan="6">暂无聚合标签统计。</td></tr>`
+                      : (ana.aggregate.tags || [])
+                          .map(
+                            (t) => `
+                        <tr class="${state.highlightedEvidenceId === t.evidence_id ? "is-highlighted" : ""}">
+                          <td class="cell-code">${escapeHtml(t.evidence_id)}</td>
+                          <td>${escapeHtml(t.tag)}</td>
+                          <td class="num">${t.problem_count}</td>
+                          <td class="num">${t.attempt_count}</td>
+                          <td class="num">${t.learner_count}</td>
+                          <td class="num">${t.passed_learner_problem_count} / ${t.learner_problem_count}</td>
+                        </tr>
+                      `
+                          )
+                          .join("")
+                  }
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside class="insight-panel" aria-label="AI 教学建议">
+            <div class="ai-action-row">
+              <h2>教学建议</h2>
+              <div class="ai-action-row__controls">
+                <span class="ai-status">${escapeHtml(modelStatusLabel[modelStatus] || modelStatus)}</span>
+                <button class="btn" type="button" data-action="request-ai-analysis" ${state.live.analysisBusy ? "disabled" : ""}>${state.live.analysisBusy ? "生成中…" : "生成教学建议"}</button>
+              </div>
+            </div>
+            ${
+              modelStatus === "available" && Array.isArray(ana?.model?.insights)
+                ? `
+              <ul class="insight-list">
+                ${ana.model.insights
+                  .map(
+                    (ins) => `
+                  <li class="insight-item">
+                    <strong>${escapeHtml(ins.observation)}</strong>
+                    <p>${escapeHtml(ins.teaching_action)}</p>
+                    <div style="display: flex; flex-wrap: wrap; gap: var(--space-2xs);">
+                      ${(ins.evidence_ids || [])
+                        .map(
+                          (eid) =>
+                            `<button class="evidence-btn" type="button" data-evidence="${escapeHtml(eid)}">证据 <code>${escapeHtml(eid)}</code></button>`
+                        )
+                        .join("")}
+                    </div>
+                  </li>
+                `
+                  )
+                  .join("")}
+              </ul>
+            `
+                : `<p class="page-head__sub">${modelStatus === "failed" ? `模型调用失败（${escapeHtml(JSON.stringify(ana?.model?.error || ""))}），左侧统计数据仍可用。` : "点击「生成教学建议」基于受控聚合计数生成教学参考。"}</p>`
+            }
+          </aside>
+        </div>
+      `
+          : persona.isTeacher
+          ? `
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>学生</th>
+                <th>提交状态</th>
+                <th class="num">按时成绩</th>
+                <th class="num">迟交 / 补交</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                (rep?.learners || []).length === 0
+                  ? `<tr><td colspan="4">暂无学生核分数据。</td></tr>`
+                  : (rep.learners || [])
+                      .map((row) => {
+                        const onTimeScore = activeItem.kind === "homework"
+                          ? API.formatBasisPoints(row.totals?.on_time_basis_points)
+                          : API.formatBasisPoints(row.on_time?.score_basis_points);
+                        const lateScore = activeItem.kind === "homework"
+                          ? API.formatBasisPoints(row.totals?.late_basis_points)
+                          : API.formatBasisPoints(row.late?.score_basis_points);
+                        const subId = row.on_time?.submission_id || row.late?.submission_id || null;
+                        const statusText = row.has_system_error
+                          ? "系统异常"
+                          : row.has_pending
+                          ? "评测中"
+                          : !row.has_submission && activeItem.kind === "single"
+                          ? "未交"
+                          : "已提交";
+                        return `
+                        <tr>
+                          <td class="cell-code">${escapeHtml(row.learner_id)}</td>
+                          <td><span class="rule-badge ${row.has_system_error ? "verdict--sys" : onTimeScore === 100 ? "verdict--ac" : row.has_submission ? "verdict--partial" : "verdict--none"}">${escapeHtml(statusText)}</span></td>
+                          <td class="num">
+                            ${
+                              subId && activeItem.kind === "single"
+                                ? `<button class="score-btn" type="button" data-inspect-live-sub="${escapeHtml(subId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(activeItem.id)}">${onTimeScore !== null ? onTimeScore : "—"}</button>`
+                                : `<span class="cell-code">${onTimeScore !== null ? onTimeScore : "—"}</span>`
+                            }
+                          </td>
+                          <td class="num cell-code">${lateScore !== null ? lateScore : "—"}</td>
+                        </tr>
+                      `;
+                      })
+                      .join("")
+              }
+            </tbody>
+          </table>
+        </div>
+      `
+          : `
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>题目</th>
+                <th class="num">按时成绩</th>
+                <th class="num">迟交成绩</th>
+                <th class="num">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                activeItem.kind === "homework"
+                  ? (activeItem.questions || [])
+                      .map((q, idx) => {
+                        const qProb = activeItem.problems?.[idx];
+                        const qGrade = grade?.questions?.[idx];
+                        return `
+                        <tr>
+                          <td class="cell-code">${escapeHtml(qProb?.problem_id || q.assignment_id)}</td>
+                          <td class="num cell-code">${API.formatBasisPoints(qGrade?.on_time?.score_basis_points) ?? "—"}</td>
+                          <td class="num cell-code">${API.formatBasisPoints(qGrade?.late?.score_basis_points) ?? "—"}</td>
+                          <td class="num"><button class="btn btn--quiet" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(qProb?.problem_id || q.assignment_id)}">作答</button></td>
+                        </tr>
+                      `;
+                      })
+                      .join("")
+                  : `
+                  <tr>
+                    <td class="cell-code">${escapeHtml(activeItem.problemId)}</td>
+                    <td class="num cell-code">${API.formatBasisPoints(grade?.on_time?.score_basis_points) ?? "—"}</td>
+                    <td class="num cell-code">${API.formatBasisPoints(grade?.late?.score_basis_points) ?? "—"}</td>
+                    <td class="num"><button class="btn btn--quiet" type="button" data-open-live-assignment="${escapeHtml(activeItem.id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(activeItem.problemId)}">作答</button></td>
+                  </tr>
+                `
+              }
+            </tbody>
+          </table>
+        </div>
+      `
+      }
+    `
+    }
+  `;
+}
+
 function renderClassroomView() {
   const persona = getPersona();
+  if (isLive()) {
+    if (!persona.hasClassroom) {
+      return `
+        <header class="page-head"><div class="page-head__title"><h1>班级教学空间</h1></div></header>
+        <section class="state-panel" role="status">
+          <h2>登录后查看班级作业</h2>
+          <p>请先登录教师或学生账号。</p>
+          <button class="btn btn--primary" type="button" data-nav="auth">登录</button>
+        </section>
+      `;
+    }
+    return renderLiveClassroomView(persona);
+  }
   if (!persona.hasClassroom) {
     return `
       <header class="page-head">
@@ -2964,6 +4928,36 @@ function renderPersonaPopover() {
   pop.hidden = !state.personaPopoverOpen;
   if (!state.personaPopoverOpen) return;
 
+  if (isLive()) {
+    const viewer = state.live.viewer;
+    if (viewer) {
+      const roleLabel = viewer.role === "teacher" ? "任课教师" : "注册学生";
+      pop.innerHTML = `
+        <div class="persona-popover__group">
+          <div class="persona-popover__label">当前账号</div>
+          <div style="padding: 4px 6px 8px; display: flex; flex-direction: column; gap: 2px;">
+            <strong>${escapeHtml(viewer.id)}</strong>
+            <span class="user-level__tier">${roleLabel}</span>
+          </div>
+          <div class="persona-popover__list">
+            <button class="account-menu-btn" type="button" data-nav="profile">个人主页</button>
+            <button class="account-menu-btn account-menu-btn--danger" type="button" data-action="live-logout">退出登录</button>
+          </div>
+        </div>
+      `;
+    } else {
+      pop.innerHTML = `
+        <div class="persona-popover__group">
+          <div class="persona-popover__label">访客模式</div>
+          <div class="persona-popover__list">
+            <button class="account-menu-btn" type="button" data-nav="auth">登录 / 注册</button>
+          </div>
+        </div>
+      `;
+    }
+    return;
+  }
+
   const personaOrder = ["teacher", "student", "solo", "guest"];
   pop.innerHTML = `
     <div class="persona-popover__group">
@@ -3004,6 +4998,37 @@ function renderPersonaPopover() {
   `;
 }
 
+async function handleLiveLogout() {
+  if (!isLive()) return;
+  try {
+    await API.logoutSession();
+  } catch {}
+  try {
+    const bs = await API.getBootstrap();
+    applyBootstrap(bs);
+  } catch {
+    state.live.viewer = null;
+    state.live.entries = [];
+  }
+  clearLiveUserCaches();
+  state.personaPopoverOpen = false;
+  state.inspectedCell = null;
+  if (["classroom", "create-assignment", "create-contest", "create-problem", "profile"].includes(state.view)) {
+    state.view = "home";
+  }
+  await hydrateLiveInitialData();
+  render();
+  loadLiveDataForCurrentView();
+}
+
+function resetIdeLiveTransient() {
+  state.live.sampleRunResult = null;
+  state.live.sampleRunError = null;
+  state.live.activeSubmission = null;
+  state.live.pendingSubmit = null;
+  state.live.selectedSampleId = null;
+}
+
 function switchPersonaTo(nextPersona) {
   if (!PERSONAS[nextPersona]) return;
   state.persona = nextPersona;
@@ -3025,27 +5050,40 @@ function setDataStateTo(nextState) {
 // ─── Command Palette (⌘K) ────────────────────────────────────────────────
 function buildCommandGroups(query) {
   const persona = getPersona();
+  const liveMode = isLive();
   const q = query.trim().toLowerCase();
+  const activeProblems = getActiveProblemsList();
+  const activeContests = liveMode ? state.live.contests : state.contests;
+
+  const goView = (nextView) => {
+    state.view = nextView;
+    if (nextView === "ide") maybeAutoCollapseForIde();
+    render();
+    if (liveMode) loadLiveDataForCurrentView();
+  };
 
   const navItems = [
-    { id: "nav:home", title: "首页", meta: "HOME", kbd: "", keywords: "home 首页 概览 工作台", run: () => { state.view = "home"; render(); } },
-    { id: "nav:problems", title: "题库", meta: `${state.problems.length}`, kbd: "", keywords: "problems 题库 list", run: () => { state.view = "problems"; render(); } },
-    { id: "nav:ide", title: "做题", meta: state.problemId, kbd: "", keywords: "ide code 代码 做题", run: () => { state.view = "ide"; maybeAutoCollapseForIde(); render(); } },
-    { id: "nav:contests", title: "竞赛", meta: `ACM ${state.contests.length}`, kbd: "", keywords: "contests acm 比赛 竞赛", run: () => { state.view = "contests"; render(); } },
-    { id: "nav:leaderboard", title: "排名", meta: "TOP", kbd: "", keywords: "leaderboard 排行 排名 榜单", run: () => { state.view = "leaderboard"; render(); } },
-    { id: "nav:profile", title: "个人", meta: `@${persona.handle}`, kbd: "", keywords: "profile 个人 等级", run: () => { state.view = "profile"; render(); } },
+    { id: "nav:home", title: "首页", meta: "HOME", kbd: "", keywords: "home 首页 概览 工作台", run: () => goView("home") },
+    { id: "nav:problems", title: "题库", meta: `${activeProblems.length}`, kbd: "", keywords: "problems 题库 list", run: () => goView("problems") },
+    { id: "nav:ide", title: "做题", meta: state.problemId, kbd: "", keywords: "ide code 代码 做题", run: () => goView("ide") },
+    { id: "nav:contests", title: "竞赛", meta: `ACM ${activeContests.length}`, kbd: "", keywords: "contests acm 比赛 竞赛", run: () => goView("contests") },
+    { id: "nav:leaderboard", title: "排名", meta: "TOP", kbd: "", keywords: "leaderboard 排行 排名 榜单", run: () => goView("leaderboard") },
+    { id: "nav:profile", title: "个人", meta: `@${persona.handle}`, kbd: "", keywords: "profile 个人 等级", run: () => goView("profile") },
   ];
   if (persona.hasClassroom) {
-    navItems.push({ id: "nav:classroom", title: persona.isTeacher ? "班级作业" : "我的作业", meta: getClassroom().id, kbd: "", keywords: "classroom 班级 作业 核分", run: () => { state.view = "classroom"; render(); } });
+    const clsMeta = liveMode ? (state.live.classes[0]?.class_id || "CLASS") : getClassroom().id;
+    navItems.push({ id: "nav:classroom", title: persona.isTeacher ? "班级作业" : "我的作业", meta: clsMeta, kbd: "", keywords: "classroom 班级 作业 核分", run: () => goView("classroom") });
   }
   if (persona.isTeacher) {
     navItems.push(
-      { id: "nav:create-assignment", title: "新建作业", meta: "NEW", kbd: "", keywords: "assignment 布置作业 新建作业", run: () => { state.view = "create-assignment"; render(); } },
-      { id: "nav:create-contest", title: "新建比赛", meta: "ACM", kbd: "", keywords: "contest 建赛 新建比赛", run: () => { state.view = "create-contest"; render(); } },
-      { id: "nav:create-problem", title: "新建题目", meta: "R2", kbd: "", keywords: "problem 出题 新建题目", run: () => { state.view = "create-problem"; render(); } }
+      { id: "nav:create-assignment", title: "新建作业", meta: "NEW", kbd: "", keywords: "assignment 布置作业 新建作业", run: () => goView("create-assignment") },
+      { id: "nav:create-contest", title: "新建比赛", meta: "ACM", kbd: "", keywords: "contest 建赛 新建比赛", run: () => goView("create-contest") },
+      { id: "nav:create-problem", title: "新建题目", meta: "R2", kbd: "", keywords: "problem 出题 新建题目", run: () => goView("create-problem") }
     );
   }
-  navItems.push({ id: "nav:auth", title: "登录与注册", meta: "AUTH", kbd: "", keywords: "auth login register 登录 注册", run: () => { state.view = "auth"; render(); } });
+  if (!liveMode || !state.live.viewer) {
+    navItems.push({ id: "nav:auth", title: "登录与注册", meta: "AUTH", kbd: "", keywords: "auth login register 登录 注册", run: () => goView("auth") });
+  }
 
   const actionItems = [
     { id: "act:sidebar", title: state.sidebarCollapsed ? "展开侧栏" : "收起侧栏", meta: "", kbd: "⌘B", keywords: "sidebar rail 侧栏 折叠 展开", run: () => setSidebarCollapsed(!state.sidebarCollapsed, true) },
@@ -3063,27 +5101,39 @@ function buildCommandGroups(query) {
       },
     },
   ];
+  if (liveMode && state.live.viewer) {
+    actionItems.push({
+      id: "act:logout",
+      title: "退出登录",
+      meta: "LOGOUT",
+      kbd: "",
+      keywords: "logout signout 退出 登录 账号",
+      run: () => handleLiveLogout(),
+    });
+  }
 
-  const problemItems = state.problems.map((p) => {
+  const problemItems = activeProblems.map((p) => {
     const d = DIFFICULTIES[p.difficulty] || DIFFICULTIES.unrated;
     return {
       id: `prob:${p.id}`,
       title: `${p.id} ${p.title}`,
       meta: p.version,
       kbd: "",
-      keywords: `${p.id} ${p.title} ${p.tags.join(" ")} ${d.label}`,
+      keywords: `${p.id} ${p.title} ${(p.tags || []).join(" ")} ${d.label}`,
       run: () => {
+        if (state.problemId !== p.id) resetIdeLiveTransient();
         state.problemId = p.id;
         state.ideContext = "public";
         state.view = "ide";
         state.ideLeftTab = "statement";
         maybeAutoCollapseForIde();
         render();
+        if (liveMode) loadLiveProblemDetail(p.id);
       },
     };
   });
 
-  const contestItems = state.contests.map((c) => ({
+  const contestItems = activeContests.map((c) => ({
     id: `contest:${c.id}`,
     title: `${c.id} ${c.title}`,
     meta: c.format,
@@ -3094,41 +5144,46 @@ function buildCommandGroups(query) {
       state.contestTab = "problems";
       state.view = "contest-room";
       render();
+      if (liveMode) loadLiveContestRoom(c.id);
     },
   }));
-
-  const personaItems = [
-    ...["teacher", "student", "solo", "guest"].map((key) => ({
-      id: `persona:${key}`,
-      title: `切换视角：${PERSONAS[key].label}`,
-      meta: state.persona === key ? "ACTIVE" : key,
-      kbd: "",
-      keywords: `persona role 角色 视角 ${key} ${PERSONAS[key].label} ${PERSONAS[key].username}`,
-      run: () => switchPersonaTo(key),
-    })),
-    ...DATA_STATES.map((st) => ({
-      id: `state:${st.key}`,
-      title: `数据状态：${st.label}`,
-      meta: state.dataState === st.key ? "ACTIVE" : st.key,
-      kbd: "",
-      keywords: `state 状态 ${st.key} ${st.label}`,
-      run: () => setDataStateTo(st.key),
-    })),
-  ];
 
   const rawGroups = [
     { label: "页面导航", items: navItems },
     { label: "快捷操作", items: actionItems },
     { label: "公开题目", items: problemItems },
     { label: "ACM 竞赛", items: contestItems },
-    { label: "视角与四态", items: personaItems },
   ];
 
+  if (!liveMode) {
+    const personaItems = [
+      ...["teacher", "student", "solo", "guest"].map((key) => ({
+        id: `persona:${key}`,
+        title: `切换视角：${PERSONAS[key].label}`,
+        meta: state.persona === key ? "ACTIVE" : key,
+        kbd: "",
+        keywords: `persona role 角色 视角 ${key} ${PERSONAS[key].label} ${PERSONAS[key].username}`,
+        run: () => switchPersonaTo(key),
+      })),
+      ...DATA_STATES.map((st) => ({
+        id: `state:${st.key}`,
+        title: `数据状态：${st.label}`,
+        meta: state.dataState === st.key ? "ACTIVE" : st.key,
+        kbd: "",
+        keywords: `state 状态 ${st.key} ${st.label}`,
+        run: () => setDataStateTo(st.key),
+      })),
+    ];
+    rawGroups.push({ label: "视角与四态", items: personaItems });
+  }
+
   if (!q) {
-    return rawGroups.map((g) => ({
-      label: g.label,
-      items: g.label === "公开题目" ? g.items.slice(0, 4) : g.items,
-    }));
+    return rawGroups
+      .filter((g) => g.items.length > 0)
+      .map((g) => ({
+        label: g.label,
+        items: g.label === "公开题目" ? g.items.slice(0, 4) : g.items,
+      }));
   }
 
   return rawGroups
@@ -3212,7 +5267,12 @@ function executeCommandItem(index) {
 
 function copySampleText(btn, which) {
   const problem = getProblem(state.problemId);
-  const text = which === "out" ? problem.sampleOut : problem.sampleIn;
+  const [kind, idxStr] = String(which || "in").split(":");
+  const idx = idxStr !== undefined && /^\d+$/.test(idxStr) ? Number(idxStr) : 0;
+  const sample = Array.isArray(problem.samples) ? problem.samples[idx] : null;
+  const text = kind === "out"
+    ? (sample ? sample.expected : problem.sampleOut)
+    : (sample ? sample.input : problem.sampleIn);
   const markCopied = () => {
     btn.textContent = "已复制";
     clearTimeout(btn._copyTimer);
@@ -3221,7 +5281,7 @@ function copySampleText(btn, which) {
     }, 1500);
   };
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    navigator.clipboard.writeText(text).then(markCopied).catch(markCopied);
+    navigator.clipboard.writeText(text ?? "").then(markCopied).catch(markCopied);
   } else {
     markCopied();
   }
@@ -3231,6 +5291,10 @@ function copySampleText(btn, which) {
 function render() {
   const persona = getPersona();
   const lvl = resolveUserLevel(persona.publicSolved);
+  const liveMode = isLive();
+  const probCount = getActiveProblemsList().length;
+  const contestCount = liveMode ? state.live.contests.length : state.contests.length;
+  const classCount = liveMode ? state.live.classes.length : state.classrooms.length;
 
   syncShellChrome();
 
@@ -3245,7 +5309,7 @@ function render() {
       <button class="nav-item" type="button" data-nav="problems" aria-current="${state.view === "problems" ? "page" : "false"}" title="题库">
         ${ICONS.list}
         <span class="nav-item__label">题库</span>
-        <span class="nav-item__count">${state.problems.length}</span>
+        <span class="nav-item__count">${probCount}</span>
       </button>
       <button class="nav-item" type="button" data-nav="ide" aria-current="${state.view === "ide" ? "page" : "false"}" title="做题">
         ${ICONS.code}
@@ -3254,7 +5318,7 @@ function render() {
       <button class="nav-item" type="button" data-nav="contests" aria-current="${state.view === "contests" || state.view === "contest-room" ? "page" : "false"}" title="竞赛">
         ${ICONS.trophy}
         <span class="nav-item__label">竞赛</span>
-        <span class="nav-item__count">${state.contests.length}</span>
+        <span class="nav-item__count">${contestCount}</span>
       </button>
       <button class="nav-item" type="button" data-nav="leaderboard" aria-current="${state.view === "leaderboard" ? "page" : "false"}" title="排名">
         ${ICONS.rank}
@@ -3274,7 +5338,7 @@ function render() {
         <button class="nav-item" type="button" data-nav="classroom" aria-current="${state.view === "classroom" ? "page" : "false"}" title="${persona.isTeacher ? "班级作业" : "我的作业"}">
           ${ICONS.school}
           <span class="nav-item__label">${persona.isTeacher ? "班级作业" : "我的作业"}</span>
-          <span class="nav-item__count">${state.classrooms.length}</span>
+          <span class="nav-item__count">${classCount}</span>
         </button>
         ${
           persona.isTeacher
@@ -3301,6 +5365,12 @@ function render() {
   `;
 
   const footEl = document.getElementById("sidebar-foot");
+  const footTitle = liveMode
+    ? (state.live.viewer ? `${persona.username}（账号菜单）` : "访客（登录 / 注册）")
+    : `${persona.username}（切换视角与状态）`;
+  const footSub = liveMode
+    ? (persona.id === "guest" ? "登录 / 注册" : persona.isTeacher ? "任课教师" : `${lvl.name} / AC ${persona.publicSolved}`)
+    : (persona.id === "guest" ? "切换视角 / 登录" : `${lvl.name} / AC ${persona.publicSolved}`);
   footEl.innerHTML = `
     <button
       class="user-chip-btn"
@@ -3309,13 +5379,13 @@ function render() {
       data-action="toggle-persona-popover"
       aria-expanded="${state.personaPopoverOpen}"
       aria-controls="persona-popover"
-      title="${escapeHtml(persona.username)}（切换视角与状态）"
+      title="${escapeHtml(footTitle)}"
     >
       <span class="user-chip">
         <span class="user-chip__avatar" aria-hidden="true">${escapeHtml(persona.initials)}</span>
         <span class="user-chip__meta">
           <span class="user-chip__name ${persona.id === "guest" ? "" : lvl.cls}" ${persona.id === "guest" ? "" : 'style="color: var(--lvl-tone)"'}>${escapeHtml(persona.username)}</span>
-          <span class="user-chip__sub">${persona.id === "guest" ? "切换视角 / 登录" : `${lvl.name} / AC ${persona.publicSolved}`}</span>
+          <span class="user-chip__sub">${escapeHtml(footSub)}</span>
         </span>
       </span>
       <svg class="user-chip-btn__caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>
@@ -3342,13 +5412,14 @@ function render() {
   const mainEl = document.getElementById("app-main");
   mainEl.classList.toggle("is-ide", state.view === "ide");
 
+  const ideReady = liveMode || state.dataState === "full";
   if (state.view === "ide") {
-    if (state.dataState === "full" && ideEditor && document.getElementById("ide-editor-mount")) {
+    if (ideReady && ideEditor && document.getElementById("ide-editor-mount")) {
       updateIdeInPlace();
     } else {
       destroyIdeEditor();
       mainEl.innerHTML = renderIdeView();
-      if (state.dataState === "full") {
+      if (ideReady) {
         mountOrSyncIdeEditor();
       }
     }
@@ -3444,6 +5515,8 @@ function runSimulatedJudge() {
 }
 
 // ─── Event Delegation ─────────────────────────────────────────────────────
+let liveSearchTimer = null;
+
 document.addEventListener("click", (e) => {
   const cmdDialog = document.getElementById("cmd-dialog");
   if (cmdDialog && e.target === cmdDialog) {
@@ -3460,6 +5533,22 @@ document.addEventListener("click", (e) => {
   const copySampleBtn = e.target.closest("[data-copy-sample]");
   if (copySampleBtn) {
     copySampleText(copySampleBtn, copySampleBtn.dataset.copySample);
+    return;
+  }
+
+  const favBtn = e.target.closest("[data-toggle-fav]");
+  if (favBtn) {
+    toggleLiveFavorite(favBtn.dataset.toggleFav);
+    return;
+  }
+
+  const removeHcBtn = e.target.closest("[data-remove-hidden-case]");
+  if (removeHcBtn) {
+    const idx = Number(removeHcBtn.dataset.removeHiddenCase);
+    if (Number.isInteger(idx) && state.problemForm.hiddenCases.length > 1) {
+      state.problemForm.hiddenCases.splice(idx, 1);
+      render();
+    }
     return;
   }
 
@@ -3481,6 +5570,7 @@ document.addEventListener("click", (e) => {
     state.inspectedCell = null;
     maybeAutoCollapseForIde();
     render();
+    if (isLive()) loadLiveDataForCurrentView();
     return;
   }
 
@@ -3488,6 +5578,7 @@ document.addEventListener("click", (e) => {
   if (diffChip) {
     state.difficulty = diffChip.dataset.diffChip;
     render();
+    if (isLive()) loadLiveProblems({ append: false });
     return;
   }
 
@@ -3497,6 +5588,7 @@ document.addEventListener("click", (e) => {
     state.view = "problems";
     state.mobileMenuOpen = false;
     render();
+    if (isLive()) loadLiveProblems({ append: false });
     return;
   }
 
@@ -3509,6 +5601,7 @@ document.addEventListener("click", (e) => {
     state.view = "leaderboard";
     state.mobileMenuOpen = false;
     render();
+    if (isLive()) loadLiveRankings();
     return;
   }
 
@@ -3518,6 +5611,7 @@ document.addEventListener("click", (e) => {
     state.view = "classroom";
     state.mobileMenuOpen = false;
     render();
+    if (isLive()) loadLiveClassesAndAssignments();
     return;
   }
 
@@ -3543,16 +5637,41 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const openLiveAssignBtn = e.target.closest("[data-open-live-assignment]");
+  if (openLiveAssignBtn) {
+    e.preventDefault();
+    const aid = openLiveAssignBtn.dataset.openLiveAssignment;
+    const cid = openLiveAssignBtn.dataset.liveClass;
+    const pid = openLiveAssignBtn.dataset.liveProblem || aid;
+    resetIdeLiveTransient();
+    state.problemId = pid;
+    state.ideContext = "assignment";
+    state.live.ideClassId = cid;
+    state.live.ideAssignmentId = aid;
+    state.view = "ide";
+    state.ideLeftTab = "statement";
+    state.mobileMenuOpen = false;
+    maybeAutoCollapseForIde();
+    render();
+    if (isLive()) loadLiveProblemDetail(pid);
+    return;
+  }
+
   const openProb = e.target.closest("[data-open-problem]");
   if (openProb) {
     e.preventDefault();
-    state.problemId = openProb.dataset.openProblem;
+    const nextId = openProb.dataset.openProblem;
+    if (state.problemId !== nextId || state.ideContext !== (openProb.dataset.context || "public")) {
+      resetIdeLiveTransient();
+    }
+    state.problemId = nextId;
     state.ideContext = openProb.dataset.context || "public";
     state.view = "ide";
     state.ideLeftTab = "statement";
     state.mobileMenuOpen = false;
     maybeAutoCollapseForIde();
     render();
+    if (isLive()) loadLiveProblemDetail(nextId);
     return;
   }
 
@@ -3571,13 +5690,16 @@ document.addEventListener("click", (e) => {
     state.view = "contest-room";
     state.mobileMenuOpen = false;
     render();
+    if (isLive()) loadLiveContestRoom(state.activeContestId);
     return;
   }
 
   const openContestProb = e.target.closest("[data-open-contest-problem]");
   if (openContestProb) {
     e.preventDefault();
-    state.problemId = openContestProb.dataset.openContestProblem;
+    const nextId = openContestProb.dataset.openContestProblem;
+    resetIdeLiveTransient();
+    state.problemId = nextId;
     state.ideContestLetter = openContestProb.dataset.contestLetter || "A";
     state.ideContext = "contest";
     state.view = "ide";
@@ -3585,12 +5707,30 @@ document.addEventListener("click", (e) => {
     state.mobileMenuOpen = false;
     maybeAutoCollapseForIde();
     render();
+    if (isLive()) loadLiveProblemDetail(nextId);
     return;
   }
 
   const regContest = e.target.closest("[data-register-contest]");
   if (regContest) {
-    const c = getContest(regContest.dataset.registerContest);
+    const cid = regContest.dataset.registerContest;
+    if (isLive()) {
+      API.registerContest(cid)
+        .then(() => {
+          state.activeContestId = cid;
+          state.view = "contest-room";
+          render();
+          loadLiveContests({ silent: true });
+          loadLiveContestRoom(cid);
+        })
+        .catch((err) => {
+          state.live.contestsError = formatApiErr(err);
+          state.live.contestRoomError = formatApiErr(err);
+          render();
+        });
+      return;
+    }
+    const c = getContest(cid);
     if (c && !c.isRegistered) {
       c.isRegistered = true;
       c.registeredCount += 1;
@@ -3608,6 +5748,7 @@ document.addEventListener("click", (e) => {
     state.classroomTab = "grading";
     state.view = "classroom";
     render();
+    if (isLive()) loadLiveClassesAndAssignments();
     return;
   }
 
@@ -3630,6 +5771,7 @@ document.addEventListener("click", (e) => {
     state.authTab = authTab.dataset.authTab;
     state.authError = "";
     state.authNotice = "";
+    state.live.authRequestId = null;
     render();
     return;
   }
@@ -3669,9 +5811,54 @@ document.addEventListener("click", (e) => {
 
   const judgeBtn = e.target.closest("[data-select-judge]");
   if (judgeBtn) {
-    state.latestJudgeId = judgeBtn.dataset.selectJudge;
-    state.drawerCollapsed = false;
-    render();
+    const sid = judgeBtn.dataset.selectJudge;
+    if (isLive()) {
+      inspectLiveSubmission(sid);
+    } else {
+      state.latestJudgeId = sid;
+      state.drawerCollapsed = false;
+      render();
+    }
+    return;
+  }
+
+  const inspectLiveBtn = e.target.closest("[data-inspect-live-sub]");
+  if (inspectLiveBtn && isLive()) {
+    const subId = inspectLiveBtn.dataset.inspectLiveSub;
+    const clsId = inspectLiveBtn.dataset.liveClass;
+    const asgnId = inspectLiveBtn.dataset.liveAssignment;
+    const rep = state.live.assignmentReport;
+    const row = (rep?.learners || []).find((r) => r.on_time?.submission_id === subId || r.late?.submission_id === subId);
+    const items = state.live.assignmentsByClass[clsId] || [];
+    const activeItem = items.find((x) => x.id === asgnId) || items[0];
+    API.getAssignmentSubmissionSource(clsId, asgnId, subId)
+      .then((srcRes) => {
+        const scoreBp = row?.on_time?.score_basis_points ?? row?.late?.score_basis_points ?? null;
+        const isLate = !row?.on_time?.submission_id && Boolean(row?.late?.submission_id);
+        state.inspectedCell = {
+          studentName: row?.learner_id || "学生",
+          handle: row?.learner_id || "learner",
+          problemId: activeItem?.problemId || asgnId,
+          problemTitle: activeItem?.title || asgnId,
+          deadline: activeItem?.deadline || "—",
+          cell: {
+            submissionId: subId,
+            verdict: API.mapBackendVerdict(row?.on_time?.result || row?.late?.result, scoreBp),
+            cutoffScore: API.formatBasisPoints(scoreBp) ?? 0,
+            upsolved: isLate,
+            receivedAt: API.formatUnixTime(row?.on_time?.received_at || row?.late?.received_at, { includeSeconds: true }),
+            language: formatLangLabel(srcRes?.language || "python3"),
+            attemptsBeforeCutoff: row?.on_time_attempts ?? 1,
+            ruleNote: isLate ? "截止后补交记录，服务端保留独立补交得分。" : "截止前按服务端接收时间计入正式核分。",
+            source: srcRes?.source || "",
+          },
+        };
+        render();
+      })
+      .catch((err) => {
+        state.live.classroomError = formatApiErr(err);
+        render();
+      });
     return;
   }
 
@@ -3696,7 +5883,8 @@ document.addEventListener("click", (e) => {
   }
 
   if (e.target.closest("#btn-submit-code")) {
-    runSimulatedJudge();
+    if (isLive()) runLiveSubmission();
+    else runSimulatedJudge();
     return;
   }
 
@@ -3739,6 +5927,7 @@ document.addEventListener("click", (e) => {
       state.tagFilter = "all";
       state.statusFilter = "all";
       render();
+      if (isLive()) loadLiveProblems({ append: false });
     } else if (act === "reset-lb") {
       state.lbSearch = "";
       state.lbScope = "all";
@@ -3747,6 +5936,91 @@ document.addEventListener("click", (e) => {
       render();
     } else if (act === "close-inspector") {
       state.inspectedCell = null;
+      render();
+    } else if (act === "run-sample") {
+      runLiveSample();
+    } else if (act === "load-more-problems") {
+      loadLiveProblems({ append: true });
+    } else if (act === "load-sub-source") {
+      const sub = state.live.activeSubmission;
+      if (sub && typeof sub.source === "string") {
+        const eLang = sub.rawLanguage ? toEditorLang(sub.rawLanguage) : toEditorLang(state.language);
+        state.language = eLang;
+        state.codeDrafts[`${state.problemId}:${eLang}`] = sub.source;
+        state.live.pendingSubmit = null;
+        if (ideEditor) {
+          ideEditor.setLanguage(eLang);
+          ideEditor.setValue(sub.source);
+          ideMountedKey = `${state.problemId}:${eLang}`;
+        }
+        render();
+      }
+    } else if (act === "live-logout") {
+      handleLiveLogout();
+    } else if (act === "save-ranking-pref" || act === "hide-ranking-pref") {
+      if (!isLive() || !state.live.viewer || state.live.rankingPrefBusy) return;
+      const inputEl = document.getElementById("lb-pref-input");
+      const rawVal = inputEl ? inputEl.value : state.live.rankingPrefInput;
+      const nextName = act === "hide-ranking-pref" ? null : String(rawVal || "").trim();
+      if (act === "save-ranking-pref" && !nextName) {
+        state.live.rankingPrefNotice = "请填写非空榜单昵称，或点击「隐藏我的排名」。";
+        render();
+        return;
+      }
+      state.live.rankingPrefBusy = true;
+      state.live.rankingPrefNotice = "";
+      render();
+      API.setRankingPreferences(nextName)
+        .then((res) => {
+          state.live.rankingDisplayName = res?.display_name ?? null;
+          state.live.rankingPrefInput = state.live.rankingDisplayName || state.live.viewer.id;
+          state.live.rankingPrefNotice = state.live.rankingDisplayName
+            ? `已更新公开榜昵称为「${state.live.rankingDisplayName}」。`
+            : "已从公开排名隐藏当前账号。";
+          return loadLiveRankings({ silent: true });
+        })
+        .catch((err) => {
+          state.live.rankingPrefNotice = formatApiErr(err).message;
+        })
+        .finally(() => {
+          state.live.rankingPrefBusy = false;
+          render();
+        });
+    } else if (act === "unfreeze-contest") {
+      const cid = actionEl.dataset.contestId || state.activeContestId;
+      if (!isLive() || !cid) return;
+      API.unfreezeContest(cid)
+        .then(() => loadLiveContestRoom(cid))
+        .catch((err) => {
+          state.live.contestRoomError = formatApiErr(err);
+          render();
+        });
+    } else if (act === "request-ai-analysis") {
+      if (!isLive() || state.live.analysisBusy) return;
+      const clsId = state.classroomId;
+      const items = state.live.assignmentsByClass[clsId] || [];
+      const activeItem = items.find((x) => x.id === state.assignmentId) || items[0];
+      if (!clsId || !activeItem) return;
+      const targetAid = activeItem.kind === "homework" ? activeItem.questions?.[0]?.assignment_id : activeItem.id;
+      if (!targetAid) return;
+      state.live.analysisBusy = true;
+      render();
+      const req = activeItem.kind === "homework"
+        ? API.requestHomeworkAnalysis(clsId, targetAid)
+        : API.requestAssignmentAnalysis(clsId, targetAid);
+      req
+        .then((ana) => {
+          state.live.assignmentAnalysis = ana;
+        })
+        .catch((err) => {
+          state.live.classroomError = formatApiErr(err);
+        })
+        .finally(() => {
+          state.live.analysisBusy = false;
+          render();
+        });
+    } else if (act === "add-hidden-case") {
+      state.problemForm.hiddenCases.push({ input: "", expected: "" });
       render();
     }
   }
@@ -3762,6 +6036,22 @@ document.addEventListener("input", (e) => {
   }
   if (id === "problem-search") {
     state.search = e.target.value;
+    if (isLive()) {
+      clearTimeout(liveSearchTimer);
+      liveSearchTimer = setTimeout(() => {
+        const hadFocus = document.activeElement?.id === "problem-search";
+        loadLiveProblems({ append: false }).then(() => {
+          if (hadFocus) {
+            const input = document.getElementById("problem-search");
+            if (input) {
+              input.focus();
+              input.setSelectionRange(state.search.length, state.search.length);
+            }
+          }
+        });
+      }, 220);
+      return;
+    }
     render();
     const input = document.getElementById("problem-search");
     if (input) {
@@ -3775,6 +6065,18 @@ document.addEventListener("input", (e) => {
     if (input) {
       input.focus();
       input.setSelectionRange(state.lbSearch.length, state.lbSearch.length);
+    }
+  } else if (id === "lb-pref-input") {
+    state.live.rankingPrefInput = e.target.value;
+  } else if (e.target.dataset.hcIn !== undefined) {
+    const idx = Number(e.target.dataset.hcIn);
+    if (state.problemForm.hiddenCases[idx]) {
+      state.problemForm.hiddenCases[idx].input = e.target.value;
+    }
+  } else if (e.target.dataset.hcOut !== undefined) {
+    const idx = Number(e.target.dataset.hcOut);
+    if (state.problemForm.hiddenCases[idx]) {
+      state.problemForm.hiddenCases[idx].expected = e.target.value;
     }
   } else if (id === "cc-title") state.contestForm.title = e.target.value;
   else if (id === "cc-start") state.contestForm.startTime = e.target.value;
@@ -3808,24 +6110,63 @@ document.addEventListener("change", (e) => {
     return;
   }
   if (id === "state-select") { state.dataState = e.target.value; render(); return; }
-  if (id === "filter-diff") { state.difficulty = e.target.value; render(); return; }
-  if (id === "filter-tag") { state.tagFilter = e.target.value; render(); return; }
-  if (id === "filter-status") { state.statusFilter = e.target.value; render(); return; }
+  if (id === "filter-diff") {
+    state.difficulty = e.target.value;
+    render();
+    if (isLive()) loadLiveProblems({ append: false });
+    return;
+  }
+  if (id === "filter-tag") {
+    state.tagFilter = e.target.value;
+    render();
+    if (isLive()) loadLiveProblems({ append: false });
+    return;
+  }
+  if (id === "filter-status") {
+    state.statusFilter = e.target.value;
+    render();
+    if (isLive()) loadLiveProblems({ append: false });
+    return;
+  }
   if (id === "lb-scope") { state.lbScope = e.target.value; render(); return; }
   if (id === "lb-tier") { state.lbTier = e.target.value; render(); return; }
   if (id === "lb-sort") { state.lbSort = e.target.value; render(); return; }
   if (id === "sb-mode-select") { state.scoreboardMode = e.target.value; render(); return; }
-  if (id === "ide-lang") { state.language = e.target.value; render(); return; }
-  if (id === "ide-sim") { state.simOutcome = e.target.value; render(); return; }
-  if (id === "scope-class") {
-    state.classroomId = e.target.value;
-    state.assignmentId = getClassroom().assignments[0].id;
-    state.highlightedEvidenceId = null;
-    state.inspectedCell = null;
+  if (id === "ide-lang") {
+    state.language = toEditorLang(e.target.value);
+    state.live.pendingSubmit = null;
     render();
     return;
   }
-  if (id === "scope-assignment") { state.assignmentId = e.target.value; state.highlightedEvidenceId = null; render(); return; }
+  if (id === "ide-sample-select") {
+    state.live.selectedSampleId = e.target.value;
+    return;
+  }
+  if (id === "ide-sim") { state.simOutcome = e.target.value; render(); return; }
+  if (id === "scope-class") {
+    state.classroomId = e.target.value;
+    state.highlightedEvidenceId = null;
+    state.inspectedCell = null;
+    if (isLive()) {
+      render();
+      loadLiveClassItems(state.classroomId).then(() => render());
+      return;
+    }
+    state.assignmentId = getClassroom().assignments[0].id;
+    render();
+    return;
+  }
+  if (id === "scope-assignment") {
+    state.assignmentId = e.target.value;
+    state.highlightedEvidenceId = null;
+    if (isLive()) {
+      render();
+      loadLiveSelectedAssignmentData(state.classroomId, state.assignmentId).then(() => render());
+      return;
+    }
+    render();
+    return;
+  }
   if (id === "cc-vis") { state.contestForm.visibility = e.target.value; return; }
   if (id === "cc-upsolve") { state.contestForm.allowUpsolving = e.target.checked; return; }
   if (id === "ca-class") { state.assignmentForm.classroomId = e.target.value; return; }
@@ -3854,7 +6195,7 @@ document.addEventListener("change", (e) => {
   }
 });
 
-document.addEventListener("submit", (e) => {
+document.addEventListener("submit", async (e) => {
   if (e.target.id === "form-create-contest") {
     e.preventDefault();
     const f = state.contestForm;
@@ -3868,6 +6209,44 @@ document.addEventListener("submit", (e) => {
       render();
       return;
     }
+    if (isLive()) {
+      const startsAt = parseLocalDateTimeToUnix(f.startTime);
+      const endsAt = parseLocalDateTimeToUnix(f.endTime);
+      const freezeAt = f.freezeTime.trim() ? parseLocalDateTimeToUnix(f.freezeTime) : null;
+      if (startsAt === null || endsAt === null || endsAt <= startsAt || (freezeAt !== null && (freezeAt < startsAt || freezeAt > endsAt))) {
+        f.error = "时间格式或顺序无效：请使用 YYYY-MM-DD HH:MM，并满足 开始时间 ≤ 封榜时间 ≤ 结束时间。";
+        render();
+        return;
+      }
+      const slug = `c-${Date.now().toString(36)}`;
+      const problems = f.selectedProblemIds.map((pid) => {
+        const p = getProblem(pid);
+        return { problem_id: pid, revision: p?.version || "v1" };
+      });
+      try {
+        f.error = "";
+        const created = await API.createContest({
+          contest_id: slug,
+          title: f.title.trim(),
+          starts_at: startsAt,
+          ends_at: endsAt,
+          freeze_at: freezeAt,
+          format: "ACM",
+          registration_opens_at: 0,
+          registration_closes_at: endsAt,
+          spectator_scoreboard: true,
+          problems,
+          eligibility: { kind: "open" },
+        });
+        f.createdId = created?.contest_id || slug;
+        await loadLiveContests({ silent: true });
+      } catch (err) {
+        f.error = formatApiErr(err).message;
+      }
+      render();
+      return;
+    }
+
     if (f.endTime <= f.startTime || f.freezeTime < f.startTime || f.freezeTime > f.endTime) {
       f.error = "时间顺序无效：需满足 开始时间 ≤ 封榜时间 ≤ 结束时间。";
       render();
@@ -3923,6 +6302,53 @@ document.addEventListener("submit", (e) => {
       render();
       return;
     }
+    if (isLive()) {
+      if (!f.classroomId) {
+        f.error = "当前教师账号暂无任课班级，无法发布作业。";
+        render();
+        return;
+      }
+      const deadlineUnix = parseLocalDateTimeToUnix(f.deadline);
+      if (deadlineUnix === null) {
+        f.error = "截止时间格式无效，请使用 YYYY-MM-DD HH:MM。";
+        render();
+        return;
+      }
+      const slug = `asgn-${Date.now().toString(36)}`;
+      const chosen = f.selectedProblemIds.map((pid) => {
+        const p = getProblem(pid);
+        return { problem_id: pid, revision: p?.version || "v1" };
+      });
+      try {
+        f.error = "";
+        if (chosen.length === 1 && f.publishMode === "published") {
+          await API.createClassAssignment(f.classroomId, {
+            assignment_id: slug,
+            problem_id: chosen[0].problem_id,
+            revision: chosen[0].revision,
+            deadline: deadlineUnix,
+          });
+          f.createdId = slug;
+        } else {
+          await API.createHomework(f.classroomId, slug, {
+            title: f.title.trim(),
+            deadline: deadlineUnix,
+            allow_late: Boolean(f.allowUpsolving),
+            problems: chosen,
+          });
+          if (f.publishMode === "published") {
+            await API.publishHomework(f.classroomId, slug);
+          }
+          f.createdId = `hw:${slug}`;
+        }
+        await loadLiveClassItems(f.classroomId);
+      } catch (err) {
+        f.error = formatApiErr(err).message;
+      }
+      render();
+      return;
+    }
+
     const cls = getClassroom(f.classroomId);
     const newId = `wk-0${cls.assignments.length + 7}`;
     const chosen = f.selectedProblemIds.map((pid) => getProblem(pid));
@@ -3979,11 +6405,49 @@ document.addEventListener("submit", (e) => {
       render();
       return;
     }
-    const newId = f.id.trim() || `P${1120 + state.problems.length}`;
     const tags = f.tags
       .split(/[,，、]/)
       .map((s) => s.trim())
       .filter(Boolean);
+
+    if (isLive()) {
+      const pid = f.id.trim() || `prob-${Date.now().toString(36)}`;
+      const hiddenCases = (f.hiddenCases || [])
+        .filter((c) => c.input !== "" || c.expected !== "")
+        .map((c) => ({ input: String(c.input), expected: String(c.expected) }));
+      const finalHidden = hiddenCases.length > 0
+        ? hiddenCases
+        : [{ input: String(f.sampleIn || ""), expected: String(f.sampleOut || "") }];
+      const draft = {
+        title: f.title.trim(),
+        statement: f.statement.trim() || "请按样例输入输出格式编写程序。",
+        difficulty: f.difficulty || "basic",
+        tags: tags.length ? tags : ["模拟"],
+        samples: [{ id: "s1", input: String(f.sampleIn || ""), expected: String(f.sampleOut || "") }],
+        hidden_cases: finalHidden,
+        limits: {
+          time_ms: Math.min(10000, Math.max(50, Number(f.timeLimitMs) || 1000)),
+          memory_mib: Math.min(512, Math.max(16, Number(f.memoryLimitMb) || 256)),
+        },
+        subtasks: [{ case_count: finalHidden.length, score_basis_points: 10000 }],
+      };
+      try {
+        f.error = "";
+        await API.saveTeacherProblemDraft(pid, "v1", draft);
+        if (f.visibility !== "draft") {
+          const vis = f.visibility === "public" ? "public_now" : "scoped";
+          await API.publishTeacherProblemDraft(pid, "v1", { visibility: vis });
+        }
+        f.createdId = pid;
+        await Promise.all([loadLiveTeacherProblems(), loadLiveProblems({ append: false, silent: true })]);
+      } catch (err) {
+        f.error = formatApiErr(err).message;
+      }
+      render();
+      return;
+    }
+
+    const newId = f.id.trim() || `P${1120 + state.problems.length}`;
     state.problems.unshift({
       id: newId,
       version: "v1.0",
@@ -4011,7 +6475,51 @@ document.addEventListener("submit", (e) => {
 
   if (e.target.id === "form-auth") {
     e.preventDefault();
-    if (!state.authHandle.trim() || state.authPassword.trim().length < 6) {
+    const handle = state.authHandle.trim();
+    const pass = state.authPassword;
+    if (isLive()) {
+      if (!handle || !pass) {
+        state.authError = "请填写账号 ID 与登录密码。";
+        state.live.authRequestId = null;
+        render();
+        return;
+      }
+      if (state.live.authBusy) return;
+      state.live.authBusy = true;
+      state.authError = "";
+      state.authNotice = "";
+      state.live.authRequestId = null;
+      render();
+      try {
+        if (state.authTab === "register") {
+          await API.registerStudent(handle, pass);
+          await API.loginSession(handle, pass);
+          // Opt into public practice leaderboard with handle so solved progress is visible immediately
+          await API.setRankingPreferences(handle).catch(() => {});
+        } else {
+          await API.loginSession(handle, pass);
+        }
+        const bs = await API.getBootstrap();
+        applyBootstrap(bs);
+        clearLiveUserCaches();
+        await hydrateLiveInitialData();
+        state.authPassword = "";
+        state.authError = "";
+        state.live.authRequestId = null;
+        state.view = "home";
+      } catch (err) {
+        const info = formatApiErr(err);
+        state.authError = info.message;
+        state.live.authRequestId = info.requestId;
+      } finally {
+        state.live.authBusy = false;
+        render();
+        if (state.view !== "auth") loadLiveDataForCurrentView();
+      }
+      return;
+    }
+
+    if (!handle || pass.trim().length < 6) {
       state.authError = "请填写用户名，并输入至少 6 位密码。";
       render();
       return;
@@ -4082,10 +6590,39 @@ window.addEventListener("hashchange", () => {
   readUrlState();
   maybeAutoCollapseForIde();
   render();
+  if (isLive()) loadLiveDataForCurrentView();
 });
 
 // Boot
-loadSidebarPreference();
-readUrlState();
-maybeAutoCollapseForIde();
-render();
+async function boot() {
+  loadSidebarPreference();
+  readUrlState();
+  maybeAutoCollapseForIde();
+
+  try {
+    const probe = await API.probeBackend();
+    if (probe.online) {
+      state.backendMode = "live";
+      state.dataState = "full";
+      applyBootstrap(probe.bootstrap);
+      await hydrateLiveInitialData();
+      if (state.live.problems.length > 0 && !state.live.problems.some((p) => p.id === state.problemId)) {
+        state.problemId = state.live.problems[0].id;
+      }
+      render();
+      await loadLiveDataForCurrentView();
+      return;
+    }
+  } catch (err) {
+    state.backendMode = "live";
+    state.dataState = "full";
+    state.live.globalError = formatApiErr(err);
+    render();
+    return;
+  }
+
+  state.backendMode = "demo";
+  render();
+}
+
+boot();

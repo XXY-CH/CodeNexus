@@ -1,0 +1,1198 @@
+// CodeNexus V2 Same-Origin Browser HTTP API Client
+// Zero-dependency ES module aligned verbatim with docs/openapi.yaml,
+// docs/backend-api.md, docs/rankings.md, and docs/multi-assignments.md.
+
+const DEFAULT_POLL_INTERVAL_MS = 600;
+const DEFAULT_POLL_MAX_ATTEMPTS = 60;
+
+/**
+ * Map HTTP status / gateway error code to a crisp, terse Chinese OJ message.
+ * @param {number} status
+ * @param {string | null} code
+ * @param {number | string | null} retryAfter
+ * @returns {string}
+ */
+export function mapApiErrorMessage(status, code = null, retryAfter = null) {
+  if (status === 0) {
+    return "网络连接失败，请检查服务是否可用";
+  }
+  switch (status) {
+    case 400:
+      return "请求参数无效，请检查输入内容";
+    case 401:
+      return "未登录或会话已失效，请重新登录";
+    case 403:
+      return "权限不足或同源校验未通过";
+    case 404:
+      return "目标资源不存在或当前无权访问";
+    case 405:
+      return "当前路由不支持该请求方法";
+    case 408:
+      return "请求超时，请稍后重试";
+    case 409:
+      if (code === "deadline_passed") {
+        return "作业已过截止时间，且不允许补交";
+      }
+      if (code === "revision_changed") {
+        return "题目评测版本已变更，请刷新后重试";
+      }
+      return "操作冲突，目标已存在或与原幂等请求不一致";
+    case 413:
+      return "请求体或源码体积超出限制";
+    case 415:
+      return "请求头 Content-Type 必须为 application/json";
+    case 422:
+      if (code === "language_disabled") {
+        return "所选编程语言当前未开放提交";
+      }
+      return "当前语言或提交配置不可用";
+    case 429:
+      if (retryAfter !== null && retryAfter !== undefined && retryAfter !== "") {
+        return `请求过于频繁，请在 ${retryAfter} 秒后重试`;
+      }
+      return "请求过于频繁或已有试跑正在执行，请稍后再试";
+    case 502:
+      return "上游服务返回异常响应，请稍后重试";
+    case 503:
+      return "判题或数据服务暂不可用，请稍后重试";
+    default:
+      if (status >= 500) {
+        return `服务内部异常（HTTP ${status}）`;
+      }
+      return `请求失败（HTTP ${status}）`;
+  }
+}
+
+export class ApiError extends Error {
+  /**
+   * @param {{
+   *   status: number,
+   *   code?: string | null,
+   *   requestId?: string | null,
+   *   retryAfter?: number | string | null,
+   *   body?: string,
+   *   userMessage?: string,
+   *   cause?: unknown,
+   * }} info
+   */
+  constructor({
+    status,
+    code = null,
+    requestId = null,
+    retryAfter = null,
+    body = "",
+    userMessage,
+    cause,
+  }) {
+    const resolvedMessage = userMessage || mapApiErrorMessage(status, code, retryAfter);
+    super(resolvedMessage, cause !== undefined ? { cause } : undefined);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.requestId = requestId;
+    this.retryAfter = retryAfter;
+    this.body = body;
+    this.userMessage = resolvedMessage;
+  }
+}
+
+function seg(value) {
+  return encodeURIComponent(String(value));
+}
+
+function withQuery(path, params) {
+  if (!params || typeof params !== "object") return path;
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") continue;
+    search.set(key, String(value));
+  }
+  const qs = search.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+function parseRetryAfter(headerValue) {
+  if (headerValue == null) return null;
+  const trimmed = String(headerValue).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  return trimmed;
+}
+
+async function buildApiError(response) {
+  const body = await response.text().catch(() => "");
+  let parsed = null;
+  const contentType = response.headers.get("Content-Type") || "";
+  if (body && (contentType.includes("application/json") || body.trimStart().startsWith("{"))) {
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      parsed = null;
+    }
+  }
+  const code = parsed && typeof parsed === "object"
+    ? (parsed.error ?? parsed.outcome ?? null)
+    : null;
+  const requestId = (parsed && typeof parsed === "object" && parsed.request_id)
+    || response.headers.get("x-request-id")
+    || null;
+  const retryAfter = parseRetryAfter(response.headers.get("Retry-After"));
+  return new ApiError({
+    status: response.status,
+    code,
+    requestId,
+    retryAfter,
+    body,
+  });
+}
+
+function isAbortError(err) {
+  return Boolean(err && typeof err === "object" && err.name === "AbortError");
+}
+
+/**
+ * Generate an idempotent request key matching ^[A-Za-z0-9._-]{1,128}$.
+ * @returns {string}
+ */
+export function createRequestId() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  const rand = Math.random().toString(36).slice(2, 12);
+  return `req-${Date.now().toString(36)}-${rand}`;
+}
+
+/**
+ * Core same-origin JSON HTTP helper. Always uses relative URLs and credentials: "same-origin".
+ * @param {string} path
+ * @param {{ method?: string, json?: unknown, headers?: Record<string, string>, signal?: AbortSignal }} [options]
+ * @returns {Promise<any>}
+ */
+export async function api(path, { method = "GET", json, headers = {}, signal } = {}) {
+  const reqHeaders = {
+    ...(json === undefined ? {} : { "Content-Type": "application/json" }),
+    ...headers,
+  };
+  let response;
+  try {
+    response = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers: reqHeaders,
+      body: json === undefined ? undefined : JSON.stringify(json),
+      signal,
+    });
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    throw new ApiError({
+      status: 0,
+      code: "network_error",
+      requestId: null,
+      retryAfter: null,
+      body: "",
+      cause: err,
+    });
+  }
+
+  if (!response.ok) {
+    throw await buildApiError(response);
+  }
+
+  if (response.status === 204) {
+    return undefined;
+  }
+
+  const contentType = response.headers.get("Content-Type") || "";
+  const text = await response.text();
+  if (!text) {
+    return undefined;
+  }
+  if (contentType.includes("application/json") || text.trimStart().startsWith("{") || text.trimStart().startsWith("[")) {
+    return JSON.parse(text);
+  }
+  return text;
+}
+
+/**
+ * Probe whether same-origin codenexus-web backend is live.
+ * Returns { online: true, bootstrap } on HTTP 200 JSON bootstrap.
+ * Returns { online: false, bootstrap: null } ONLY when HTTP 404, non-JSON static fallback,
+ * or network failure indicates static-file preview mode without codenexus-web.
+ * Rethrows real backend errors (e.g. 429/500/503) and AbortError.
+ * @param {{ signal?: AbortSignal }} [options]
+ * @returns {Promise<{ online: boolean, bootstrap: { viewer: { id: string, role: "student" | "teacher" } | null, entries: string[] } | null }>}
+ */
+export async function probeBackend({ signal } = {}) {
+  let response;
+  try {
+    response = await fetch("/v2/browser/bootstrap", {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+      signal,
+    });
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    return { online: false, bootstrap: null };
+  }
+
+  if (response.status === 404) {
+    return { online: false, bootstrap: null };
+  }
+
+  if (!response.ok) {
+    throw await buildApiError(response);
+  }
+
+  const contentType = response.headers.get("Content-Type") || "";
+  if (!contentType.includes("application/json")) {
+    // Guard against static SPA servers returning index.html with 200 OK
+    return { online: false, bootstrap: null };
+  }
+
+  let bootstrap;
+  try {
+    bootstrap = await response.json();
+  } catch {
+    return { online: false, bootstrap: null };
+  }
+
+  if (!bootstrap || typeof bootstrap !== "object" || !Array.isArray(bootstrap.entries)) {
+    return { online: false, bootstrap: null };
+  }
+
+  return { online: true, bootstrap };
+}
+
+// ============================================================================
+// Health & Browser Session (/healthz, /v2/browser/*)
+// ============================================================================
+
+export function checkHealth(opts = {}) {
+  return api("/healthz", { signal: opts.signal });
+}
+
+export function getBootstrap(opts = {}) {
+  return api("/v2/browser/bootstrap", { signal: opts.signal });
+}
+
+export function registerStudent(id, password, opts = {}) {
+  return api("/v2/browser/students", {
+    method: "POST",
+    json: { id, password },
+    signal: opts.signal,
+  });
+}
+
+export function loginSession(id, password, opts = {}) {
+  return api("/v2/browser/session", {
+    method: "POST",
+    json: { id, password },
+    signal: opts.signal,
+  });
+}
+
+export function logoutSession(opts = {}) {
+  return api("/v2/browser/session", {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+// ============================================================================
+// Catalog, Languages, Profile, Submissions, Favorites & Problem Lists
+// ============================================================================
+
+/**
+ * GET /v2/problems
+ * @param {{ limit?: number, id?: string, title?: string, tag?: string, difficulty?: string, progress?: "unattempted"|"attempted"|"solved", solved?: boolean, after?: string }} [params]
+ */
+export function listPublicProblems(params = {}, opts = {}) {
+  const query = {
+    limit: params.limit,
+    id: params.id,
+    title: params.title,
+    tag: params.tag,
+    difficulty: params.difficulty,
+    after: params.after,
+  };
+  // OpenAPI requires supplying at most one of `progress` and `solved`.
+  if (params.progress) {
+    query.progress = params.progress;
+  } else if (params.solved !== undefined && params.solved !== null && params.solved !== "") {
+    query.solved = params.solved;
+  }
+  return api(withQuery("/v2/problems", query), { signal: opts.signal });
+}
+
+export function getPublicProblem(problemId, opts = {}) {
+  return api(`/v2/problems/${seg(problemId)}`, { signal: opts.signal });
+}
+
+export function getEnabledLanguages(opts = {}) {
+  return api("/v2/judge/languages", { signal: opts.signal });
+}
+
+export function getMyProfile(opts = {}) {
+  return api("/v2/me/profile", { signal: opts.signal });
+}
+
+/**
+ * GET /v2/me/submissions
+ * @param {{ limit?: number, before?: string }} [params]
+ */
+export function listMySubmissions(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/me/submissions", { limit: params.limit, before: params.before }),
+    { signal: opts.signal },
+  );
+}
+
+/**
+ * GET /v2/me/legacy-submissions
+ * @param {{ instance: string, before?: number, limit?: number }} params
+ */
+export function listMyLegacySubmissions(params, opts = {}) {
+  return api(
+    withQuery("/v2/me/legacy-submissions", {
+      instance: params?.instance,
+      before: params?.before,
+      limit: params?.limit,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+export function listFavorites(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/me/favorites", { after: params.after, limit: params.limit }),
+    { signal: opts.signal },
+  );
+}
+
+export function addFavorite(problemId, opts = {}) {
+  return api(`/v2/me/favorites/${seg(problemId)}`, {
+    method: "PUT",
+    signal: opts.signal,
+  });
+}
+
+export function removeFavorite(problemId, opts = {}) {
+  return api(`/v2/me/favorites/${seg(problemId)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+export function listProblemLists(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/me/problem-lists", { after: params.after, limit: params.limit }),
+    { signal: opts.signal },
+  );
+}
+
+export function createProblemList(key, title, opts = {}) {
+  return api("/v2/me/problem-lists", {
+    method: "POST",
+    json: { key, title },
+    signal: opts.signal,
+  });
+}
+
+export function renameProblemList(key, title, opts = {}) {
+  return api(`/v2/me/problem-lists/${seg(key)}`, {
+    method: "PUT",
+    json: { title },
+    signal: opts.signal,
+  });
+}
+
+export function deleteProblemList(key, opts = {}) {
+  return api(`/v2/me/problem-lists/${seg(key)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+export function listProblemListProblems(key, params = {}, opts = {}) {
+  return api(
+    withQuery(`/v2/me/problem-lists/${seg(key)}/problems`, {
+      after: params.after,
+      limit: params.limit,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+export function addProblemToList(key, problemId, opts = {}) {
+  return api(`/v2/me/problem-lists/${seg(key)}/problems/${seg(problemId)}`, {
+    method: "PUT",
+    signal: opts.signal,
+  });
+}
+
+export function removeProblemFromList(key, problemId, opts = {}) {
+  return api(`/v2/me/problem-lists/${seg(key)}/problems/${seg(problemId)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+// ============================================================================
+// IDE Sample Runs & Formal Practice Submissions
+// ============================================================================
+
+/**
+ * POST /v2/sample-runs
+ * @param {{
+ *   scope?: { kind: "practice" } | { kind: "assignment", class_id: string, assignment_id: string } | { kind: "contest", contest_id: string },
+ *   problem_id: string,
+ *   revision: string,
+ *   sample_id: string,
+ *   language: "python3" | "cpp",
+ *   source: string,
+ * }} payload
+ */
+export function runSample(
+  { scope = { kind: "practice" }, problem_id, revision, sample_id, language, source },
+  opts = {},
+) {
+  return api("/v2/sample-runs", {
+    method: "POST",
+    json: { scope, problem_id, revision, sample_id, language, source },
+    signal: opts.signal,
+  });
+}
+
+export function getSampleRun(jobId, opts = {}) {
+  return api(`/v2/sample-runs/${seg(jobId)}`, { signal: opts.signal });
+}
+
+/**
+ * POST /v2/practice/submissions
+ * @param {{ problem_id: string, revision: string, language: "python3" | "cpp", source: string, request_id?: string }} payload
+ */
+export function submitPractice(
+  { problem_id, revision, language, source, request_id },
+  opts = {},
+) {
+  return api("/v2/practice/submissions", {
+    method: "POST",
+    json: {
+      problem_id,
+      revision,
+      language,
+      source,
+      request_id: request_id || createRequestId(),
+    },
+    signal: opts.signal,
+  });
+}
+
+export function getSubmissionStatus(id, opts = {}) {
+  return api(`/v2/submissions/${seg(id)}/status`, { signal: opts.signal });
+}
+
+export async function getSubmissionDetails(id, opts = {}) {
+  try {
+    return await api(`/v2/submissions/${seg(id)}/details`, { signal: opts.signal });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export function getSubmissionSource(id, opts = {}) {
+  return api(`/v2/submissions/${seg(id)}/source`, { signal: opts.signal });
+}
+
+export async function getCompilationDiagnostic(id, opts = {}) {
+  try {
+    return await api(`/v2/submissions/${seg(id)}/compilation-diagnostic`, { signal: opts.signal });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Poll GET /v2/submissions/{id}/status until state === "finished" (or maxAttempts reached).
+ * Calls onTick(status, attemptIndex) on every tick and returns the final status.
+ * @param {string} id
+ * @param {{ onTick?: (status: any, attempt: number) => void, intervalMs?: number, maxAttempts?: number, signal?: AbortSignal }} [options]
+ */
+export async function pollSubmission(
+  id,
+  {
+    onTick,
+    intervalMs = DEFAULT_POLL_INTERVAL_MS,
+    maxAttempts = DEFAULT_POLL_MAX_ATTEMPTS,
+    signal,
+  } = {},
+) {
+  let latest = null;
+  const totalAttempts = Math.max(1, maxAttempts);
+  for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError");
+    }
+    latest = await getSubmissionStatus(id, { signal });
+    if (typeof onTick === "function") {
+      onTick(latest, attempt);
+    }
+    if (latest?.state === "finished") {
+      return latest;
+    }
+    if (attempt < totalAttempts) {
+      await sleep(intervalMs, signal);
+    }
+  }
+  return latest;
+}
+
+// ============================================================================
+// Public Practice Rankings & Preferences (docs/rankings.md)
+// ============================================================================
+
+/**
+ * GET /v2/rankings/practice
+ * Response: { entries: [{ rank, display_name, solved }], next_offset: number | null }
+ * @param {{ offset?: number, limit?: number }} [params]
+ */
+export function listPracticeRankings(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/rankings/practice", {
+      offset: params.offset,
+      limit: params.limit,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+/**
+ * GET /v2/me/ranking-preferences
+ * Response: { display_name: string | null }
+ */
+export function getRankingPreferences(opts = {}) {
+  return api("/v2/me/ranking-preferences", { signal: opts.signal });
+}
+
+/**
+ * PUT /v2/me/ranking-preferences
+ * Pass a non-empty nickname string to opt in / rename, or null to hide from public rankings.
+ * Also accepts { display_name: string | null }.
+ * Response: { display_name: string | null }
+ */
+export function setRankingPreferences(displayNameOrObj, opts = {}) {
+  const displayName = displayNameOrObj !== null && typeof displayNameOrObj === "object"
+    ? (displayNameOrObj.display_name ?? null)
+    : (displayNameOrObj ?? null);
+  return api("/v2/me/ranking-preferences", {
+    method: "PUT",
+    json: { display_name: displayName },
+    signal: opts.signal,
+  });
+}
+
+// ============================================================================
+// Classes, Single-Problem Assignments, Reports & AI Analysis
+// ============================================================================
+
+/**
+ * GET /v2/me/classes
+ * @param {number | string | { academic_year?: number | string }} [academicYear]
+ */
+export function listMyClasses(academicYear, opts = {}) {
+  const year = academicYear && typeof academicYear === "object"
+    ? academicYear.academic_year
+    : academicYear;
+  return api(
+    withQuery("/v2/me/classes", { academic_year: year }),
+    { signal: opts.signal },
+  );
+}
+
+export function listClassAssignments(classId, params = {}, opts = {}) {
+  return api(
+    withQuery(`/v2/classes/${seg(classId)}/assignments`, {
+      after: params.after,
+      limit: params.limit,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+/**
+ * POST /v2/classes/{class}/assignments
+ * @param {string} classId
+ * @param {{ assignment_id: string, problem_id: string, revision: string, deadline: number }} payload
+ */
+export function createClassAssignment(classId, payload, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments`, {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function getClassAssignment(classId, assignmentId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}`, {
+    signal: opts.signal,
+  });
+}
+
+export function getAssignmentProblem(classId, assignmentId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/problem`, {
+    signal: opts.signal,
+  });
+}
+
+/**
+ * POST /v2/classes/{class}/assignments/{assignment}/submissions
+ * @param {string} classId
+ * @param {string} assignmentId
+ * @param {{ language: "python3" | "cpp", source: string, idempotencyKey?: string }} payload
+ */
+export function submitAssignment(
+  classId,
+  assignmentId,
+  { language, source, idempotencyKey },
+  opts = {},
+) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/submissions`, {
+    method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey || createRequestId() },
+    json: { language, source },
+    signal: opts.signal,
+  });
+}
+
+export function getAssignmentGrade(classId, assignmentId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/grade`, {
+    signal: opts.signal,
+  });
+}
+
+export function getAssignmentReport(classId, assignmentId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/report`, {
+    signal: opts.signal,
+  });
+}
+
+export function getAssignmentReportCsvUrl(classId, assignmentId) {
+  return `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/report.csv`;
+}
+
+/**
+ * GET /v2/classes/{class}/assignments/{assignment}/learners/{learner}/submissions
+ * @param {string} classId
+ * @param {string} assignmentId
+ * @param {string} learnerId
+ * @param {{ before_at?: number, before_id?: string, limit?: number }} [params]
+ */
+export function getAssignmentLearnerSubmissions(
+  classId,
+  assignmentId,
+  learnerId,
+  params = {},
+  opts = {},
+) {
+  return api(
+    withQuery(
+      `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/learners/${seg(learnerId)}/submissions`,
+      {
+        before_at: params.before_at,
+        before_id: params.before_id,
+        limit: params.limit,
+      },
+    ),
+    { signal: opts.signal },
+  );
+}
+
+export function getAssignmentSubmissionSource(classId, assignmentId, submissionId, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/submissions/${seg(submissionId)}/source`,
+    { signal: opts.signal },
+  );
+}
+
+export function getAssignmentAnalysis(classId, assignmentId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/analysis`, {
+    signal: opts.signal,
+  });
+}
+
+export function requestAssignmentAnalysis(classId, assignmentId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/analysis`, {
+    method: "POST",
+    signal: opts.signal,
+  });
+}
+
+// ============================================================================
+// Multi-Problem Classroom Homework (docs/multi-assignments.md)
+// ============================================================================
+
+/**
+ * GET /v2/classes/{class}/homework
+ * Response: { homework: HomeworkDetail[] }
+ */
+export function listHomework(classId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/homework`, { signal: opts.signal });
+}
+
+/**
+ * GET /v2/classes/{class}/homework/{homework}
+ * Response: { class_id, homework_id, definition: { title, deadline, allow_late, problems }, published, questions: [{ position, assignment_id }] }
+ */
+export function getHomework(classId, homeworkId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/homework/${seg(homeworkId)}`, {
+    signal: opts.signal,
+  });
+}
+
+/**
+ * PUT /v2/classes/{class}/homework/{homework}
+ * Creates or updates a homework draft.
+ * @param {string} classId
+ * @param {string} homeworkId
+ * @param {{ title: string, deadline: number, allow_late: boolean, problems: Array<{ problem_id: string, revision: string }> }} definition
+ */
+export function saveHomeworkDraft(classId, homeworkId, definition, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/homework/${seg(homeworkId)}`, {
+    method: "PUT",
+    json: definition,
+    signal: opts.signal,
+  });
+}
+
+/**
+ * Alias for saveHomeworkDraft(classId, homeworkId, definition, opts).
+ */
+export function createHomework(classId, homeworkId, definition, opts = {}) {
+  return saveHomeworkDraft(classId, homeworkId, definition, opts);
+}
+
+/**
+ * POST /v2/classes/{class}/homework/{homework}/publish
+ */
+export function publishHomework(classId, homeworkId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/homework/${seg(homeworkId)}/publish`, {
+    method: "POST",
+    signal: opts.signal,
+  });
+}
+
+/**
+ * GET /v2/classes/{class}/homework/{homework}/grade
+ * Response: { questions: LearnerAssignmentReport[], totals: { on_time_basis_points, late_basis_points, max_basis_points } }
+ */
+export function getHomeworkGrade(classId, homeworkId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/homework/${seg(homeworkId)}/grade`, {
+    signal: opts.signal,
+  });
+}
+
+/**
+ * GET /v2/classes/{class}/homework/{homework}/report
+ * Response: { questions: AssignmentReport[], learners: [{ learner_id, totals: { on_time_basis_points, late_basis_points, max_basis_points } }] }
+ */
+export function getHomeworkReport(classId, homeworkId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/homework/${seg(homeworkId)}/report`, {
+    signal: opts.signal,
+  });
+}
+
+/**
+ * Per-question homework helpers: published homework questions use their stable `assignment_id`
+ * on the standard `/v2/classes/{class}/assignments/{assignment}/*` routes.
+ */
+export function getHomeworkProblem(classId, assignmentId, opts = {}) {
+  return getAssignmentProblem(classId, assignmentId, opts);
+}
+
+export function submitHomeworkProblem(classId, assignmentId, payload, opts = {}) {
+  return submitAssignment(classId, assignmentId, payload, opts);
+}
+
+export function getHomeworkAnalysis(classId, assignmentId, opts = {}) {
+  return getAssignmentAnalysis(classId, assignmentId, opts);
+}
+
+export function requestHomeworkAnalysis(classId, assignmentId, opts = {}) {
+  return requestAssignmentAnalysis(classId, assignmentId, opts);
+}
+
+// ============================================================================
+// Contests (/v2/contests/*)
+// ============================================================================
+
+export function listContests(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/contests", { after: params.after, limit: params.limit }),
+    { signal: opts.signal },
+  );
+}
+
+export function createContest(payload, opts = {}) {
+  return api("/v2/contests", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function getContest(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}`, { signal: opts.signal });
+}
+
+export function getContestRules(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/rules`, { signal: opts.signal });
+}
+
+export function registerContest(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/register`, {
+    method: "POST",
+    signal: opts.signal,
+  });
+}
+
+export function getContestInvitations(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/invitations`, { signal: opts.signal });
+}
+
+export function confirmContestInvitation(contestId, learnerId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/invitations/${seg(learnerId)}/confirm`, {
+    method: "POST",
+    signal: opts.signal,
+  });
+}
+
+export function listContestProblems(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/problems`, { signal: opts.signal });
+}
+
+export function getContestProblem(contestId, problemId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/problems/${seg(problemId)}`, {
+    signal: opts.signal,
+  });
+}
+
+/**
+ * POST /v2/contests/{contest_id}/problems/{problem_id}/submissions
+ * @param {string} contestId
+ * @param {string} problemId
+ * @param {{ revision: string, language: "python3" | "cpp", source: string, idempotencyKey?: string }} payload
+ */
+export function submitContestProblem(
+  contestId,
+  problemId,
+  { revision, language, source, idempotencyKey },
+  opts = {},
+) {
+  return api(`/v2/contests/${seg(contestId)}/problems/${seg(problemId)}/submissions`, {
+    method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey || createRequestId() },
+    json: { revision, language, source },
+    signal: opts.signal,
+  });
+}
+
+export function getContestScoreboard(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/scoreboard`, { signal: opts.signal });
+}
+
+export function unfreezeContest(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/unfreeze`, {
+    method: "POST",
+    signal: opts.signal,
+  });
+}
+
+// ============================================================================
+// Teacher Problem Authoring, Judge Mode & Similarity (/v2/teacher/problems/*)
+// ============================================================================
+
+export function listTeacherProblems(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/teacher/problems", { after: params.after, limit: params.limit }),
+    { signal: opts.signal },
+  );
+}
+
+export function listTeacherProblemRevisions(problemId, params = {}, opts = {}) {
+  return api(
+    withQuery(`/v2/teacher/problems/${seg(problemId)}/revisions`, {
+      after: params.after,
+      limit: params.limit,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+export function getTeacherProblemDraft(problemId, revision, opts = {}) {
+  return api(
+    withQuery(`/v2/teacher/problems/${seg(problemId)}/draft`, { revision }),
+    { signal: opts.signal },
+  );
+}
+
+export function saveTeacherProblemDraft(problemId, revision, draft, opts = {}) {
+  return api(
+    withQuery(`/v2/teacher/problems/${seg(problemId)}/draft`, { revision }),
+    { method: "PUT", json: draft, signal: opts.signal },
+  );
+}
+
+export function setTeacherProblemDraftJudge(problemId, revision, judgeConfig, opts = {}) {
+  return api(
+    withQuery(`/v2/teacher/problems/${seg(problemId)}/draft/judge`, { revision }),
+    { method: "PUT", json: judgeConfig, signal: opts.signal },
+  );
+}
+
+export function getTeacherProblemRevision(problemId, revision, opts = {}) {
+  return api(`/v2/teacher/problems/${seg(problemId)}/revisions/${seg(revision)}`, {
+    signal: opts.signal,
+  });
+}
+
+export function publishTeacherProblemDraft(problemId, revision, pub, opts = {}) {
+  return api(
+    withQuery(`/v2/teacher/problems/${seg(problemId)}/publish`, { revision }),
+    { method: "POST", json: pub, signal: opts.signal },
+  );
+}
+
+export function setTeacherProblemPublication(problemId, revision, pub, opts = {}) {
+  return api(
+    withQuery(`/v2/teacher/problems/${seg(problemId)}/publication`, { revision }),
+    { method: "PUT", json: pub, signal: opts.signal },
+  );
+}
+
+export function getTeacherProblemReferences(problemId, revision, opts = {}) {
+  return api(
+    `/v2/teacher/problems/${seg(problemId)}/revisions/${seg(revision)}/reference-solutions`,
+    { signal: opts.signal },
+  );
+}
+
+export function saveTeacherProblemReferences(problemId, revision, references, opts = {}) {
+  return api(
+    `/v2/teacher/problems/${seg(problemId)}/revisions/${seg(revision)}/reference-solutions`,
+    { method: "PUT", json: { references }, signal: opts.signal },
+  );
+}
+
+export function compareProblemSimilarity(payload, opts = {}) {
+  return api("/v2/teacher/problems/similarity", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+// ============================================================================
+// School Rosters & Judge Operations (/v2/schools/*, /v2/ops/*)
+// ============================================================================
+
+export function getSchoolRoster(schoolId, academicYear, grade, opts = {}) {
+  return api(`/v2/schools/${seg(schoolId)}/rosters/${seg(academicYear)}/${seg(grade)}`, {
+    signal: opts.signal,
+  });
+}
+
+export function initializeSchoolRoster(schoolId, academicYear, grade, classes, opts = {}) {
+  return api(`/v2/schools/${seg(schoolId)}/rosters/${seg(academicYear)}/${seg(grade)}`, {
+    method: "POST",
+    json: { classes },
+    signal: opts.signal,
+  });
+}
+
+export function regroupSchoolRoster(schoolId, academicYear, grade, classes, opts = {}) {
+  return api(`/v2/schools/${seg(schoolId)}/rosters/${seg(academicYear)}/${seg(grade)}/regroup`, {
+    method: "POST",
+    json: { classes },
+    signal: opts.signal,
+  });
+}
+
+export function promoteSchoolRoster(schoolId, academicYear, grade, teachers, opts = {}) {
+  return api(`/v2/schools/${seg(schoolId)}/rosters/${seg(academicYear)}/${seg(grade)}/promote`, {
+    method: "POST",
+    json: { teachers },
+    signal: opts.signal,
+  });
+}
+
+export function getOpsSubmission(submissionId, schoolId, opts = {}) {
+  return api(
+    withQuery(`/v2/ops/submissions/${seg(submissionId)}`, { school_id: schoolId }),
+    { signal: opts.signal },
+  );
+}
+
+export function rejudgeOpsSubmission(submissionId, { request_id, school_id } = {}, opts = {}) {
+  return api(
+    withQuery(`/v2/ops/submissions/${seg(submissionId)}/rejudge`, { school_id }),
+    {
+      method: "POST",
+      json: { request_id: request_id || createRequestId() },
+      signal: opts.signal,
+    },
+  );
+}
+
+export function correctOpsJudgeRevision(payload, schoolId, opts = {}) {
+  return api(
+    withQuery("/v2/ops/corrections", { school_id: schoolId }),
+    { method: "POST", json: payload, signal: opts.signal },
+  );
+}
+
+// ============================================================================
+// UI Normalizer Helpers
+// ============================================================================
+
+const BACKEND_VERDICT_LABELS = {
+  accepted: "已通过",
+  wrong_answer: "答案错误",
+  time_limit_exceeded: "运行超时",
+  memory_limit_exceeded: "超出内存限制",
+  runtime_error: "运行时错误",
+  compilation_error: "编译错误",
+  output_limit_exceeded: "超出输出限制",
+  partial: "部分通过",
+  system_error: "系统异常",
+};
+
+/**
+ * Map a backend RunResult string (and optional score_basis_points) to one of the
+ * frontend VERDICTS codes: "AC" | "WA" | "TLE" | "CE" | "PARTIAL" | "SYS" | "NONE".
+ * @param {string | null | undefined} result
+ * @param {number | null} [scoreBasisPoints]
+ * @returns {"AC" | "WA" | "TLE" | "CE" | "PARTIAL" | "SYS" | "NONE"}
+ */
+export function mapBackendVerdict(result, scoreBasisPoints) {
+  if (result == null || result === "") {
+    return "NONE";
+  }
+  const key = String(result).trim().toLowerCase();
+  if (key === "accepted" || key === "ac") return "AC";
+  if (key === "compilation_error" || key === "compile_error" || key === "ce") return "CE";
+  if (key === "partial" || key === "partially_accepted" || key === "pa") return "PARTIAL";
+  if (
+    key === "system_error"
+    || key === "system_failure"
+    || key === "internal_error"
+    || key === "judge_error"
+    || key === "unavailable"
+    || key === "sys"
+    || key.startsWith("system_")
+  ) {
+    return "SYS";
+  }
+
+  const hasPartialScore = typeof scoreBasisPoints === "number"
+    && Number.isFinite(scoreBasisPoints)
+    && scoreBasisPoints > 0
+    && scoreBasisPoints < 10000;
+  if (hasPartialScore) {
+    return "PARTIAL";
+  }
+
+  if (key === "time_limit_exceeded" || key === "tle") return "TLE";
+  if (
+    key === "wrong_answer"
+    || key === "wa"
+    || key === "memory_limit_exceeded"
+    || key === "mle"
+    || key === "runtime_error"
+    || key === "re"
+    || key === "output_limit_exceeded"
+    || key === "ole"
+  ) {
+    return "WA";
+  }
+  return "SYS";
+}
+
+/**
+ * Optional granular Chinese label for a backend RunResult (distinguishes MLE / RE / OLE).
+ * @param {string | null | undefined} result
+ * @returns {string}
+ */
+export function formatBackendVerdictLabel(result) {
+  if (result == null || result === "") return "未尝试";
+  const key = String(result).trim().toLowerCase();
+  return BACKEND_VERDICT_LABELS[key] || "系统异常";
+}
+
+/**
+ * Convert basis points (0..10000) to 0..100 score number (e.g. 10000 -> 100, 6667 -> 66.67).
+ * Returns null for null/undefined/NaN inputs.
+ * @param {number | null | undefined} bp
+ * @returns {number | null}
+ */
+export function formatBasisPoints(bp) {
+  if (bp === null || bp === undefined || bp === "") return null;
+  const num = Number(bp);
+  if (!Number.isFinite(num)) return null;
+  return Number((num / 100).toFixed(2));
+}
+
+/**
+ * Format Unix timestamp (seconds, or auto-normalized ms/us) into local "YYYY-MM-DD HH:mm".
+ * @param {number | null | undefined} sec
+ * @param {{ includeYear?: boolean, includeSeconds?: boolean }} [options]
+ * @returns {string}
+ */
+export function formatUnixTime(sec, { includeYear = true, includeSeconds = false } = {}) {
+  if (sec === null || sec === undefined || sec === "") return "—";
+  const raw = Number(sec);
+  if (!Number.isFinite(raw) || raw < 0) return "—";
+  const abs = Math.abs(raw);
+  let ms = raw * 1000;
+  if (abs >= 1e14) {
+    ms = Math.floor(raw / 1000);
+  } else if (abs >= 1e11) {
+    ms = raw;
+  }
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "—";
+  const pad = (n) => String(n).padStart(2, "0");
+  const y = date.getFullYear();
+  const m = pad(date.getMonth() + 1);
+  const d = pad(date.getDate());
+  const hh = pad(date.getHours());
+  const mm = pad(date.getMinutes());
+  const ss = pad(date.getSeconds());
+  const datePart = includeYear ? `${y}-${m}-${d}` : `${m}-${d}`;
+  const timePart = includeSeconds ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
+  return `${datePart} ${timePart}`;
+}
