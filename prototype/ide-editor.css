@@ -5,49 +5,90 @@
   --cn-line-h: 23px;
   --cn-gutter-w: 52px;
 
-  /* Cool-balanced Zed/Linear/AtCoder syntax tokens (all >= 6.5:1 on cool graphite & graphite-2) */
+  /* Cool-balanced Zed/Linear/AtCoder syntax tokens (Chrome 49+/109 sRGB defaults, all >= 6.5:1) */
   --syn-keyword: var(--color-accent-2);
-  --syn-preproc: oklch(78% 0.080 282);
-  --syn-type: oklch(82% 0.070 218);
-  --syn-string: oklch(81% 0.078 162);
-  --syn-number: oklch(81.5% 0.072 296);
+  --syn-preproc: #afb2ea;
+  --syn-type: #90d0e2;
+  --syn-string: #93d1b2;
+  --syn-number: #c6baed;
   --syn-comment: var(--color-graphite-muted);
-  --syn-fn: oklch(92% 0.022 246);
-  --syn-operator: oklch(78.5% 0.020 250);
-  --syn-selection: oklch(48% 0.13 252 / 0.34);
+  --syn-fn: #d9e6f3;
+  --syn-operator: #b0bac6;
+  --syn-selection: rgba(23, 95, 164, 0.34);
   --syn-active-line: var(--color-graphite-2);
   --syn-active-bar: var(--color-accent-2);
-  --cn-control-border: oklch(58% 0.014 252);
-  --cn-btn-hover: oklch(24.5% 0.016 254);
-  --cn-btn-active: oklch(28.5% 0.017 254);
-  --cn-btn-copied: oklch(80% 0.085 160);
+  --cn-control-border: #747b83;
+  --cn-btn-hover: #1b2128;
+  --cn-btn-active: #242b33;
+  --cn-btn-copied: #8dcfab;
 }
 
 [data-mode="dark"] {
   --syn-keyword: var(--color-accent-2);
-  --syn-preproc: oklch(78% 0.080 282);
-  --syn-type: oklch(82% 0.070 218);
-  --syn-string: oklch(81% 0.078 162);
-  --syn-number: oklch(81.5% 0.072 296);
+  --syn-preproc: #afb2ea;
+  --syn-type: #90d0e2;
+  --syn-string: #93d1b2;
+  --syn-number: #c6baed;
   --syn-comment: var(--color-graphite-muted);
-  --syn-fn: oklch(92% 0.022 246);
-  --syn-operator: oklch(78.5% 0.020 250);
-  --syn-selection: oklch(48% 0.13 252 / 0.42);
+  --syn-fn: #d9e6f3;
+  --syn-operator: #b0bac6;
+  --syn-selection: rgba(23, 95, 164, 0.42);
   --syn-active-line: var(--color-graphite-2);
   --syn-active-bar: var(--color-accent-2);
-  --cn-control-border: oklch(54% 0.014 252);
-  --cn-btn-hover: oklch(21% 0.014 254);
-  --cn-btn-active: oklch(24.5% 0.015 254);
-  --cn-btn-copied: oklch(80% 0.085 160);
+  --cn-control-border: #696f77;
+  --cn-btn-hover: #14191f;
+  --cn-btn-active: #1c2128;
+  --cn-btn-copied: #8dcfab;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-mode]) {
+    --syn-selection: rgba(23, 95, 164, 0.42);
+    --cn-control-border: #696f77;
+    --cn-btn-hover: #14191f;
+    --cn-btn-active: #1c2128;
+    --cn-btn-copied: #8dcfab;
+  }
+}
+
+@supports (color: oklch(0% 0 0)) {
+  :root,
+  [data-mode="light"] {
+    --syn-preproc: oklch(78% 0.080 282);
+    --syn-type: oklch(82% 0.070 218);
+    --syn-string: oklch(81% 0.078 162);
+    --syn-number: oklch(81.5% 0.072 296);
+    --syn-fn: oklch(92% 0.022 246);
+    --syn-operator: oklch(78.5% 0.020 250);
+    --syn-selection: oklch(48% 0.13 252 / 0.34);
+    --cn-control-border: oklch(58% 0.014 252);
+    --cn-btn-hover: oklch(24.5% 0.016 254);
+    --cn-btn-active: oklch(28.5% 0.017 254);
+    --cn-btn-copied: oklch(80% 0.085 160);
+  }
+
+  [data-mode="dark"] {
+    --syn-preproc: oklch(78% 0.080 282);
+    --syn-type: oklch(82% 0.070 218);
+    --syn-string: oklch(81% 0.078 162);
+    --syn-number: oklch(81.5% 0.072 296);
+    --syn-fn: oklch(92% 0.022 246);
+    --syn-operator: oklch(78.5% 0.020 250);
     --syn-selection: oklch(48% 0.13 252 / 0.42);
     --cn-control-border: oklch(54% 0.014 252);
     --cn-btn-hover: oklch(21% 0.014 254);
     --cn-btn-active: oklch(24.5% 0.015 254);
     --cn-btn-copied: oklch(80% 0.085 160);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-mode]) {
+      --syn-selection: oklch(48% 0.13 252 / 0.42);
+      --cn-control-border: oklch(54% 0.014 252);
+      --cn-btn-hover: oklch(21% 0.014 254);
+      --cn-btn-active: oklch(24.5% 0.015 254);
+      --cn-btn-copied: oklch(80% 0.085 160);
+    }
   }
 }
 

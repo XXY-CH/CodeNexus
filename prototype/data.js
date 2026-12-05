@@ -1088,3 +1088,48 @@ export const CLASSROOMS = [
     ],
   },
 ];
+
+export const INITIAL_PROBLEM_LISTS = [
+  { key: "dp-essentials", title: "动态规划必刷", problems: ["P1028", "P1042"] },
+  { key: "prefix-warmup", title: "前缀和与入门热身", problems: ["P1001", "P1014"] },
+];
+
+export const INITIAL_LEGACY_SUBMISSIONS = [
+  {
+    instance: "uoj-main",
+    submission_id: 98412,
+    problem_id: "UOJ-201",
+    language: "C++17",
+    result: "accepted",
+    score: 100,
+    submitted_at: 1730188800,
+  },
+  {
+    instance: "uoj-main",
+    submission_id: 98377,
+    problem_id: "UOJ-188",
+    language: "Python 3",
+    result: "wrong_answer",
+    score: 40,
+    submitted_at: 1730102400,
+  },
+];
+
+export const INITIAL_CONTEST_INVITATIONS = [
+  { learner_id: "stu_zhou_m", status: "pending", invited_at: 1796280000 },
+  { learner_id: "stu_lin_x", status: "confirmed", invited_at: 1796276400 },
+];
+
+export const INITIAL_OPS_SUBMISSION = {
+  submission_id: "SUB-20261203-0842",
+  problem_id: "P1014",
+  revision: "v1.2",
+  judge_revision: "v1.2",
+  state: "finished",
+  result: "accepted",
+  score_basis_points: 10000,
+  rejudge_count: 1,
+  fault_count: 0,
+  attempts: 2,
+  last_fault: null,
+};

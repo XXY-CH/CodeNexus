@@ -1,6 +1,6 @@
 # CodeNexus V2 后端构建计划
 
-**第一阶段实现进度**：同源网关和浏览器会话接口已可联调。[浏览器接口与示例](backend-api.md) · [OpenAPI](openapi.yaml) · [Core 接口](core-api.md)。`scripts/verify_web.py` 已用临时 PostgreSQL 和真实 Python Worker 验证注册、WA 后 AC、个人历史、跨账号限制与注销；Firefox 已单独验过 cookie 登录、刷新和注销。原型页面绑定由前端推进。
+**第一阶段实现进度**：同源网关和浏览器会话接口已可联调。[浏览器接口与示例](backend-api.md) · [OpenAPI](openapi.yaml) · [Core 接口](core-api.md) · [Web 前端与导题说明](frontend-guide.md)。`scripts/verify_web.py` 已用临时 PostgreSQL 和真实 Python Worker 验证注册、WA 后 AC、个人历史、跨账号限制与注销；Firefox 已单独验过 cookie 登录、刷新和注销。`prototype/` 前端已完成全部阶段 HTTP 接口接入、Chrome 109+ / 非 HTTPS 局域网兼容与多格式题包快捷导入，并在真实 PostgreSQL 与 `codenexus-web` 上通过端到端浏览器联调。
 
 本地 release 版本在同一临时库上对 300 个预热连接执行同步查分。按直连、网关、网关、直连顺序，各阶段三轮，合计 3,600 次请求零错误。按各组六轮的分位数取中位数，直连 p95/p99 为 6.43/6.48 ms，网关为 7.85/7.94 ms。此项约为直连的 1.22 倍；下文的 1.2 倍目标仍待达到。网关的 30,000 连接验收另行执行。
 

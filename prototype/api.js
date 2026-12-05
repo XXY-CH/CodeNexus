@@ -152,14 +152,33 @@ function isAbortError(err) {
 
 /**
  * Generate an idempotent request key matching ^[A-Za-z0-9._-]{1,128}$.
+ * Safe in plain LAN HTTP (insecure context where crypto.randomUUID is undefined)
+ * and Chrome 109+.
  * @returns {string}
  */
 export function createRequestId() {
-  if (typeof globalThis.crypto?.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
+  try {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+      return globalThis.crypto.randomUUID();
+    }
+  } catch {
+    // Fall through to getRandomValues / Math.random in restricted contexts.
   }
-  const rand = Math.random().toString(36).slice(2, 12);
-  return `req-${Date.now().toString(36)}-${rand}`;
+  try {
+    if (typeof globalThis.crypto?.getRandomValues === "function") {
+      const bytes = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    }
+  } catch {
+    // Fall through to Math.random fallback.
+  }
+  const partA = Math.random().toString(36).slice(2, 10);
+  const partB = Math.random().toString(36).slice(2, 10);
+  return `req-${Date.now().toString(36)}-${partA}${partB}`;
 }
 
 /**
@@ -1002,9 +1021,10 @@ export function getTeacherProblemReferences(problemId, revision, opts = {}) {
 }
 
 export function saveTeacherProblemReferences(problemId, revision, references, opts = {}) {
+  const list = Array.isArray(references) ? references : (references?.references ?? []);
   return api(
     `/v2/teacher/problems/${seg(problemId)}/revisions/${seg(revision)}/reference-solutions`,
-    { method: "PUT", json: { references }, signal: opts.signal },
+    { method: "PUT", json: { references: list }, signal: opts.signal },
   );
 }
 
@@ -1027,25 +1047,28 @@ export function getSchoolRoster(schoolId, academicYear, grade, opts = {}) {
 }
 
 export function initializeSchoolRoster(schoolId, academicYear, grade, classes, opts = {}) {
+  const list = Array.isArray(classes) ? classes : (classes?.classes ?? []);
   return api(`/v2/schools/${seg(schoolId)}/rosters/${seg(academicYear)}/${seg(grade)}`, {
     method: "POST",
-    json: { classes },
+    json: { classes: list },
     signal: opts.signal,
   });
 }
 
 export function regroupSchoolRoster(schoolId, academicYear, grade, classes, opts = {}) {
+  const list = Array.isArray(classes) ? classes : (classes?.classes ?? []);
   return api(`/v2/schools/${seg(schoolId)}/rosters/${seg(academicYear)}/${seg(grade)}/regroup`, {
     method: "POST",
-    json: { classes },
+    json: { classes: list },
     signal: opts.signal,
   });
 }
 
 export function promoteSchoolRoster(schoolId, academicYear, grade, teachers, opts = {}) {
+  const list = Array.isArray(teachers) ? teachers : (teachers?.teachers ?? []);
   return api(`/v2/schools/${seg(schoolId)}/rosters/${seg(academicYear)}/${seg(grade)}/promote`, {
     method: "POST",
-    json: { teachers },
+    json: { teachers: list },
     signal: opts.signal,
   });
 }
@@ -1069,9 +1092,30 @@ export function rejudgeOpsSubmission(submissionId, { request_id, school_id } = {
 }
 
 export function correctOpsJudgeRevision(payload, schoolId, opts = {}) {
+  const {
+    school_id: bodySchoolId,
+    context,
+    problem_id,
+    original_revision,
+    expected_judge_revision,
+    judge_revision,
+    request_id,
+  } = payload || {};
+  const resolvedSchoolId = schoolId ?? bodySchoolId;
   return api(
-    withQuery("/v2/ops/corrections", { school_id: schoolId }),
-    { method: "POST", json: payload, signal: opts.signal },
+    withQuery("/v2/ops/corrections", { school_id: resolvedSchoolId }),
+    {
+      method: "POST",
+      json: {
+        context,
+        problem_id,
+        original_revision,
+        expected_judge_revision,
+        judge_revision,
+        request_id: request_id || createRequestId(),
+      },
+      signal: opts.signal,
+    },
   );
 }
 

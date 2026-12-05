@@ -8,10 +8,22 @@ import {
   CONTESTS,
   INITIAL_SUBMISSIONS,
   CLASSROOMS,
+  INITIAL_PROBLEM_LISTS,
+  INITIAL_LEGACY_SUBMISSIONS,
+  INITIAL_CONTEST_INVITATIONS,
+  INITIAL_OPS_SUBMISSION,
   resolveUserLevel,
 } from "./data.js";
 import { mountCodeEditor } from "./ide-editor.js";
 import * as API from "./api.js";
+import {
+  importFiles,
+  parseMarkdownProblem,
+  buildDraftPayload,
+  exportProblemToJson,
+  slugifyProblemId,
+  MAX_DRAFT_PACKAGE_BYTES,
+} from "./problem-import.js";
 
 // ─── SVG Icon Helpers (single 16px stroke icon set, always aria-hidden) ───
 const ICONS = {
@@ -28,6 +40,7 @@ const ICONS = {
   close: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>`,
   chevron: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>`,
   star: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m8 2.1 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.2 4.4 13.1l.7-4-2.9-2.8 4-.6L8 2.1Z"/></svg>`,
+  wrench: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10.8 2.4a3.2 3.2 0 0 0-3.7 4.4L3 10.9a1.4 1.4 0 1 0 2 2l4.1-4.1a3.2 3.2 0 0 0 4.4-3.7l-1.9 1.9-1.7-.4-.4-1.7 1.3-2.5Z"/></svg>`,
   sidebarCollapse: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M11 6 9 8l2 2"/></svg>`,
   sidebarExpand: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M9.5 6 11.5 8l-2 2"/></svg>`,
 };
@@ -72,6 +85,7 @@ const VALID_VIEWS = [
   "create-assignment",
   "create-contest",
   "create-problem",
+  "ops",
   "auth",
 ];
 
@@ -104,6 +118,7 @@ const state = {
     problemError: null,
     ideClassId: null,
     ideAssignmentId: null,
+    ideIsHomework: false,
     selectedSampleId: null,
     sampleRunBusy: false,
     sampleRunResult: null,
@@ -114,6 +129,15 @@ const state = {
     submissionsNext: null,
     favorites: [],
     favoriteIds: new Set(),
+    problemLists: [],
+    problemListItems: {},
+    listsLoading: false,
+    listsError: null,
+    listsNotice: "",
+    legacyEntries: [],
+    legacyNext: null,
+    legacyLoading: false,
+    legacyError: null,
     rankings: [],
     rankingsNextOffset: null,
     rankingsLoading: false,
@@ -131,6 +155,7 @@ const state = {
     assignmentGrade: null,
     assignmentAnalysis: null,
     analysisBusy: false,
+    inspectorLearnerSubs: [],
     contests: [],
     contestsNext: null,
     contestsLoading: false,
@@ -138,12 +163,100 @@ const state = {
     contestDetail: null,
     contestProblems: [],
     contestScoreboard: null,
+    contestInvitations: [],
+    invitationsLoading: false,
+    invitationsError: null,
     contestRoomError: null,
     teacherProblems: [],
     teacherLoading: false,
+    revisionsByProblem: {},
+    authorNotice: "",
+    authorError: null,
+    authorBusy: false,
     authBusy: false,
     authRequestId: null,
     globalError: null,
+  },
+
+  // Round 6 module UI state (works in both Live & Demo fallback modes)
+  profileTab: "overview", // overview | lists | legacy
+  problemLists: INITIAL_PROBLEM_LISTS.map((l) => ({ ...l, problems: [...l.problems] })),
+  activeListKey: INITIAL_PROBLEM_LISTS[0]?.key || null,
+  newListKey: "",
+  newListTitle: "",
+  renameListTitle: "",
+  addProbToListId: "",
+  legacyInstance: "uoj-main",
+  legacySubmissions: INITIAL_LEGACY_SUBMISSIONS.map((s) => ({ ...s })),
+  contestInvitationsDemo: INITIAL_CONTEST_INVITATIONS.map((i) => ({ ...i })),
+
+  problemAuthorTab: "draft", // revisions | draft | import | similarity
+  problemImport: {
+    queue: [],
+    publishMode: "draft", // draft | scoped | public_now
+    mdText: "",
+    busy: false,
+    notice: "",
+    error: null,
+    caseDropNotice: "",
+    caseDropWarnings: [],
+  },
+  authorSelectedPid: null,
+  authorPubVisibility: "public_now",
+  authorPubAt: "",
+  authorRefPid: "P1014",
+  authorRefRev: "v1",
+  authorRefs: [{ language: "python3", source: "" }],
+  authorSim: {
+    leftPid: "P1014",
+    leftRev: "v1",
+    rightPid: "P1028",
+    rightRev: "v1",
+    lang: "python3",
+    leftOverride: "",
+    rightOverride: "",
+    result: null,
+    error: null,
+    busy: false,
+  },
+
+  rosterForm: {
+    schoolId: "demo-school",
+    academicYear: 2027,
+    grade: 10,
+    mode: "initialize", // initialize | regroup | promote
+    rows: [{ label: "1", students: "stu-1, stu-2", teachers: "teacher-1" }],
+    snapshot: null,
+    error: null,
+    notice: "",
+    busy: false,
+  },
+
+  ops: {
+    health: null,
+    healthError: null,
+    lookupId: INITIAL_OPS_SUBMISSION.submission_id,
+    schoolId: "",
+    sub: null,
+    lookupError: null,
+    lookupBusy: false,
+    rejudgeReqId: "",
+    rejudgeBusy: false,
+    rejudgeRes: null,
+    rejudgeError: null,
+    corrKind: "practice", // practice | assignment | contest
+    corrClassId: "",
+    corrAssignId: "",
+    corrContestId: "",
+    corrProblemId: "P1014",
+    corrOrigRev: "v1",
+    corrExpectedRev: "v1",
+    corrTargetRev: "v2",
+    corrReqId: "",
+    corrSchoolId: "",
+    corrBusy: false,
+    corrRes: null,
+    corrError: null,
   },
 
   // Mutable prototype stores (allow creating contests/assignments/problems locally)
@@ -228,12 +341,15 @@ const state = {
   // Create Problem Form (R2)
   problemForm: {
     id: "P1120",
+    revision: "v1",
     title: "",
     difficulty: "basic",
     tags: "模拟, 前缀和",
     timeLimitMs: 1000,
     memoryLimitMb: 256,
     visibility: "public",
+    judgeMode: "text", // text | checker | interactive
+    judgeSource: "",
     statement: "输入正整数 N 与长度为 N 的数组，输出满足条件的子区间计数。",
     sampleIn: "4\n1 2 3 4",
     sampleOut: "4",
@@ -315,6 +431,44 @@ function escapeHtml(str) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function copyTextSafe(text) {
+  const value = String(text ?? "");
+  const fallbackCopy = () => {
+    try {
+      const prev = document.activeElement;
+      const ta = document.createElement("textarea");
+      ta.value = value;
+      ta.setAttribute("readonly", "");
+      ta.setAttribute("aria-hidden", "true");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+      let ok = false;
+      try {
+        ok = document.execCommand("copy");
+      } catch {
+        ok = false;
+      }
+      document.body.removeChild(ta);
+      if (prev && typeof prev.focus === "function") {
+        try { prev.focus({ preventScroll: true }); } catch {}
+      }
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    return navigator.clipboard.writeText(value).then(() => true).catch(() => fallbackCopy());
+  }
+  return Promise.resolve(fallbackCopy());
 }
 
 function isLive() {
@@ -758,7 +912,9 @@ async function loadLiveProblemDetail(problemId = state.problemId) {
   try {
     let raw;
     if (state.ideContext === "assignment" && state.live.ideClassId && state.live.ideAssignmentId) {
-      raw = await API.getAssignmentProblem(state.live.ideClassId, state.live.ideAssignmentId);
+      raw = state.live.ideIsHomework
+        ? await API.getHomeworkProblem(state.live.ideClassId, state.live.ideAssignmentId)
+        : await API.getAssignmentProblem(state.live.ideClassId, state.live.ideAssignmentId);
     } else if (state.ideContext === "contest" && state.activeContestId) {
       raw = await API.getContestProblem(state.activeContestId, problemId);
     } else {
@@ -849,6 +1005,23 @@ async function loadLiveContestRoom(contestId = state.activeContestId) {
       title: p.title || p.problem_id,
     }));
     state.live.contestScoreboard = sbRes;
+    if (detail.isOrganizer) {
+      state.live.invitationsLoading = true;
+      state.live.invitationsError = null;
+      API.getContestInvitations(contestId)
+        .then((res) => {
+          state.live.contestInvitations = res?.invitations || [];
+        })
+        .catch((err) => {
+          state.live.invitationsError = formatApiErr(err);
+        })
+        .finally(() => {
+          state.live.invitationsLoading = false;
+          render();
+        });
+    } else {
+      state.live.contestInvitations = [];
+    }
   } catch (err) {
     state.live.contestRoomError = formatApiErr(err);
   }
@@ -927,6 +1100,13 @@ async function loadLiveSelectedAssignmentData(classId, itemId) {
   const isTeacher = state.live.viewer?.role === "teacher";
   try {
     if (item.kind === "homework") {
+      const hwDetail = await API.getHomework(classId, item.homeworkId).catch(() => null);
+      if (hwDetail) {
+        item.published = Boolean(hwDetail.published);
+        item.questions = hwDetail.questions || item.questions;
+        item.problems = hwDetail.definition?.problems || item.problems;
+        if (hwDetail.definition?.title) item.title = hwDetail.definition.title;
+      }
       if (isTeacher) {
         state.live.assignmentReport = await API.getHomeworkReport(classId, item.homeworkId).catch(() => null);
         const firstAid = item.questions?.[0]?.assignment_id;
@@ -937,6 +1117,12 @@ async function loadLiveSelectedAssignmentData(classId, itemId) {
         state.live.assignmentGrade = await API.getHomeworkGrade(classId, item.homeworkId).catch(() => null);
       }
     } else {
+      const asgnDetail = await API.getClassAssignment(classId, item.id).catch(() => null);
+      if (asgnDetail) {
+        item.problemId = asgnDetail.problem_id || item.problemId;
+        item.revision = asgnDetail.revision || item.revision;
+        if (asgnDetail.deadline) item.deadline = API.formatUnixTime(asgnDetail.deadline, { includeSeconds: true });
+      }
       if (isTeacher) {
         const [rep, ana] = await Promise.all([
           API.getAssignmentReport(classId, item.id).catch(() => null),
@@ -960,9 +1146,124 @@ async function loadLiveTeacherProblems() {
   try {
     const res = await API.listTeacherProblems({ limit: 50 });
     state.live.teacherProblems = res?.problems || [];
+    if (state.live.teacherProblems.length > 0 && !state.authorSelectedPid) {
+      state.authorSelectedPid = state.live.teacherProblems[0];
+      await loadLiveProblemRevisions(state.authorSelectedPid, { silent: true });
+    }
   } catch {}
   state.live.teacherLoading = false;
   render();
+}
+
+async function loadLiveProblemRevisions(problemId, { silent = false } = {}) {
+  if (!isLive() || !problemId) return;
+  state.live.authorError = null;
+  try {
+    const res = await API.listTeacherProblemRevisions(problemId, { limit: 50 });
+    state.live.revisionsByProblem[problemId] = res?.revisions || [];
+  } catch (err) {
+    state.live.authorError = formatApiErr(err);
+  }
+  if (!silent) render();
+}
+
+async function loadLiveProblemLists({ silent = false } = {}) {
+  if (!isLive() || !state.live.viewer) return;
+  state.live.listsLoading = true;
+  state.live.listsError = null;
+  if (!silent) render();
+  try {
+    const res = await API.listProblemLists({ limit: 50 });
+    state.live.problemLists = res?.lists || [];
+    if (state.live.problemLists.length > 0) {
+      if (!state.activeListKey || !state.live.problemLists.some((l) => l.key === state.activeListKey)) {
+        state.activeListKey = state.live.problemLists[0].key;
+      }
+      const active = state.live.problemLists.find((l) => l.key === state.activeListKey);
+      if (active) state.renameListTitle = active.title;
+      await loadLiveListProblems(state.activeListKey, { silent: true });
+    } else {
+      state.activeListKey = null;
+    }
+  } catch (err) {
+    state.live.listsError = formatApiErr(err);
+  } finally {
+    state.live.listsLoading = false;
+    if (!silent) render();
+  }
+}
+
+async function loadLiveListProblems(key, { silent = false } = {}) {
+  if (!isLive() || !key) return;
+  try {
+    const res = await API.listProblemListProblems(key, { limit: 100 });
+    state.live.problemListItems[key] = (res?.problems || []).map(normalizeLiveProblemSummary);
+  } catch (err) {
+    state.live.listsError = formatApiErr(err);
+  }
+  if (!silent) render();
+}
+
+async function loadLiveLegacySubmissions({ append = false } = {}) {
+  if (!isLive() || !state.live.viewer) return;
+  const instance = state.legacyInstance.trim();
+  if (!instance) {
+    state.live.legacyError = { message: "请填写历史实例标识（例如 uoj-main）。", requestId: null };
+    render();
+    return;
+  }
+  state.live.legacyLoading = true;
+  state.live.legacyError = null;
+  render();
+  try {
+    const res = await API.listMyLegacySubmissions({
+      instance,
+      before: append ? state.live.legacyNext : undefined,
+      limit: 25,
+    });
+    const entries = res?.entries || [];
+    state.live.legacyEntries = append ? [...state.live.legacyEntries, ...entries] : entries;
+    state.live.legacyNext = res?.next ?? null;
+  } catch (err) {
+    state.live.legacyError = formatApiErr(err);
+  } finally {
+    state.live.legacyLoading = false;
+    render();
+  }
+}
+
+async function loadLiveOpsHealth({ silent = false } = {}) {
+  if (!isLive()) {
+    state.ops.health = { ok: true, mode: "demo" };
+    state.ops.healthError = null;
+    if (!silent) render();
+    return;
+  }
+  state.ops.healthError = null;
+  try {
+    await API.checkHealth();
+    state.ops.health = { ok: true, checkedAt: API.formatUnixTime(Math.floor(Date.now() / 1000), { includeSeconds: true }) };
+  } catch (err) {
+    state.ops.health = { ok: false };
+    state.ops.healthError = formatApiErr(err);
+  }
+  if (!silent) render();
+}
+
+async function refreshLiveSampleRun(jobId) {
+  if (!isLive() || !jobId || state.live.sampleRunBusy) return;
+  state.live.sampleRunBusy = true;
+  state.live.sampleRunError = null;
+  render();
+  try {
+    const res = await API.getSampleRun(jobId);
+    state.live.sampleRunResult = res;
+  } catch (err) {
+    state.live.sampleRunError = formatApiErr(err);
+  } finally {
+    state.live.sampleRunBusy = false;
+    render();
+  }
 }
 
 async function loadLiveDataForCurrentView() {
@@ -981,6 +1282,8 @@ async function loadLiveDataForCurrentView() {
     await loadLiveClassesAndAssignments();
   } else if (state.view === "create-problem") {
     await loadLiveTeacherProblems();
+  } else if (state.view === "ops") {
+    await loadLiveOpsHealth();
   } else if (state.view === "profile" && state.live.viewer) {
     const [prof, subs, favs, pref] = await Promise.all([
       API.getMyProfile().catch(() => null),
@@ -1001,6 +1304,7 @@ async function loadLiveDataForCurrentView() {
       state.live.rankingDisplayName = pref.display_name ?? null;
       state.live.rankingPrefInput = state.live.rankingDisplayName || state.live.viewer.id;
     }
+    await loadLiveProblemLists({ silent: true });
     render();
   } else if (state.view === "home") {
     await hydrateLiveInitialData();
@@ -1114,11 +1418,17 @@ async function runLiveSubmission() {
   try {
     let receipt;
     if (state.ideContext === "assignment" && state.live.ideClassId && state.live.ideAssignmentId) {
-      receipt = await API.submitAssignment(state.live.ideClassId, state.live.ideAssignmentId, {
-        language: apiLang,
-        source,
-        idempotencyKey: pending.requestId,
-      });
+      receipt = state.live.ideIsHomework
+        ? await API.submitHomeworkProblem(state.live.ideClassId, state.live.ideAssignmentId, {
+            language: apiLang,
+            source,
+            idempotencyKey: pending.requestId,
+          })
+        : await API.submitAssignment(state.live.ideClassId, state.live.ideAssignmentId, {
+            language: apiLang,
+            source,
+            idempotencyKey: pending.requestId,
+          });
     } else if (state.ideContext === "contest" && state.activeContestId) {
       receipt = await API.submitContestProblem(state.activeContestId, problem.id, {
         revision: problem.version,
@@ -2204,9 +2514,17 @@ function renderLiveSampleRunHtml() {
         <div class="sample-run-box__meta">
           <span>样例试跑 <span class="cell-code">${escapeHtml(run.sample_id || "")}</span></span>
           <span class="rule-badge ${(VERDICTS[vCode] || VERDICTS.NONE).cls}">${escapeHtml(vLabel)}</span>
+          ${run.judge_mode ? `<code class="inline-code-pill">${escapeHtml(run.judge_mode)}</code>` : ""}
           ${run.first_different_line ? `<span class="sample-run-box__diff-note">Line ${run.first_different_line}</span>` : ""}
         </div>
-        ${run.job_id ? `<span class="cell-code">${escapeHtml(run.job_id)}</span>` : ""}
+        ${
+          run.job_id
+            ? `<div style="display: inline-flex; align-items: center; gap: var(--space-xs);">
+                <code class="inline-code-pill">${escapeHtml(run.job_id)}</code>
+                <button class="btn btn--quiet" type="button" data-action="refresh-sample-run" data-job-id="${escapeHtml(run.job_id)}">刷新结果</button>
+              </div>`
+            : ""
+        }
       </div>
       <div class="sample-diff-grid">
         <div class="sample-diff-col">
@@ -3052,10 +3370,47 @@ function renderLiveContestRoomView(contest) {
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "problems"}" data-ctab="problems">赛题 <span class="tab__count">${probs.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "scoreboard"}" data-ctab="scoreboard">${sb?.frozen ? "榜单（封榜中）" : "榜单"} <span class="tab__count">${rows.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "submissions"}" data-ctab="submissions">我的提交 <span class="tab__count">${mySubs.length}</span></button>
+      ${
+        contest.isOrganizer
+          ? `<button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "invitations"}" data-ctab="invitations">受邀确认 <span class="tab__count">${state.live.contestInvitations.length}</span></button>`
+          : ""
+      }
     </div>
 
     ${
-      state.contestTab === "scoreboard"
+      state.contestTab === "invitations" && contest.isOrganizer
+        ? `
+      ${renderApiBanner(state.live.invitationsError)}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>待确认账号</th>
+              <th>状态</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              state.live.contestInvitations.length === 0
+                ? `<tr><td colspan="3">当前暂无待确认的受邀选手。</td></tr>`
+                : state.live.contestInvitations
+                    .map(
+                      (learnerId) => `
+                  <tr>
+                    <td class="cell-code">${escapeHtml(learnerId)}</td>
+                    <td><span class="rule-badge verdict--partial">待确认</span></td>
+                    <td class="num"><button class="btn btn--primary" type="button" data-confirm-invitation="${escapeHtml(learnerId)}" data-contest-id="${escapeHtml(contest.id)}">确认资格</button></td>
+                  </tr>
+                `
+                    )
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+    `
+        : state.contestTab === "scoreboard"
         ? rows.length === 0
           ? `<section class="state-panel" role="status"><h2>暂无榜单记录</h2><p>开赛并产生有效提交后将实时更新。</p></section>`
           : `
@@ -3230,11 +3585,49 @@ function renderContestRoomView() {
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "problems"}" data-ctab="problems">比赛题目 <span class="tab__count">${contest.problems.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "scoreboard"}" data-ctab="scoreboard">${contest.status === "frozen" && mode === "frozen" ? "实时公开榜（封榜中）" : "ACM 榜单"} <span class="tab__count">${rows.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "submissions"}" data-ctab="submissions">我的赛时提交 <span class="tab__count">${contest.mySubmissions.length}</span></button>
+      ${
+        persona.isTeacher
+          ? `<button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "invitations"}" data-ctab="invitations">受邀确认 <span class="tab__count">${state.contestInvitationsDemo.filter((x) => x.status === "pending").length}</span></button>`
+          : ""
+      }
     </div>
 
     ${
       statePanel ||
-      (state.contestTab === "scoreboard"
+      (state.contestTab === "invitations" && persona.isTeacher
+        ? `
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>受邀账号</th>
+                  <th>状态</th>
+                  <th class="num">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${state.contestInvitationsDemo
+                  .map(
+                    (inv) => `
+                  <tr>
+                    <td class="cell-code">${escapeHtml(inv.learner_id)}</td>
+                    <td><span class="rule-badge ${inv.status === "confirmed" ? "verdict--ac" : "verdict--partial"}">${inv.status === "confirmed" ? "已确认" : "待确认"}</span></td>
+                    <td class="num">
+                      ${
+                        inv.status === "confirmed"
+                          ? `<span class="user-level__tier">已完成</span>`
+                          : `<button class="btn btn--primary" type="button" data-confirm-invitation="${escapeHtml(inv.learner_id)}" data-contest-id="${escapeHtml(contest.id)}">确认资格</button>`
+                      }
+                    </td>
+                  </tr>
+                `
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        `
+        : state.contestTab === "scoreboard"
         ? rows.length === 0
           ? `
           <section class="state-panel" role="status">
@@ -3703,7 +4096,8 @@ function renderCreateAssignmentView() {
           </p>
 
           <div class="form-actions">
-            <button class="btn btn--primary" type="submit">新建作业</button>
+            <button class="btn btn--primary" type="submit">新建并发布</button>
+            <button class="btn" type="button" data-action="save-hw-draft">保存为草稿</button>
             ${
               f.createdId
                 ? `<button class="btn" type="button" data-open-assignment="${escapeHtml(f.createdId)}" data-open-class="${escapeHtml(f.classroomId)}">查看核分表</button>`
@@ -3752,42 +4146,757 @@ function renderCreateAssignmentView() {
   `;
 }
 
-// ─── View 8: Create Problem Form (R2 Authoring) ───────────────────────────
+let importUidCounter = 1;
+
+function formatBytesSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function triggerJsonDownload(filename, jsonString) {
+  try {
+    const blob = new Blob([jsonString], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {}
+}
+
+function applyImportItemToForm(item) {
+  if (!item) return;
+  const f = state.problemForm;
+  f.id = item.problem_id || f.id;
+  f.revision = item.revision || "v1";
+  f.title = item.title || "";
+  f.difficulty = item.difficulty || "basic";
+  f.tags = (item.tags || []).join(", ");
+  f.timeLimitMs = item.limits?.time_ms || 1000;
+  f.memoryLimitMb = item.limits?.memory_mib || 256;
+  f.statement = item.statement || "";
+  f.sampleIn = item.samples?.[0]?.input || "";
+  f.sampleOut = item.samples?.[0]?.expected || "";
+  f.hiddenCases = (item.hidden_cases || []).length > 0
+    ? item.hidden_cases.map((c) => ({ input: c.input ?? "", expected: c.expected ?? "" }))
+    : [{ input: "", expected: "" }];
+  if (item.judgeMode === "checker") {
+    f.judgeMode = "checker";
+    f.judgeSource = item.checkerSource || "";
+  } else if (item.judgeMode === "interactive") {
+    f.judgeMode = "interactive";
+    f.judgeSource = item.interactorSource || "";
+  } else {
+    f.judgeMode = "text";
+    f.judgeSource = "";
+  }
+  f.error = "";
+  state.problemAuthorTab = "draft";
+  state.live.authorNotice = `已将「${item.title || item.problem_id}」载入草稿编辑器。`;
+  render();
+}
+
+function enqueueImportedItems(items, extraWarnings = []) {
+  const imp = state.problemImport;
+  const usedIds = new Set(
+    imp.queue
+      .map((q) => String(q.item?.problem_id || "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const ensureUniqueId = (rawId) => {
+    const base = String(rawId || "").trim().slice(0, 64) || `prob-${importUidCounter}`;
+    if (!usedIds.has(base.toLowerCase())) {
+      usedIds.add(base.toLowerCase());
+      return base;
+    }
+    let suffix = 2;
+    while (suffix < 10000) {
+      const tag = `-${suffix}`;
+      const candidate = `${base.slice(0, 64 - tag.length)}${tag}`;
+      if (!usedIds.has(candidate.toLowerCase())) {
+        usedIds.add(candidate.toLowerCase());
+        return candidate;
+      }
+      suffix += 1;
+    }
+    const fallback = `${base.slice(0, 56)}-${importUidCounter}`;
+    usedIds.add(fallback.toLowerCase());
+    return fallback;
+  };
+
+  for (const rawItem of items) {
+    const item = { ...rawItem };
+    const initialId = item.problem_id
+      ? String(item.problem_id).trim()
+      : slugifyProblemId(item.title || `prob-${importUidCounter}`, `prob-${importUidCounter}`);
+    item.problem_id = ensureUniqueId(initialId);
+    imp.queue.push({
+      uid: `imp-${importUidCounter++}`,
+      selected: !item.oversize,
+      status: "pending",
+      statusMsg: "",
+      item,
+    });
+  }
+  imp.error = null;
+  if (items.length > 0) {
+    const warnSuffix = extraWarnings.length > 0 ? `（提醒：${extraWarnings.join("；")}）` : "";
+    imp.notice = `已解析并加入 ${items.length} 道待导入题目${warnSuffix}`;
+  } else if (extraWarnings.length > 0) {
+    imp.notice = extraWarnings.join("；");
+  }
+}
+
+async function handleImportDropOrPick(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  const imp = state.problemImport;
+  imp.busy = true;
+  imp.error = null;
+  imp.notice = "";
+  render();
+  try {
+    const res = await importFiles(fileList);
+    const items = [...(res.items || [])];
+    if (
+      items.length === 0 &&
+      res.looseCases &&
+      ((res.looseCases.hidden_cases || []).length > 0 || (res.looseCases.samples || []).length > 0)
+    ) {
+      const lc = res.looseCases;
+      const pid = slugifyProblemId(`testdata-${importUidCounter}`, `testdata-${importUidCounter}`);
+      const estBytes = JSON.stringify(lc).length;
+      items.push({
+        problem_id: pid,
+        revision: "v1",
+        title: `导入测试数据包 ${pid}`,
+        statement: "请补充题目描述与输入输出格式说明。",
+        difficulty: "unrated",
+        tags: [],
+        limits: { time_ms: 1000, memory_mib: 256 },
+        samples: lc.samples || [],
+        hidden_cases: lc.hidden_cases || [],
+        subtasks: lc.subtasks || [],
+        judgeMode: "text",
+        checkerSource: null,
+        interactorSource: null,
+        references: [],
+        orphans: lc.orphans || [],
+        warnings: lc.warnings || [],
+        sourceFormat: "testdata",
+        sourceFile: `${fileList.length} files`,
+        isTestdataOnly: true,
+        sizeBytes: estBytes,
+        oversize: estBytes > MAX_DRAFT_PACKAGE_BYTES,
+      });
+    }
+    enqueueImportedItems(items, res.warnings || []);
+  } catch (err) {
+    imp.error = { message: err?.message || "解析文件失败，请检查文件格式。", requestId: null };
+  } finally {
+    imp.busy = false;
+    render();
+  }
+}
+
+async function handleCaseFilesDropOrPick(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  const imp = state.problemImport;
+  const f = state.problemForm;
+  imp.caseDropNotice = "";
+  imp.caseDropWarnings = [];
+  try {
+    const res = await importFiles(fileList);
+    let pairedHidden = [];
+    let pairedSamples = [];
+    let orphans = [];
+    let warnings = [...(res.warnings || [])];
+
+    if (res.looseCases) {
+      pairedHidden = res.looseCases.hidden_cases || [];
+      pairedSamples = res.looseCases.samples || [];
+      orphans = res.looseCases.orphans || [];
+      warnings = [...warnings, ...(res.looseCases.warnings || [])];
+    } else if (res.items && res.items.length > 0) {
+      for (const it of res.items) {
+        pairedHidden.push(...(it.hidden_cases || []));
+        pairedSamples.push(...(it.samples || []));
+        orphans.push(...(it.orphans || []));
+        warnings.push(...(it.warnings || []));
+      }
+    }
+
+    if (pairedHidden.length > 0) {
+      const existing = f.hiddenCases || [];
+      const isSingleEmpty = existing.length === 1 && !existing[0].input && !existing[0].expected;
+      const mapped = pairedHidden.map((c) => ({ input: c.input ?? "", expected: c.expected ?? "" }));
+      f.hiddenCases = isSingleEmpty ? mapped : [...existing, ...mapped];
+    }
+    if (pairedSamples.length > 0 && !f.sampleIn.trim() && !f.sampleOut.trim()) {
+      f.sampleIn = pairedSamples[0].input ?? "";
+      f.sampleOut = pairedSamples[0].expected ?? "";
+    }
+
+    const parts = [];
+    if (pairedHidden.length > 0) parts.push(`已自动配对新增 ${pairedHidden.length} 组隐藏测试点`);
+    if (pairedSamples.length > 0) parts.push(`识别 ${pairedSamples.length} 组样例`);
+    imp.caseDropNotice = parts.length > 0 ? parts.join("，") : "未识别到可配对的 .in / .out / .ans 测试点。";
+    const uniqOrphans = [...new Set(orphans)];
+    if (uniqOrphans.length > 0) {
+      warnings.push(`未配对孤立文件：${uniqOrphans.join(", ")}`);
+    }
+    imp.caseDropWarnings = [...new Set(warnings)];
+  } catch (err) {
+    imp.caseDropWarnings = [err?.message || "测试文件解析失败。"];
+  }
+  render();
+}
+
+async function runBatchImport() {
+  const imp = state.problemImport;
+  if (imp.busy) return;
+  const targets = imp.queue.filter((q) => q.selected && !q.item.oversize);
+  if (targets.length === 0) {
+    imp.error = { message: "请至少勾选 1 道未超限的题目。", requestId: null };
+    render();
+    return;
+  }
+  imp.busy = true;
+  imp.error = null;
+  imp.notice = "";
+  render();
+
+  let okCount = 0;
+  let failCount = 0;
+  const pubMode = imp.publishMode || "draft";
+
+  for (const row of targets) {
+    const item = row.item;
+    const pid = (item.problem_id || "").trim();
+    const rev = (item.revision || "v1").trim() || "v1";
+    if (!pid) {
+      row.status = "error";
+      row.statusMsg = "题号不能为空";
+      failCount += 1;
+      render();
+      continue;
+    }
+
+    if (isLive()) {
+      row.status = "importing";
+      row.statusMsg = "";
+      render();
+      try {
+        const draftPayload = buildDraftPayload(item);
+        await API.saveTeacherProblemDraft(pid, rev, draftPayload);
+        if (item.judgeMode === "checker" && item.checkerSource) {
+          await API.setTeacherProblemDraftJudge(pid, rev, { mode: "checker", source: item.checkerSource });
+        } else if (item.judgeMode === "interactive" && item.interactorSource) {
+          await API.setTeacherProblemDraftJudge(pid, rev, { mode: "interactive", source: item.interactorSource });
+        }
+        if (Array.isArray(item.references) && item.references.length > 0) {
+          await API.saveTeacherProblemReferences(pid, rev, item.references).catch(() => {});
+        }
+        if (pubMode !== "draft") {
+          await API.publishTeacherProblemDraft(pid, rev, { visibility: pubMode });
+          row.status = "published";
+          row.statusMsg = pubMode === "public_now" ? "已公开发布" : "已发布为私题";
+        } else {
+          row.status = "saved";
+          row.statusMsg = "已保存草稿";
+        }
+        okCount += 1;
+      } catch (err) {
+        row.status = "error";
+        row.statusMsg = formatApiErr(err).message;
+        failCount += 1;
+      }
+      render();
+    } else {
+      const existingIdx = state.problems.findIndex((p) => p.id === pid);
+      const demoProb = {
+        id: pid,
+        version: rev,
+        title: item.title || pid,
+        difficulty: item.difficulty || "unrated",
+        tags: item.tags?.length ? [...item.tags] : ["导入"],
+        status: "NONE",
+        timeLimitMs: item.limits?.time_ms || 1000,
+        memoryLimitMb: item.limits?.memory_mib || 256,
+        acceptedCount: 0,
+        attemptCount: 0,
+        statement: String(item.statement || "").split(/\n{2,}/).filter(Boolean),
+        sampleIn: item.samples?.[0]?.input || "",
+        sampleOut: item.samples?.[0]?.expected || "",
+        starterPython: "# 在此编写你的 Python 3 解法\nimport sys\n",
+        starterCpp: "#include <iostream>\nusing namespace std;\nint main() { return 0; }\n",
+      };
+      if (existingIdx >= 0) state.problems[existingIdx] = demoProb;
+      else state.problems.unshift(demoProb);
+      row.status = pubMode === "draft" ? "saved" : "published";
+      row.statusMsg = pubMode === "draft" ? "原型已存草稿" : "原型已发布";
+      okCount += 1;
+    }
+  }
+
+  imp.busy = false;
+  imp.notice = `批量导入完成：成功 ${okCount} 题${failCount > 0 ? `，失败 ${failCount} 题` : ""}。`;
+  if (isLive() && okCount > 0) {
+    await Promise.all([loadLiveTeacherProblems(), loadLiveProblems({ append: false, silent: true })]);
+  }
+  render();
+}
+
+async function exportRevisionToJson(pid, rev, isPublished) {
+  try {
+    let obj;
+    if (isLive()) {
+      const detail = isPublished
+        ? await API.getTeacherProblemRevision(pid, rev)
+        : await API.getTeacherProblemDraft(pid, rev);
+      const refsRes = await API.getTeacherProblemReferences(pid, rev).catch(() => null);
+      const p = detail?.problem || {};
+      obj = {
+        problem_id: p.problem_id || pid,
+        revision: p.revision || rev,
+        title: p.title || pid,
+        statement: p.statement || "",
+        difficulty: p.difficulty || "unrated",
+        tags: p.tags || [],
+        limits: p.limits || { time_ms: 1000, memory_mib: 256 },
+        samples: p.samples || [],
+        hidden_cases: detail?.hidden_cases || [],
+        subtasks: detail?.subtasks || [],
+        checker_source: detail?.checker_source ?? null,
+        interactor_source: detail?.interactor_source ?? null,
+        references: refsRes?.references || [],
+      };
+    } else {
+      const p = getProblem(pid);
+      obj = {
+        problem_id: p.id,
+        revision: rev || p.version || "v1",
+        title: p.title,
+        statement: (p.statement || []).join("\n\n"),
+        difficulty: p.difficulty,
+        tags: p.tags || [],
+        limits: { time_ms: p.timeLimitMs || 1000, memory_mib: p.memoryLimitMb || 256 },
+        samples: [{ id: "s1", input: p.sampleIn || "", expected: p.sampleOut || "" }],
+        hidden_cases: [{ input: p.sampleIn || "", expected: p.sampleOut || "" }],
+      };
+    }
+    const json = exportProblemToJson(obj);
+    triggerJsonDownload(`${pid}-${rev || "v1"}.codenexus.json`, json);
+    state.live.authorNotice = `已导出 ${pid} (${rev || "v1"}) JSON 题包。`;
+    render();
+  } catch (err) {
+    state.live.authorError = formatApiErr(err);
+    render();
+  }
+}
+
+// ─── View 8: Teacher Problem Authoring (Revisions / Draft & Judge / Import / Similarity) ──
 function renderCreateProblemView() {
   const persona = getPersona();
+  const liveMode = isLive();
   if (!persona.isTeacher) {
     return `
       <header class="page-head">
         <div class="page-head__title">
-          <h1>新建题目</h1>
-          <p class="page-head__sub">仅任课教师与题库维护者可创建编程题并管理隐藏测试数据。</p>
+          <h1>出题与版本管理</h1>
+          <p class="page-head__sub">仅任课教师与题库维护者可创建编程题、配置判题模式与参考解查重。</p>
         </div>
       </header>
       <section class="state-panel" role="status">
         <h2>当前角色无出题权限</h2>
-        <p>请切换为「任课教师」视角预览题目发布与版本管理表单。</p>
-        <button class="btn btn--primary" type="button" data-switch-persona="teacher">切换为任课教师视角</button>
+        <p>${liveMode ? "请使用教师账号登录后访问出题与查重工作台。" : "请切换为「任课教师」视角预览题目发布与版本管理表单。"}</p>
+        ${liveMode ? `<button class="btn btn--primary" type="button" data-nav="auth">前往登录</button>` : `<button class="btn btn--primary" type="button" data-switch-persona="teacher">切换为任课教师视角</button>`}
       </section>
     `;
   }
 
-  const statePanel = renderDataStatePanel("新建题目");
+  const statePanel = liveMode ? null : renderDataStatePanel("出题与版本管理");
   const f = state.problemForm;
+  const tab = state.problemAuthorTab;
+  const teacherProbs = liveMode ? state.live.teacherProblems : state.problems.map((p) => p.id);
+  const selectedPid = state.authorSelectedPid || teacherProbs[0] || f.id;
+  const revisions = liveMode
+    ? (state.live.revisionsByProblem[selectedPid] || [])
+    : [
+        { revision: "v1.0", title: getProblem(selectedPid).title, published: true, public_at: 1730000000 },
+        { revision: "v1.1", title: `${getProblem(selectedPid).title}（草稿）`, published: false, public_at: null },
+      ];
+  const sim = state.authorSim;
+  const simStatusMap = {
+    structural_candidate: { label: "结构高度疑似", cls: "verdict--wa" },
+    weak_evidence: { label: "弱结构证据", cls: "verdict--partial" },
+    insufficient_evidence: { label: "证据不足", cls: "verdict--none" },
+  };
+  const simSt = sim.result ? (simStatusMap[sim.result.status] || { label: sim.result.status || "—", cls: "verdict--none" }) : null;
+  const best = sim.result?.best_match || null;
 
   return `
     <header class="page-head">
       <div class="page-head__title">
-        <h1>新建题目</h1>
-        <p class="page-head__sub">版本锁定 / 沙箱隔离测试</p>
+        <h1>出题与版本管理</h1>
+        <p class="page-head__sub">版本锁定 / 自定义判题 / 参考解结构查重</p>
       </div>
       <div class="page-head__actions">
         <button class="btn" type="button" data-nav="problems">公开题库</button>
       </div>
     </header>
 
+    <div class="tablist" role="tablist" aria-label="教师出题功能切换">
+      <button class="tab" type="button" role="tab" aria-selected="${tab === "revisions"}" data-author-tab="revisions">我的题目与版本 <span class="tab__count">${teacherProbs.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${tab === "draft"}" data-author-tab="draft">编辑草稿与发布</button>
+      <button class="tab" type="button" role="tab" aria-selected="${tab === "import"}" data-author-tab="import">快捷导入 <span class="tab__count">${state.problemImport.queue.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${tab === "similarity"}" data-author-tab="similarity">参考解与查重</button>
+    </div>
+
+    ${renderApiBanner(state.live.authorError)}
+    ${state.live.authorNotice ? `<div class="api-banner api-banner--ok" role="status">${escapeHtml(state.live.authorNotice)}</div>` : ""}
+
     ${
       statePanel ||
-      `
+      (tab === "revisions"
+        ? `
+      <div class="split-panel-layout">
+        <aside class="split-panel-side" aria-label="我的题目列表">
+          <h2 style="margin-bottom: var(--space-xs);">已创建题目</h2>
+          ${
+            teacherProbs.length === 0
+              ? `<p class="page-head__sub">暂无题目，请先在「编辑草稿与发布」创建。</p>`
+              : `
+            <div class="list-nav">
+              ${teacherProbs
+                .map(
+                  (pid) => `
+                <button class="list-nav-item" type="button" data-select-author-pid="${escapeHtml(pid)}" aria-current="${selectedPid === pid ? "true" : "false"}">
+                  <span class="cell-code">${escapeHtml(pid)}</span>
+                </button>
+              `
+                )
+                .join("")}
+            </div>
+          `
+          }
+        </aside>
+
+        <section class="split-panel-main" aria-label="版本列表与可见性管理">
+          <div class="ai-action-row" style="margin-bottom: var(--space-sm);">
+            <h2>版本列表 <code class="inline-code-pill">${escapeHtml(selectedPid || "—")}</code></h2>
+            <div class="ai-action-row__controls">
+              <label for="author-pub-vis" class="visually-hidden">目标可见性</label>
+              <select id="author-pub-vis" class="field-select">
+                <option value="public_now" ${state.authorPubVisibility === "public_now" ? "selected" : ""}>立即公开 (public_now)</option>
+                <option value="scoped" ${state.authorPubVisibility === "scoped" ? "selected" : ""}>仅授权范围 (scoped)</option>
+                <option value="public_at" ${state.authorPubVisibility === "public_at" ? "selected" : ""}>定时公开 (public_at)</option>
+              </select>
+              ${
+                state.authorPubVisibility === "public_at"
+                  ? `<input id="author-pub-at" class="field-input" type="text" value="${escapeHtml(state.authorPubAt)}" placeholder="YYYY-MM-DD HH:MM" aria-label="定时公开时间">`
+                  : ""
+              }
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>版本</th>
+                  <th>标题</th>
+                  <th>发布状态</th>
+                  <th class="hide-sm">公开时间</th>
+                  <th class="num">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  revisions.length === 0
+                    ? `<tr><td colspan="5">该题目暂无版本记录。</td></tr>`
+                    : revisions
+                        .map(
+                          (r) => `
+                      <tr>
+                        <td class="cell-code">${escapeHtml(r.revision)}</td>
+                        <td>${escapeHtml(r.title || selectedPid)}</td>
+                        <td><span class="rule-badge ${r.published ? "verdict--ac" : "verdict--partial"}">${r.published ? "已发布" : "草稿"}</span></td>
+                        <td class="cell-code hide-sm">${r.public_at ? API.formatUnixTime(r.public_at) : "—"}</td>
+                        <td class="num">
+                          <span style="display: inline-flex; gap: var(--space-2xs); flex-wrap: wrap; justify-content: flex-end;">
+                            <button class="btn btn--quiet" type="button" data-load-author-rev="${escapeHtml(r.revision)}" data-author-pid="${escapeHtml(selectedPid)}" data-is-published="${r.published ? "1" : "0"}">载入编辑</button>
+                            <button class="btn btn--quiet" type="button" data-export-author-rev="${escapeHtml(r.revision)}" data-author-pid="${escapeHtml(selectedPid)}" data-is-published="${r.published ? "1" : "0"}">导出 JSON</button>
+                            ${
+                              r.published
+                                ? `<button class="btn" type="button" data-update-pub="${escapeHtml(r.revision)}" data-author-pid="${escapeHtml(selectedPid)}">更新可见性</button>`
+                                : ""
+                            }
+                          </span>
+                        </td>
+                      </tr>
+                    `
+                        )
+                        .join("")
+                }
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    `
+        : tab === "import"
+        ? (() => {
+            const imp = state.problemImport;
+            const selectedCount = imp.queue.filter((q) => q.selected && !q.item.oversize).length;
+            const statusLabels = {
+              pending: { text: "待导入", cls: "verdict--none" },
+              importing: { text: "导入中", cls: "verdict--partial" },
+              saved: { text: "已保存", cls: "verdict--ac" },
+              published: { text: "已发布", cls: "verdict--ac" },
+              error: { text: "失败", cls: "verdict--wa" },
+            };
+            return `
+      ${renderApiBanner(imp.error)}
+      ${imp.notice ? `<div class="api-banner api-banner--ok" role="status">${escapeHtml(imp.notice)}</div>` : ""}
+
+      <div class="import-grid">
+        <div class="dropzone" id="import-dropzone" role="region" aria-label="题包文件拖放区">
+          <strong class="dropzone__title">拖入题包或批量测试文件</strong>
+          <p class="dropzone__hint">支持 Hydro / UOJ 压缩包 (.zip)、FreeProblemSet (.xml)、CodeNexus (.json)、Markdown (.md) 或多组 .in / .out / .ans 测试数据。单题上限 16 MiB。</p>
+          <div class="dropzone__actions">
+            <input id="import-file-input" class="visually-hidden" type="file" multiple accept=".zip,.xml,.json,.md,.in,.out,.ans,.txt">
+            <label class="btn btn--primary" for="import-file-input">选择文件</label>
+          </div>
+        </div>
+
+        <div class="import-md-panel">
+          <div class="form-field">
+            <label for="import-md-input">粘贴 Markdown 题面快速识别</label>
+            <textarea id="import-md-input" class="field-textarea" placeholder="# 题目名称&#10;时间限制: 1000ms&#10;内存限制: 256MB&#10;标签: 模拟, 前缀和&#10;&#10;题目描述内容...&#10;&#10;## 样例输入&#10;\`\`\`&#10;1&#10;\`\`\`&#10;## 样例输出&#10;\`\`\`&#10;2&#10;\`\`\`">${escapeHtml(imp.mdText)}</textarea>
+          </div>
+          <div class="form-actions" style="padding-top: 0;">
+            <button class="btn btn--primary" type="button" data-action="import-parse-md">识别并加入清单</button>
+            <button class="btn" type="button" data-action="import-md-to-form">直接填入表单</button>
+          </div>
+        </div>
+      </div>
+
+      <section class="import-queue" aria-label="待导入题目预览清单">
+        <div class="import-queue__bar">
+          <h2>待导入清单 (${imp.queue.length})</h2>
+          <div class="import-queue__controls">
+            <label for="import-publish-mode" class="visually-hidden">批量发布策略</label>
+            <select id="import-publish-mode" class="field-select">
+              <option value="draft" ${imp.publishMode === "draft" ? "selected" : ""}>仅保存草稿</option>
+              <option value="scoped" ${imp.publishMode === "scoped" ? "selected" : ""}>发布为班级私题 (scoped)</option>
+              <option value="public_now" ${imp.publishMode === "public_now" ? "selected" : ""}>立即公开发布 (public_now)</option>
+            </select>
+            <button class="btn btn--primary" type="button" data-action="run-batch-import" ${imp.busy || selectedCount === 0 ? "disabled" : ""}>${imp.busy ? "导入中…" : `一键导入已选题目 (${selectedCount})`}</button>
+            <button class="btn btn--quiet" type="button" data-action="clear-import-queue" ${imp.busy || imp.queue.length === 0 ? "disabled" : ""}>清空清单</button>
+          </div>
+        </div>
+
+        ${
+          imp.queue.length === 0
+            ? `<section class="state-panel" role="status"><h2>尚未加入待导入题目</h2><p>可在上方拖入 .zip / .xml / .json / .md 文件，或在右侧粘贴 Markdown 题面进行预检。</p></section>`
+            : `
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>选</th>
+                  <th>题号 (problem_id)</th>
+                  <th>标题与来源</th>
+                  <th>难度</th>
+                  <th class="num hide-sm">样例 / 隐藏 / 参考解</th>
+                  <th class="num hide-sm">体积</th>
+                  <th>状态</th>
+                  <th class="num">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${imp.queue
+                  .map((q) => {
+                    const it = q.item;
+                    const st = statusLabels[q.status] || statusLabels.pending;
+                    const orphanText = (it.orphans || []).length > 0 ? `孤立文件：${it.orphans.join(", ")}` : "";
+                    const warnText = (it.warnings || []).join("；");
+                    return `
+                    <tr>
+                      <td><input type="checkbox" data-import-toggle="${escapeHtml(q.uid)}" ${q.selected ? "checked" : ""} ${it.oversize ? "disabled" : ""} aria-label="选择 ${escapeHtml(it.problem_id)}"></td>
+                      <td>
+                        <input class="field-input import-id-input" type="text" data-import-pid="${escapeHtml(q.uid)}" value="${escapeHtml(it.problem_id)}" aria-label="题号">
+                      </td>
+                      <td>
+                        <div style="display: flex; flex-direction: column; gap: 2px;">
+                          <span><strong>${escapeHtml(it.title || it.problem_id)}</strong> <code class="inline-code-pill">${escapeHtml(it.sourceFormat || "import")}</code></span>
+                          ${it.oversize ? `<span class="import-warn import-warn--error">超过 16 MiB 草稿体积上限，无法直接导入</span>` : ""}
+                          ${orphanText ? `<span class="import-warn">${escapeHtml(orphanText)}</span>` : ""}
+                          ${warnText ? `<span class="import-warn">${escapeHtml(warnText)}</span>` : ""}
+                          ${q.status === "error" && q.statusMsg ? `<span class="import-warn import-warn--error">${escapeHtml(q.statusMsg)}</span>` : ""}
+                        </div>
+                      </td>
+                      <td>
+                        <select class="field-select import-diff-select" data-import-diff="${escapeHtml(q.uid)}" aria-label="难度档位">
+                          ${Object.values(DIFFICULTIES)
+                            .map((d) => `<option value="${d.key}" ${it.difficulty === d.key ? "selected" : ""}>${d.label}</option>`)
+                            .join("")}
+                        </select>
+                      </td>
+                      <td class="num cell-code hide-sm">${(it.samples || []).length} / ${(it.hidden_cases || []).length} / ${(it.references || []).length}</td>
+                      <td class="num hide-sm"><span class="cell-code ${it.oversize ? "import-warn--error" : ""}">${formatBytesSize(it.sizeBytes)}</span></td>
+                      <td><span class="rule-badge ${st.cls}">${escapeHtml(st.text)}</span></td>
+                      <td class="num">
+                        <span style="display: inline-flex; gap: var(--space-2xs);">
+                          <button class="btn btn--quiet" type="button" data-import-to-form="${escapeHtml(q.uid)}">载入表单</button>
+                          <button class="btn btn--quiet" type="button" data-import-remove="${escapeHtml(q.uid)}">移除</button>
+                        </span>
+                      </td>
+                    </tr>
+                  `;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        `
+        }
+      </section>
+    `;
+          })()
+        : tab === "similarity"
+        ? `
+      <section class="form-section" style="margin-bottom: var(--space-lg);">
+        <div class="ai-action-row" style="margin-bottom: var(--space-sm);">
+          <h2>参考解管理（最多 4 份，用于结构查重）</h2>
+          <div class="ai-action-row__controls">
+            <button class="btn" type="button" data-action="load-refs">读取已存参考解</button>
+            <button class="btn" type="button" data-action="add-ref-row">+ 添加参考解</button>
+            <button class="btn btn--primary" type="button" data-action="save-refs" ${state.live.authorBusy ? "disabled" : ""}>保存参考解</button>
+          </div>
+        </div>
+        <div class="form-grid" style="margin-bottom: var(--space-sm);">
+          <div class="form-field">
+            <label for="ref-pid">题号</label>
+            <input id="ref-pid" class="field-input" type="text" value="${escapeHtml(state.authorRefPid)}">
+          </div>
+          <div class="form-field">
+            <label for="ref-rev">版本</label>
+            <input id="ref-rev" class="field-input" type="text" value="${escapeHtml(state.authorRefRev)}">
+          </div>
+        </div>
+        <div class="case-list">
+          ${state.authorRefs
+            .map(
+              (r, idx) => `
+            <div class="case-row">
+              <div class="case-row__head">
+                <span>参考解 <span class="cell-code">#${idx + 1}</span></span>
+                <div style="display: inline-flex; gap: var(--space-xs); align-items: center;">
+                  <select class="field-select" data-ref-lang="${idx}" aria-label="参考解语言">
+                    <option value="python3" ${r.language === "python3" ? "selected" : ""}>Python 3</option>
+                    <option value="cpp" ${r.language === "cpp" ? "selected" : ""}>C++</option>
+                  </select>
+                  ${
+                    state.authorRefs.length > 1
+                      ? `<button class="case-row__remove" type="button" data-remove-ref="${idx}">移除</button>`
+                      : ""
+                  }
+                </div>
+              </div>
+              <textarea class="field-textarea field-textarea--mono" data-ref-src="${idx}" placeholder="粘贴 Python 3 或 C++ 参考解源码…">${escapeHtml(r.source)}</textarea>
+            </div>
+          `
+            )
+            .join("")}
+        </div>
+      </section>
+
+      <section class="form-section">
+        <div class="ai-action-row" style="margin-bottom: var(--space-sm);">
+          <h2>双题结构查重对比</h2>
+          <div class="ai-action-row__controls">
+            <select id="sim-lang" class="field-select" aria-label="临时覆盖源码语言">
+              <option value="python3" ${sim.lang === "python3" ? "selected" : ""}>Python 3</option>
+              <option value="cpp" ${sim.lang === "cpp" ? "selected" : ""}>C++</option>
+            </select>
+            <button class="btn btn--primary" type="button" data-action="run-similarity" ${sim.busy ? "disabled" : ""}>${sim.busy ? "分析中…" : "执行结构查重"}</button>
+          </div>
+        </div>
+        ${renderApiBanner(sim.error)}
+        <div class="sim-grid">
+          <div class="sim-col">
+            <h3>左侧基准版本 (left)</h3>
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="sim-left-pid">题号</label>
+                <input id="sim-left-pid" class="field-input" type="text" value="${escapeHtml(sim.leftPid)}">
+              </div>
+              <div class="form-field">
+                <label for="sim-left-rev">版本</label>
+                <input id="sim-left-rev" class="field-input" type="text" value="${escapeHtml(sim.leftRev)}">
+              </div>
+              <div class="form-field form-field--full">
+                <label for="sim-left-src">临时覆盖源码（留空则使用服务端已存参考解）</label>
+                <textarea id="sim-left-src" class="field-textarea field-textarea--mono" placeholder="可选：直接粘贴左侧待测代码">${escapeHtml(sim.leftOverride)}</textarea>
+              </div>
+            </div>
+          </div>
+          <div class="sim-col">
+            <h3>右侧对照版本 (right)</h3>
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="sim-right-pid">题号</label>
+                <input id="sim-right-pid" class="field-input" type="text" value="${escapeHtml(sim.rightPid)}">
+              </div>
+              <div class="form-field">
+                <label for="sim-right-rev">版本</label>
+                <input id="sim-right-rev" class="field-input" type="text" value="${escapeHtml(sim.rightRev)}">
+              </div>
+              <div class="form-field form-field--full">
+                <label for="sim-right-src">临时覆盖源码（留空则使用服务端已存参考解）</label>
+                <textarea id="sim-right-src" class="field-textarea field-textarea--mono" placeholder="可选：直接粘贴右侧对照代码">${escapeHtml(sim.rightOverride)}</textarea>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        ${
+          sim.result
+            ? `
+          <div class="sim-result-strip" role="status" aria-live="polite" style="margin-top: var(--space-md);">
+            <div class="sim-metric">
+              <span class="sim-metric__label">判定结论</span>
+              <div style="margin-top: var(--space-2xs);"><span class="rule-badge ${simSt.cls}">${escapeHtml(simSt.label)}</span></div>
+            </div>
+            <div class="sim-metric">
+              <span class="sim-metric__label">顺序结构覆盖率</span>
+              <span class="sim-metric__value cell-code">${best ? `${(best.ordered_coverage * 100).toFixed(1)}%` : "—"}</span>
+            </div>
+            <div class="sim-metric">
+              <span class="sim-metric__label">关联标识覆盖率</span>
+              <span class="sim-metric__value cell-code">${best ? `${(best.linked_coverage * 100).toFixed(1)}%` : "—"}</span>
+            </div>
+            <div class="sim-metric">
+              <span class="sim-metric__label">共享 / 关联片段</span>
+              <span class="sim-metric__value cell-code">${best ? `${best.distinct_shared_fragments} / ${best.distinct_linked_fragments}` : `0 / 0`}</span>
+            </div>
+          </div>
+          <p class="insight-note" style="margin-top: var(--space-xs);">
+            可比同语言对数 <code class="inline-code-pill">${sim.result.comparable_pairs ?? 0}</code>
+            ${best ? `最佳匹配索引 <code class="inline-code-pill">L#${best.left_index} / R#${best.right_index}</code>` : "未产生高于阈值的最佳匹配对。"}
+          </p>
+        `
+            : ""
+        }
+      </section>
+    `
+        : `
       <div class="form-layout">
         <form id="form-create-problem" novalidate>
           <section class="form-section">
@@ -3799,17 +4908,17 @@ function renderCreateProblemView() {
               </div>
 
               <div class="form-field">
+                <label for="cp-rev">草稿版本</label>
+                <input id="cp-rev" class="field-input" type="text" value="${escapeHtml(f.revision || "v1")}" placeholder="v1">
+              </div>
+
+              <div class="form-field">
                 <label for="cp-vis">可见性与发布状态</label>
                 <select id="cp-vis" class="field-select">
                   <option value="public" ${f.visibility === "public" ? "selected" : ""}>公开发布（进入公开题库）</option>
-                  <option value="class" ${f.visibility === "class" ? "selected" : ""}>仅班级私题（不进入公开统计）</option>
-                  <option value="draft" ${f.visibility === "draft" ? "selected" : ""}>草稿（仅出题人可见）</option>
+                  <option value="class" ${f.visibility === "class" ? "selected" : ""}>仅授权范围私题（scoped）</option>
+                  <option value="draft" ${f.visibility === "draft" ? "selected" : ""}>仅保存草稿（不发布）</option>
                 </select>
-              </div>
-
-              <div class="form-field form-field--full">
-                <label for="cp-title">题目标题（必填）</label>
-                <input id="cp-title" class="field-input" type="text" required value="${escapeHtml(f.title)}" placeholder="例如：校园总线区间吞吐校验">
               </div>
 
               <div class="form-field">
@@ -3821,6 +4930,11 @@ function renderCreateProblemView() {
                 </select>
               </div>
 
+              <div class="form-field form-field--full">
+                <label for="cp-title">题目标题（必填）</label>
+                <input id="cp-title" class="field-input" type="text" required value="${escapeHtml(f.title)}" placeholder="例如：校园总线区间吞吐校验">
+              </div>
+
               <div class="form-field">
                 <label for="cp-tags">算法标签（逗号分隔）</label>
                 <input id="cp-tags" class="field-input" type="text" value="${escapeHtml(f.tags)}" placeholder="前缀和, 二分查找">
@@ -3828,13 +4942,40 @@ function renderCreateProblemView() {
 
               <div class="form-field">
                 <label for="cp-time">时间限制（ms）</label>
-                <input id="cp-time" class="field-input" type="number" min="100" max="10000" value="${f.timeLimitMs}">
+                <input id="cp-time" class="field-input" type="number" min="50" max="10000" value="${f.timeLimitMs}">
               </div>
 
               <div class="form-field">
                 <label for="cp-mem">内存限制（MB）</label>
-                <input id="cp-mem" class="field-input" type="number" min="32" max="2048" value="${f.memoryLimitMb}">
+                <input id="cp-mem" class="field-input" type="number" min="16" max="512" value="${f.memoryLimitMb}">
               </div>
+            </div>
+          </section>
+
+          <section class="form-section" style="padding-top: var(--space-lg);">
+            <div class="ai-action-row">
+              <h2>判题模式（草稿级配置）</h2>
+              <button class="btn" type="button" data-action="save-judge-mode">仅保存判题模式</button>
+            </div>
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="cp-judge-mode">模式</label>
+                <select id="cp-judge-mode" class="field-select">
+                  <option value="text" ${f.judgeMode === "text" ? "selected" : ""}>标准文本比对 (text)</option>
+                  <option value="checker" ${f.judgeMode === "checker" ? "selected" : ""}>自定义 Checker (Python)</option>
+                  <option value="interactive" ${f.judgeMode === "interactive" ? "selected" : ""}>交互题 Interactor (Python)</option>
+                </select>
+              </div>
+              ${
+                f.judgeMode !== "text"
+                  ? `
+                <div class="form-field form-field--full">
+                  <label for="cp-judge-source">${f.judgeMode === "checker" ? "Checker Python 源码（定义 check(problem_input, expected, actual)）" : "Interactor Python 源码（定义 interact(problem_input, expected, send_line, read_line)）"}</label>
+                  <textarea id="cp-judge-source" class="field-textarea field-textarea--mono">${escapeHtml(f.judgeSource || "")}</textarea>
+                </div>
+              `
+                  : ""
+              }
             </div>
           </section>
 
@@ -3860,6 +5001,21 @@ function renderCreateProblemView() {
             <div class="ai-action-row">
               <h2>隐藏测试点（用于沙箱评测）</h2>
               <button class="btn" type="button" data-action="add-hidden-case">+ 添加隐藏用例</button>
+            </div>
+            <div class="dropzone dropzone--compact" id="case-dropzone" role="region" aria-label="隐藏测试点批量拖放区" style="margin-bottom: var(--space-sm);">
+              <div>
+                <span class="dropzone__title">拖入 .in / .out / .ans 文件或测试数据 .zip 自动配对</span>
+                ${state.problemImport.caseDropNotice ? `<div class="import-warn" role="status">${escapeHtml(state.problemImport.caseDropNotice)}</div>` : ""}
+                ${
+                  state.problemImport.caseDropWarnings.length > 0
+                    ? `<div class="import-warn import-warn--error">${escapeHtml(state.problemImport.caseDropWarnings.join("；"))}</div>`
+                    : ""
+                }
+              </div>
+              <div class="dropzone__actions">
+                <input id="case-files-input" class="visually-hidden" type="file" multiple accept=".in,.out,.ans,.txt,.zip">
+                <label class="btn" for="case-files-input">选择测试文件</label>
+              </div>
             </div>
             <div class="case-list">
               ${(f.hiddenCases || [])
@@ -3892,11 +5048,13 @@ function renderCreateProblemView() {
           </section>
 
           <p class="form-help ${f.error ? "form-help--error" : ""}" role="status" aria-live="polite">
-            ${escapeHtml(f.error || (f.createdId ? (isLive() ? `已保存并发布 ${f.createdId}（v1）。` : `已新建 ${f.createdId}（v1.0，当前为前端原型）。`) : (isLive() ? "提交将写入服务端草稿并按所选可见性发布（自动按 10000 基点分配子任务）。" : "当前为前端原型，未连接远端判题与持久层。")))}
+            ${escapeHtml(f.error || (f.createdId ? (liveMode ? `已保存 ${f.createdId}（${f.revision || "v1"}）。` : `已新建 ${f.createdId}（v1.0，当前为前端原型）。`) : (liveMode ? "提交将写入服务端草稿并按所选可见性发布（自动按 10000 基点分配子任务）。" : "当前为前端原型，未连接远端判题与持久层。")))}
           </p>
 
           <div class="form-actions">
-            <button class="btn btn--primary" type="submit">新建题目</button>
+            <button class="btn btn--primary" type="submit">保存并发布</button>
+            <button class="btn" type="button" data-action="save-problem-draft">仅保存草稿</button>
+            <button class="btn btn--quiet" type="button" data-action="export-draft-json">导出 JSON</button>
             ${
               f.createdId
                 ? `<button class="btn" type="button" data-open-problem="${escapeHtml(f.createdId)}" data-context="public">进入 ${escapeHtml(f.createdId)}</button>`
@@ -3906,9 +5064,9 @@ function renderCreateProblemView() {
         </form>
 
         <aside class="insight-panel" aria-label="版本锁定与出题列表">
-          <h2>${isLive() ? `我的题目 (${state.live.teacherProblems.length})` : "R2 题目版本与用例隔离规则"}</h2>
+          <h2>${liveMode ? `我的题目 (${state.live.teacherProblems.length})` : "R2 题目版本与用例隔离规则"}</h2>
           ${
-            isLive()
+            liveMode
               ? state.live.teacherProblems.length === 0
                 ? `<p class="page-head__sub">尚未创建题目，提交左侧表单即可写入服务端。</p>`
                 : `
@@ -3916,9 +5074,9 @@ function renderCreateProblemView() {
                 ${state.live.teacherProblems
                   .map(
                     (pid) => `
-                  <button class="home-row" type="button" data-open-problem="${escapeHtml(pid)}" data-context="public">
+                  <button class="home-row" type="button" data-select-author-pid="${escapeHtml(pid)}" data-switch-to-revisions="1">
                     <span class="home-row__left"><span class="cell-code">${escapeHtml(pid)}</span></span>
-                    <span class="home-row__right"><span class="user-level__tier">查看</span></span>
+                    <span class="home-row__right"><span class="user-level__tier">管理版本</span></span>
                   </button>
                 `
                   )
@@ -3932,87 +5090,89 @@ function renderCreateProblemView() {
           }
         </aside>
       </div>
-    `
+    `)
     }
   `;
 }
 
-// ─── View 9: Auth (Sign In / Register Personal Account) ───────────────────
+// ─── View 9: Standalone Auth (Sign In / Register Personal Account) ────────
 function renderAuthView() {
   const isReg = state.authTab === "register";
   const liveMode = isLive();
   return `
-    <header class="page-head">
-      <div class="page-head__title">
-        <h1>${isReg ? "注册账号" : "登录账号"}</h1>
-        <p class="page-head__sub">${liveMode ? "使用同源会话 Cookie 登录" : "支持独立刷题与班级邀请接入"}</p>
-      </div>
-      <div class="page-head__actions">
-        <button class="btn" type="button" data-nav="problems">游客浏览</button>
-      </div>
-    </header>
-
-    <div class="form-layout">
-      <div class="auth-shell">
-        <div class="auth-brand">
-          ${renderBrandLogo("brand__logo--lg")}
-          <span class="auth-brand__name">CodeNexus</span>
+    <div class="auth-stage">
+      <header class="page-head">
+        <div class="page-head__title">
+          <h1>${isReg ? "注册账号" : "登录账号"}</h1>
+          <p class="page-head__sub">${liveMode ? "使用同源会话 Cookie 登录" : "支持独立刷题与班级邀请接入"}</p>
         </div>
-
-        <div class="tablist" role="tablist" aria-label="登录或注册切换" style="margin-bottom: 0;">
-          <button class="tab" type="button" role="tab" aria-selected="${!isReg}" data-auth-tab="login">账号登录</button>
-          <button class="tab" type="button" role="tab" aria-selected="${isReg}" data-auth-tab="register">注册学生账号</button>
+        <div class="page-head__actions">
+          <button class="btn" type="button" data-nav="problems">游客浏览</button>
         </div>
+      </header>
 
-        ${state.authError ? renderApiBanner({ message: state.authError, requestId: state.live.authRequestId }, "error") : ""}
-
-        <form id="form-auth" novalidate style="display: flex; flex-direction: column; gap: var(--space-sm);">
-          <div class="form-field">
-            <label for="auth-handle">账号 ID（必填）</label>
-            <input id="auth-handle" class="field-input" type="text" autocomplete="username" required value="${escapeHtml(state.authHandle)}" placeholder="例如 e2e-stu-1">
+      <div class="auth-stage__grid">
+        <div class="auth-shell">
+          <div class="auth-brand">
+            ${renderBrandLogo("brand__logo--lg")}
+            <span class="auth-brand__name">CodeNexus</span>
           </div>
 
-          <div class="form-field">
-            <label for="auth-pass">密码（必填）</label>
-            <input id="auth-pass" class="field-input" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" required value="${escapeHtml(state.authPassword)}" placeholder="请输入密码">
+          <div class="tablist" role="tablist" aria-label="登录或注册切换" style="margin-bottom: 0;">
+            <button class="tab" type="button" role="tab" aria-selected="${!isReg}" data-auth-tab="login">账号登录</button>
+            <button class="tab" type="button" role="tab" aria-selected="${isReg}" data-auth-tab="register">注册学生账号</button>
           </div>
 
-          ${
-            isReg && !liveMode
-              ? `
+          ${state.authError ? renderApiBanner({ message: state.authError, requestId: state.live.authRequestId }, "error") : ""}
+
+          <form id="form-auth" novalidate style="display: flex; flex-direction: column; gap: var(--space-sm);">
             <div class="form-field">
-              <label for="auth-invite">班级邀请码（选填）</label>
-              <input id="auth-invite" class="field-input" type="text" value="${escapeHtml(state.authInviteCode)}" placeholder="例如 A1-2027，独立刷题留空">
+              <label for="auth-handle">账号 ID（必填）</label>
+              <input id="auth-handle" class="field-input" type="text" autocomplete="username" required value="${escapeHtml(state.authHandle)}" placeholder="例如 e2e-stu-1">
             </div>
-          `
-              : ""
-          }
 
-          ${
-            !state.authError
-              ? `<p class="form-help" role="status" aria-live="polite">${escapeHtml(state.authNotice || (liveMode ? (isReg ? "注册成功后将自动登录并开启公开练习榜单展示。" : "输入已注册账号与密码即可登录。") : "当前为前端原型，未连接远端判题与持久层。"))}</p>`
-              : ""
-          }
+            <div class="form-field">
+              <label for="auth-pass">密码（必填）</label>
+              <input id="auth-pass" class="field-input" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" required value="${escapeHtml(state.authPassword)}" placeholder="请输入密码">
+            </div>
 
-          <div class="form-actions" style="padding-top: 0;">
-            <button class="btn btn--primary" type="submit" ${state.live.authBusy ? 'aria-busy="true" disabled' : ""}>${state.live.authBusy ? "提交中…" : isReg ? "注册" : "登录"}</button>
-          </div>
-        </form>
+            ${
+              isReg && !liveMode
+                ? `
+              <div class="form-field">
+                <label for="auth-invite">班级邀请码（选填）</label>
+                <input id="auth-invite" class="field-input" type="text" value="${escapeHtml(state.authInviteCode)}" placeholder="例如 A1-2027，独立刷题留空">
+              </div>
+            `
+                : ""
+            }
+
+            ${
+              !state.authError
+                ? `<p class="form-help" role="status" aria-live="polite">${escapeHtml(state.authNotice || (liveMode ? (isReg ? "注册成功后将自动登录并开启公开练习榜单展示。" : "输入已注册账号与密码即可登录。") : "当前为前端原型，未连接远端判题与持久层。"))}</p>`
+                : ""
+            }
+
+            <div class="form-actions" style="padding-top: 0;">
+              <button class="btn btn--primary" type="submit" ${state.live.authBusy ? 'aria-busy="true" disabled' : ""}>${state.live.authBusy ? "提交中…" : isReg ? "注册" : "登录"}</button>
+            </div>
+          </form>
+        </div>
+
+        <aside class="insight-panel" aria-label="账号权限说明">
+          <h2>账号范围</h2>
+          <ul class="insight-list">
+            <li class="insight-item">
+              <strong>独立刷题账号</strong>
+              <p>无需加入班级即可刷公开题，计入 6 档等级与学习者排行榜。</p>
+            </li>
+            <li class="insight-item">
+              <strong>学校与班级空间</strong>
+              <p>入班学生与教师可访问授权班级作业；私题与赛题记录与公开主页隔离。</p>
+            </li>
+          </ul>
+        </aside>
       </div>
-
-      <aside class="insight-panel" aria-label="账号权限说明">
-        <h2>账号范围</h2>
-        <ul class="insight-list">
-          <li class="insight-item">
-            <strong>独立刷题账号</strong>
-            <p>无需加入班级即可刷公开题，计入 6 档等级与学习者排行榜。</p>
-          </li>
-          <li class="insight-item">
-            <strong>学校与班级空间</strong>
-            <p>入班学生与教师可访问授权班级作业；私题与赛题记录与公开主页隔离。</p>
-          </li>
-        </ul>
-      </aside>
     </div>
   `;
 }
@@ -4063,6 +5223,23 @@ function renderProfileView() {
   const maxBar = Math.max(...breakdown.map((b) => b.count), 1);
   const favs = liveMode ? state.live.favorites : [];
   const subs = liveMode ? state.live.submissions : state.problems.filter((p) => p.status !== "NONE");
+  const pTab = state.profileTab || "overview";
+
+  const lists = liveMode ? state.live.problemLists : state.problemLists;
+  const activeKey = state.activeListKey && lists.some((l) => l.key === state.activeListKey)
+    ? state.activeListKey
+    : (lists[0]?.key || null);
+  const activeList = lists.find((l) => l.key === activeKey) || null;
+  const activeListProblems = activeList
+    ? (liveMode
+        ? (state.live.problemListItems[activeList.key] || [])
+        : (activeList.problems || []).map((pid) => getProblem(pid)))
+    : [];
+  const catalogProblems = getActiveProblemsList();
+
+  const legacyRows = liveMode
+    ? state.live.legacyEntries
+    : state.legacySubmissions.filter((r) => !state.legacyInstance.trim() || r.instance === state.legacyInstance.trim());
 
   return `
     <header class="page-head">
@@ -4075,9 +5252,194 @@ function renderProfileView() {
       </div>
     </header>
 
+    <div class="tablist" role="tablist" aria-label="个人主页子视图">
+      <button class="tab" type="button" role="tab" aria-selected="${pTab === "overview"}" data-profile-tab="overview">概览与收藏</button>
+      <button class="tab" type="button" role="tab" aria-selected="${pTab === "lists"}" data-profile-tab="lists">我的题单 <span class="tab__count">${lists.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${pTab === "legacy"}" data-profile-tab="legacy">历史提交 (UOJ)</button>
+    </div>
+
     ${
       statePanel ||
+      (pTab === "lists"
+        ? `
+      ${renderApiBanner(state.live.listsError)}
+      ${state.live.listsNotice ? `<div class="api-banner api-banner--ok" role="status">${escapeHtml(state.live.listsNotice)}</div>` : ""}
+      <div class="split-panel-layout">
+        <aside class="split-panel-side" aria-label="我的题单列表">
+          <h2 style="margin-bottom: var(--space-xs);">个人题单</h2>
+          ${
+            lists.length === 0
+              ? `<p class="page-head__sub" style="margin-bottom: var(--space-sm);">尚未创建题单，可在下方新建。</p>`
+              : `
+            <div class="list-nav" style="margin-bottom: var(--space-md);">
+              ${lists
+                .map((l) => {
+                  const cnt = liveMode
+                    ? (state.live.problemListItems[l.key]?.length ?? "")
+                    : (l.problems?.length ?? 0);
+                  return `
+                  <button class="list-nav-item" type="button" data-select-list="${escapeHtml(l.key)}" aria-current="${activeKey === l.key ? "true" : "false"}">
+                    <span>${escapeHtml(l.title)}</span>
+                    ${cnt !== "" ? `<span class="list-nav-item__count">${cnt}</span>` : ""}
+                  </button>
+                `;
+                })
+                .join("")}
+            </div>
+          `
+          }
+
+          <form id="form-create-list" novalidate style="display: flex; flex-direction: column; gap: var(--space-xs);">
+            <div class="form-field">
+              <label for="new-list-key">题单标识 (key)</label>
+              <input id="new-list-key" class="field-input" type="text" value="${escapeHtml(state.newListKey)}" placeholder="例如 dp-week1">
+            </div>
+            <div class="form-field">
+              <label for="new-list-title">题单名称</label>
+              <input id="new-list-title" class="field-input" type="text" value="${escapeHtml(state.newListTitle)}" placeholder="例如 背包与区间 DP">
+            </div>
+            <button class="btn btn--primary" type="submit">新建题单</button>
+          </form>
+        </aside>
+
+        <section class="split-panel-main" aria-label="题单题目管理">
+          ${
+            !activeList
+              ? `<section class="state-panel" role="status"><h2>请选择或新建一个题单</h2><p>题单用于按专题整理公开题目，支持随时增删与重命名。</p></section>`
+              : `
+            <div class="ai-action-row" style="margin-bottom: var(--space-md);">
+              <div>
+                <h2>${escapeHtml(activeList.title)}</h2>
+                <p class="page-head__sub">标识 <code class="inline-code-pill">${escapeHtml(activeList.key)}</code></p>
+              </div>
+              <button class="btn" type="button" data-action="delete-list" data-list-key="${escapeHtml(activeList.key)}">删除题单</button>
+            </div>
+
+            <div class="form-grid" style="margin-bottom: var(--space-md);">
+              <form id="form-rename-list" class="form-field" novalidate>
+                <label for="rename-list-title">重命名题单</label>
+                <div style="display: flex; gap: var(--space-xs);">
+                  <input id="rename-list-title" class="field-input" type="text" value="${escapeHtml(state.renameListTitle || activeList.title)}">
+                  <button class="btn" type="submit">保存名称</button>
+                </div>
+              </form>
+
+              <form id="form-add-list-problem" class="form-field" novalidate>
+                <label for="add-list-problem-id">添加题目到当前题单</label>
+                <div style="display: flex; gap: var(--space-xs);">
+                  <input id="add-list-problem-id" class="field-input" list="catalog-problem-options" type="text" value="${escapeHtml(state.addProbToListId)}" placeholder="输入或选择题号">
+                  <datalist id="catalog-problem-options">
+                    ${catalogProblems.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.title)}</option>`).join("")}
+                  </datalist>
+                  <button class="btn btn--primary" type="submit">加入题单</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>题号</th>
+                    <th>题目名称</th>
+                    <th class="hide-sm">难度</th>
+                    <th class="num">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    activeListProblems.length === 0
+                      ? `<tr><td colspan="4">当前题单尚未收录题目。</td></tr>`
+                      : activeListProblems
+                          .map(
+                            (p) => `
+                        <tr>
+                          <td class="cell-code">${escapeHtml(p.id)}</td>
+                          <td><a class="problem-link" href="#view=ide&problem=${encodeURIComponent(p.id)}" data-open-problem="${escapeHtml(p.id)}" data-context="public">${escapeHtml(p.title)}</a></td>
+                          <td class="hide-sm">${renderDifficultyBadge(p.difficulty)}</td>
+                          <td class="num">
+                            <span style="display: inline-flex; gap: var(--space-2xs);">
+                              <button class="btn btn--quiet" type="button" data-open-problem="${escapeHtml(p.id)}" data-context="public">做题</button>
+                              <button class="btn btn--quiet" type="button" data-remove-list-problem="${escapeHtml(p.id)}" data-list-key="${escapeHtml(activeList.key)}">移出</button>
+                            </span>
+                          </td>
+                        </tr>
+                      `
+                          )
+                          .join("")
+                  }
+                </tbody>
+              </table>
+            </div>
+          `
+          }
+        </section>
+      </div>
+    `
+        : pTab === "legacy"
+        ? `
+      ${renderApiBanner(state.live.legacyError)}
+      <div class="scope-bar" role="region" aria-label="历史 UOJ 提交查询">
+        <div class="scope-field">
+          <label for="legacy-instance">历史 UOJ 实例标识</label>
+          <input id="legacy-instance" class="field-input" type="text" value="${escapeHtml(state.legacyInstance)}" placeholder="例如 uoj-main">
+        </div>
+        <div class="scope-field" style="align-self: flex-end;">
+          <button class="btn btn--primary" type="button" data-action="load-legacy" ${state.live.legacyLoading ? "disabled" : ""}>${state.live.legacyLoading ? "查询中…" : "查询历史记录"}</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>原提交 ID</th>
+              <th>原题号</th>
+              <th class="hide-sm">语言</th>
+              <th>状态</th>
+              <th class="num">得分</th>
+              <th class="num hide-sm">提交时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              legacyRows.length === 0
+                ? `<tr><td colspan="6">暂无匹配的历史 UOJ 提交记录。</td></tr>`
+                : legacyRows
+                    .map((r) => {
+                      const sid = r.source_id ?? r.submission_id ?? "—";
+                      const rawSt = r.status ?? r.result ?? "";
+                      const vCode = API.mapBackendVerdict(rawSt);
+                      const scoreVal = r.source_score ?? r.score ?? "—";
+                      const ts = typeof r.submitted_at === "number" ? API.formatUnixTime(r.submitted_at) : (r.submitted_at || "—");
+                      return `
+                    <tr>
+                      <td class="cell-code">${escapeHtml(sid)}</td>
+                      <td class="cell-code">${escapeHtml(r.problem_id || "—")}</td>
+                      <td class="hide-sm">${escapeHtml(r.language || "—")}</td>
+                      <td>${renderVerdictBadge(vCode)}</td>
+                      <td class="num cell-code">${escapeHtml(scoreVal)}</td>
+                      <td class="num cell-code hide-sm">${escapeHtml(ts)}</td>
+                    </tr>
+                  `;
+                    })
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+      ${
+        liveMode && state.live.legacyNext !== null
+          ? `
+        <div class="pager-bar">
+          <span class="pager-bar__meta">${legacyRows.length}</span>
+          <button class="btn" type="button" data-action="load-more-legacy" ${state.live.legacyLoading ? "disabled" : ""}>加载更多</button>
+        </div>
       `
+          : ""
+      }
+    `
+        : `
       <section class="profile-band">
         <div>
           <h2>公开练习等级</h2>
@@ -4244,8 +5606,134 @@ function renderProfileView() {
         </section>
       `
       }
-    `
+    `)
     }
+  `;
+}
+
+// ─── Module C: School Roster Admin Panel (Shared by Live & Demo Classroom) ─
+function renderSchoolRosterPanelHtml() {
+  const rf = state.rosterForm;
+  const snap = rf.snapshot;
+  const isPromote = rf.mode === "promote";
+
+  return `
+    <section class="form-section" aria-label="校级学年名册管理" style="margin-top: var(--space-lg);">
+      <div class="ai-action-row" style="margin-bottom: var(--space-sm);">
+        <h2>校级学年名册管理（初始化 / 分班重组 / 升年级）</h2>
+        <button class="btn" type="button" data-action="load-roster" ${rf.busy ? "disabled" : ""}>查询当前名册</button>
+      </div>
+
+      ${renderApiBanner(rf.error)}
+      ${rf.notice ? `<div class="api-banner api-banner--ok" role="status">${escapeHtml(rf.notice)}</div>` : ""}
+
+      <div class="form-grid" style="margin-bottom: var(--space-md);">
+        <div class="form-field">
+          <label for="roster-school">学校 ID (school_id)</label>
+          <input id="roster-school" class="field-input" type="text" value="${escapeHtml(rf.schoolId)}" placeholder="demo-school">
+        </div>
+        <div class="form-field">
+          <label for="roster-year">学年 (academic_year)</label>
+          <input id="roster-year" class="field-input" type="number" min="2020" max="2040" value="${rf.academicYear}">
+        </div>
+        <div class="form-field">
+          <label for="roster-grade">年级 (grade)</label>
+          <select id="roster-grade" class="field-select">
+            <option value="10" ${Number(rf.grade) === 10 ? "selected" : ""}>高一 (10)</option>
+            <option value="11" ${Number(rf.grade) === 11 ? "selected" : ""}>高二 (11)</option>
+            <option value="12" ${Number(rf.grade) === 12 ? "selected" : ""}>高三 (12)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="roster-mode">变更操作</label>
+          <select id="roster-mode" class="field-select">
+            <option value="initialize" ${rf.mode === "initialize" ? "selected" : ""}>初始化高一数字班 (initialize)</option>
+            <option value="regroup" ${rf.mode === "regroup" ? "selected" : ""}>分班重组为 A/B 班 (regroup)</option>
+            <option value="promote" ${rf.mode === "promote" ? "selected" : ""}>升年级指派任课教师 (promote)</option>
+          </select>
+        </div>
+      </div>
+
+      ${
+        snap
+          ? `
+        <div class="table-wrap" style="margin-bottom: var(--space-md);">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>班级 ID</th>
+                <th>班号</th>
+                <th>任课教师</th>
+                <th class="num">学生人数</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                (snap.classes || []).length === 0
+                  ? `<tr><td colspan="4">该学年年级尚无已登记班级。</td></tr>`
+                  : (snap.classes || [])
+                      .map(
+                        (c) => `
+                    <tr>
+                      <td class="cell-code">${escapeHtml(c.class_id || "—")}</td>
+                      <td class="cell-code">${escapeHtml(c.label)}</td>
+                      <td class="cell-code">${escapeHtml((c.teachers || []).join(", ") || "—")}</td>
+                      <td class="num cell-code">${(c.students || []).length}</td>
+                    </tr>
+                  `
+                      )
+                      .join("")
+              }
+            </tbody>
+          </table>
+        </div>
+      `
+          : ""
+      }
+
+      <div class="ai-action-row" style="margin-bottom: var(--space-xs);">
+        <h3>${isPromote ? "目标班号与任课教师配置" : "班级名册行（学生 / 教师账号逗号分隔）"}</h3>
+        <button class="btn" type="button" data-action="add-roster-row">+ 添加班级行</button>
+      </div>
+
+      <div class="roster-form-grid">
+        ${rf.rows
+          .map(
+            (row, idx) => `
+          <div class="roster-row">
+            <div class="form-field">
+              <label for="rr-label-${idx}">班号 (label)</label>
+              <input id="rr-label-${idx}" class="field-input" type="text" data-roster-label="${idx}" value="${escapeHtml(row.label)}" placeholder="${Number(rf.grade) === 10 ? "1" : "A1"}">
+            </div>
+            ${
+              !isPromote
+                ? `
+              <div class="form-field">
+                <label for="rr-stu-${idx}">学生账号列表</label>
+                <input id="rr-stu-${idx}" class="field-input" type="text" data-roster-students="${idx}" value="${escapeHtml(row.students)}" placeholder="stu-1, stu-2">
+              </div>
+            `
+                : ""
+            }
+            <div class="form-field">
+              <label for="rr-tea-${idx}">任课教师账号列表</label>
+              <input id="rr-tea-${idx}" class="field-input" type="text" data-roster-teachers="${idx}" value="${escapeHtml(row.teachers)}" placeholder="teacher-1">
+            </div>
+            ${
+              rf.rows.length > 1
+                ? `<button class="roster-row__remove" type="button" data-remove-roster-row="${idx}">移除</button>`
+                : ""
+            }
+          </div>
+        `
+          )
+          .join("")}
+      </div>
+
+      <div class="form-actions" style="margin-top: var(--space-sm);">
+        <button class="btn btn--primary" type="button" data-action="submit-roster" ${rf.busy ? "disabled" : ""}>${rf.busy ? "提交中…" : isPromote ? "执行升年级指派" : rf.mode === "regroup" ? "提交分班重组" : "提交初始化名册"}</button>
+      </div>
+    </section>
   `;
 }
 
@@ -4356,13 +5844,16 @@ function renderLiveClassroomView(persona) {
         <div class="tablist" role="tablist" aria-label="教师报告子视图">
           <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "grading"}" data-class-tab="grading">按人核分</button>
           <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "analytics"}" data-class-tab="analytics">标签分析</button>
+          <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "roster"}" data-class-tab="roster">名册管理</button>
         </div>
       `
           : ""
       }
 
       ${
-        persona.isTeacher && state.classroomTab === "analytics"
+        persona.isTeacher && state.classroomTab === "roster"
+          ? renderSchoolRosterPanelHtml()
+          : persona.isTeacher && state.classroomTab === "analytics"
           ? `
         <div class="analytics-grid">
           <div>
@@ -4442,6 +5933,39 @@ function renderLiveClassroomView(persona) {
       `
           : persona.isTeacher
           ? `
+        ${
+          activeItem.kind === "homework" && (activeItem.questions || []).length > 0
+            ? `
+          <div class="table-wrap" style="margin-bottom: var(--space-md);">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>题序</th>
+                  <th>题号</th>
+                  <th>子作业 ID</th>
+                  <th class="num">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${(activeItem.questions || [])
+                  .map((q, idx) => {
+                    const qProb = activeItem.problems?.[idx];
+                    return `
+                    <tr>
+                      <td class="cell-code">#${q.position ?? idx + 1}</td>
+                      <td class="cell-code">${escapeHtml(qProb?.problem_id || q.assignment_id)}</td>
+                      <td><code class="inline-code-pill">${escapeHtml(q.assignment_id)}</code></td>
+                      <td class="num"><button class="btn btn--quiet" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(qProb?.problem_id || q.assignment_id)}" data-live-homework="1">查看题面</button></td>
+                    </tr>
+                  `;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        `
+            : ""
+        }
         <div class="table-wrap">
           <table class="data-table">
             <thead>
@@ -4516,7 +6040,7 @@ function renderLiveClassroomView(persona) {
                           <td class="cell-code">${escapeHtml(qProb?.problem_id || q.assignment_id)}</td>
                           <td class="num cell-code">${API.formatBasisPoints(qGrade?.on_time?.score_basis_points) ?? "—"}</td>
                           <td class="num cell-code">${API.formatBasisPoints(qGrade?.late?.score_basis_points) ?? "—"}</td>
-                          <td class="num"><button class="btn btn--quiet" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(qProb?.problem_id || q.assignment_id)}">作答</button></td>
+                          <td class="num"><button class="btn btn--quiet" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(qProb?.problem_id || q.assignment_id)}" data-live-homework="1">进入作答</button></td>
                         </tr>
                       `;
                       })
@@ -4737,6 +6261,7 @@ function renderClassroomView() {
               </tbody>
             </table>
           </div>
+          ${renderSchoolRosterPanelHtml()}
         </div>
       `
         : `
@@ -4817,17 +6342,206 @@ function renderClassroomView() {
   `;
 }
 
+// ─── View 12: Judge Ops Console (#view=ops) ───────────────────────────────
+function renderOpsView() {
+  const persona = getPersona();
+  const liveMode = isLive();
+  if (!persona.isTeacher) {
+    return `
+      <header class="page-head">
+        <div class="page-head__title">
+          <h1>判题运维</h1>
+          <p class="page-head__sub">仅站点运维与授权教师可查询提交故障、触发单条重判或批量版本校正。</p>
+        </div>
+      </header>
+      <section class="state-panel" role="status">
+        <h2>无运维访问权限</h2>
+        <p>${liveMode ? "请使用教师或运维账号登录后访问。" : "请切换为「任课教师」视角预览判题运维工作台。"}</p>
+        ${liveMode ? `<button class="btn btn--primary" type="button" data-nav="auth">前往登录</button>` : `<button class="btn btn--primary" type="button" data-switch-persona="teacher">切换为教师视角</button>`}
+      </section>
+    `;
+  }
+
+  const statePanel = liveMode ? null : renderDataStatePanel("判题运维");
+  const ops = state.ops;
+  const sub = ops.sub || (!liveMode ? INITIAL_OPS_SUBMISSION : null);
+  const healthBadge = ops.health
+    ? ops.health.ok
+      ? `<span class="rule-badge verdict--ac">服务正常</span>`
+      : `<span class="rule-badge verdict--sys">异常不可用</span>`
+    : `<span class="rule-badge verdict--none">未检测</span>`;
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title">
+        <h1>判题运维</h1>
+        <p class="page-head__sub">健康探测 / 提交故障诊断 / 幂等重判与批量判题版本校正</p>
+      </div>
+      <div class="page-head__actions">
+        ${healthBadge}
+        <button class="btn" type="button" data-action="ops-check-health">检查服务健康</button>
+      </div>
+    </header>
+
+    ${renderApiBanner(ops.healthError)}
+
+    ${
+      statePanel ||
+      `
+      <div class="ops-grid">
+        <form id="form-ops-lookup" class="ops-lookup-bar" novalidate>
+          <div class="form-field" style="flex: 2;">
+            <label for="ops-sub-id">提交编号 (submission_id)</label>
+            <input id="ops-sub-id" class="field-input" type="text" value="${escapeHtml(ops.lookupId)}" placeholder="例如 sub-12345">
+          </div>
+          <div class="form-field" style="flex: 1;">
+            <label for="ops-school-id">学校 ID（校管选填）</label>
+            <input id="ops-school-id" class="field-input" type="text" value="${escapeHtml(ops.schoolId)}" placeholder="留空按站点运维查询">
+          </div>
+          <button class="btn btn--primary" type="submit" ${ops.lookupBusy ? "disabled" : ""}>${ops.lookupBusy ? "查询中…" : "查询提交"}</button>
+        </form>
+
+        ${renderApiBanner(ops.lookupError)}
+
+        ${
+          sub
+            ? `
+          <section class="ops-diag-card" aria-label="提交运行与故障诊断">
+            <div class="ops-diag-head">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-xs);">
+                <h2>提交诊断</h2>
+                <code class="inline-code-pill">${escapeHtml(sub.submission_id)}</code>
+                ${renderVerdictBadge(API.mapBackendVerdict(sub.result, sub.score_basis_points))}
+              </div>
+              <button class="btn" type="button" data-action="ops-rejudge" ${ops.rejudgeBusy ? "disabled" : ""}>${ops.rejudgeBusy ? "重判中…" : "重判该提交"}</button>
+            </div>
+
+            <dl class="kv-list">
+              <div><dt>题号</dt><dd><code class="inline-code-pill">${escapeHtml(sub.problem_id || "—")}</code></dd></div>
+              <div><dt>提交锁定版本</dt><dd><code class="inline-code-pill">${escapeHtml(sub.revision || "—")}</code></dd></div>
+              <div><dt>当前判题版本</dt><dd><code class="inline-code-pill">${escapeHtml(sub.judge_revision || sub.revision || "—")}</code></dd></div>
+              <div><dt>运行状态 / 尝试次数</dt><dd><span class="cell-code">${escapeHtml(sub.state || "—")} / ${sub.attempts ?? 0}</span></dd></div>
+              <div><dt>重判次数 / 故障次数</dt><dd><span class="cell-code">${sub.rejudge_count ?? 0} / ${sub.fault_count ?? 0}</span></dd></div>
+              <div><dt>基点得分</dt><dd><span class="cell-code">${sub.score_basis_points ?? "—"}</span></dd></div>
+            </dl>
+
+            ${
+              sub.last_fault
+                ? `
+              <div style="margin-top: var(--space-sm);">
+                <h3 style="margin-bottom: var(--space-2xs);">最近故障记录</h3>
+                <pre class="diag-block">attempt=${escapeHtml(sub.last_fault.attempt ?? "")}\nreason=${escapeHtml(sub.last_fault.reason ?? "")}\nrecorded_at=${escapeHtml(API.formatUnixTime(sub.last_fault.recorded_at, { includeSeconds: true }))}</pre>
+              </div>
+            `
+                : ""
+            }
+          </section>
+        `
+            : `<section class="state-panel" role="status"><h2>输入提交编号开始诊断</h2><p>查询结果展示提交状态、尝试次数、判题版本与沙箱故障原因。</p></section>`
+        }
+
+        <div class="ops-forms-grid">
+          <form id="form-ops-rejudge" class="form-section" novalidate>
+            <h2>单条幂等重判</h2>
+            ${renderApiBanner(ops.rejudgeError)}
+            ${ops.rejudgeRes ? `<div class="api-banner api-banner--ok" role="status">结果 <code class="inline-code-pill">${escapeHtml(ops.rejudgeRes.outcome || "requeued")}</code></div>` : ""}
+            <div class="form-grid">
+              <div class="form-field form-field--full">
+                <label for="ops-rejudge-req">幂等请求键（request_id，留空自动生成）</label>
+                <input id="ops-rejudge-req" class="field-input" type="text" value="${escapeHtml(ops.rejudgeReqId)}" placeholder="rejudge-sub-001">
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn--primary" type="submit" ${ops.rejudgeBusy ? "disabled" : ""}>${ops.rejudgeBusy ? "提交中…" : "执行重判"}</button>
+            </div>
+          </form>
+
+          <form id="form-ops-correction" class="form-section" novalidate>
+            <h2>批量判题版本校正</h2>
+            ${renderApiBanner(ops.corrError)}
+            ${
+              ops.corrRes
+                ? `<div class="api-banner api-banner--ok" role="status">校正状态 <code class="inline-code-pill">${escapeHtml(ops.corrRes.outcome || "requeued")}</code> 受影响提交 <code class="inline-code-pill">${ops.corrRes.submissions ?? 0}</code></div>`
+                : ""
+            }
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="ops-corr-kind">作用范围 (context.kind)</label>
+                <select id="ops-corr-kind" class="field-select">
+                  <option value="practice" ${ops.corrKind === "practice" ? "selected" : ""}>公开练习 (practice)</option>
+                  <option value="assignment" ${ops.corrKind === "assignment" ? "selected" : ""}>班级作业 (assignment)</option>
+                  <option value="contest" ${ops.corrKind === "contest" ? "selected" : ""}>竞赛 (contest)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="ops-corr-pid">题号 (problem_id)</label>
+                <input id="ops-corr-pid" class="field-input" type="text" value="${escapeHtml(ops.corrProblemId)}">
+              </div>
+              ${
+                ops.corrKind === "assignment"
+                  ? `
+                <div class="form-field">
+                  <label for="ops-corr-class">班级 ID (class_id)</label>
+                  <input id="ops-corr-class" class="field-input" type="text" value="${escapeHtml(ops.corrClassId)}">
+                </div>
+                <div class="form-field">
+                  <label for="ops-corr-assign">作业 ID (assignment_id)</label>
+                  <input id="ops-corr-assign" class="field-input" type="text" value="${escapeHtml(ops.corrAssignId)}">
+                </div>
+              `
+                  : ops.corrKind === "contest"
+                  ? `
+                <div class="form-field form-field--full">
+                  <label for="ops-corr-contest">比赛 ID (contest_id)</label>
+                  <input id="ops-corr-contest" class="field-input" type="text" value="${escapeHtml(ops.corrContestId)}">
+                </div>
+              `
+                  : ""
+              }
+              <div class="form-field">
+                <label for="ops-corr-orig">原始版本 (original_revision)</label>
+                <input id="ops-corr-orig" class="field-input" type="text" value="${escapeHtml(ops.corrOrigRev)}">
+              </div>
+              <div class="form-field">
+                <label for="ops-corr-exp">当前预期判题版本</label>
+                <input id="ops-corr-exp" class="field-input" type="text" value="${escapeHtml(ops.corrExpectedRev)}">
+              </div>
+              <div class="form-field">
+                <label for="ops-corr-target">目标新判题版本</label>
+                <input id="ops-corr-target" class="field-input" type="text" value="${escapeHtml(ops.corrTargetRev)}">
+              </div>
+              <div class="form-field">
+                <label for="ops-corr-req">幂等键 (request_id，选填)</label>
+                <input id="ops-corr-req" class="field-input" type="text" value="${escapeHtml(ops.corrReqId)}" placeholder="自动生成">
+              </div>
+              <div class="form-field form-field--full">
+                <label for="ops-corr-school">校管学校 ID（可选）</label>
+                <input id="ops-corr-school" class="field-input" type="text" value="${escapeHtml(ops.corrSchoolId)}" placeholder="仅校管校正本校作业时填写">
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn--primary" type="submit" ${ops.corrBusy ? "disabled" : ""}>${ops.corrBusy ? "校正中…" : "提交版本校正"}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `
+    }
+  `;
+}
+
 // ─── Right Slide-Over Drawer for Teacher Submission Verification ──────────
 function renderInspectorDrawer() {
   if (!state.inspectedCell) return "";
-  const { studentName, handle, problemId, problemTitle, deadline, cell } = state.inspectedCell;
+  const { studentName, handle, problemId, problemTitle, deadline, cell, liveClassId, liveAssignmentId } = state.inspectedCell;
+  const learnerHistory = isLive() ? state.live.inspectorLearnerSubs : [];
   return `
     <div class="drawer-scrim" data-action="close-inspector" role="presentation">
       <section class="drawer-panel" role="dialog" aria-modal="true" aria-label="提交核对详情" onclick="event.stopPropagation()">
         <header class="drawer-panel__head">
           <div>
             <h2>${escapeHtml(studentName)} / ${escapeHtml(problemId)} ${escapeHtml(problemTitle)}</h2>
-            <p class="page-head__sub">提交编号 ${escapeHtml(cell.submissionId)}（@${escapeHtml(handle)}）</p>
+            <p class="page-head__sub">提交编号 <code class="inline-code-pill">${escapeHtml(cell.submissionId)}</code>（@${escapeHtml(handle)}）</p>
           </div>
           <button class="btn btn--quiet btn--icon" type="button" data-action="close-inspector" aria-label="关闭核对抽屉">
             ${ICONS.close}
@@ -4847,6 +6561,45 @@ function renderInspectorDrawer() {
             <div class="sys-alert__head">计分依据说明</div>
             <div>${escapeHtml(cell.ruleNote)}</div>
           </div>
+
+          ${
+            learnerHistory.length > 0
+              ? `
+            <div>
+              <h3 style="margin-bottom: var(--space-xs);">该生本次作业全部提交历史 (${learnerHistory.length})</h3>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>提交 ID</th>
+                      <th>判定</th>
+                      <th class="num">接收时间</th>
+                      <th class="num">源码</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${learnerHistory
+                      .map((entry) => {
+                        const sid = entry.submission_id || entry.id;
+                        const vCode = API.mapBackendVerdict(entry.result, entry.score_basis_points);
+                        const ts = entry.received_at ? API.formatUnixTime(entry.received_at, { includeSeconds: true }) : "—";
+                        return `
+                        <tr class="${sid === cell.submissionId ? "is-highlighted" : ""}">
+                          <td class="cell-code">${escapeHtml(sid)}</td>
+                          <td>${renderVerdictBadge(vCode)}</td>
+                          <td class="num cell-code">${escapeHtml(ts)}</td>
+                          <td class="num"><button class="btn btn--quiet" type="button" data-inspect-live-sub="${escapeHtml(sid)}" data-live-class="${escapeHtml(liveClassId || "")}" data-live-assignment="${escapeHtml(liveAssignmentId || "")}" data-live-learner="${escapeHtml(handle)}">查看</button></td>
+                        </tr>
+                      `;
+                      })
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          `
+              : ""
+          }
 
           <div>
             <h3 style="margin-bottom: var(--space-xs);">提交源码（仅任课教师与作者本人可见）</h3>
@@ -4895,6 +6648,7 @@ function syncShellChrome() {
   if (shell) {
     shell.classList.toggle("is-rail", state.sidebarCollapsed);
     shell.classList.toggle("is-menu-open", state.mobileMenuOpen);
+    shell.classList.toggle("is-auth-standalone", state.view === "auth");
   }
 
   const toggleBtn = document.getElementById("sidebar-toggle");
@@ -5013,7 +6767,7 @@ async function handleLiveLogout() {
   clearLiveUserCaches();
   state.personaPopoverOpen = false;
   state.inspectedCell = null;
-  if (["classroom", "create-assignment", "create-contest", "create-problem", "profile"].includes(state.view)) {
+  if (["classroom", "create-assignment", "create-contest", "create-problem", "ops", "profile"].includes(state.view)) {
     state.view = "home";
   }
   await hydrateLiveInitialData();
@@ -5033,7 +6787,7 @@ function switchPersonaTo(nextPersona) {
   if (!PERSONAS[nextPersona]) return;
   state.persona = nextPersona;
   state.personaPopoverOpen = false;
-  if (!getPersona().hasClassroom && ["classroom", "create-assignment", "create-contest", "create-problem"].includes(state.view)) {
+  if (!getPersona().hasClassroom && ["classroom", "create-assignment", "create-contest", "create-problem", "ops"].includes(state.view)) {
     state.view = "problems";
   }
   state.inspectedCell = null;
@@ -5078,7 +6832,8 @@ function buildCommandGroups(query) {
     navItems.push(
       { id: "nav:create-assignment", title: "新建作业", meta: "NEW", kbd: "", keywords: "assignment 布置作业 新建作业", run: () => goView("create-assignment") },
       { id: "nav:create-contest", title: "新建比赛", meta: "ACM", kbd: "", keywords: "contest 建赛 新建比赛", run: () => goView("create-contest") },
-      { id: "nav:create-problem", title: "新建题目", meta: "R2", kbd: "", keywords: "problem 出题 新建题目", run: () => goView("create-problem") }
+      { id: "nav:create-problem", title: "出题与版本管理", meta: "R2", kbd: "", keywords: "problem 出题 版本 查重 similarity", run: () => goView("create-problem") },
+      { id: "nav:ops", title: "判题运维", meta: "OPS", kbd: "", keywords: "ops rejudge health correction 运维 重判", run: () => goView("ops") }
     );
   }
   if (!liveMode || !state.live.viewer) {
@@ -5280,11 +7035,7 @@ function copySampleText(btn, which) {
       if (btn.isConnected) btn.textContent = "复制";
     }, 1500);
   };
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    navigator.clipboard.writeText(text ?? "").then(markCopied).catch(markCopied);
-  } else {
-    markCopied();
-  }
+  copyTextSafe(text ?? "").then(markCopied).catch(markCopied);
 }
 
 // ─── Render Whole App Shell ───────────────────────────────────────────────
@@ -5351,9 +7102,13 @@ function render() {
             ${ICONS.plus}
             <span class="nav-item__label">新建比赛</span>
           </button>
-          <button class="nav-item" type="button" data-nav="create-problem" aria-current="${state.view === "create-problem" ? "page" : "false"}" title="新建题目">
+          <button class="nav-item" type="button" data-nav="create-problem" aria-current="${state.view === "create-problem" ? "page" : "false"}" title="出题与版本">
             ${ICONS.plus}
-            <span class="nav-item__label">新建题目</span>
+            <span class="nav-item__label">出题与版本</span>
+          </button>
+          <button class="nav-item" type="button" data-nav="ops" aria-current="${state.view === "ops" ? "page" : "false"}" title="判题运维">
+            ${ICONS.wrench}
+            <span class="nav-item__label">判题运维</span>
           </button>
         `
             : ""
@@ -5404,7 +7159,8 @@ function render() {
     classroom: persona.isTeacher ? "班级教学 / 班级作业" : "班级教学 / 我的作业",
     "create-assignment": "班级教学 / 新建作业",
     "create-contest": "班级教学 / 新建比赛",
-    "create-problem": "班级教学 / 新建题目",
+    "create-problem": "班级教学 / 出题与版本",
+    ops: "班级教学 / 判题运维",
     auth: "账号 / 登录与注册",
   };
   document.getElementById("topbar-crumb").textContent = crumbs[state.view] || "CodeNexus";
@@ -5435,6 +7191,7 @@ function render() {
     else if (state.view === "create-assignment") mainEl.innerHTML = renderCreateAssignmentView();
     else if (state.view === "create-contest") mainEl.innerHTML = renderCreateContestView();
     else if (state.view === "create-problem") mainEl.innerHTML = renderCreateProblemView();
+    else if (state.view === "ops") mainEl.innerHTML = renderOpsView();
     else if (state.view === "auth") mainEl.innerHTML = renderAuthView();
   }
 
@@ -5643,17 +7400,249 @@ document.addEventListener("click", (e) => {
     const aid = openLiveAssignBtn.dataset.openLiveAssignment;
     const cid = openLiveAssignBtn.dataset.liveClass;
     const pid = openLiveAssignBtn.dataset.liveProblem || aid;
+    const isHw = openLiveAssignBtn.dataset.liveHomework === "1";
     resetIdeLiveTransient();
     state.problemId = pid;
     state.ideContext = "assignment";
     state.live.ideClassId = cid;
     state.live.ideAssignmentId = aid;
+    state.live.ideIsHomework = isHw;
     state.view = "ide";
     state.ideLeftTab = "statement";
     state.mobileMenuOpen = false;
     maybeAutoCollapseForIde();
     render();
     if (isLive()) loadLiveProblemDetail(pid);
+    return;
+  }
+
+  const profileTabBtn = e.target.closest("[data-profile-tab]");
+  if (profileTabBtn) {
+    state.profileTab = profileTabBtn.dataset.profileTab;
+    state.live.listsNotice = "";
+    render();
+    if (isLive() && state.profileTab === "lists") loadLiveProblemLists();
+    if (isLive() && state.profileTab === "legacy") loadLiveLegacySubmissions({ append: false });
+    return;
+  }
+
+  const selectListBtn = e.target.closest("[data-select-list]");
+  if (selectListBtn) {
+    const key = selectListBtn.dataset.selectList;
+    state.activeListKey = key;
+    state.live.listsNotice = "";
+    const listObj = (isLive() ? state.live.problemLists : state.problemLists).find((l) => l.key === key);
+    state.renameListTitle = listObj?.title || "";
+    render();
+    if (isLive()) loadLiveListProblems(key);
+    return;
+  }
+
+  const removeListProbBtn = e.target.closest("[data-remove-list-problem]");
+  if (removeListProbBtn) {
+    const pid = removeListProbBtn.dataset.removeListProblem;
+    const key = removeListProbBtn.dataset.listKey || state.activeListKey;
+    if (!key || !pid) return;
+    if (isLive()) {
+      API.removeProblemFromList(key, pid)
+        .then(() => {
+          state.live.listsNotice = `已从题单移出 ${pid}。`;
+          return loadLiveListProblems(key);
+        })
+        .catch((err) => {
+          state.live.listsError = formatApiErr(err);
+          render();
+        });
+    } else {
+      const target = state.problemLists.find((l) => l.key === key);
+      if (target) target.problems = target.problems.filter((x) => x !== pid);
+      render();
+    }
+    return;
+  }
+
+  const authorTabBtn = e.target.closest("[data-author-tab]");
+  if (authorTabBtn) {
+    state.problemAuthorTab = authorTabBtn.dataset.authorTab;
+    state.live.authorNotice = "";
+    state.live.authorError = null;
+    render();
+    if (isLive() && state.problemAuthorTab === "revisions") {
+      loadLiveTeacherProblems();
+    }
+    return;
+  }
+
+  const selectAuthorPidBtn = e.target.closest("[data-select-author-pid]");
+  if (selectAuthorPidBtn) {
+    const pid = selectAuthorPidBtn.dataset.selectAuthorPid;
+    state.authorSelectedPid = pid;
+    if (selectAuthorPidBtn.dataset.switchToRevisions === "1") {
+      state.problemAuthorTab = "revisions";
+    }
+    render();
+    if (isLive()) loadLiveProblemRevisions(pid);
+    return;
+  }
+
+  const loadAuthorRevBtn = e.target.closest("[data-load-author-rev]");
+  if (loadAuthorRevBtn) {
+    const rev = loadAuthorRevBtn.dataset.loadAuthorRev;
+    const pid = loadAuthorRevBtn.dataset.authorPid;
+    const isPub = loadAuthorRevBtn.dataset.isPublished === "1";
+    if (isLive()) {
+      state.live.authorBusy = true;
+      state.live.authorError = null;
+      render();
+      const req = isPub ? API.getTeacherProblemRevision(pid, rev) : API.getTeacherProblemDraft(pid, rev);
+      req
+        .then((detail) => {
+          const p = detail?.problem || {};
+          state.problemForm.id = p.problem_id || pid;
+          state.problemForm.revision = p.revision || rev;
+          state.problemForm.title = p.title || "";
+          state.problemForm.difficulty = p.difficulty || "basic";
+          state.problemForm.tags = (p.tags || []).join(", ");
+          state.problemForm.statement = p.statement || "";
+          state.problemForm.timeLimitMs = p.limits?.time_ms || 1000;
+          state.problemForm.memoryLimitMb = p.limits?.memory_mib || 256;
+          state.problemForm.sampleIn = p.samples?.[0]?.input || "";
+          state.problemForm.sampleOut = p.samples?.[0]?.expected || "";
+          state.problemForm.hiddenCases = (detail?.hidden_cases || []).length > 0
+            ? detail.hidden_cases.map((c) => ({ input: c.input || "", expected: c.expected || "" }))
+            : [{ input: "", expected: "" }];
+          if (detail?.checker_source) {
+            state.problemForm.judgeMode = "checker";
+            state.problemForm.judgeSource = detail.checker_source;
+          } else if (detail?.interactor_source) {
+            state.problemForm.judgeMode = "interactive";
+            state.problemForm.judgeSource = detail.interactor_source;
+          } else {
+            state.problemForm.judgeMode = "text";
+            state.problemForm.judgeSource = "";
+          }
+          state.problemAuthorTab = "draft";
+          state.live.authorNotice = `已载入 ${pid} (${rev}) 到草稿编辑器。`;
+        })
+        .catch((err) => {
+          state.live.authorError = formatApiErr(err);
+        })
+        .finally(() => {
+          state.live.authorBusy = false;
+          render();
+        });
+    } else {
+      const p = getProblem(pid);
+      state.problemForm.id = p.id;
+      state.problemForm.revision = rev;
+      state.problemForm.title = p.title;
+      state.problemForm.difficulty = p.difficulty;
+      state.problemForm.tags = (p.tags || []).join(", ");
+      state.problemForm.statement = (p.statement || []).join("\n\n");
+      state.problemForm.sampleIn = p.sampleIn || "";
+      state.problemForm.sampleOut = p.sampleOut || "";
+      state.problemAuthorTab = "draft";
+      render();
+    }
+    return;
+  }
+
+  const exportAuthorRevBtn = e.target.closest("[data-export-author-rev]");
+  if (exportAuthorRevBtn) {
+    const rev = exportAuthorRevBtn.dataset.exportAuthorRev;
+    const pid = exportAuthorRevBtn.dataset.authorPid;
+    const isPub = exportAuthorRevBtn.dataset.isPublished === "1";
+    exportRevisionToJson(pid, rev, isPub);
+    return;
+  }
+
+  const importToFormBtn = e.target.closest("[data-import-to-form]");
+  if (importToFormBtn) {
+    const uid = importToFormBtn.dataset.importToForm;
+    const found = state.problemImport.queue.find((q) => q.uid === uid);
+    if (found) applyImportItemToForm(found.item);
+    return;
+  }
+
+  const importRemoveBtn = e.target.closest("[data-import-remove]");
+  if (importRemoveBtn) {
+    const uid = importRemoveBtn.dataset.importRemove;
+    state.problemImport.queue = state.problemImport.queue.filter((q) => q.uid !== uid);
+    render();
+    return;
+  }
+
+  const updatePubBtn = e.target.closest("[data-update-pub]");
+  if (updatePubBtn) {
+    const rev = updatePubBtn.dataset.updatePub;
+    const pid = updatePubBtn.dataset.authorPid;
+    const vis = state.authorPubVisibility;
+    let payload = { visibility: vis };
+    if (vis === "public_at") {
+      const ts = parseLocalDateTimeToUnix(state.authorPubAt);
+      if (ts === null) {
+        state.live.authorError = { message: "定时公开需填写有效时间（YYYY-MM-DD HH:MM）。", requestId: null };
+        render();
+        return;
+      }
+      payload = { visibility: "public_at", public_at: ts };
+    }
+    if (isLive()) {
+      API.setTeacherProblemPublication(pid, rev, payload)
+        .then(() => {
+          state.live.authorNotice = `已更新 ${pid} (${rev}) 可见性为 ${vis}。`;
+          return loadLiveProblemRevisions(pid);
+        })
+        .catch((err) => {
+          state.live.authorError = formatApiErr(err);
+          render();
+        });
+    } else {
+      state.live.authorNotice = `原型已更新 ${pid} (${rev}) 可见性为 ${vis}。`;
+      render();
+    }
+    return;
+  }
+
+  const removeRefBtn = e.target.closest("[data-remove-ref]");
+  if (removeRefBtn) {
+    const idx = Number(removeRefBtn.dataset.removeRef);
+    if (Number.isInteger(idx) && state.authorRefs.length > 1) {
+      state.authorRefs.splice(idx, 1);
+      render();
+    }
+    return;
+  }
+
+  const removeRosterBtn = e.target.closest("[data-remove-roster-row]");
+  if (removeRosterBtn) {
+    const idx = Number(removeRosterBtn.dataset.removeRosterRow);
+    if (Number.isInteger(idx) && state.rosterForm.rows.length > 1) {
+      state.rosterForm.rows.splice(idx, 1);
+      render();
+    }
+    return;
+  }
+
+  const confirmInvBtn = e.target.closest("[data-confirm-invitation]");
+  if (confirmInvBtn) {
+    const learnerId = confirmInvBtn.dataset.confirmInvitation;
+    const cid = confirmInvBtn.dataset.contestId || state.activeContestId;
+    if (isLive()) {
+      API.confirmContestInvitation(cid, learnerId)
+        .then(() => {
+          state.live.contestInvitations = state.live.contestInvitations.filter((x) => x !== learnerId);
+          render();
+        })
+        .catch((err) => {
+          state.live.invitationsError = formatApiErr(err);
+          render();
+        });
+    } else {
+      const target = state.contestInvitationsDemo.find((x) => x.learner_id === learnerId);
+      if (target) target.status = "confirmed";
+      render();
+    }
     return;
   }
 
@@ -5829,18 +7818,27 @@ document.addEventListener("click", (e) => {
     const asgnId = inspectLiveBtn.dataset.liveAssignment;
     const rep = state.live.assignmentReport;
     const row = (rep?.learners || []).find((r) => r.on_time?.submission_id === subId || r.late?.submission_id === subId);
+    const learnerId = inspectLiveBtn.dataset.liveLearner || row?.learner_id || "";
     const items = state.live.assignmentsByClass[clsId] || [];
     const activeItem = items.find((x) => x.id === asgnId) || items[0];
-    API.getAssignmentSubmissionSource(clsId, asgnId, subId)
-      .then((srcRes) => {
+    Promise.all([
+      API.getAssignmentSubmissionSource(clsId, asgnId, subId),
+      learnerId
+        ? API.getAssignmentLearnerSubmissions(clsId, asgnId, learnerId, { limit: 15 }).catch(() => ({ entries: [] }))
+        : Promise.resolve({ entries: [] }),
+    ])
+      .then(([srcRes, histRes]) => {
         const scoreBp = row?.on_time?.score_basis_points ?? row?.late?.score_basis_points ?? null;
         const isLate = !row?.on_time?.submission_id && Boolean(row?.late?.submission_id);
+        state.live.inspectorLearnerSubs = histRes?.entries || [];
         state.inspectedCell = {
-          studentName: row?.learner_id || "学生",
-          handle: row?.learner_id || "learner",
+          studentName: learnerId || "学生",
+          handle: learnerId || "learner",
           problemId: activeItem?.problemId || asgnId,
           problemTitle: activeItem?.title || asgnId,
           deadline: activeItem?.deadline || "—",
+          liveClassId: clsId,
+          liveAssignmentId: asgnId,
           cell: {
             submissionId: subId,
             verdict: API.mapBackendVerdict(row?.on_time?.result || row?.late?.result, scoreBp),
@@ -5848,7 +7846,7 @@ document.addEventListener("click", (e) => {
             upsolved: isLate,
             receivedAt: API.formatUnixTime(row?.on_time?.received_at || row?.late?.received_at, { includeSeconds: true }),
             language: formatLangLabel(srcRes?.language || "python3"),
-            attemptsBeforeCutoff: row?.on_time_attempts ?? 1,
+            attemptsBeforeCutoff: row?.on_time_attempts ?? state.live.inspectorLearnerSubs.length ?? 1,
             ruleNote: isLate ? "截止后补交记录，服务端保留独立补交得分。" : "截止前按服务端接收时间计入正式核分。",
             source: srcRes?.source || "",
           },
@@ -6022,6 +8020,335 @@ document.addEventListener("click", (e) => {
     } else if (act === "add-hidden-case") {
       state.problemForm.hiddenCases.push({ input: "", expected: "" });
       render();
+    } else if (act === "refresh-sample-run") {
+      const jid = actionEl.dataset.jobId || state.live.sampleRunResult?.job_id;
+      if (jid) refreshLiveSampleRun(jid);
+    } else if (act === "delete-list") {
+      const key = actionEl.dataset.listKey || state.activeListKey;
+      if (!key) return;
+      if (isLive()) {
+        API.deleteProblemList(key)
+          .then(() => {
+            state.live.listsNotice = `已删除题单 ${key}。`;
+            delete state.live.problemListItems[key];
+            if (state.activeListKey === key) state.activeListKey = null;
+            return loadLiveProblemLists();
+          })
+          .catch((err) => {
+            state.live.listsError = formatApiErr(err);
+            render();
+          });
+      } else {
+        state.problemLists = state.problemLists.filter((l) => l.key !== key);
+        state.activeListKey = state.problemLists[0]?.key || null;
+        render();
+      }
+    } else if (act === "load-legacy") {
+      if (isLive()) loadLiveLegacySubmissions({ append: false });
+      else render();
+    } else if (act === "load-more-legacy") {
+      if (isLive()) loadLiveLegacySubmissions({ append: true });
+    } else if (act === "save-judge-mode") {
+      const f = state.problemForm;
+      const pid = f.id.trim();
+      const rev = (f.revision || "v1").trim() || "v1";
+      const cfg = f.judgeMode === "text"
+        ? { mode: "text" }
+        : { mode: f.judgeMode, source: f.judgeSource || "" };
+      if (f.judgeMode !== "text" && !cfg.source.trim()) {
+        state.live.authorError = { message: "自定义 Checker 或交互模式需要填写 Python 源码。", requestId: null };
+        render();
+        return;
+      }
+      if (isLive()) {
+        API.setTeacherProblemDraftJudge(pid, rev, cfg)
+          .then(() => {
+            state.live.authorError = null;
+            state.live.authorNotice = `已保存 ${pid} (${rev}) 判题模式：${cfg.mode}。`;
+            render();
+          })
+          .catch((err) => {
+            state.live.authorError = formatApiErr(err);
+            render();
+          });
+      } else {
+        state.live.authorNotice = `原型已保存 ${pid} (${rev}) 判题模式：${cfg.mode}。`;
+        render();
+      }
+    } else if (act === "save-problem-draft") {
+      const prevVis = state.problemForm.visibility;
+      state.problemForm.visibility = "draft";
+      const formEl = document.getElementById("form-create-problem");
+      if (formEl) formEl.requestSubmit();
+      setTimeout(() => { state.problemForm.visibility = prevVis; }, 0);
+    } else if (act === "load-refs") {
+      const pid = state.authorRefPid.trim();
+      const rev = state.authorRefRev.trim() || "v1";
+      if (isLive()) {
+        state.live.authorBusy = true;
+        state.live.authorError = null;
+        render();
+        API.getTeacherProblemReferences(pid, rev)
+          .then((res) => {
+            const refs = res?.references || [];
+            state.authorRefs = refs.length > 0 ? refs.map((r) => ({ language: r.language || "python3", source: r.source || "" })) : [{ language: "python3", source: "" }];
+            state.live.authorNotice = `已读取 ${pid} (${rev}) 的 ${refs.length} 份参考解。`;
+          })
+          .catch((err) => {
+            state.live.authorError = formatApiErr(err);
+          })
+          .finally(() => {
+            state.live.authorBusy = false;
+            render();
+          });
+      } else {
+        state.live.authorNotice = `原型模式：当前展示 ${pid} (${rev}) 本地参考解草稿。`;
+        render();
+      }
+    } else if (act === "add-ref-row") {
+      if (state.authorRefs.length < 4) {
+        state.authorRefs.push({ language: "python3", source: "" });
+        render();
+      }
+    } else if (act === "save-refs") {
+      const pid = state.authorRefPid.trim();
+      const rev = state.authorRefRev.trim() || "v1";
+      const validRefs = state.authorRefs.filter((r) => r.source.trim().length > 0);
+      if (isLive()) {
+        state.live.authorBusy = true;
+        state.live.authorError = null;
+        render();
+        API.saveTeacherProblemReferences(pid, rev, validRefs)
+          .then(() => {
+            state.live.authorNotice = `已保存 ${pid} (${rev}) 的 ${validRefs.length} 份参考解。`;
+          })
+          .catch((err) => {
+            state.live.authorError = formatApiErr(err);
+          })
+          .finally(() => {
+            state.live.authorBusy = false;
+            render();
+          });
+      } else {
+        state.live.authorNotice = `原型已保存 ${pid} (${rev}) 的 ${validRefs.length} 份参考解。`;
+        render();
+      }
+    } else if (act === "run-similarity") {
+      const sim = state.authorSim;
+      if (isLive()) {
+        const payload = {
+          left: { problem_id: sim.leftPid.trim(), revision: sim.leftRev.trim() || "v1" },
+          right: { problem_id: sim.rightPid.trim(), revision: sim.rightRev.trim() || "v1" },
+        };
+        if (sim.leftOverride.trim()) payload.left_references = [{ language: sim.lang, source: sim.leftOverride }];
+        if (sim.rightOverride.trim()) payload.right_references = [{ language: sim.lang, source: sim.rightOverride }];
+        sim.busy = true;
+        sim.error = null;
+        render();
+        API.compareProblemSimilarity(payload)
+          .then((res) => {
+            sim.result = res;
+          })
+          .catch((err) => {
+            sim.error = formatApiErr(err);
+          })
+          .finally(() => {
+            sim.busy = false;
+            render();
+          });
+      } else {
+        sim.result = {
+          status: "structural_candidate",
+          comparable_pairs: 1,
+          left_references: ["usable"],
+          right_references: ["usable"],
+          best_match: {
+            left_index: 0,
+            right_index: 0,
+            ordered_coverage: 0.84,
+            linked_coverage: 0.72,
+            distinct_shared_fragments: 14,
+            distinct_linked_fragments: 9,
+          },
+        };
+        sim.error = null;
+        render();
+      }
+    } else if (act === "load-roster") {
+      const rf = state.rosterForm;
+      rf.error = null;
+      rf.notice = "";
+      if (isLive()) {
+        rf.busy = true;
+        render();
+        API.getSchoolRoster(rf.schoolId.trim(), Number(rf.academicYear), Number(rf.grade))
+          .then((snap) => {
+            rf.snapshot = snap;
+            rf.notice = `已加载 ${snap.school_id} ${snap.academic_year} 学年 ${snap.grade} 年级名册（${(snap.classes || []).length} 个班级）。`;
+          })
+          .catch((err) => {
+            rf.error = formatApiErr(err);
+          })
+          .finally(() => {
+            rf.busy = false;
+            render();
+          });
+      } else {
+        rf.snapshot = {
+          school_id: rf.schoolId,
+          academic_year: Number(rf.academicYear),
+          grade: Number(rf.grade),
+          classes: state.classrooms.map((c) => ({
+            class_id: c.id,
+            label: c.label,
+            teachers: c.teachers,
+            students: c.roster.map((s) => s.handle),
+          })),
+        };
+        rf.notice = "原型已加载示例学校名册快照。";
+        render();
+      }
+    } else if (act === "add-roster-row") {
+      state.rosterForm.rows.push({ label: "", students: "", teachers: "" });
+      render();
+    } else if (act === "submit-roster") {
+      const rf = state.rosterForm;
+      const splitCsv = (s) => String(s || "").split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean);
+      rf.error = null;
+      rf.notice = "";
+      if (isLive()) {
+        rf.busy = true;
+        render();
+        let req;
+        if (rf.mode === "promote") {
+          const teachers = rf.rows
+            .filter((r) => r.label.trim())
+            .map((r) => ({ label: r.label.trim(), teachers: splitCsv(r.teachers) }));
+          req = API.promoteSchoolRoster(rf.schoolId.trim(), Number(rf.academicYear), Number(rf.grade), teachers);
+        } else {
+          const classes = rf.rows
+            .filter((r) => r.label.trim())
+            .map((r) => ({ label: r.label.trim(), students: splitCsv(r.students), teachers: splitCsv(r.teachers) }));
+          req = rf.mode === "regroup"
+            ? API.regroupSchoolRoster(rf.schoolId.trim(), Number(rf.academicYear), Number(rf.grade), classes)
+            : API.initializeSchoolRoster(rf.schoolId.trim(), Number(rf.academicYear), Number(rf.grade), classes);
+        }
+        req
+          .then((snap) => {
+            rf.snapshot = snap;
+            rf.notice = `名册操作成功（${rf.mode}），当前共 ${(snap?.classes || []).length} 个班级。`;
+          })
+          .catch((err) => {
+            rf.error = formatApiErr(err);
+          })
+          .finally(() => {
+            rf.busy = false;
+            render();
+          });
+      } else {
+        rf.snapshot = {
+          school_id: rf.schoolId,
+          academic_year: Number(rf.academicYear),
+          grade: Number(rf.grade),
+          classes: rf.rows.map((r, i) => ({
+            class_id: `${rf.academicYear}-g${rf.grade}-${r.label || i + 1}`,
+            label: r.label || String(i + 1),
+            teachers: splitCsv(r.teachers),
+            students: splitCsv(r.students),
+          })),
+        };
+        rf.notice = `原型已应用名册操作（${rf.mode}）。`;
+        render();
+      }
+    } else if (act === "save-hw-draft") {
+      const f = state.assignmentForm;
+      if (!f.title.trim()) {
+        f.error = "请填写作业标题后再保存草稿。";
+        render();
+        return;
+      }
+      if (isLive()) {
+        if (!f.classroomId) {
+          f.error = "当前教师账号暂无任课班级。";
+          render();
+          return;
+        }
+        const deadlineUnix = parseLocalDateTimeToUnix(f.deadline);
+        if (deadlineUnix === null) {
+          f.error = "截止时间格式无效，请使用 YYYY-MM-DD HH:MM。";
+          render();
+          return;
+        }
+        const slug = `hw-draft-${Date.now().toString(36)}`;
+        const chosen = f.selectedProblemIds.map((pid) => {
+          const p = getProblem(pid);
+          return { problem_id: pid, revision: p?.version || "v1" };
+        });
+        API.saveHomeworkDraft(f.classroomId, slug, {
+          title: f.title.trim(),
+          deadline: deadlineUnix,
+          allow_late: Boolean(f.allowUpsolving),
+          problems: chosen,
+        })
+          .then(() => {
+            f.error = "";
+            f.createdId = `hw:${slug}`;
+            return loadLiveClassItems(f.classroomId);
+          })
+          .catch((err) => {
+            f.error = formatApiErr(err).message;
+          })
+          .finally(() => render());
+      } else {
+        f.publishMode = "draft";
+        const formEl = document.getElementById("form-create-assignment");
+        if (formEl) formEl.requestSubmit();
+      }
+    } else if (act === "ops-check-health") {
+      loadLiveOpsHealth();
+    } else if (act === "ops-rejudge") {
+      const formEl = document.getElementById("form-ops-rejudge");
+      if (formEl) formEl.requestSubmit();
+    } else if (act === "import-parse-md" || act === "import-md-to-form") {
+      const md = state.problemImport.mdText.trim();
+      if (!md) {
+        state.problemImport.error = { message: "请先粘贴 Markdown 题面内容。", requestId: null };
+        render();
+        return;
+      }
+      const parsed = parseMarkdownProblem(md);
+      if (act === "import-md-to-form") {
+        applyImportItemToForm(parsed);
+      } else {
+        enqueueImportedItems([parsed]);
+        render();
+      }
+    } else if (act === "run-batch-import") {
+      runBatchImport();
+    } else if (act === "clear-import-queue") {
+      state.problemImport.queue = [];
+      state.problemImport.notice = "";
+      state.problemImport.error = null;
+      render();
+    } else if (act === "export-draft-json") {
+      const f = state.problemForm;
+      const tags = String(f.tags || "").split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
+      const json = exportProblemToJson({
+        problem_id: f.id.trim() || "draft-problem",
+        revision: f.revision || "v1",
+        title: f.title.trim() || "未命名题目",
+        statement: f.statement || "",
+        difficulty: f.difficulty || "basic",
+        tags,
+        limits: { time_ms: Number(f.timeLimitMs) || 1000, memory_mib: Number(f.memoryLimitMb) || 256 },
+        samples: [{ id: "s1", input: f.sampleIn || "", expected: f.sampleOut || "" }],
+        hidden_cases: (f.hiddenCases || []).filter((c) => c.input !== "" || c.expected !== ""),
+        checker_source: f.judgeMode === "checker" ? f.judgeSource : null,
+        interactor_source: f.judgeMode === "interactive" ? f.judgeSource : null,
+      });
+      triggerJsonDownload(`${f.id.trim() || "draft"}-${f.revision || "v1"}.codenexus.json`, json);
+      state.live.authorNotice = `已导出草稿 ${f.id.trim() || "draft"} JSON 文件。`;
+      render();
     }
   }
 });
@@ -6086,6 +8413,8 @@ document.addEventListener("input", (e) => {
   else if (id === "ca-title") state.assignmentForm.title = e.target.value;
   else if (id === "ca-deadline") state.assignmentForm.deadline = e.target.value;
   else if (id === "cp-id") state.problemForm.id = e.target.value;
+  else if (id === "cp-rev") state.problemForm.revision = e.target.value;
+  else if (id === "cp-judge-source") state.problemForm.judgeSource = e.target.value;
   else if (id === "cp-title") state.problemForm.title = e.target.value;
   else if (id === "cp-tags") state.problemForm.tags = e.target.value;
   else if (id === "cp-time") state.problemForm.timeLimitMs = Number(e.target.value) || 1000;
@@ -6096,6 +8425,52 @@ document.addEventListener("input", (e) => {
   else if (id === "auth-handle") state.authHandle = e.target.value;
   else if (id === "auth-pass") state.authPassword = e.target.value;
   else if (id === "auth-invite") state.authInviteCode = e.target.value;
+  else if (id === "new-list-key") state.newListKey = e.target.value;
+  else if (id === "new-list-title") state.newListTitle = e.target.value;
+  else if (id === "rename-list-title") state.renameListTitle = e.target.value;
+  else if (id === "add-list-problem-id") state.addProbToListId = e.target.value;
+  else if (id === "legacy-instance") state.legacyInstance = e.target.value;
+  else if (id === "author-pub-at") state.authorPubAt = e.target.value;
+  else if (id === "ref-pid") state.authorRefPid = e.target.value;
+  else if (id === "ref-rev") state.authorRefRev = e.target.value;
+  else if (e.target.dataset.refSrc !== undefined) {
+    const idx = Number(e.target.dataset.refSrc);
+    if (state.authorRefs[idx]) state.authorRefs[idx].source = e.target.value;
+  } else if (id === "sim-left-pid") state.authorSim.leftPid = e.target.value;
+  else if (id === "sim-left-rev") state.authorSim.leftRev = e.target.value;
+  else if (id === "sim-left-src") state.authorSim.leftOverride = e.target.value;
+  else if (id === "sim-right-pid") state.authorSim.rightPid = e.target.value;
+  else if (id === "sim-right-rev") state.authorSim.rightRev = e.target.value;
+  else if (id === "sim-right-src") state.authorSim.rightOverride = e.target.value;
+  else if (id === "roster-school") state.rosterForm.schoolId = e.target.value;
+  else if (id === "roster-year") state.rosterForm.academicYear = Number(e.target.value) || 2027;
+  else if (e.target.dataset.rosterLabel !== undefined) {
+    const idx = Number(e.target.dataset.rosterLabel);
+    if (state.rosterForm.rows[idx]) state.rosterForm.rows[idx].label = e.target.value;
+  } else if (e.target.dataset.rosterStudents !== undefined) {
+    const idx = Number(e.target.dataset.rosterStudents);
+    if (state.rosterForm.rows[idx]) state.rosterForm.rows[idx].students = e.target.value;
+  } else if (e.target.dataset.rosterTeachers !== undefined) {
+    const idx = Number(e.target.dataset.rosterTeachers);
+    if (state.rosterForm.rows[idx]) state.rosterForm.rows[idx].teachers = e.target.value;
+  } else if (id === "ops-sub-id") state.ops.lookupId = e.target.value;
+  else if (id === "ops-school-id") state.ops.schoolId = e.target.value;
+  else if (id === "ops-rejudge-req") state.ops.rejudgeReqId = e.target.value;
+  else if (id === "ops-corr-pid") state.ops.corrProblemId = e.target.value;
+  else if (id === "ops-corr-class") state.ops.corrClassId = e.target.value;
+  else if (id === "ops-corr-assign") state.ops.corrAssignId = e.target.value;
+  else if (id === "ops-corr-contest") state.ops.corrContestId = e.target.value;
+  else if (id === "ops-corr-orig") state.ops.corrOrigRev = e.target.value;
+  else if (id === "ops-corr-exp") state.ops.corrExpectedRev = e.target.value;
+  else if (id === "ops-corr-target") state.ops.corrTargetRev = e.target.value;
+  else if (id === "ops-corr-req") state.ops.corrReqId = e.target.value;
+  else if (id === "ops-corr-school") state.ops.corrSchoolId = e.target.value;
+  else if (id === "import-md-input") state.problemImport.mdText = e.target.value;
+  else if (e.target.dataset.importPid !== undefined) {
+    const uid = e.target.dataset.importPid;
+    const found = state.problemImport.queue.find((q) => q.uid === uid);
+    if (found) found.item.problem_id = e.target.value;
+  }
 });
 
 document.addEventListener("change", (e) => {
@@ -6174,6 +8549,43 @@ document.addEventListener("change", (e) => {
   if (id === "ca-upsolve") { state.assignmentForm.allowUpsolving = e.target.checked; return; }
   if (id === "cp-vis") { state.problemForm.visibility = e.target.value; return; }
   if (id === "cp-diff") { state.problemForm.difficulty = e.target.value; return; }
+  if (id === "cp-judge-mode") { state.problemForm.judgeMode = e.target.value; render(); return; }
+  if (id === "author-pub-vis") { state.authorPubVisibility = e.target.value; render(); return; }
+  if (id === "sim-lang") { state.authorSim.lang = e.target.value; return; }
+  if (e.target.dataset.refLang !== undefined) {
+    const idx = Number(e.target.dataset.refLang);
+    if (state.authorRefs[idx]) state.authorRefs[idx].language = e.target.value;
+    return;
+  }
+  if (id === "roster-grade") { state.rosterForm.grade = Number(e.target.value) || 10; render(); return; }
+  if (id === "roster-mode") { state.rosterForm.mode = e.target.value; render(); return; }
+  if (id === "ops-corr-kind") { state.ops.corrKind = e.target.value; render(); return; }
+  if (id === "import-publish-mode") { state.problemImport.publishMode = e.target.value; return; }
+  if (id === "import-file-input") {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = "";
+    handleImportDropOrPick(files);
+    return;
+  }
+  if (id === "case-files-input") {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = "";
+    handleCaseFilesDropOrPick(files);
+    return;
+  }
+  if (e.target.dataset.importToggle !== undefined) {
+    const uid = e.target.dataset.importToggle;
+    const found = state.problemImport.queue.find((q) => q.uid === uid);
+    if (found) found.selected = e.target.checked;
+    render();
+    return;
+  }
+  if (e.target.dataset.importDiff !== undefined) {
+    const uid = e.target.dataset.importDiff;
+    const found = state.problemImport.queue.find((q) => q.uid === uid);
+    if (found) found.item.difficulty = e.target.value;
+    return;
+  }
 
   if (e.target.dataset.pickContestProblem) {
     const pid = e.target.dataset.pickContestProblem;
@@ -6433,10 +8845,14 @@ document.addEventListener("submit", async (e) => {
       };
       try {
         f.error = "";
-        await API.saveTeacherProblemDraft(pid, "v1", draft);
+        const rev = (f.revision || "v1").trim() || "v1";
+        await API.saveTeacherProblemDraft(pid, rev, draft);
+        if (f.judgeMode !== "text" && f.judgeSource.trim()) {
+          await API.setTeacherProblemDraftJudge(pid, rev, { mode: f.judgeMode, source: f.judgeSource });
+        }
         if (f.visibility !== "draft") {
           const vis = f.visibility === "public" ? "public_now" : "scoped";
-          await API.publishTeacherProblemDraft(pid, "v1", { visibility: vis });
+          await API.publishTeacherProblemDraft(pid, rev, { visibility: vis });
         }
         f.createdId = pid;
         await Promise.all([loadLiveTeacherProblems(), loadLiveProblems({ append: false, silent: true })]);
@@ -6529,6 +8945,194 @@ document.addEventListener("submit", async (e) => {
     state.authNotice = "已切换至对应本地角色（当前为前端原型）。";
     state.view = "problems";
     render();
+    return;
+  }
+
+  if (e.target.id === "form-create-list") {
+    e.preventDefault();
+    const key = state.newListKey.trim();
+    const title = state.newListTitle.trim();
+    if (!key || !title) {
+      state.live.listsError = { message: "请填写题单标识 (key) 与题单名称。", requestId: null };
+      render();
+      return;
+    }
+    state.live.listsError = null;
+    if (isLive()) {
+      try {
+        const created = await API.createProblemList(key, title);
+        state.newListKey = "";
+        state.newListTitle = "";
+        state.activeListKey = created?.key || key;
+        state.renameListTitle = created?.title || title;
+        state.live.listsNotice = `已创建题单「${state.renameListTitle}」。`;
+        await loadLiveProblemLists();
+      } catch (err) {
+        state.live.listsError = formatApiErr(err);
+        render();
+      }
+    } else {
+      if (state.problemLists.some((l) => l.key === key)) {
+        state.live.listsError = { message: "题单标识已存在，请更换。", requestId: null };
+        render();
+        return;
+      }
+      state.problemLists.push({ key, title, problems: [] });
+      state.activeListKey = key;
+      state.renameListTitle = title;
+      state.newListKey = "";
+      state.newListTitle = "";
+      state.live.listsNotice = `已创建题单「${title}」。`;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-rename-list") {
+    e.preventDefault();
+    const key = state.activeListKey;
+    const title = state.renameListTitle.trim();
+    if (!key || !title) return;
+    state.live.listsError = null;
+    if (isLive()) {
+      try {
+        await API.renameProblemList(key, title);
+        state.live.listsNotice = `已重命名为「${title}」。`;
+        await loadLiveProblemLists();
+      } catch (err) {
+        state.live.listsError = formatApiErr(err);
+        render();
+      }
+    } else {
+      const target = state.problemLists.find((l) => l.key === key);
+      if (target) target.title = title;
+      state.live.listsNotice = `已重命名为「${title}」。`;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-add-list-problem") {
+    e.preventDefault();
+    const key = state.activeListKey;
+    const pid = state.addProbToListId.trim();
+    if (!key || !pid) return;
+    state.live.listsError = null;
+    if (isLive()) {
+      try {
+        await API.addProblemToList(key, pid);
+        state.addProbToListId = "";
+        state.live.listsNotice = `已将 ${pid} 加入题单。`;
+        await loadLiveListProblems(key);
+      } catch (err) {
+        state.live.listsError = formatApiErr(err);
+        render();
+      }
+    } else {
+      const target = state.problemLists.find((l) => l.key === key);
+      if (target && !target.problems.includes(pid)) target.problems.push(pid);
+      state.addProbToListId = "";
+      state.live.listsNotice = `已将 ${pid} 加入题单。`;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-ops-lookup") {
+    e.preventDefault();
+    const ops = state.ops;
+    const sid = ops.lookupId.trim();
+    if (!sid) {
+      ops.lookupError = { message: "请输入提交编号 (submission_id)。", requestId: null };
+      render();
+      return;
+    }
+    ops.lookupError = null;
+    if (isLive()) {
+      ops.lookupBusy = true;
+      render();
+      try {
+        ops.sub = await API.getOpsSubmission(sid, ops.schoolId.trim() || undefined);
+      } catch (err) {
+        ops.sub = null;
+        ops.lookupError = formatApiErr(err);
+      } finally {
+        ops.lookupBusy = false;
+        render();
+      }
+    } else {
+      ops.sub = { ...INITIAL_OPS_SUBMISSION, submission_id: sid };
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-ops-rejudge") {
+    e.preventDefault();
+    const ops = state.ops;
+    const sid = (ops.sub?.submission_id || ops.lookupId || "").trim();
+    if (!sid) {
+      ops.rejudgeError = { message: "请先填写目标提交编号。", requestId: null };
+      render();
+      return;
+    }
+    ops.rejudgeError = null;
+    ops.rejudgeRes = null;
+    if (isLive()) {
+      ops.rejudgeBusy = true;
+      render();
+      try {
+        ops.rejudgeRes = await API.rejudgeOpsSubmission(sid, {
+          request_id: ops.rejudgeReqId.trim() || undefined,
+          school_id: ops.schoolId.trim() || undefined,
+        });
+      } catch (err) {
+        ops.rejudgeError = formatApiErr(err);
+      } finally {
+        ops.rejudgeBusy = false;
+        render();
+      }
+    } else {
+      ops.rejudgeRes = { outcome: "requeued" };
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-ops-correction") {
+    e.preventDefault();
+    const ops = state.ops;
+    ops.corrError = null;
+    ops.corrRes = null;
+    let context = { kind: "practice" };
+    if (ops.corrKind === "assignment") {
+      context = { kind: "assignment", class_id: ops.corrClassId.trim(), assignment_id: ops.corrAssignId.trim() };
+    } else if (ops.corrKind === "contest") {
+      context = { kind: "contest", contest_id: ops.corrContestId.trim() };
+    }
+    const payload = {
+      context,
+      problem_id: ops.corrProblemId.trim(),
+      original_revision: ops.corrOrigRev.trim(),
+      expected_judge_revision: ops.corrExpectedRev.trim(),
+      judge_revision: ops.corrTargetRev.trim(),
+      request_id: ops.corrReqId.trim() || undefined,
+    };
+    if (isLive()) {
+      ops.corrBusy = true;
+      render();
+      try {
+        ops.corrRes = await API.correctOpsJudgeRevision(payload, ops.corrSchoolId.trim() || undefined);
+      } catch (err) {
+        ops.corrError = formatApiErr(err);
+      } finally {
+        ops.corrBusy = false;
+        render();
+      }
+    } else {
+      ops.corrRes = { outcome: "requeued", submissions: 3 };
+      render();
+    }
   }
 });
 
@@ -6591,6 +9195,31 @@ window.addEventListener("hashchange", () => {
   maybeAutoCollapseForIde();
   render();
   if (isLive()) loadLiveDataForCurrentView();
+});
+
+document.addEventListener("dragover", (e) => {
+  const dz = e.target.closest("#import-dropzone, #case-dropzone");
+  if (!dz) return;
+  e.preventDefault();
+  dz.classList.add("is-dragover");
+});
+
+document.addEventListener("dragleave", (e) => {
+  const dz = e.target.closest("#import-dropzone, #case-dropzone");
+  if (!dz) return;
+  if (!dz.contains(e.relatedTarget)) {
+    dz.classList.remove("is-dragover");
+  }
+});
+
+document.addEventListener("drop", (e) => {
+  const dz = e.target.closest("#import-dropzone, #case-dropzone");
+  if (!dz) return;
+  e.preventDefault();
+  dz.classList.remove("is-dragover");
+  const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+  if (dz.id === "import-dropzone") handleImportDropOrPick(files);
+  else if (dz.id === "case-dropzone") handleCaseFilesDropOrPick(files);
 });
 
 // Boot

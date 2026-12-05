@@ -530,20 +530,49 @@ function getCursorLineCol(text, offset) {
 }
 
 function fallbackCopyText(text) {
+  if (typeof document === "undefined" || !document.body) return false;
+  const prevActive = document.activeElement;
   const helper = document.createElement("textarea");
   helper.value = text;
   helper.setAttribute("readonly", "");
+  helper.setAttribute("aria-hidden", "true");
   helper.style.position = "fixed";
+  helper.style.left = "-9999px";
+  helper.style.top = "0";
   helper.style.opacity = "0";
   helper.style.pointerEvents = "none";
   document.body.appendChild(helper);
-  helper.select();
   try {
-    document.execCommand("copy");
+    helper.focus({ preventScroll: true });
+    helper.select();
+    helper.setSelectionRange(0, text.length);
+    return document.execCommand("copy");
   } catch (_) {
-    // Ignore clipboard fallback failure in restricted environments
+    return false;
+  } finally {
+    if (helper.parentNode) helper.parentNode.removeChild(helper);
+    if (prevActive && typeof prevActive.focus === "function") {
+      try {
+        prevActive.focus({ preventScroll: true });
+      } catch (_) {
+        // Ignore focus restore failures in restricted environments
+      }
+    }
   }
-  document.body.removeChild(helper);
+}
+
+export async function copyToClipboard(text) {
+  const value = String(text ?? "");
+  const clip = typeof navigator !== "undefined" ? navigator.clipboard : null;
+  if (clip && typeof clip.writeText === "function") {
+    try {
+      await clip.writeText(value);
+      return true;
+    } catch (_) {
+      // Fall through to execCommand fallback on insecure origins or permission denials
+    }
+  }
+  return fallbackCopyText(value);
 }
 
 export function mountCodeEditor(container, options = {}) {
@@ -864,15 +893,7 @@ export function mountCodeEditor(container, options = {}) {
       }, 1500);
     };
 
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      navigator.clipboard.writeText(text).then(markCopied).catch(() => {
-        fallbackCopyText(text);
-        markCopied();
-      });
-    } else {
-      fallbackCopyText(text);
-      markCopied();
-    }
+    copyToClipboard(text).then(markCopied);
   }
 
   function onResetClick() {

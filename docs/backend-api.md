@@ -367,5 +367,6 @@ API 响应使用 `Cache-Control: no-store`。若入口按真实客户端地址�
 - 多题作业的草稿、发布、补交规则和成绩汇总见[多题作业](multi-assignments.md)。
 - 教师提交参考解和复核结构相似候选见[相似题接口](similarity-api.md)。
 - 草稿判题模式、checker 与交互样例行为及按范围校正重判见[判题配置与校正重判](judge-admin-api.md)。
+- 前端目录结构、12 个视图覆盖清单、Chrome 109+ / 局域网 HTTP 兼容方案及多格式题目快捷导入见[Web 前端与导题说明](frontend-guide.md)。
 
 历史导入由 Rust 内核和迁移脚本处理。个人提交历史可包含课堂或比赛场景的记录，导入的历史成绩通过独立路由读取。相关内核能力见 [Rust 后端集成](backend-integration.md#可调用入口)。
