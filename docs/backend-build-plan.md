@@ -6,7 +6,7 @@
 
 首个 PR 交付公开刷题的浏览器接入所需后端。无班级学生可以注册、登录、刷新恢复会话，从公开题库提交 Python 源码，并凭回执查看判定和个人记录。首发再完成 IDE 公开样例、教师出题和一个真实班级的单题作业。赛事安排在第二版。生产 UOJ 对账是旧站切换的前置条件。
 
-计划依据 `v2-planning` 的 `docs/requirements/codenexus-v2.md`、`docs/plans/codenexus-v2.md`、当前 [原型](../prototype/app.js) 和 [Core 接入文档](backend-integration.md)。原型中的身份切换、榜单和本地表单数据用于说明交互。接口以 Core 的授权、数据和事务行为为准。
+计划依据 `v2-planning` 的 `docs/requirements/codenexus-v2.md`、`docs/plans/codenexus-v2.md`、[Web 前端实现](../prototype/app.js) 和 [Core 接入文档](backend-integration.md)。现阶段前端页面已全部接入同源 HTTP 与 Cookie 会话（见 [Web 前端指南](frontend-guide.md)），接口契约与权限以 Core 的授权、数据和事务行为为准。
 
 ## 运行和路由
 
@@ -27,9 +27,9 @@
 
 ## 页面接入
 
-表中“已有”是 Hyper 已提供的 HTTP，“新增”是 Axum 待实现的接口。首次接入可用占位态提示原型中尚无接口的功能。
+下表对应设计阶段的路由映射（“已有”指 Hyper 原生提供的 HTTP，“新增”指 `codenexus-web` 补齐的接口；表中全部能力现已落地并在 `prototype/` 页面中完成接入）。
 
-| 原型入口 | HTTP 与 Core 接入 |
+| 前端入口 | HTTP 与 Core 接入 |
 |---|---|
 | 登录、导航与身份 | 新增浏览器注册、登录、退出和 bootstrap。Core 使用 `register_student`、`open_session`、`session_principal`、`close_session`。可信配置作业负责教师建号、设校级管理员和站点运维。 |
 | 题库、读题与 IDE | 已有 `GET /v2/problems`、`GET /v2/problems/{id}`、`GET /v2/judge/languages`。沿用筛选和分页。新增 `GET /v2/classes/{class}/assignments/{assignment}/problem` 和 `GET /v2/contests/{contest}/problems/{id}` 调用 `scoped_problem` 读场景内固定版本。试跑使用后述 `/v2/sample-runs`。Markdown 按安全格式渲染，旧 HTML 及运行输出以文本显示。 |
@@ -50,7 +50,7 @@
 
 ### 第二阶段 · IDE、收藏与正式判题恢复
 
-**后端交付结果**：已提供同源样例试跑与回查、本人源码和编译诊断、收藏和个人题单管理。配置及字段见[HTTP 接口](backend-api.md)。`python3 -B scripts/verify_web_phase2.py` 使用临时 PostgreSQL、独立样例服务及真实 Docker，覆盖跨账号访问、试跑与正式提交的故障隔离、旧收据恢复、题单管理和分页。在 Firefox 中使用同源 fetch 已验证更改源码后试跑由 WA 转为 AC，并收藏成功。原型按钮接线、编辑器草稿保留和新增接口的容量测试仍待验收。
+**后端交付结果**：已提供同源样例试跑与回查、本人源码和编译诊断、收藏和个人题单管理。配置及字段见[HTTP 接口](backend-api.md)。`python3 -B scripts/verify_web_phase2.py` 使用临时 PostgreSQL、独立样例服务及真实 Docker，覆盖跨账号访问、试跑与正式提交的故障隔离、旧收据恢复、题单管理和分页。在 Firefox 中使用同源 fetch 已验证更改源码后试跑由 WA 转为 AC，并收藏成功；`prototype/` 前端已完成按钮接线、编辑器草稿保留与同源端到端联调，新增接口的预发容量测试仍待验收。
 
 依赖第一阶段的浏览器身份及代理。通过 `POST /v2/sample-runs` 接收题号、绑定版本、场景 ID、公开样例 ID、语言和源码。Web 进程通过仅服务端可访问的接口转交专用样例执行进程。该进程用会话及 `prepare_scoped_sample` 从数据库解析权限、已启用语言、公开样例和资源限额，释放数据库连接后用独立的有界执行池调用 `PreparedSample::execute`，完成后用 `save_sample_result` 持久化。学生用 `GET /v2/sample-runs/{id}` 调用 `sample_result` 回查。只接受已登录学生；场景资格仍由 Core 决定。
 
@@ -60,7 +60,7 @@
 
 ### 第三阶段 · 教师出题与班级首发
 
-**后端交付结果**：教师出题和发布、学年名册与分班、课堂收件及成绩报告均已提供 HTTP。校级和站点运维教师可按授权范围查询提交、按请求键发起单条重判。已有权限的旧作业沿用发布时的名册。用 `python3 -B scripts/verify_web_phase3.py` 可在两校测试数据上复验按时与补交、未交学生、隐藏用例、CSV、跨校访问及重判。另用 `python3 scripts/verify_core.py --only classroom_receipts` 验证并发收件。普通注册只创建学生；真实班级试用前须由可信配置端建教师账号并授予校级管理权限。浏览器页面接线、真实学校试用和预发容量验证仍待执行。
+**后端交付结果**：教师出题和发布、学年名册与分班、课堂收件及成绩报告均已提供 HTTP。校级和站点运维教师可按授权范围查询提交、按请求键发起单条重判。已有权限的旧作业沿用发布时的名册。用 `python3 -B scripts/verify_web_phase3.py` 可在两校测试数据上复验按时与补交、未交学生、隐藏用例、CSV、跨校访问及重判。另用 `python3 scripts/verify_core.py --only classroom_receipts` 验证并发收件。普通注册只创建学生；真实班级试用前须由可信配置端建教师账号并授予校级管理权限。`prototype/` 前端页面已全部接通并在真实 PostgreSQL 与 `codenexus-web` 上验证；真实学校试用和预发容量验证仍待执行。
 
 依赖浏览器身份、场景读题及持久化收件。可信配置人员创建测试学校、教师和管理员。管理员录入学年名册与任课关系，Core 管理分班、同年重组及升学快照。教师发布题包、公开题和单题作业。作业固定发布时的题目版本、名册和教师授权。教学 HTTP 只接受获授权班级，教师报告、CSV 和源码读取沿用课堂快照边界。无作者私题用可信配置按教师和版本设置 `set_legacy_problem_grant`。出题响应和公开详情按各自 DTO 组装。
 
@@ -72,7 +72,7 @@
 
 **后端交付结果**：HTTP 已接入赛事目录、规则、报名资格、教师发布、固定版本读题、幂等交题、ACM／IOI 榜单、冻结与赛后解榜。课堂分析的 GET 返回聚合统计；教师显式 POST 时才会使用配置的模型。模型调用在聚合查询完成后通过独立、有界的任务执行。已映射 UOJ 账号可通过 `GET /v2/me/legacy-submissions` 按来源实例分页查询本人仍可见的历史。
 
-构建 release 二进制后，执行 `python3 -B scripts/verify_web_phase4.py`。测试通过真实 PostgreSQL 和 Docker Worker 核对正式赛与补题的归属、ACM 罚时、IOI 部分分及解榜后的成绩，并通过本地模型服务验证教学建议和故障降级。Gemini 的调用契约见[HTTP 接口](backend-api.md)。真实模型服务、预发混合负载、生产快照对账和原型页面接线需分别验收。
+构建 release 二进制后，执行 `python3 -B scripts/verify_web_phase4.py`。测试通过真实 PostgreSQL 和 Docker Worker 核对正式赛与补题的归属、ACM 罚时、IOI 部分分及解榜后的成绩，并通过本地模型服务验证教学建议和故障降级。前端 HTTP 调用契约见[HTTP 接口](backend-api.md)与 [Web 前端指南](frontend-guide.md)。前端页面接线已完成，真实模型服务、预发混合负载和生产快照对账仍需按上线清单分别验收。
 
 赛事依赖场景收件和教师版出题。先接 ACM 目录、报名、资格、读题、交题、冻结和解榜，使用两人两题手算名次。验证选手、组织者和旁观者在不同状态下的视图，赛后补题不改正式名次，旧邀请挂起和逐人确认遵循 [赛事规则](contest-core.md)。IOI 的 Core 可用，页面与 HTTP 在 ACM 通过后增加分数制验收。热榜采用 `contest_scoreboard_batch` 前须测量 HTTP 组批等待和权限分桶。
 

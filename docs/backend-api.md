@@ -134,7 +134,7 @@ const firstStatus = await api(statusUrl);
 
 收藏和题单列表使用 `limit` 和 `after`。`limit` 范围 1–100，默认 20。题目按 ID 升序，题单按键升序。用上一页的 `next` 作为下一页的 `after`，`null` 表示到末页。
 
-### Gemini 前端接入示例
+### 前端接入示例
 
 下面的代码使用前面的 `api` 帮助函数，在已经登录的同源页面中调用。选择样例后只发送题号、版本和样例 ID，页面用文本节点呈现反馈。正式提交成功后将 `submission_id` 用于恢复源码或读取编译诊断。
 

@@ -1,4 +1,4 @@
-#![doc = include_str!("../README.md")]
+#![doc = include_str!("../docs/core-overview.md")]
 pub mod administration;
 pub mod assignment;
 pub mod classroom;

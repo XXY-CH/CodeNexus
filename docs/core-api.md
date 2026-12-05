@@ -1,6 +1,6 @@
 # CodeNexus Rust API 参考
 
-后端通过 `codenexus_core::runtime::store::Store` 读写 PostgreSQL。浏览器网关提供 Cookie 会话、公开刷题、教师出题、校级名册、课堂作业和单条重判，并将公开样例试跑转发给专用执行进程。赛事、教学分析、校正重判和可信授权入口可从 Rust 调用。HTTP 客户端的接入方式见 [浏览器 HTTP 接入](backend-api.md) · [OpenAPI](openapi.yaml)。
+后端通过 `codenexus_core::runtime::store::Store` 读写 PostgreSQL，核心领域模型与分层设计见 [Core 内核文档](core-overview.md)。同源网关 `codenexus-web` 现已通过 HTTP 暴露浏览器会话、公开刷题、榜单、收藏与题单、教师出题、校级名册、单题与多题作业、课堂分析、结构相似题复核、赛事以及运维单条重判／按范围校正重判，并将公开样例试跑转发给专用执行进程；可信建号与校级／运维角色配置入口仍由 Rust 与受信任运维端调用。HTTP 接入方式见 [浏览器 HTTP 接入](backend-api.md) · [OpenAPI](openapi.yaml) · [Web 前端指南](frontend-guide.md)。
 
 方法表省略 `&mut self` 和返回值外层的 `runtime::Result<T>`。类型名默认位于 `runtime::store`，除非另有标注。仓库内运行 `cargo doc --locked --no-deps --open` 可查看完整类型和签名。下面的 `actor`、`viewer`、`principal` 均为 `&identity::Principal`，ID、版本和键的只读参数均为 `&str`。
 

@@ -1,6 +1,6 @@
 # 在后端使用 CodeNexus V2 Core
 
-浏览器从 `codenexus-web` 同源入口接入。Gemini 所用的路由、请求示例和 cookie 约定见[后端 API](backend-api.md)与 [OpenAPI](openapi.yaml)。本页以下内容用于直连 Hyper 服务与开发新的后端路由。
+浏览器通过 `codenexus-web` 同源入口接入；Web 前端使用的路由、请求示例和 Cookie 约定见[后端 API](backend-api.md)、[OpenAPI](openapi.yaml) 与 [Web 前端指南](frontend-guide.md)，Core 领域模型与结构见 [Core 内核文档](core-overview.md)。本页以下内容用于直连 Hyper 服务与开发新的后端路由。
 
 现有 HTTP 服务 `codenexus-status` 提供学生注册、登录、公开题库、公开交题、本人查分与判题详情、个人历史与等级，以及启用语言查询。[公开刷题验收](practice-acceptance.md#学生刷题)列出了请求参数和响应。注销、收藏与题单、源码回访、IDE 试跑、课堂、比赛和管理由后端通过 Rust 接口接入。
 
