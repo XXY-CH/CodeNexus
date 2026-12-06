@@ -96,11 +96,20 @@ function getFileName(lang) {
 }
 
 function escapeHtml(str) {
-  return str
+  return String(str)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function countLines(str) {
+  let count = 1;
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) === 10) count++;
+  }
+  return count;
 }
 
 function isIdentStart(ch) {
@@ -499,21 +508,17 @@ export function tokenizeCode(code, language) {
 export function highlightCode(code, language) {
   const src = String(code ?? "").replace(/\r\n?/g, "\n");
   const tokens = tokenizeCode(src, language);
-  let html = "";
+  const parts = new Array(tokens.length);
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     const escaped = escapeHtml(tok.value);
-    if (tok.type === "plain") {
-      html += escaped;
-    } else {
-      html += `<span class="tok-${tok.type}">${escaped}</span>`;
-    }
+    parts[i] = tok.type === "plain" ? escaped : `<span class="tok-${tok.type}">${escaped}</span>`;
   }
   // Ensure trailing empty line renders with full line-height in <pre><code>
   if (src.length === 0 || src.endsWith("\n")) {
-    html += " ";
+    parts.push(" ");
   }
-  return html;
+  return parts.join("");
 }
 
 function getCursorLineCol(text, offset) {
@@ -600,6 +605,12 @@ export function mountCodeEditor(container, options = {}) {
   let renderedLineCount = 0;
   let activeLine = 1;
   let copyTimer = null;
+  let scrollRafId = null;
+  let cachedMetrics = null;
+  let lastHighlightedCode = null;
+  let lastHighlightedLang = null;
+  let lastCaretKey = "";
+  let resizeObserver = null;
   let destroyed = false;
 
   const root = document.createElement("div");
@@ -669,30 +680,44 @@ export function mountCodeEditor(container, options = {}) {
     resetBtn.disabled = true;
   }
 
-  function getLineMetrics() {
+  function measureLineMetrics() {
     const cs = window.getComputedStyle(textarea);
     const lineHeight = parseFloat(cs.lineHeight) || 23;
     const padTop = (parseFloat(cs.paddingTop) || 16) + (parseFloat(cs.borderTopWidth) || 0);
-    return { lineHeight, padTop };
+    cachedMetrics = { lineHeight, padTop };
+    return cachedMetrics;
   }
 
-  function updateActiveLineBand() {
+  function getLineMetrics() {
+    return cachedMetrics || measureLineMetrics();
+  }
+
+  function invalidateMetrics() {
+    cachedMetrics = null;
+  }
+
+  function updateActiveLineBand(scrollTop = textarea.scrollTop) {
     const { lineHeight, padTop } = getLineMetrics();
-    const y = padTop + (activeLine - 1) * lineHeight - textarea.scrollTop;
+    const y = padTop + (activeLine - 1) * lineHeight - scrollTop;
     activeLineEl.style.setProperty("--cn-active-y", `${y}px`);
   }
 
   function syncGutterLines(totalLines) {
     if (totalLines === renderedLineCount) return;
-    const frag = document.createDocumentFragment();
-    for (let n = 1; n <= totalLines; n++) {
-      const div = document.createElement("div");
-      div.className = n === activeLine ? "cn-editor__gutter-line is-active" : "cn-editor__gutter-line";
-      div.textContent = String(n);
-      frag.appendChild(div);
+    if (totalLines > renderedLineCount) {
+      const frag = document.createDocumentFragment();
+      for (let n = renderedLineCount + 1; n <= totalLines; n++) {
+        const div = document.createElement("div");
+        div.className = n === activeLine ? "cn-editor__gutter-line is-active" : "cn-editor__gutter-line";
+        div.textContent = String(n);
+        frag.appendChild(div);
+      }
+      gutterEl.appendChild(frag);
+    } else {
+      while (gutterEl.childElementCount > totalLines) {
+        gutterEl.removeChild(gutterEl.lastElementChild);
+      }
     }
-    gutterEl.textContent = "";
-    gutterEl.appendChild(frag);
     renderedLineCount = totalLines;
   }
 
@@ -704,35 +729,59 @@ export function mountCodeEditor(container, options = {}) {
     if (nextNode) nextNode.classList.add("is-active");
   }
 
-  function syncScroll() {
-    highlightEl.scrollTop = textarea.scrollTop;
-    highlightEl.scrollLeft = textarea.scrollLeft;
-    gutterEl.scrollTop = textarea.scrollTop;
-    updateActiveLineBand();
+  function syncScrollImmediate() {
+    scrollRafId = null;
+    if (destroyed) return;
+    const st = textarea.scrollTop;
+    const sl = textarea.scrollLeft;
+    highlightEl.scrollTop = st;
+    highlightEl.scrollLeft = sl;
+    gutterEl.scrollTop = st;
+    updateActiveLineBand(st);
   }
 
-  function updateCursorStatus() {
+  function syncScroll() {
+    if (scrollRafId !== null) return;
+    if (typeof window.requestAnimationFrame === "function") {
+      scrollRafId = window.requestAnimationFrame(syncScrollImmediate);
+    } else {
+      syncScrollImmediate();
+    }
+  }
+
+  function updateCursorStatus({ skipBand = false, force = false } = {}) {
     const val = textarea.value;
     const caret =
       textarea.selectionDirection === "backward"
         ? textarea.selectionStart
         : textarea.selectionEnd;
+    const caretKey = `${caret}:${val.length}`;
+    if (!force && caretKey === lastCaretKey) {
+      return;
+    }
+    lastCaretKey = caretKey;
     const { line, col } = getCursorLineCol(val, caret);
     const prevLine = activeLine;
     activeLine = line;
     updateGutterActiveClass(prevLine, activeLine);
     cursorStatEl.textContent = `Ln ${line}, Col ${col}`;
-    updateActiveLineBand();
+    if (!skipBand) {
+      updateActiveLineBand();
+    }
   }
 
   function renderCode() {
     const normalized = textarea.value.replace(/\r\n?/g, "\n");
-    const lineCount = normalized.split("\n").length;
-    codeEl.innerHTML = highlightCode(normalized, currentLang);
-    syncGutterLines(lineCount);
-    linesStatEl.textContent = `${lineCount} 行`;
-    updateCursorStatus();
-    syncScroll();
+    if (normalized !== lastHighlightedCode || currentLang !== lastHighlightedLang) {
+      const lineCount = countLines(normalized);
+      codeEl.innerHTML = highlightCode(normalized, currentLang);
+      lastHighlightedCode = normalized;
+      lastHighlightedLang = currentLang;
+      syncGutterLines(lineCount);
+      linesStatEl.textContent = `${lineCount} 行`;
+    }
+    updateCursorStatus({ skipBand: true, force: true });
+    syncScrollImmediate();
   }
 
   function emitChange() {
@@ -911,7 +960,7 @@ export function mountCodeEditor(container, options = {}) {
 
   textarea.addEventListener("keydown", onTextareaKeyDown);
   textarea.addEventListener("input", onTextareaInput);
-  textarea.addEventListener("scroll", onTextareaScroll);
+  textarea.addEventListener("scroll", onTextareaScroll, { passive: true });
   textarea.addEventListener("keyup", onCursorActivity);
   textarea.addEventListener("click", onCursorActivity);
   textarea.addEventListener("mouseup", onCursorActivity);
@@ -921,6 +970,14 @@ export function mountCodeEditor(container, options = {}) {
   gutterEl.addEventListener("wheel", onGutterWheel, { passive: true });
   copyBtn.addEventListener("click", onCopyClick);
   resetBtn.addEventListener("click", onResetClick);
+  window.addEventListener("resize", invalidateMetrics, { passive: true });
+  if (typeof ResizeObserver === "function") {
+    resizeObserver = new ResizeObserver(() => {
+      invalidateMetrics();
+      if (!destroyed) updateActiveLineBand();
+    });
+    resizeObserver.observe(textarea);
+  }
 
   // Initialize content
   textarea.value = String(value ?? "").replace(/\r\n?/g, "\n");
@@ -968,6 +1025,15 @@ export function mountCodeEditor(container, options = {}) {
         window.clearTimeout(copyTimer);
         copyTimer = null;
       }
+      if (scrollRafId !== null && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(scrollRafId);
+        scrollRafId = null;
+      }
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+      window.removeEventListener("resize", invalidateMetrics);
       textarea.removeEventListener("keydown", onTextareaKeyDown);
       textarea.removeEventListener("input", onTextareaInput);
       textarea.removeEventListener("scroll", onTextareaScroll);

@@ -25,6 +25,14 @@ import {
   MAX_DRAFT_PACKAGE_BYTES,
 } from "./problem-import.js";
 
+// Apply persisted light/dark theme mode before initial render (CSP-safe: replaces inline <script> in index.html)
+try {
+  const savedMode = localStorage.getItem("codenexus-v2-mode");
+  if (savedMode === "dark" || savedMode === "light") {
+    document.documentElement.dataset.mode = savedMode;
+  }
+} catch {}
+
 // ─── SVG Icon Helpers (single 16px stroke icon set, always aria-hidden) ───
 const ICONS = {
   home: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2.5 7.2 8 2.8l5.5 4.4V13a.8.8 0 0 1-.8.8H3.3a.8.8 0 0 1-.8-.8V7.2Z"/><path d="M6.2 13.8V9.5h3.6v4.3"/></svg>`,
@@ -72,6 +80,17 @@ const DIFF_ORDER = [
 let ideEditor = null;
 let ideMountedKey = null;
 let cmdFlatItems = [];
+let activePollController = null;
+let liveProblemsController = null;
+
+function abortActivePoll() {
+  if (activePollController) {
+    try {
+      activePollController.abort();
+    } catch {}
+    activePollController = null;
+  }
+}
 
 const VALID_VIEWS = [
   "home",
@@ -384,11 +403,17 @@ function readUrlState() {
   }
   if (params.get("problem")) state.problemId = params.get("problem");
   if (params.get("contest")) state.activeContestId = params.get("contest");
-  if (params.get("ctab")) state.contestTab = params.get("ctab");
+  if (["problems", "scoreboard", "submissions"].includes(params.get("ctab"))) {
+    state.contestTab = params.get("ctab");
+  }
   if (params.get("class")) state.classroomId = params.get("class");
-  if (params.get("tab")) state.classroomTab = params.get("tab");
+  if (["grading", "analytics", "roster"].includes(params.get("tab"))) {
+    state.classroomTab = params.get("tab");
+  }
   if (params.get("q")) state.search = params.get("q");
-  if (params.get("diff")) state.difficulty = params.get("diff");
+  if (params.get("diff") === "all" || DIFF_ORDER.includes(params.get("diff"))) {
+    state.difficulty = params.get("diff");
+  }
 }
 
 function writeUrlState() {
@@ -430,7 +455,12 @@ function escapeHtml(str) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function safeHref(url, fallback = "#") {
+  return escapeHtml(API.sanitizeUrl(url, fallback));
 }
 
 function copyTextSafe(text) {
@@ -763,11 +793,33 @@ function applyBootstrap(bs) {
 }
 
 function clearLiveUserCaches() {
+  abortActivePoll();
+  if (liveProblemsController) {
+    try {
+      liveProblemsController.abort();
+    } catch {}
+    liveProblemsController = null;
+  }
+  API.clearApiCache();
+  destroyIdeEditor();
+
   state.live.profile = null;
   state.live.submissions = [];
   state.live.submissionsNext = null;
   state.live.favorites = [];
   state.live.favoriteIds = new Set();
+  state.live.problemDetails = {};
+  state.live.ideClassId = null;
+  state.live.ideAssignmentId = null;
+  state.live.ideIsHomework = false;
+  state.live.selectedSampleId = null;
+  state.live.problemLists = [];
+  state.live.problemListItems = {};
+  state.live.listsError = null;
+  state.live.listsNotice = "";
+  state.live.legacyEntries = [];
+  state.live.legacyNext = null;
+  state.live.legacyError = null;
   state.live.rankingDisplayName = null;
   state.live.rankingPrefInput = "";
   state.live.rankingPrefNotice = "";
@@ -776,15 +828,52 @@ function clearLiveUserCaches() {
   state.live.assignmentReport = null;
   state.live.assignmentGrade = null;
   state.live.assignmentAnalysis = null;
+  state.live.inspectorLearnerSubs = [];
   state.live.contests = [];
   state.live.contestDetail = null;
   state.live.contestProblems = [];
   state.live.contestScoreboard = null;
+  state.live.contestInvitations = [];
+  state.live.invitationsError = null;
+  state.live.contestRoomError = null;
   state.live.teacherProblems = [];
+  state.live.revisionsByProblem = {};
+  state.live.authorNotice = "";
+  state.live.authorError = null;
   state.live.sampleRunResult = null;
   state.live.sampleRunError = null;
   state.live.activeSubmission = null;
   state.live.pendingSubmit = null;
+
+  // Clear cross-account client drafts and sensitive teacher/ops views
+  state.codeDrafts = {};
+  state.isJudging = false;
+  state.inspectedCell = null;
+  state.highlightedEvidenceId = null;
+  state.authPassword = "";
+  state.authInviteCode = "";
+  state.ops.sub = null;
+  state.ops.lookupError = null;
+  state.ops.rejudgeRes = null;
+  state.ops.rejudgeError = null;
+  state.ops.corrRes = null;
+  state.ops.corrError = null;
+  state.rosterForm.snapshot = null;
+  state.rosterForm.notice = "";
+  state.rosterForm.error = null;
+  state.problemImport.queue = [];
+  state.problemImport.mdText = "";
+  state.problemImport.notice = "";
+  state.problemImport.error = null;
+  state.problemImport.caseDropNotice = "";
+  state.problemImport.caseDropWarnings = [];
+  state.authorRefs = [{ language: "python3", source: "" }];
+  state.authorSim.result = null;
+  state.authorSim.leftOverride = "";
+  state.authorSim.rightOverride = "";
+  state.authorSim.error = null;
+  state.problemForm.judgeSource = "";
+  state.problemForm.hiddenCases = [{ input: "", expected: "" }];
 }
 
 async function hydrateLiveInitialData() {
@@ -801,7 +890,7 @@ async function hydrateLiveInitialData() {
       })
       .catch(() => {}),
     loadLiveProblems({ append: false, silent: true }),
-    loadLiveRankings({ silent: true }),
+    loadLiveRankings({ silent: true, skipPref: true }),
   ];
 
   if (state.live.viewer) {
@@ -864,6 +953,15 @@ function refreshLiveProblemStatuses() {
 
 async function loadLiveProblems({ append = false, silent = false } = {}) {
   if (!isLive()) return;
+  if (!append && liveProblemsController) {
+    try {
+      liveProblemsController.abort();
+    } catch {}
+  }
+  const controller = !append && typeof AbortController === "function" ? new AbortController() : null;
+  if (controller) liveProblemsController = controller;
+  const reqOpts = controller ? { signal: controller.signal } : {};
+
   state.live.problemsLoading = true;
   state.live.problemsError = null;
   if (!silent) render();
@@ -883,22 +981,27 @@ async function loadLiveProblems({ append = false, silent = false } = {}) {
   }
 
   try {
-    let res = await API.listPublicProblems(params);
+    let res = await API.listPublicProblems(params, reqOpts);
     // If title search returned 0 items and query looks like an exact ID, also try exact id lookup
     if (!append && q && (!res.problems || res.problems.length === 0)) {
-      const byId = await API.listPublicProblems({ ...params, title: undefined, id: q }).catch(() => null);
+      const byId = await API.listPublicProblems({ ...params, title: undefined, id: q }, reqOpts).catch(() => null);
       if (byId && Array.isArray(byId.problems) && byId.problems.length > 0) {
         res = byId;
       }
     }
+    if (controller?.signal.aborted) return;
     const items = (res?.problems || []).map(normalizeLiveProblemSummary);
     state.live.problems = append ? [...state.live.problems, ...items] : items;
     state.live.problemsNext = res?.next ?? null;
   } catch (err) {
+    if (err?.name === "AbortError") return;
     state.live.problemsError = formatApiErr(err);
   } finally {
-    state.live.problemsLoading = false;
-    if (!silent) render();
+    if (!controller || liveProblemsController === controller) {
+      if (controller) liveProblemsController = null;
+      state.live.problemsLoading = false;
+      if (!silent) render();
+    }
   }
 }
 
@@ -933,7 +1036,7 @@ async function loadLiveProblemDetail(problemId = state.problemId) {
   }
 }
 
-async function loadLiveRankings({ silent = false } = {}) {
+async function loadLiveRankings({ silent = false, skipPref = false } = {}) {
   if (!isLive()) return;
   state.live.rankingsLoading = true;
   state.live.rankingsError = null;
@@ -943,7 +1046,7 @@ async function loadLiveRankings({ silent = false } = {}) {
     const res = await API.listPracticeRankings({ offset: 0, limit: 50 });
     state.live.rankings = res?.entries || [];
     state.live.rankingsNextOffset = res?.next_offset ?? null;
-    if (state.live.viewer) {
+    if (state.live.viewer && !skipPref) {
       const pref = await API.getRankingPreferences().catch(() => null);
       if (pref) {
         state.live.rankingDisplayName = pref.display_name ?? null;
@@ -1466,7 +1569,11 @@ async function runLiveSubmission() {
     };
     render();
 
+    abortActivePoll();
+    activePollController = typeof AbortController === "function" ? new AbortController() : null;
+    const pollSignal = activePollController?.signal;
     const finalStatus = await API.pollSubmission(subId, {
+      signal: pollSignal,
       onTick: (st) => {
         if (!state.live.activeSubmission || state.live.activeSubmission.id !== subId) return;
         state.live.activeSubmission.state = st.state;
@@ -1474,6 +1581,7 @@ async function runLiveSubmission() {
         render();
       },
     });
+    activePollController = null;
 
     const finalVerdict = API.mapBackendVerdict(finalStatus.result, finalStatus.score_basis_points);
     const [details, diag] = await Promise.all([
@@ -1507,6 +1615,9 @@ async function runLiveSubmission() {
       if (state.view === "ide") updateIdeInPlace();
     });
   } catch (err) {
+    if (err?.name === "AbortError") {
+      return;
+    }
     state.live.activeSubmission = {
       ...(state.live.activeSubmission || {}),
       state: "error",
@@ -1515,6 +1626,7 @@ async function runLiveSubmission() {
       note: formatApiErr(err).message,
     };
   } finally {
+    activePollController = null;
     state.isJudging = false;
     render();
   }
@@ -1795,7 +1907,7 @@ function renderHomeView() {
                   <div class="home-row__left">
                     ${renderContestStatusBadge(c.status, c.statusLabel)}
                     <span class="cell-code hide-sm">${escapeHtml(c.id)}</span>
-                    <a class="problem-link home-row__title" href="#view=contest-room&contest=${escapeHtml(c.id)}" data-open-contest="${escapeHtml(c.id)}">${escapeHtml(c.title)}</a>
+                    <a class="problem-link home-row__title" href="${safeHref(`#view=contest-room&contest=${encodeURIComponent(c.id)}`)}" data-open-contest="${escapeHtml(c.id)}">${escapeHtml(c.title)}</a>
                   </div>
                   <div class="home-row__right">
                     ${
@@ -3291,7 +3403,7 @@ function renderContestsView() {
               <tr>
                 <td class="cell-code hide-sm">${escapeHtml(c.id)}</td>
                 <td>
-                  <a class="problem-link" href="#view=contest-room&contest=${escapeHtml(c.id)}" data-open-contest="${escapeHtml(c.id)}">
+                  <a class="problem-link" href="${safeHref(`#view=contest-room&contest=${encodeURIComponent(c.id)}`)}" data-open-contest="${escapeHtml(c.id)}">
                     <span>${escapeHtml(c.title)}</span>
                   </a>
                 </td>
@@ -3741,7 +3853,7 @@ function renderContestRoomView() {
                   <tr>
                     <td class="rank-num">${escapeHtml(p.letter)}</td>
                     <td>
-                      <a class="problem-link" href="#view=ide&problem=${escapeHtml(p.problemId)}" data-open-contest-problem="${escapeHtml(p.problemId)}" data-contest-letter="${escapeHtml(p.letter)}">
+                      <a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(p.problemId)}`)}" data-open-contest-problem="${escapeHtml(p.problemId)}" data-contest-letter="${escapeHtml(p.letter)}">
                         <span>${escapeHtml(p.title)}</span>
                       </a>
                     </td>
@@ -4157,11 +4269,15 @@ function formatBytesSize(bytes) {
 
 function triggerJsonDownload(filename, jsonString) {
   try {
+    const safeName = String(filename || "export.json")
+      .replace(/[/\\:*?"<>|\x00-\x1f\x7f]+/g, "-")
+      .replace(/^\.+/, "")
+      .slice(0, 128) || "export.json";
     const blob = new Blob([jsonString], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = filename;
+    a.download = safeName;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -5133,7 +5249,7 @@ function renderAuthView() {
 
             <div class="form-field">
               <label for="auth-pass">密码（必填）</label>
-              <input id="auth-pass" class="field-input" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" required value="${escapeHtml(state.authPassword)}" placeholder="请输入密码">
+              <input id="auth-pass" class="field-input" type="password" autocomplete="${isReg ? "new-password" : "current-password"}" required placeholder="请输入密码">
             </div>
 
             ${
@@ -5592,10 +5708,10 @@ function renderProfileView() {
                     (p) => `
                   <tr>
                     <td class="cell-code">${escapeHtml(p.id)}</td>
-                    <td><a class="problem-link" href="#view=ide&problem=${p.id}" data-open-problem="${p.id}" data-context="public">${escapeHtml(p.title)}</a></td>
+                    <td><a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(p.id)}`)}" data-open-problem="${escapeHtml(p.id)}" data-context="public">${escapeHtml(p.title)}</a></td>
                     <td class="hide-sm">${renderDifficultyBadge(p.difficulty)}</td>
                     <td class="hide-sm">${renderVerdictBadge(p.status)}</td>
-                    <td class="num"><button class="btn btn--quiet" type="button" data-open-problem="${p.id}" data-context="public">回看提交</button></td>
+                    <td class="num"><button class="btn btn--quiet" type="button" data-open-problem="${escapeHtml(p.id)}" data-context="public">回看提交</button></td>
                   </tr>
                 `
                   )
@@ -5783,7 +5899,7 @@ function renderLiveClassroomView(persona) {
         <p class="page-head__sub">${escapeHtml(cls.academic_year)} ${escapeHtml(cls.grade)}年级 ${escapeHtml(cls.label)} / ${escapeHtml((cls.teachers || []).join("、"))}</p>
       </div>
       <div class="page-head__actions">
-        ${csvUrl && persona.isTeacher ? `<a class="btn" href="${escapeHtml(csvUrl)}" download>导出 CSV</a>` : ""}
+        ${csvUrl && persona.isTeacher ? `<a class="btn" href="${safeHref(csvUrl)}" download>导出 CSV</a>` : ""}
         ${persona.isTeacher ? `<button class="btn btn--primary" type="button" data-nav="create-assignment">${ICONS.plus}<span>新建作业</span></button>` : ""}
         ${
           !persona.isTeacher && activeItem && activeItem.kind === "single"
@@ -6117,10 +6233,10 @@ function renderClassroomView() {
         ${
           persona.isTeacher
             ? `
-          <button class="btn" type="button" data-open-problem="${assignment.problems[0].id}" data-context="assignment">预览题面</button>
+          <button class="btn" type="button" data-open-problem="${escapeHtml(assignment.problems[0].id)}" data-context="assignment">预览题面</button>
           <button class="btn btn--primary" type="button" data-nav="create-assignment">${ICONS.plus}<span>新建作业</span></button>
         `
-            : `<button class="btn btn--primary" type="button" data-open-problem="${assignment.problems[0].id}" data-context="assignment">进入作业</button>`
+            : `<button class="btn btn--primary" type="button" data-open-problem="${escapeHtml(assignment.problems[0].id)}" data-context="assignment">进入作业</button>`
         }
       </div>
     </header>
@@ -6132,7 +6248,7 @@ function renderClassroomView() {
           ${state.classrooms
             .map(
               (c) =>
-                `<option value="${c.id}" ${c.id === classroom.id ? "selected" : ""}>${escapeHtml(c.academicYear)} ${escapeHtml(c.grade)} ${escapeHtml(c.label)}</option>`
+                `<option value="${escapeHtml(c.id)}" ${c.id === classroom.id ? "selected" : ""}>${escapeHtml(c.academicYear)} ${escapeHtml(c.grade)} ${escapeHtml(c.label)}</option>`
             )
             .join("")}
         </select>
@@ -6142,7 +6258,7 @@ function renderClassroomView() {
         <label for="scope-assignment">当前作业</label>
         <select id="scope-assignment" class="field-select">
           ${classroom.assignments
-            .map((a) => `<option value="${a.id}" ${a.id === assignment.id ? "selected" : ""}>${escapeHtml(a.title)}</option>`)
+            .map((a) => `<option value="${escapeHtml(a.id)}" ${a.id === assignment.id ? "selected" : ""}>${escapeHtml(a.title)}</option>`)
             .join("")}
         </select>
       </div>
@@ -6537,7 +6653,7 @@ function renderInspectorDrawer() {
   const learnerHistory = isLive() ? state.live.inspectorLearnerSubs : [];
   return `
     <div class="drawer-scrim" data-action="close-inspector" role="presentation">
-      <section class="drawer-panel" role="dialog" aria-modal="true" aria-label="提交核对详情" onclick="event.stopPropagation()">
+      <section class="drawer-panel" role="dialog" aria-modal="true" aria-label="提交核对详情">
         <header class="drawer-panel__head">
           <div>
             <h2>${escapeHtml(studentName)} / ${escapeHtml(problemId)} ${escapeHtml(problemTitle)}</h2>
@@ -6772,7 +6888,9 @@ async function handleLiveLogout() {
   }
   await hydrateLiveInitialData();
   render();
-  loadLiveDataForCurrentView();
+  if (!["home", "problems", "leaderboard", "contests"].includes(state.view)) {
+    loadLiveDataForCurrentView();
+  }
 }
 
 function resetIdeLiveTransient() {
@@ -7213,7 +7331,7 @@ function runSimulatedJudge() {
     const verdict = state.simOutcome;
     const now = new Date();
     const ts = `2026-12-03 ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}`;
-    const id = `SUB-20261203-${Math.floor(1000 + Math.random() * 8999)}`;
+    const id = `SUB-20261203-${API.secureRandomInt(1000, 10000)}`;
     const notes = {
       AC: "全部 4 组测试通过。",
       WA: "测试点 #3 输出与标准答案不符（期望 15，实际 13）。",
@@ -7227,7 +7345,7 @@ function runSimulatedJudge() {
       const c = getContest(state.activeContestId);
       contextLabel = c.status === "ended" ? `比赛 ${c.id}（赛后补题）` : `比赛 ${c.id}（封榜期）`;
       c.mySubmissions.unshift({
-        id: `CSUB-${Math.floor(1000 + Math.random() * 8999)}`,
+        id: `CSUB-${API.secureRandomInt(1000, 10000)}`,
         letter: state.ideContestLetter,
         problemId: problem.id,
         phase: c.status === "ended" ? "赛后补题" : "封榜期提交",
@@ -7273,6 +7391,8 @@ function runSimulatedJudge() {
 
 // ─── Event Delegation ─────────────────────────────────────────────────────
 let liveSearchTimer = null;
+let demoSearchTimer = null;
+let lbSearchTimer = null;
 
 document.addEventListener("click", (e) => {
   const cmdDialog = document.getElementById("cmd-dialog");
@@ -7933,6 +8053,9 @@ document.addEventListener("click", (e) => {
       state.lbSort = "ac";
       render();
     } else if (act === "close-inspector") {
+      if (actionEl.classList.contains("drawer-scrim") && e.target !== actionEl) {
+        return;
+      }
       state.inspectedCell = null;
       render();
     } else if (act === "run-sample") {
@@ -8379,20 +8502,32 @@ document.addEventListener("input", (e) => {
       }, 220);
       return;
     }
-    render();
-    const input = document.getElementById("problem-search");
-    if (input) {
-      input.focus();
-      input.setSelectionRange(state.search.length, state.search.length);
-    }
+    clearTimeout(demoSearchTimer);
+    demoSearchTimer = setTimeout(() => {
+      const hadFocus = document.activeElement?.id === "problem-search";
+      render();
+      if (hadFocus) {
+        const input = document.getElementById("problem-search");
+        if (input) {
+          input.focus();
+          input.setSelectionRange(state.search.length, state.search.length);
+        }
+      }
+    }, 120);
   } else if (id === "lb-search") {
     state.lbSearch = e.target.value;
-    render();
-    const input = document.getElementById("lb-search");
-    if (input) {
-      input.focus();
-      input.setSelectionRange(state.lbSearch.length, state.lbSearch.length);
-    }
+    clearTimeout(lbSearchTimer);
+    lbSearchTimer = setTimeout(() => {
+      const hadFocus = document.activeElement?.id === "lb-search";
+      render();
+      if (hadFocus) {
+        const input = document.getElementById("lb-search");
+        if (input) {
+          input.focus();
+          input.setSelectionRange(state.lbSearch.length, state.lbSearch.length);
+        }
+      }
+    }, 150);
   } else if (id === "lb-pref-input") {
     state.live.rankingPrefInput = e.target.value;
   } else if (e.target.dataset.hcIn !== undefined) {
@@ -8891,16 +9026,25 @@ document.addEventListener("submit", async (e) => {
 
   if (e.target.id === "form-auth") {
     e.preventDefault();
+    const passInputEl = document.getElementById("auth-pass");
     const handle = state.authHandle.trim();
-    const pass = state.authPassword;
+    const pass = (passInputEl && typeof passInputEl.value === "string" && passInputEl.value) || state.authPassword;
+    const clearPasswordInputs = () => {
+      state.authPassword = "";
+      if (passInputEl) passInputEl.value = "";
+      const livePassEl = document.getElementById("auth-pass");
+      if (livePassEl) livePassEl.value = "";
+    };
     if (isLive()) {
       if (!handle || !pass) {
+        clearPasswordInputs();
         state.authError = "请填写账号 ID 与登录密码。";
         state.live.authRequestId = null;
         render();
         return;
       }
       if (state.live.authBusy) return;
+      clearPasswordInputs();
       state.live.authBusy = true;
       state.authError = "";
       state.authNotice = "";
@@ -8919,7 +9063,6 @@ document.addEventListener("submit", async (e) => {
         applyBootstrap(bs);
         clearLiveUserCaches();
         await hydrateLiveInitialData();
-        state.authPassword = "";
         state.authError = "";
         state.live.authRequestId = null;
         state.view = "home";
@@ -8928,13 +9071,17 @@ document.addEventListener("submit", async (e) => {
         state.authError = info.message;
         state.live.authRequestId = info.requestId;
       } finally {
+        clearPasswordInputs();
         state.live.authBusy = false;
         render();
-        if (state.view !== "auth") loadLiveDataForCurrentView();
+        if (state.view !== "auth" && !["home", "problems", "leaderboard", "contests"].includes(state.view)) {
+          loadLiveDataForCurrentView();
+        }
       }
       return;
     }
 
+    clearPasswordInputs();
     if (!handle || pass.trim().length < 6) {
       state.authError = "请填写用户名，并输入至少 6 位密码。";
       render();
@@ -9239,7 +9386,9 @@ async function boot() {
         state.problemId = state.live.problems[0].id;
       }
       render();
-      await loadLiveDataForCurrentView();
+      if (!["home", "problems", "leaderboard", "contests"].includes(state.view)) {
+        await loadLiveDataForCurrentView();
+      }
       return;
     }
   } catch (err) {

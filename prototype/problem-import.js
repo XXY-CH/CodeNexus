@@ -4,6 +4,37 @@
 export const MAX_DRAFT_PACKAGE_BYTES = 16 * 1024 * 1024;
 export const MAX_HIDDEN_CASES = 256;
 export const MAX_REFERENCE_SOLUTIONS = 4;
+export const MAX_ZIP_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_ZIP_ENTRIES = 1024;
+export const MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024;
+export const MAX_ZIP_TOTAL_BYTES = 48 * 1024 * 1024;
+export const MAX_ZIP_COMPRESSION_RATIO = 100;
+const MAX_ZIP_RATIO_CHECK_THRESHOLD = 1024 * 1024;
+export const MAX_IMPORT_TEXT_BYTES = 32 * 1024 * 1024;
+export const MAX_IMPORT_ITEMS = 200;
+
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isForbiddenKey(key) {
+  return FORBIDDEN_KEYS.has(String(key));
+}
+
+function safeJsonParse(rawText) {
+  const str = String(rawText ?? "");
+  if (str.length > MAX_IMPORT_TEXT_BYTES) {
+    throw new Error("JSON 文件体积超出安全限制");
+  }
+  return JSON.parse(str, (key, value) => (isForbiddenKey(key) ? undefined : value));
+}
+
+function assignSafeObjectKeys(target, source) {
+  if (!source || typeof source !== "object" || Array.isArray(source)) return target;
+  for (const [key, value] of Object.entries(source)) {
+    if (isForbiddenKey(key)) continue;
+    target[key] = value;
+  }
+  return target;
+}
 
 export const VALID_DIFFICULTIES = [
   "unrated",
@@ -400,7 +431,19 @@ function finalizeImportItem(raw) {
 
 // ─── 1. Pure Browser ZIP Reader (Method 0 Stored + Method 8 Deflate) ──────────
 
-async function inflateRawBytes(compressed) {
+async function inflateRawBytes(compressed, { maxBytes = MAX_ZIP_ENTRY_BYTES, compressedSize = compressed.byteLength } = {}) {
+  const limit = Math.max(0, Math.min(maxBytes, MAX_ZIP_ENTRY_BYTES));
+  const compLen = Math.max(0, Number(compressedSize) || compressed.byteLength);
+
+  const checkRatio = (total) => {
+    if (total > limit) {
+      throw new Error(`ZIP 条目解压体积超过安全限制（上限 ${Math.round(MAX_ZIP_ENTRY_BYTES / (1024 * 1024))} MiB，疑似压缩炸弹）`);
+    }
+    if (total > MAX_ZIP_RATIO_CHECK_THRESHOLD && (compLen === 0 || total / compLen > MAX_ZIP_COMPRESSION_RATIO)) {
+      throw new Error(`ZIP 条目压缩比超过安全限制（>${MAX_ZIP_COMPRESSION_RATIO}x，疑似压缩炸弹）`);
+    }
+  };
+
   if (typeof DecompressionStream === "function") {
     try {
       const ds = new DecompressionStream("deflate-raw");
@@ -408,21 +451,38 @@ async function inflateRawBytes(compressed) {
       const reader = ds.readable.getReader();
       const chunks = [];
       let total = 0;
+      let limitError = null;
 
       const readAll = (async () => {
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
           if (value && value.byteLength > 0) {
-            chunks.push(value);
             total += value.byteLength;
+            try {
+              checkRatio(total);
+            } catch (err) {
+              limitError = err;
+              reader.cancel(err).catch(() => {});
+              writer.abort(err).catch(() => {});
+              throw err;
+            }
+            chunks.push(value);
           }
         }
       })();
 
-      await writer.write(compressed);
-      await writer.close();
-      await readAll;
+      const writeAll = (async () => {
+        try {
+          await writer.write(compressed);
+          await writer.close();
+        } catch (err) {
+          if (!limitError) throw err;
+        }
+      })();
+
+      await Promise.all([readAll, writeAll]);
+      if (limitError) throw limitError;
 
       const out = new Uint8Array(total);
       let offset = 0;
@@ -432,6 +492,9 @@ async function inflateRawBytes(compressed) {
       }
       return out;
     } catch (err) {
+      if (err && /安全限制|压缩炸弹/.test(String(err.message || ""))) {
+        throw err;
+      }
       if (typeof process === "undefined" || !process.versions?.node) {
         throw err;
       }
@@ -441,11 +504,40 @@ async function inflateRawBytes(compressed) {
   // Node unit-test fallback
   if (typeof process !== "undefined" && process.versions?.node) {
     const zlib = await import("node:zlib");
-    const buf = zlib.inflateRawSync(compressed);
+    let buf;
+    try {
+      buf = zlib.inflateRawSync(compressed, { maxOutputLength: limit });
+    } catch (err) {
+      if (err && (err.code === "ERR_BUFFER_TOO_LARGE" || err instanceof RangeError)) {
+        throw new Error(`ZIP 条目解压体积超过安全限制（上限 ${Math.round(MAX_ZIP_ENTRY_BYTES / (1024 * 1024))} MiB，疑似压缩炸弹）`);
+      }
+      throw err;
+    }
+    checkRatio(buf.byteLength);
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   }
 
   throw new Error("当前浏览器不支持 DecompressionStream('deflate-raw')，无法解压 ZIP 文件");
+}
+
+export function validateZipEntryPath(rawEntryName) {
+  const decoded = String(rawEntryName ?? "");
+  if (!decoded) return "";
+  if (decoded.includes("\0") || /[\x00-\x1f\x7f]/.test(decoded)) {
+    throw new Error("ZIP 条目路径包含非法控制字符或空字节，已拒绝解压");
+  }
+  const normalized = decoded.replace(/\\/g, "/");
+  if (/^[A-Za-z]:/.test(normalized) || normalized.startsWith("/")) {
+    throw new Error(`ZIP 条目包含非法绝对路径：${decoded}`);
+  }
+  const stripped = normalized.replace(/^(\.\/)+/, "");
+  const segments = stripped.split("/");
+  for (const seg of segments) {
+    if (seg === "..") {
+      throw new Error(`ZIP 条目包含路径穿越片段 (..)：${decoded}`);
+    }
+  }
+  return stripped;
 }
 
 function isJunkZipPath(path) {
@@ -500,6 +592,9 @@ export async function parseZipBuffer(arrayBuffer) {
   if (len < 22) {
     throw new Error("无效的 ZIP 文件（文件过小）");
   }
+  if (len > MAX_ZIP_FILE_BYTES) {
+    throw new Error(`ZIP 文件体积超过上限（${Math.round(MAX_ZIP_FILE_BYTES / (1024 * 1024))} MiB）`);
+  }
 
   const minEocdPos = Math.max(0, len - 65557);
   let eocdPos = -1;
@@ -517,6 +612,9 @@ export async function parseZipBuffer(arrayBuffer) {
   }
 
   const cdCount = view.getUint16(eocdPos + 10, true);
+  if (cdCount > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP 条目数 (${cdCount}) 超过安全上限 (${MAX_ZIP_ENTRIES})`);
+  }
   const cdSize = view.getUint32(eocdPos + 12, true);
   const cdOffset = view.getUint32(eocdPos + 16, true);
   if (cdOffset + cdSize > len) {
@@ -526,6 +624,7 @@ export async function parseZipBuffer(arrayBuffer) {
   const entries = [];
   let pos = cdOffset;
   const cdEnd = cdOffset + cdSize;
+  let totalDecompressed = 0;
 
   for (let idx = 0; idx < cdCount && pos + 46 <= cdEnd; idx++) {
     const sig = view.getUint32(pos, true);
@@ -540,8 +639,12 @@ export async function parseZipBuffer(arrayBuffer) {
     const commentLen = view.getUint16(pos + 32, true);
     let localHeaderOffset = view.getUint32(pos + 42, true);
 
+    if (pos + 46 + nameLen + extraLen + commentLen > cdEnd) {
+      throw new Error(`ZIP 中央目录条目 #${idx} 长度越界`);
+    }
+
     const nameBytes = bytes.subarray(pos + 46, pos + 46 + nameLen);
-    const rawName = decodeUtf8(nameBytes).replace(/\\/g, "/").replace(/^\.?\//, "");
+    const rawName = validateZipEntryPath(decodeUtf8(nameBytes));
 
     if (compSize === 0xffffffff || uncompSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
       const z64 = parseZip64Extra(view, pos + 46 + nameLen, extraLen, uncompSize, compSize, localHeaderOffset);
@@ -553,6 +656,28 @@ export async function parseZipBuffer(arrayBuffer) {
     pos += 46 + nameLen + extraLen + commentLen;
 
     if (isJunkZipPath(rawName)) continue;
+
+    if (
+      !Number.isSafeInteger(compSize) ||
+      !Number.isSafeInteger(uncompSize) ||
+      !Number.isSafeInteger(localHeaderOffset) ||
+      compSize < 0 ||
+      uncompSize < 0 ||
+      localHeaderOffset < 0
+    ) {
+      throw new Error(`ZIP 条目头部大小字段非法：${rawName}`);
+    }
+
+    if (uncompSize > MAX_ZIP_ENTRY_BYTES || totalDecompressed + uncompSize > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error(`ZIP 解压总体积超过安全限制（疑似压缩炸弹）：${rawName}`);
+    }
+    if (
+      uncompSize > MAX_ZIP_RATIO_CHECK_THRESHOLD &&
+      (compSize === 0 || uncompSize / compSize > MAX_ZIP_COMPRESSION_RATIO)
+    ) {
+      throw new Error(`ZIP 条目声明压缩比异常（>${MAX_ZIP_COMPRESSION_RATIO}x，疑似压缩炸弹）：${rawName}`);
+    }
+
     if (localHeaderOffset + 30 > len || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
       throw new Error(`ZIP 本地文件头损坏：${rawName}`);
     }
@@ -561,18 +686,28 @@ export async function parseZipBuffer(arrayBuffer) {
     const lExtraLen = view.getUint16(localHeaderOffset + 28, true);
     const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
     const dataEnd = dataStart + compSize;
-    if (dataEnd > len) {
+    if (dataStart < 0 || dataEnd < dataStart || dataEnd > len) {
       throw new Error(`ZIP 条目数据越界：${rawName}`);
     }
 
+    const remainingBudget = MAX_ZIP_TOTAL_BYTES - totalDecompressed;
+    const entryBudget = Math.min(MAX_ZIP_ENTRY_BYTES, remainingBudget);
     const compressed = bytes.subarray(dataStart, dataEnd);
     let fileBytes;
     if (method === 0) {
+      if (compressed.byteLength > entryBudget) {
+        throw new Error(`ZIP 解压总体积超过安全限制：${rawName}`);
+      }
       fileBytes = new Uint8Array(compressed);
     } else if (method === 8) {
-      fileBytes = await inflateRawBytes(compressed);
+      fileBytes = await inflateRawBytes(compressed, { maxBytes: entryBudget, compressedSize: compSize });
     } else {
       throw new Error(`ZIP 条目 ${rawName} 使用了不支持的压缩算法 (method=${method})`);
+    }
+
+    totalDecompressed += fileBytes.byteLength;
+    if (totalDecompressed > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error(`ZIP 解压总体积超过安全限制（上限 ${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MiB）`);
     }
 
     let cachedText = null;
@@ -816,8 +951,12 @@ function stripYamlInlineComment(line) {
 }
 
 function parseSimpleYaml(yamlText) {
-  const lines = normalizeNewlines(yamlText).split("\n");
-  const result = {};
+  const src = normalizeNewlines(yamlText);
+  if (src.length > MAX_IMPORT_TEXT_BYTES) {
+    throw new Error("YAML 配置文件体积超出安全限制");
+  }
+  const lines = src.split("\n");
+  const result = Object.create(null);
   let currentKey = null;
   let currentSubtask = null;
 
@@ -836,6 +975,10 @@ function parseSimpleYaml(yamlText) {
         continue;
       }
       const key = kv[1];
+      if (isForbiddenKey(key)) {
+        currentKey = null;
+        continue;
+      }
       const val = kv[2].trim();
       currentKey = key;
 
@@ -855,24 +998,27 @@ function parseSimpleYaml(yamlText) {
     }
 
     // Indented line inside a top-level list or map
-    if (currentKey) {
+    if (currentKey && !isForbiddenKey(currentKey)) {
       if (trimmed.startsWith("-")) {
         if (!Array.isArray(result[currentKey])) result[currentKey] = [];
         const rest = trimmed.slice(1).trim();
         const itemKv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(rest);
         if (itemKv) {
-          currentSubtask = { [itemKv[1]]: parseYamlScalar(itemKv[2]) };
+          currentSubtask = Object.create(null);
+          if (!isForbiddenKey(itemKv[1])) {
+            currentSubtask[itemKv[1]] = parseYamlScalar(itemKv[2]);
+          }
           result[currentKey].push(currentSubtask);
         } else if (rest) {
           currentSubtask = null;
           result[currentKey].push(parseYamlScalar(rest));
         } else {
-          currentSubtask = {};
+          currentSubtask = Object.create(null);
           result[currentKey].push(currentSubtask);
         }
       } else if (currentSubtask && typeof currentSubtask === "object") {
         const subKv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(trimmed);
-        if (subKv) {
+        if (subKv && !isForbiddenKey(subKv[1])) {
           const val = subKv[2].trim();
           if (val.startsWith("[") && val.endsWith("]")) {
             const inner = val.slice(1, -1).trim();
@@ -885,9 +1031,9 @@ function parseSimpleYaml(yamlText) {
         }
       } else {
         const nestedKv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(trimmed);
-        if (nestedKv) {
+        if (nestedKv && !isForbiddenKey(nestedKv[1])) {
           if (Array.isArray(result[currentKey]) && result[currentKey].length === 0) {
-            result[currentKey] = {};
+            result[currentKey] = Object.create(null);
           }
           if (result[currentKey] && typeof result[currentKey] === "object" && !Array.isArray(result[currentKey])) {
             result[currentKey][nestedKv[1]] = parseYamlScalar(nestedKv[2]);
@@ -901,12 +1047,12 @@ function parseSimpleYaml(yamlText) {
 }
 
 function parseUojProblemConf(confText) {
-  const out = {};
+  const out = Object.create(null);
   for (const rawLine of normalizeNewlines(confText).split("\n")) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const parts = line.split(/\s+/);
-    if (parts.length >= 2) {
+    if (parts.length >= 2 && !isForbiddenKey(parts[0])) {
       out[parts[0]] = parts.slice(1).join(" ");
     }
   }
@@ -970,8 +1116,12 @@ function extractSamplesFromMarkdown(mdText) {
 }
 
 export function parseMarkdownProblem(mdText, fallbackTitle = "未命名题目") {
-  let text = normalizeNewlines(mdText).trim();
-  let frontmatter = {};
+  const rawNormalized = normalizeNewlines(mdText);
+  if (rawNormalized.length > MAX_IMPORT_TEXT_BYTES) {
+    throw new Error(`Markdown 文件体积超过安全限制（上限 ${Math.round(MAX_IMPORT_TEXT_BYTES / (1024 * 1024))} MiB）`);
+  }
+  let text = rawNormalized.trim();
+  let frontmatter = Object.create(null);
 
   if (text.startsWith("---\n")) {
     const endIdx = text.indexOf("\n---", 4);
@@ -1082,12 +1232,14 @@ export async function parseZipProblemPackage(fileName, arrayBuffer) {
     return null;
   };
 
-  let meta = {};
+  const meta = Object.create(null);
   const problemJsonEntry = findFirst(["problem.json", "meta.json"]);
   if (problemJsonEntry) {
     try {
-      const parsed = JSON.parse(problemJsonEntry.text());
-      if (parsed && typeof parsed === "object") meta = parsed;
+      const parsed = safeJsonParse(problemJsonEntry.text());
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        assignSafeObjectKeys(meta, parsed);
+      }
     } catch (_) {
       warnings.push("problem.json 解析失败，已忽略");
     }
@@ -1095,7 +1247,7 @@ export async function parseZipProblemPackage(fileName, arrayBuffer) {
 
   const problemYamlEntry = findFirst(["problem.yaml", "problem.yml"]);
   if (problemYamlEntry) {
-    meta = { ...meta, ...parseSimpleYaml(problemYamlEntry.text()) };
+    assignSafeObjectKeys(meta, parseSimpleYaml(problemYamlEntry.text()));
   }
 
   const configYamlEntry = findFirst(["testdata/config.yaml", "testdata/config.yml", "config.yaml", "config.yml"]);
@@ -1228,6 +1380,15 @@ export async function parseZipProblemPackage(fileName, arrayBuffer) {
 
 // ─── 6. FreeProblemSet (FPS) XML Parser ───────────────────────────────────────
 
+function safeFromCodePoint(cp) {
+  if (!Number.isInteger(cp) || cp <= 0 || cp > 0x10ffff) return "";
+  try {
+    return String.fromCodePoint(cp);
+  } catch {
+    return "";
+  }
+}
+
 function decodeXmlEntities(str) {
   return String(str ?? "")
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
@@ -1236,27 +1397,37 @@ function decodeXmlEntities(str) {
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => safeFromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => safeFromCodePoint(parseInt(dec, 10)))
     .replace(/&amp;/g, "&");
+}
+
+function stripDangerousHtmlBlocks(str) {
+  return String(str ?? "")
+    .replace(/<(script|style|iframe|object|embed|applet|noscript|template|svg|math)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+    .replace(/<(script|style|iframe|object|embed|applet|noscript|template|svg|math)\b[^>]*\/?>/gi, "")
+    .replace(/<\/(script|style|iframe|object|embed|applet|noscript|template|svg|math)\s*>/gi, "");
 }
 
 function htmlToPlainMarkdown(raw) {
   let text = normalizeNewlines(raw);
-  if (!/<[a-z][\s\S]*>/i.test(text)) {
-    return text.trim();
+  text = stripDangerousHtmlBlocks(text);
+  if (/<[a-z][\s\S]*>/i.test(text)) {
+    text = text
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/p>/gi, "\n\n")
+      .replace(/<\/div>/gi, "\n")
+      .replace(/<li[^>]*>/gi, "- ")
+      .replace(/<\/li>/gi, "\n")
+      .replace(/<pre[^>]*>([\s\S]*?)<\/pre>/gi, (_, inner) => `\n\`\`\`\n${stripDangerousHtmlBlocks(inner).replace(/<[^>]+>/g, "").trim()}\n\`\`\`\n`)
+      .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, (_, inner) => `\`${stripDangerousHtmlBlocks(inner).replace(/<[^>]+>/g, "")}\``)
+      .replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, lvl, inner) => `\n${"#".repeat(Number(lvl))} ${stripDangerousHtmlBlocks(inner).replace(/<[^>]+>/g, "").trim()}\n`)
+      .replace(/<[^>]+>/g, "");
   }
-  text = text
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>/gi, "\n\n")
-    .replace(/<\/div>/gi, "\n")
-    .replace(/<li[^>]*>/gi, "- ")
-    .replace(/<\/li>/gi, "\n")
-    .replace(/<pre[^>]*>([\s\S]*?)<\/pre>/gi, (_, inner) => `\n\`\`\`\n${inner.replace(/<[^>]+>/g, "").trim()}\n\`\`\`\n`)
-    .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, (_, inner) => `\`${inner.replace(/<[^>]+>/g, "")}\``)
-    .replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, lvl, inner) => `\n${"#".repeat(Number(lvl))} ${inner.replace(/<[^>]+>/g, "").trim()}\n`)
-    .replace(/<[^>]+>/g, "");
-  return decodeXmlEntities(text)
+  text = decodeXmlEntities(text);
+  // Defense-in-depth: strip any entity-encoded <script>/<iframe>/etc. blocks revealed after decoding
+  text = stripDangerousHtmlBlocks(text);
+  return text
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -1266,11 +1437,14 @@ function extractXmlTagNodesFallback(itemXml, tagName) {
   const re = new RegExp(`<${tagName}\\b([^>]*)>([\\s\\S]*?)<\\/${tagName}>`, "gi");
   let m;
   while ((m = re.exec(itemXml)) !== null) {
-    const attrs = {};
+    const attrs = Object.create(null);
     const attrRe = /([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
     let am;
     while ((am = attrRe.exec(m[1] || "")) !== null) {
-      attrs[am[1].toLowerCase()] = am[2] ?? am[3] ?? "";
+      const k = am[1].toLowerCase();
+      if (!isForbiddenKey(k)) {
+        attrs[k] = am[2] ?? am[3] ?? "";
+      }
     }
     const rawBody = m[2];
     const cdataMatch = /^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/.exec(rawBody);
@@ -1285,15 +1459,18 @@ function parseFpsItemsWithDom(xmlText) {
   try {
     const doc = new DOMParser().parseFromString(xmlText, "application/xml");
     if (doc.querySelector("parsererror")) return null;
-    const itemEls = Array.from(doc.getElementsByTagName("item"));
+    const itemEls = Array.from(doc.getElementsByTagName("item")).slice(0, MAX_IMPORT_ITEMS);
     if (itemEls.length === 0) return null;
 
     return itemEls.map((el) => {
       const readAll = (tag) =>
         Array.from(el.getElementsByTagName(tag)).map((node) => {
-          const attrs = {};
+          const attrs = Object.create(null);
           for (const attr of Array.from(node.attributes || [])) {
-            attrs[attr.name.toLowerCase()] = attr.value;
+            const k = attr.name.toLowerCase();
+            if (!isForbiddenKey(k)) {
+              attrs[k] = attr.value;
+            }
           }
           return { attrs, value: node.textContent ?? "" };
         });
@@ -1345,7 +1522,13 @@ function parseFpsItemsFallback(xmlText) {
 
 export function parseFpsXml(xmlText, fileName = "fps.xml") {
   const src = normalizeNewlines(xmlText);
-  const rawItems = parseFpsItemsWithDom(src) || parseFpsItemsFallback(src);
+  if (src.length > MAX_IMPORT_TEXT_BYTES) {
+    throw new Error(`XML 文件体积超过安全限制（上限 ${Math.round(MAX_IMPORT_TEXT_BYTES / (1024 * 1024))} MiB）`);
+  }
+  if (/<!(?:DOCTYPE|ENTITY)\b/i.test(src)) {
+    throw new Error("XML 包含不安全的 DOCTYPE / ENTITY 声明，已拒绝解析（防范实体扩展 DoS）");
+  }
+  const rawItems = (parseFpsItemsWithDom(src) || parseFpsItemsFallback(src)).slice(0, MAX_IMPORT_ITEMS);
   if (rawItems.length === 0) {
     throw new Error("未在 XML 中检测到有效的 FPS <item> 题目节点");
   }
@@ -1466,7 +1649,7 @@ function normalizeJsonProblemObj(obj, idx, fileName) {
 export function parseCodeNexusJson(jsonText, fileName = "problems.json") {
   let parsed;
   try {
-    parsed = JSON.parse(String(jsonText ?? ""));
+    parsed = safeJsonParse(jsonText);
   } catch (err) {
     throw new Error(`JSON 解析失败：${err.message}`);
   }
@@ -1484,6 +1667,9 @@ export function parseCodeNexusJson(jsonText, fileName = "problems.json") {
 
   if (list.length === 0) {
     throw new Error("JSON 中未包含任何题目");
+  }
+  if (list.length > MAX_IMPORT_ITEMS) {
+    throw new Error(`JSON 题目数量 (${list.length}) 超过单次安全上限 (${MAX_IMPORT_ITEMS})`);
   }
 
   return deduplicateProblemIds(list.map((obj, idx) => normalizeJsonProblemObj(obj, idx, fileName)));
@@ -1552,6 +1738,9 @@ export async function importFiles(fileList) {
     const lower = name.toLowerCase();
 
     try {
+      if (typeof file?.size === "number" && file.size > MAX_ZIP_FILE_BYTES) {
+        throw new Error(`文件体积超过安全上限（${Math.round(MAX_ZIP_FILE_BYTES / (1024 * 1024))} MiB）`);
+      }
       if (lower.endsWith(".zip")) {
         const buf = await file.arrayBuffer();
         const item = await parseZipProblemPackage(name, buf);

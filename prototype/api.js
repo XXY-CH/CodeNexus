@@ -2,8 +2,107 @@
 // Zero-dependency ES module aligned verbatim with docs/openapi.yaml,
 // docs/backend-api.md, docs/rankings.md, and docs/multi-assignments.md.
 
-const DEFAULT_POLL_INTERVAL_MS = 600;
+const DEFAULT_POLL_INTERVAL_MS = 350;
+const DEFAULT_POLL_MAX_INTERVAL_MS = 2400;
+const DEFAULT_POLL_BACKOFF_FACTOR = 1.45;
 const DEFAULT_POLL_MAX_ATTEMPTS = 60;
+const DEFAULT_READ_CACHE_TTL_MS = 4000;
+const MAX_READ_CACHE_ENTRIES = 128;
+
+const UNCACHEABLE_GET_PATTERNS = [
+  /\/status(?:$|\?)/,
+  /\/sample-runs\//,
+  /^\/healthz(?:$|\?)/,
+  /^\/v2\/browser\/bootstrap(?:$|\?)/,
+];
+
+const getCache = new Map();
+const inFlightGets = new Map();
+
+function isCacheableGetPath(path) {
+  return !UNCACHEABLE_GET_PATTERNS.some((re) => re.test(path));
+}
+
+function cloneCachedValue(value) {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (typeof globalThis.structuredClone === "function") {
+    try {
+      return globalThis.structuredClone(value);
+    } catch {
+      // Fallback to JSON clone below
+    }
+  }
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Clear all cached GET responses and in-flight deduplication entries.
+ * Must be called on authentication state changes (login/logout/account switch).
+ */
+export function clearApiCache() {
+  getCache.clear();
+  inFlightGets.clear();
+}
+
+/**
+ * Validate a URL against a strict protocol allowlist.
+ * Allows only relative `#...`, same-origin relative `/...` (not `//...`), `http:`, and `https:`.
+ * Blocks `javascript:`, `data:`, `vbscript:`, protocol-relative `//`, and control characters.
+ * @param {string | null | undefined} rawUrl
+ * @param {string} [fallback="#"]
+ * @returns {string}
+ */
+export function sanitizeUrl(rawUrl, fallback = "#") {
+  const s = String(rawUrl ?? "").trim();
+  if (!s) return fallback;
+  // Reject ASCII control characters (prevents `java\tscript:` / `\x00` obfuscation)
+  if (/[\x00-\x1f\x7f]/.test(s)) return fallback;
+  if (s.startsWith("#")) return s;
+  if (s.startsWith("/") && !s.startsWith("//")) return s;
+  const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(s);
+  if (!schemeMatch) return fallback;
+  const scheme = schemeMatch[1].toLowerCase();
+  if (scheme === "http" || scheme === "https") {
+    return s;
+  }
+  return fallback;
+}
+
+/**
+ * Generate a cryptographically strong integer in [min, maxExclusive) using
+ * crypto.getRandomValues (available in Chrome 109+ even on plain LAN HTTP),
+ * falling back to Math.random only when Web Crypto is unavailable.
+ * @param {number} min
+ * @param {number} maxExclusive
+ * @returns {number}
+ */
+export function secureRandomInt(min, maxExclusive) {
+  const lo = Math.ceil(Number(min) || 0);
+  const hi = Math.floor(Number(maxExclusive) || lo + 1);
+  const range = hi - lo;
+  if (range <= 1) return lo;
+  try {
+    if (typeof globalThis.crypto?.getRandomValues === "function") {
+      const buf = new Uint32Array(1);
+      const maxUnbiased = Math.floor(0x100000000 / range) * range;
+      let val = 0;
+      do {
+        globalThis.crypto.getRandomValues(buf);
+        val = buf[0];
+      } while (val >= maxUnbiased);
+      return lo + (val % range);
+    }
+  } catch {
+    // Fall through to Math.random fallback.
+  }
+  return lo + Math.floor(Math.random() * range);
+}
 
 /**
  * Map HTTP status / gateway error code to a crisp, terse Chinese OJ message.
@@ -183,53 +282,113 @@ export function createRequestId() {
 
 /**
  * Core same-origin JSON HTTP helper. Always uses relative URLs and credentials: "same-origin".
+ * Deduplicates concurrent identical GETs and caches safe GET responses briefly (invalidated on mutations).
  * @param {string} path
- * @param {{ method?: string, json?: unknown, headers?: Record<string, string>, signal?: AbortSignal }} [options]
+ * @param {{ method?: string, json?: unknown, headers?: Record<string, string>, signal?: AbortSignal, cache?: boolean, cacheTtlMs?: number }} [options]
  * @returns {Promise<any>}
  */
-export async function api(path, { method = "GET", json, headers = {}, signal } = {}) {
-  const reqHeaders = {
-    ...(json === undefined ? {} : { "Content-Type": "application/json" }),
-    ...headers,
-  };
-  let response;
-  try {
-    response = await fetch(path, {
-      method,
-      credentials: "same-origin",
-      headers: reqHeaders,
-      body: json === undefined ? undefined : JSON.stringify(json),
-      signal,
-    });
-  } catch (err) {
-    if (isAbortError(err)) throw err;
+export async function api(path, { method = "GET", json, headers = {}, signal, cache = true, cacheTtlMs = DEFAULT_READ_CACHE_TTL_MS } = {}) {
+  const normalizedMethod = String(method || "GET").toUpperCase();
+  const safePath = String(path ?? "");
+  if (!safePath.startsWith("/") || safePath.startsWith("//") || /[\x00-\x1f\x7f]/.test(safePath)) {
     throw new ApiError({
-      status: 0,
-      code: "network_error",
-      requestId: null,
-      retryAfter: null,
-      body: "",
-      cause: err,
+      status: 400,
+      code: "invalid_same_origin_path",
+      userMessage: "非法请求路径（仅允许同源相对路径）",
     });
   }
 
-  if (!response.ok) {
-    throw await buildApiError(response);
+  const isMutation = normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
+  if (isMutation) {
+    getCache.clear();
   }
 
-  if (response.status === 204) {
-    return undefined;
+  const canCache = normalizedMethod === "GET" && cache !== false && !signal && Object.keys(headers).length === 0 && isCacheableGetPath(safePath);
+  if (canCache) {
+    const cached = getCache.get(safePath);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cloneCachedValue(cached.value);
+    }
+    if (cached) {
+      getCache.delete(safePath);
+    }
+    const existing = inFlightGets.get(safePath);
+    if (existing) {
+      return cloneCachedValue(await existing);
+    }
   }
 
-  const contentType = response.headers.get("Content-Type") || "";
-  const text = await response.text();
-  if (!text) {
-    return undefined;
+  const execute = async () => {
+    const reqHeaders = {
+      ...(json === undefined ? {} : { "Content-Type": "application/json" }),
+      ...headers,
+    };
+    let response;
+    try {
+      response = await fetch(safePath, {
+        method: normalizedMethod,
+        credentials: "same-origin",
+        headers: reqHeaders,
+        body: json === undefined ? undefined : JSON.stringify(json),
+        signal,
+      });
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      throw new ApiError({
+        status: 0,
+        code: "network_error",
+        requestId: null,
+        retryAfter: null,
+        body: "",
+        cause: err,
+      });
+    }
+
+    if (!response.ok) {
+      throw await buildApiError(response);
+    }
+
+    if (response.status === 204) {
+      return undefined;
+    }
+
+    const contentType = response.headers.get("Content-Type") || "";
+    const text = await response.text();
+    if (!text) {
+      return undefined;
+    }
+    if (contentType.includes("application/json") || text.trimStart().startsWith("{") || text.trimStart().startsWith("[")) {
+      return JSON.parse(text);
+    }
+    return text;
+  };
+
+  if (!canCache) {
+    return execute();
   }
-  if (contentType.includes("application/json") || text.trimStart().startsWith("{") || text.trimStart().startsWith("[")) {
-    return JSON.parse(text);
-  }
-  return text;
+
+  const promise = execute()
+    .then((result) => {
+      if (cacheTtlMs > 0) {
+        if (getCache.size >= MAX_READ_CACHE_ENTRIES) {
+          const oldestKey = getCache.keys().next().value;
+          if (oldestKey !== undefined) getCache.delete(oldestKey);
+        }
+        getCache.set(safePath, {
+          value: cloneCachedValue(result),
+          expiresAt: Date.now() + cacheTtlMs,
+        });
+      }
+      return result;
+    })
+    .finally(() => {
+      if (inFlightGets.get(safePath) === promise) {
+        inFlightGets.delete(safePath);
+      }
+    });
+
+  inFlightGets.set(safePath, promise);
+  return cloneCachedValue(await promise);
 }
 
 /**
@@ -556,27 +715,62 @@ function sleep(ms, signal) {
   });
 }
 
+function waitUntilVisible(signal) {
+  if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const cleanup = () => {
+      document.removeEventListener("visibilitychange", onVis);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    function onVis() {
+      if (document.visibilityState !== "hidden") {
+        cleanup();
+        resolve();
+      }
+    }
+    function onAbort() {
+      cleanup();
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+    }
+    document.addEventListener("visibilitychange", onVis);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * Poll GET /v2/submissions/{id}/status until state === "finished" (or maxAttempts reached).
+ * Uses adaptive exponential backoff and pauses automatically while the tab is hidden
+ * (Page Visibility API) so background tabs do not hammer the server.
  * Calls onTick(status, attemptIndex) on every tick and returns the final status.
  * @param {string} id
- * @param {{ onTick?: (status: any, attempt: number) => void, intervalMs?: number, maxAttempts?: number, signal?: AbortSignal }} [options]
+ * @param {{ onTick?: (status: any, attempt: number) => void, intervalMs?: number, maxIntervalMs?: number, backoff?: boolean, maxAttempts?: number, signal?: AbortSignal }} [options]
  */
 export async function pollSubmission(
   id,
   {
     onTick,
     intervalMs = DEFAULT_POLL_INTERVAL_MS,
+    maxIntervalMs = DEFAULT_POLL_MAX_INTERVAL_MS,
+    backoff = true,
     maxAttempts = DEFAULT_POLL_MAX_ATTEMPTS,
     signal,
   } = {},
 ) {
   let latest = null;
   const totalAttempts = Math.max(1, maxAttempts);
+  let currentDelay = Math.max(100, Number(intervalMs) || DEFAULT_POLL_INTERVAL_MS);
+  const capDelay = Math.max(currentDelay, Number(maxIntervalMs) || DEFAULT_POLL_MAX_INTERVAL_MS);
   for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
     if (signal?.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError");
     }
+    await waitUntilVisible(signal);
     latest = await getSubmissionStatus(id, { signal });
     if (typeof onTick === "function") {
       onTick(latest, attempt);
@@ -585,7 +779,10 @@ export async function pollSubmission(
       return latest;
     }
     if (attempt < totalAttempts) {
-      await sleep(intervalMs, signal);
+      await sleep(currentDelay, signal);
+      if (backoff) {
+        currentDelay = Math.min(capDelay, Math.round(currentDelay * DEFAULT_POLL_BACKOFF_FACTOR));
+      }
     }
   }
   return latest;

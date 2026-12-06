@@ -2,9 +2,7 @@
  * shape: app screen · genre: modern-minimal · nav: inset 220px cool-slate sidebar (56px icon rail on all views, drawer + scrim <60rem) · hero: inline OJ ledger and quiet contest strip · signature: <CN> vector mark, flat 1px inset sheet, Anthropic Serif statement prose, 2px vertical difficulty/verdict bars, dual-layer Maple Mono IDE
  * axes: light/roman-serif/cool · posture: restrained · paper: cool slate-white · accent: deep ocean-cobalt · faces: Anthropic Serif / Satoshi / Maple Mono NF CN · states: full, loading, empty, error · modes: light+dark · contrast: pass · v2.0.0 */
 /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 · weakest: R, stripped all 3D keycap shadows, cut-corner bevels, black hero boxes, podium columns, and table progress bars down to calm flat 1px hairlines and dense OJ tables */
-@import url("./tokens.css");
-@import url("./base.css");
-@import url("./ide-editor.css");
+/* tokens.css, base.css, and ide-editor.css are loaded in parallel via <link> in index.html to avoid @import waterfall */
 
 strong, b {
   font-weight: 600;
