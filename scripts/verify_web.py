@@ -41,7 +41,7 @@ def web_fixture(database_url, upstream, overrides=None):
         env.update(overrides)
     process = subprocess.Popen([ROOT / "target/release/codenexus-web"], cwd=ROOT, env=env)
     try:
-        wait_server(process, [address])
+        wait_server(process, [address], headers={"X-CodeNexus-Client-IP": "127.0.0.1"})
         yield address, origin
     finally:
         stop_process(process)

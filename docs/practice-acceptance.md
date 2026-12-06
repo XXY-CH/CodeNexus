@@ -40,13 +40,13 @@
 | `CODENEXUS_AUTH_WORKERS` | 2 | 认证工作线程数 |
 | `CODENEXUS_AUTH_QUEUE` | 64 | 等待认证工作线程的请求数 |
 | `CODENEXUS_AUTH_UPLOADS` | 16 | 同时读取的认证请求体数 |
-| `CODENEXUS_AUTH_RATE` | 16 | 每个 TCP 对端 IP 每秒恢复的请求额度 |
-| `CODENEXUS_AUTH_BURST` | 64 | 每个 TCP 对端 IP 的初始和最大额度 |
+| `CODENEXUS_AUTH_RATE` | 16 | 每个来源桶每秒恢复的请求额度 |
+| `CODENEXUS_AUTH_BURST` | 64 | 每个来源桶的初始和最大额度 |
 | `CODENEXUS_AUTH_PEERS` | 16,384 | 每个进程保留的对端 IP 数量上限 |
 
 认证请求在读取请求体前扣减额度，收到 `429` 时按 `Retry-After` 的秒数重试。认证队列或请求体并发额度已满、对端表已满、后端处理不可用时返回 `503`。对端表容量不足时可回收额度已恢复的记录。
 
-同一学校出口后的用户共享对端额度，可按集中登录人数调整速率与突发值。服务取 TCP 对端地址并忽略 `X-Forwarded-For` 等头部。经反代部署时，同一代理的上游连接共享额度。若需要按真实客户端地址执行统一额度，在可验证来源的入口代理层配置，并按代理的汇总流量设置后端额度。应用层额度与对端表按进程独立维护，同一进程的多个监听地址共享额度。
+直连 status 按 TCP 对端地址归桶。网关与 status 共享 `CODENEXUS_INTERNAL_AUTH_TOKEN` 时，status 使用网关核验并转发的客户端地址。`X-Forwarded-For` 不参与取址。多个学生共用同一 IPv4 出口或非回环 IPv6 /64 时仍会共享配额，速率与突发值应结合学校集中登录人数设置。多进程分别维护额度，同一进程的多个监听共享额度。详见[部署容量与连接预算](deployment-capacity.md)。
 
 `python3 scripts/verify_auth_http.py` 使用 release 服务和临时 PostgreSQL 验证认证队列满时返回 `503`，同时交题返回 `202` 且数据库写入判题任务。脚本也确认正常注册和登录、同一对端跨两个认证路由共享额度、`429` 的重试时间及额度恢复。
 

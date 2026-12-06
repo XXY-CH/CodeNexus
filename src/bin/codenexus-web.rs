@@ -91,6 +91,9 @@ struct WebState {
 #[derive(Clone, Copy, Debug)]
 struct PeerAddr(SocketAddr);
 
+#[derive(Clone, Copy)]
+struct ClientIp(IpAddr);
+
 struct NoDelayListener(TcpListener);
 
 impl Connected<IncomingStream<'_, NoDelayListener>> for PeerAddr {
@@ -323,7 +326,7 @@ fn apply_security_headers(response: &mut Response, api_path: bool, https_origin:
 async fn admit(
     State(limits): State<Arc<Limits>>,
     ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let path = request.uri().path();
@@ -344,7 +347,10 @@ async fn admit(
         _ => &limits.other,
     };
     let mut response = match limit.admit(ip) {
-        Admission::Allowed => next.run(request).await,
+        Admission::Allowed => {
+            request.extensions_mut().insert(ClientIp(ip));
+            next.run(request).await
+        }
         Admission::RateLimited(seconds) => {
             let mut response = empty(StatusCode::TOO_MANY_REQUESTS);
             response
@@ -515,7 +521,7 @@ async fn main() -> Result<()> {
     }
     let proxy = Proxy::new(
         upstream,
-        setting("CODENEXUS_WEB_POLL_UPSTREAM", 2048, 100_000)?,
+        setting("CODENEXUS_WEB_POLL_UPSTREAM", 4096, 100_000)?,
         setting("CODENEXUS_WEB_OTHER_UPSTREAM", 128, 100_000)?,
         internal_auth.as_deref(),
     )?;

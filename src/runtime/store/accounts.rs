@@ -126,11 +126,30 @@ fn digest_pair(token: &str) -> Option<([u8; 32], Option<[u8; 32]>)> {
     Some((primary, legacy))
 }
 
-pub(super) fn digest(token: &str) -> Option<Vec<u8>> {
-    let mut raw = decode_token_bytes(token)?;
-    let out = digest_raw_with_pepper(&raw, session_pepper()).to_vec();
-    zeroize_bytes(&mut raw);
-    Some(out)
+pub(super) fn session_pepper_enabled() -> bool {
+    session_pepper().is_some()
+}
+
+pub(super) struct BatchSessionDigests {
+    pub primary: Vec<Option<Vec<u8>>>,
+    pub legacy: Option<Vec<Option<Vec<u8>>>>,
+}
+
+impl BatchSessionDigests {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            primary: Vec::with_capacity(capacity),
+            legacy: session_pepper_enabled().then(|| Vec::with_capacity(capacity)),
+        }
+    }
+
+    pub(super) fn push(&mut self, token: &str) {
+        let pair = digest_pair(token);
+        self.primary.push(pair.map(|(primary, _)| primary.to_vec()));
+        if let Some(legacy) = &mut self.legacy {
+            legacy.push(pair.and_then(|(_, digest)| digest.map(|digest| digest.to_vec())));
+        }
+    }
 }
 
 impl Store {

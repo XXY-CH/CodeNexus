@@ -241,17 +241,35 @@ const FINISH_UPDATE_CPP_SQL: &str = "UPDATE public.codenexus_v2_cpp_tasks SET re
  WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
    AND lease_until > clock_timestamp()";
 
-const RENEW_PYTHON_SQL: &str = "UPDATE public.codenexus_v2_tasks
- SET lease_until = GREATEST(lease_until,
-     clock_timestamp() + $3::integer * INTERVAL '1 second')
- WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
-   AND lease_until > clock_timestamp()";
+macro_rules! renew_task_sql {
+    ($table:literal) => {
+        concat!(
+            "WITH locked AS MATERIALIZED (
+                SELECT submission_id, lease_until FROM public.",
+            $table,
+            "
+                WHERE submission_id = $1 AND attempt = $2 AND result IS NULL FOR UPDATE
+             ), renewed AS (
+                UPDATE public.",
+            $table,
+            " AS task
+                SET lease_until = GREATEST(locked.lease_until,
+                    clock_timestamp() + $3::integer * INTERVAL '1 second')
+                FROM locked
+                WHERE task.submission_id = locked.submission_id
+                  AND locked.lease_until > clock_timestamp()
+                RETURNING task.submission_id
+             )
+             SELECT CASE WHEN $6::integer IS NOT NULL THEN (
+                 SELECT payload FROM public.codenexus_v2_judge_cases
+                 WHERE problem_id = $4 AND revision = $5 AND case_index = $6
+             ) END FROM renewed"
+        )
+    };
+}
 
-const RENEW_CPP_SQL: &str = "UPDATE public.codenexus_v2_cpp_tasks
- SET lease_until = GREATEST(lease_until,
-     clock_timestamp() + $3::integer * INTERVAL '1 second')
- WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
-   AND lease_until > clock_timestamp()";
+const RENEW_PYTHON_SQL: &str = renew_task_sql!("codenexus_v2_tasks");
+const RENEW_CPP_SQL: &str = renew_task_sql!("codenexus_v2_cpp_tasks");
 
 const STATUS_SQL: &str = "SELECT submission.id, submission.problem_id, submission.revision,
         CASE WHEN task.result IS NOT NULL THEN 'finished'
@@ -812,6 +830,35 @@ impl Store {
     }
 
     pub fn renew(&mut self, claim: &Claim, lease_secs: i32) -> Result<bool> {
+        Ok(self.renew_task(claim, lease_secs, None)?.is_some())
+    }
+
+    /// Renew the current attempt and fetch one case from its pinned judge revision.
+    /// A lost lease returns no case, so the worker can stop before executing it.
+    pub fn renew_and_claim_case(
+        &mut self,
+        claim: &Claim,
+        lease_secs: i32,
+        index: usize,
+    ) -> Result<Option<TestCase>> {
+        if index >= claim.case_count {
+            return Err("test case index is outside the claimed revision".into());
+        }
+        let Some(row) = self.renew_task(claim, lease_secs, Some(i32::try_from(index)?))? else {
+            return Ok(None);
+        };
+        let payload = row
+            .try_get::<_, Option<Value>>(0)?
+            .ok_or("test case is missing from the claimed revision")?;
+        Ok(Some(serde_json::from_value(payload)?))
+    }
+
+    fn renew_task(
+        &mut self,
+        claim: &Claim,
+        lease_secs: i32,
+        case_index: Option<i32>,
+    ) -> Result<Option<postgres::Row>> {
         if lease_secs <= 0 {
             return Err("lease duration must be positive".into());
         }
@@ -819,12 +866,19 @@ impl Store {
             Language::Python3 => self.prepare_cached(StmtKey::RenewPython, RENEW_PYTHON_SQL)?,
             Language::Cpp => self.prepare_cached(StmtKey::RenewCpp, RENEW_CPP_SQL)?,
         };
-        // A single UPDATE acquires the row lock and re-evaluates clock_timestamp()
-        // against the locked tuple, eliminating explicit BEGIN/SELECT/COMMIT round trips.
-        let updated = self
-            .client
-            .execute(&stmt, &[&claim.submission_id, &claim.attempt, &lease_secs])?;
-        Ok(updated == 1)
+        // The materialized lock query supplies the lease timestamp only after
+        // acquiring the row lock, including when a lock holder never updates it.
+        Ok(self.client.query_opt(
+            &stmt,
+            &[
+                &claim.submission_id,
+                &claim.attempt,
+                &lease_secs,
+                &claim.problem_id,
+                &claim.revision,
+                &case_index,
+            ],
+        )?)
     }
 
     pub fn status(&mut self, principal: &Principal, id: &str) -> Result<Option<Status>> {

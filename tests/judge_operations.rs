@@ -7,6 +7,7 @@ use codenexus_core::{
     },
 };
 use postgres::{Client, NoTls};
+use std::time::{Duration, Instant};
 
 fn account(store: &mut Store, id: &str, role: Role) -> Principal {
     store.create_account(id, role, "fixture password").unwrap();
@@ -14,6 +15,74 @@ fn account(store: &mut Store, id: &str, role: Role) -> Principal {
         .open_session(id, "fixture password")
         .unwrap()
         .principal
+}
+
+#[test]
+#[ignore = "requires a dedicated empty PostgreSQL database"]
+fn case_renewal_refuses_a_lease_that_expires_while_waiting_for_a_row_lock() {
+    let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
+    let mut store = Store::connect(&url).unwrap();
+    store.init().unwrap();
+    let mut db = Client::connect(&url, NoTls).unwrap();
+    db.batch_execute(
+        r#"
+        INSERT INTO public.codenexus_v2_problem_versions(problem_id,revision,cases)
+            VALUES ('lock-test','v','[{"input":"hidden","expected":""}]');
+        INSERT INTO public.codenexus_v2_submissions(id,learner_id,problem_id,revision,received_at,source)
+            VALUES ('lock-test','s','lock-test','v',10,'');
+        INSERT INTO public.codenexus_v2_tasks(submission_id) VALUES ('lock-test');
+        "#,
+    )
+    .unwrap();
+    let claim = store.claim(3).unwrap().unwrap();
+    let mut lock = db.transaction().unwrap();
+    let blocker = lock
+        .query_one(
+            "SELECT pg_backend_pid() FROM public.codenexus_v2_tasks
+             WHERE submission_id = 'lock-test' FOR UPDATE",
+            &[],
+        )
+        .unwrap()
+        .get::<_, i32>(0);
+    std::thread::scope(|scope| {
+        let renew = scope.spawn(|| store.renew_and_claim_case(&claim, 60, 0).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lock
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                &[&blocker],
+            )
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            if Instant::now() >= deadline {
+                lock.rollback().unwrap();
+                panic!("worker did not wait for the lease row lock");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let valid = lock
+            .query_one(
+                "SELECT lease_until > clock_timestamp() FROM public.codenexus_v2_tasks
+                 WHERE submission_id = 'lock-test'",
+                &[],
+            )
+            .unwrap()
+            .get::<_, bool>(0);
+        lock.query_one(
+            "SELECT pg_sleep_until(lease_until + INTERVAL '1 millisecond')
+             FROM public.codenexus_v2_tasks WHERE submission_id = 'lock-test'",
+            &[],
+        )
+        .unwrap();
+        lock.commit().unwrap();
+        assert!(valid, "the renewal must start before expiration");
+        assert!(renew.join().unwrap().is_none());
+    });
+    let current = store.claim(60).unwrap().unwrap();
+    assert!(current.attempt > claim.attempt);
+    assert!(!store.finish(&claim, RunResult::Accepted).unwrap());
+    assert!(store.finish(&current, RunResult::Accepted).unwrap());
 }
 
 #[test]
@@ -108,6 +177,7 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
         RejudgeOutcome::Requeued
     );
     assert!(!store.renew(&old, 60).unwrap());
+    assert!(store.renew_and_claim_case(&old, 60, 0).unwrap().is_none());
     assert!(!store
         .finish_system_error(&old, JudgeFault::CompilerInfrastructure)
         .unwrap());

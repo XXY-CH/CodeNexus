@@ -1,4 +1,6 @@
-use super::{accounts::digest, PracticeReceipt, Result, StmtKey, Store};
+use postgres::types::ToSql;
+
+use super::{accounts::BatchSessionDigests, PracticeReceipt, Result, StmtKey, Store};
 
 pub const MAX_PRACTICE_BATCH: usize = 64;
 
@@ -20,6 +22,42 @@ const REPLAY: &str = "SELECT CASE WHEN s.id IS NULL THEN NULL ELSE
         WITH ORDINALITY AS r(id,owner,problem,revision,lang,source,ord)
     LEFT JOIN public.codenexus_v2_submissions s ON s.id=r.id ORDER BY r.ord";
 
+// Invalid payloads carry a NULL key so they can be authenticated without writing.
+macro_rules! practice_batch {
+    ($input:literal, $session_join:literal) => {
+        concat!(
+            r"WITH requests AS MATERIALIZED (
+    SELECT r.*, a.id AS owner, public.codenexus_v2_language_enabled(r.lang) AS enabled,
+           'practice-' || translate(encode(sha256(convert_to(a.id,'UTF8') || '\x00'::bytea ||
+               convert_to(r.key,'UTF8')), 'base64'), '+/=', '-_') AS id
+    FROM ",
+            $input,
+            "\n    ",
+            $session_join,
+            "\n)",
+            include_str!("practice_batch.sql"),
+        )
+    };
+}
+
+const PRACTICE_BATCH: &str = practice_batch!(
+    "unnest($1::bytea[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bytea[])
+     WITH ORDINALITY AS r(token, key, problem, revision, lang, source, ord)",
+    "LEFT JOIN public.codenexus_v2_sessions s ON s.token_digest=r.token AND s.expires_at>statement_timestamp()
+     LEFT JOIN public.codenexus_v2_accounts a ON a.id=s.account_id AND a.enabled"
+);
+
+const PEPPERED_PRACTICE_BATCH: &str = practice_batch!(
+    "unnest($1::bytea[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bytea[], $7::bytea[])
+     WITH ORDINALITY AS r(token, key, problem, revision, lang, source, legacy_digest, ord)",
+    "LEFT JOIN LATERAL (
+         SELECT a.id FROM public.codenexus_v2_sessions s
+         JOIN public.codenexus_v2_accounts a ON a.id=s.account_id AND a.enabled
+         WHERE s.token_digest IN (r.token, r.legacy_digest) AND s.expires_at>statement_timestamp()
+         LIMIT 1
+     ) a ON true"
+);
+
 impl Store {
     /// Each item receives its own receipt. None means the session was inactive.
     pub fn submit_practice_batch(
@@ -32,7 +70,7 @@ impl Store {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let mut tokens = Vec::new();
+        let mut tokens = BatchSessionDigests::with_capacity(requests.len());
         let mut keys = Vec::new();
         let mut problems = Vec::new();
         let mut revisions = Vec::new();
@@ -46,19 +84,30 @@ impl Store {
                     &r.request_id,
                     &r.source,
                 );
-            tokens.push(digest(token));
+            tokens.push(token);
             keys.push(valid.then_some(r.request_id.as_str()));
             problems.push(valid.then_some(r.problem_id.as_str()));
             revisions.push(valid.then_some(r.revision.as_str()));
             languages.push(valid.then_some(r.language.as_str()));
             sources.push(valid.then_some(r.source.as_bytes()));
         }
-        let batch_stmt =
-            self.prepare_cached(StmtKey::PracticeBatch, include_str!("practice_batch.sql"))?;
-        let rows = self.client.query(
-            &batch_stmt,
-            &[&tokens, &keys, &problems, &revisions, &languages, &sources],
-        )?;
+        let legacy = &tokens.legacy;
+        let params: [&(dyn ToSql + Sync); 7] = [
+            &tokens.primary,
+            &keys,
+            &problems,
+            &revisions,
+            &languages,
+            &sources,
+            legacy,
+        ];
+        let (sql, params) = if legacy.is_some() {
+            (PEPPERED_PRACTICE_BATCH, params.as_slice())
+        } else {
+            (PRACTICE_BATCH, &params[..6])
+        };
+        let stmt = self.prepare_cached(StmtKey::PracticeBatch, sql)?;
+        let rows = self.client.query(&stmt, params)?;
         let mut outcomes = Vec::with_capacity(rows.len());
         let mut positions = Vec::new();
         let mut ids = Vec::new();

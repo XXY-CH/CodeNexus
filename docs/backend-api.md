@@ -353,7 +353,9 @@ const { model } = await api(analysisUrl, { method: "POST" });
 | `429` | `rate_limited` | 网关流量达到配额时按 `Retry-After` 的秒数重试。账号已有试跑正在执行时，也可等当前试跑结束再发起。 |
 | `502` / `503` | `request_failed` / `unavailable` | 网关收到了不符合登录协议的上游成功响应，或队列、数据库、上游服务暂不可用。 |
 
-API 响应使用 `Cache-Control: no-store`。若入口按真实客户端地址执行认证限流，网关只在 TCP 对端匹配 `CODENEXUS_WEB_TRUSTED_PROXY` 时信任 `X-CodeNexus-Client-IP`，该代理应覆盖客户端传入的同名请求头。
+API 响应使用 `Cache-Control: no-store`。网关默认用 TCP 对端地址限流。若部署了反向代理，只有 TCP 对端匹配 `CODENEXUS_WEB_TRUSTED_PROXY` 时，网关才接受一条有效的 `X-CodeNexus-Client-IP`。配置为受信任的代理必须用实际客户端地址覆盖该请求头。
+
+Web 网关和 status 配置相同的 `CODENEXUS_INTERNAL_AUTH_TOKEN` 时，网关会把已验证的客户端地址随注册、登录请求转发给 status，两个服务都按该客户端地址限流。status 对除 `GET /healthz` 外的请求验证内部凭证。独立运行且未配置凭证的 status 仅允许回环监听，按 TCP 对端限流。status 监听非回环地址需要同时配置内部凭证和 `CODENEXUS_STATUS_ALLOW_NON_LOOPBACK=1`。
 
 ## 历史提交
 

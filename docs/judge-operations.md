@@ -20,6 +20,19 @@ cargo test --test judge_operations -- --ignored --nocapture
 
 上述命令从 `CODENEXUS_TEST_DATABASE_URL` 读取数据库连接。
 
+## 核验 Docker 判题隔离
+
+正式 Worker 和样例执行服务共用 runner 的 Docker 启动配置。选手程序、编译、checker 和交互器的容器禁用网络和 IPC，使用只读根文件系统与 UID/GID `65534:65534`，移除所有 Linux capabilities，并启用 `no-new-privileges`。容器按阶段限制 CPU、内存、进程数、文件和输出，并用受限的 `/tmp` tmpfs 存放临时文件。
+
+runner 使用 Docker daemon 的 seccomp 和 AppArmor 配置。在正式 Worker 和样例执行服务各自使用的 Docker context 中，运行下列命令核对 daemon 提供的安全选项。`name=seccomp,profile=builtin` 表示 daemon 使用内置 seccomp 配置。`name=apparmor` 表示 daemon 支持 AppArmor。用一份正常的判题任务验收时，对运行中的容器检查 AppArmor profile 和容器安全选项。在 Docker daemon 所在 Linux 主机或虚拟机中，用命令返回的 PID 读取 `/proc/<pid>/status`。`Seccomp: 2` 表示已启用过滤模式。
+
+```sh
+docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}'
+docker inspect --format 'pid={{.State.Pid}} apparmor={{json .AppArmorProfile}} security_opt={{json .HostConfig.SecurityOpt}}' "$CONTAINER_ID"
+```
+
+使用专用空测试库及本地镜像，可通过 `python3 scripts/verify_core.py --only python_runtime` 验收真实 Worker 的 Python 判题、基础设施错误和租约恢复。
+
 ## 按校正版批量重判
 
 `CorrectionRequest.context` 支持公开练习、一个课堂作业或一场比赛。站点运维可处理三类场景。校级管理员只能处理本校作业，目标题包须已公开、由操作人发布，或为该作业绑定的原版。公开练习支持已被更新版本替代的公开版本。比赛中的正式提交和赛后补题均使用相同校正版，榜单仍按正式提交计分。

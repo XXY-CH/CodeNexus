@@ -18,6 +18,8 @@
 
 登录仅接受已启用的学生或老师账号。可信配置端调用 `Store::create_account` 建立账号。登录调用 `open_session` 校验 Argon2id 密码并签发有效期 12 小时的令牌。数据库仅保存令牌摘要；接入服务每次请求用 `session_principal` 得到当前身份，通过 `close_session` 注销。禁用账号或重设密码会撤销所有旧会话。
 
+如启用 `CODENEXUS_SESSION_PEPPER`，应为签发、鉴权、批量查分和批量交题服务部署相同的密钥。新会话以 HMAC-SHA256 摘要存储，已有 SHA-256 会话可继续使用到过期或撤销。有关迁移的 PostgreSQL 回归可用 `python3 scripts/verify_core.py --only session_pepper` 运行。
+
 管理员属于教师。账号库里的 `admin` 和 `teacher` 均登录为 `Role::Teacher`。可信配置端通过 `Store::set_school_admins` 保存本校管理员名单。管理端调用 `initialize_roster`、`regroup_roster`、`promote_roster` 创建数据库名册、重新分班和升年级，事务内核验学校授权、账号角色和启用状态。撤权后再次操作时会使用更新后的名单。教师报告始终按所选学年的任课关系读取。
 
 学校按学年和年级发布学生、班级与老师的名册。学年使用起始年份（如 2026 表示 2026–2027 学年）。高一可设 1、2、…、14 等数字班；高一升高二时按完整分班名单把每名学生分到一个选考班（A1、A2…）或学考班（B1、B2…）。新名单同时指定各班的任课老师，一位老师可教多个班，一个班可有多位老师。

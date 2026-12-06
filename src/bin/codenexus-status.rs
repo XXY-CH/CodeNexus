@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 
 const INTERNAL_AUTH_HEADER: &str = "x-codenexus-internal-auth";
+const INTERNAL_CLIENT_IP_HEADER: &str = "x-codenexus-internal-client-ip";
 
 const B64URL_CHAR: [bool; 256] = {
     let mut table = [false; 256];
@@ -180,7 +181,25 @@ async fn route(
             _ => return empty(StatusCode::UNAUTHORIZED),
         };
         let permit = if credentials {
-            match auth.admit(peer) {
+            let client_ip = if internal_auth.is_some() {
+                // This header is read only after verifying the internal credential.
+                let mut values = request.headers().get_all(INTERNAL_CLIENT_IP_HEADER).iter();
+                if let Some(value) = values.next() {
+                    match value
+                        .to_str()
+                        .ok()
+                        .and_then(|value| value.parse::<IpAddr>().ok())
+                    {
+                        Some(ip) if values.next().is_none() => ip.to_canonical(),
+                        _ => return empty(StatusCode::BAD_REQUEST),
+                    }
+                } else {
+                    peer
+                }
+            } else {
+                peer
+            };
+            match auth.admit(client_ip) {
                 Admission::Allowed => {}
                 Admission::RateLimited(seconds) => {
                     let mut response = empty(StatusCode::TOO_MANY_REQUESTS);
@@ -349,7 +368,7 @@ fn setting(name: &str, default: usize) -> Result<usize> {
     }
 }
 
-fn auth_setting(name: &str, default: usize, max: usize) -> Result<usize> {
+fn bounded_setting(name: &str, default: usize, max: usize) -> Result<usize> {
     let value = setting(name, default)?;
     if !(1..=max).contains(&value) {
         return Err(format!("{name} must be between 1 and {max}").into());
@@ -357,15 +376,27 @@ fn auth_setting(name: &str, default: usize, max: usize) -> Result<usize> {
     Ok(value)
 }
 
-fn parse_bind_addresses(raw: &str, allow_non_loopback: bool) -> Result<Vec<SocketAddr>> {
+fn parse_bind_addresses(
+    raw: &str,
+    allow_non_loopback: bool,
+    has_internal_auth: bool,
+) -> Result<Vec<SocketAddr>> {
     let mut parsed = Vec::new();
     for address in raw.split(',') {
         let addr: SocketAddr = address.trim().parse()?;
-        if !allow_non_loopback && !addr.ip().is_loopback() {
-            return Err(
-                "CODENEXUS_STATUS_BIND must be loopback unless CODENEXUS_STATUS_ALLOW_NON_LOOPBACK=1"
-                    .into(),
-            );
+        if !addr.ip().is_loopback() {
+            if !allow_non_loopback {
+                return Err(
+                    "CODENEXUS_STATUS_BIND must be loopback unless CODENEXUS_STATUS_ALLOW_NON_LOOPBACK=1"
+                        .into(),
+                );
+            }
+            if !has_internal_auth {
+                return Err(
+                    "non-loopback CODENEXUS_STATUS_BIND requires CODENEXUS_INTERNAL_AUTH_TOKEN"
+                        .into(),
+                );
+            }
         }
         parsed.push(addr);
     }
@@ -377,13 +408,6 @@ fn parse_bind_addresses(raw: &str, allow_non_loopback: bool) -> Result<Vec<Socke
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = PollConfig {
-        workers: setting("CODENEXUS_POLL_WORKERS", 4)?,
-        batch_size: setting("CODENEXUS_POLL_BATCH", 256)?,
-        queue_capacity: setting("CODENEXUS_POLL_QUEUE", 40000)?,
-        ..PollConfig::default()
-    };
-    let url = env::var("CODENEXUS_DATABASE_URL")?;
     let internal_auth: Option<Arc<[u8; 32]>> = optional_setting("CODENEXUS_INTERNAL_AUTH_TOKEN")?
         .filter(|value| !value.is_empty())
         .map(|token| {
@@ -400,17 +424,30 @@ async fn main() -> Result<()> {
             ))
         })
         .transpose()?;
+    let allow_non_loopback = bool_setting("CODENEXUS_STATUS_ALLOW_NON_LOOPBACK")?;
+    let addresses =
+        optional_setting("CODENEXUS_STATUS_BIND")?.unwrap_or_else(|| "127.0.0.1:8081".into());
+    let bind_addrs = parse_bind_addresses(&addresses, allow_non_loopback, internal_auth.is_some())?;
+    let config = PollConfig {
+        workers: setting("CODENEXUS_POLL_WORKERS", 4)?,
+        batch_size: setting("CODENEXUS_POLL_BATCH", 256)?,
+        queue_capacity: setting("CODENEXUS_POLL_QUEUE", 40000)?,
+        ..PollConfig::default()
+    };
+    let url = env::var("CODENEXUS_DATABASE_URL")?;
     let personal = PracticeService::new(
         &url,
-        auth_setting("CODENEXUS_AUTH_WORKERS", 2, 32)?,
-        auth_setting("CODENEXUS_AUTH_QUEUE", 64, 4096)?,
+        bounded_setting("CODENEXUS_PRACTICE_WORKERS", 4, 32)?,
+        bounded_setting("CODENEXUS_PRACTICE_QUEUE", 512, 4096)?,
+        bounded_setting("CODENEXUS_AUTH_WORKERS", 2, 32)?,
+        bounded_setting("CODENEXUS_AUTH_QUEUE", 64, 4096)?,
     )?;
     let auth = Arc::new(IpAdmission::new(
-        auth_setting("CODENEXUS_AUTH_RATE", 16, 10_000)?,
-        auth_setting("CODENEXUS_AUTH_BURST", 64, 100_000)?,
-        auth_setting("CODENEXUS_AUTH_PEERS", 16_384, 100_000)?,
+        bounded_setting("CODENEXUS_AUTH_RATE", 16, 10_000)?,
+        bounded_setting("CODENEXUS_AUTH_BURST", 64, 100_000)?,
+        bounded_setting("CODENEXUS_AUTH_PEERS", 16_384, 100_000)?,
     ));
-    let auth_uploads = Arc::new(Semaphore::new(auth_setting(
+    let auth_uploads = Arc::new(Semaphore::new(bounded_setting(
         "CODENEXUS_AUTH_UPLOADS",
         16,
         4096,
@@ -423,9 +460,6 @@ async fn main() -> Result<()> {
     }
     let slots = Arc::new(Semaphore::new(limit));
     let uploads = Arc::new(Semaphore::new(64));
-    let allow_non_loopback = bool_setting("CODENEXUS_STATUS_ALLOW_NON_LOOPBACK")?;
-    let addresses = env::var("CODENEXUS_STATUS_BIND").unwrap_or_else(|_| "127.0.0.1:8081".into());
-    let bind_addrs = parse_bind_addresses(&addresses, allow_non_loopback)?;
     let mut listeners = JoinSet::new();
     for address in bind_addrs {
         let listener = TcpListener::bind(address).await?;
@@ -544,9 +578,10 @@ mod tests {
     }
 
     #[test]
-    fn bind_address_requires_loopback_by_default() {
-        assert!(parse_bind_addresses("127.0.0.1:8081,[::1]:8082", false).is_ok());
-        assert!(parse_bind_addresses("0.0.0.0:8081", false).is_err());
-        assert!(parse_bind_addresses("0.0.0.0:8081", true).is_ok());
+    fn non_loopback_bind_requires_opt_in_and_internal_auth() {
+        assert!(parse_bind_addresses("127.0.0.1:8081,[::1]:8082", false, false).is_ok());
+        assert!(parse_bind_addresses("0.0.0.0:8081", false, true).is_err());
+        assert!(parse_bind_addresses("127.0.0.1:8081,[::]:8082", true, false).is_err());
+        assert!(parse_bind_addresses("0.0.0.0:8081", true, true).is_ok());
     }
 }

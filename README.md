@@ -91,6 +91,7 @@ python3 -m http.server 4173 -d prototype
 - [判题运维手册](docs/judge-operations.md) — 租约恢复、重判操作、题包上限与故障诊断
 - [UOJ 历史数据迁移](docs/uoj-import.md) — 改造版 UOJ 快照导入、对账、重跑与账号/题目激活
 - [后端构建与阶段进度](docs/backend-build-plan.md) — 分阶段交付记录与部署边界
+- [部署容量与连接预算](docs/deployment-capacity.md) — PostgreSQL 连接、HTTP 套接字、超时和共享出口限流
 - [用户场景验收范围](docs/oj-scenario-audit.md) — R1–R10 需求覆盖与回归入口
 - [公开刷题性能验收](docs/practice-acceptance.md) · [混合负载验收](docs/mixed-load.md) · [内核性能对照](docs/performance.md) · [查分连接压测](docs/status-http-benchmark.md) · [网关容量说明](docs/web-capacity.md)
 

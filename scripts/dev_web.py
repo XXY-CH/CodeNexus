@@ -26,7 +26,8 @@ def main():
         signal.signal(sig, lambda *_: stopped.set())
 
     with ExitStack() as cleanup:
-        _, url, upstream, sql = cleanup.enter_context(practice_fixture())
+        gateway_auth = {"CODENEXUS_INTERNAL_AUTH_TOKEN": secrets.token_urlsafe(32)}
+        _, url, upstream, sql = cleanup.enter_context(practice_fixture(status_env=gateway_auth))
         sql("""
             BEGIN;
             INSERT INTO codenexus_v2_problem_versions(problem_id,revision,cases)
@@ -49,6 +50,8 @@ def main():
         children = []
         for binary in ("codenexus-worker", "codenexus-samples", "codenexus-web"):
             child_env = env if binary == "codenexus-worker" else env | sample_env
+            if binary == "codenexus-web":
+                child_env = child_env | gateway_auth
             child = subprocess.Popen([ROOT / "target/release" / binary], cwd=ROOT, env=child_env)
             cleanup.callback(stop_process, child)
             children.append(child)

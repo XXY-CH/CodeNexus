@@ -183,6 +183,7 @@ fn correction_requeues_only_matching_receipts_and_routes_new_ones() {
         CorrectionOutcome::Requeued { submissions: 1 }
     );
     assert!(!store.renew(&old, 60).unwrap());
+    assert!(store.renew_and_claim_case(&old, 60, 0).unwrap().is_none());
     assert!(!store.finish(&old, RunResult::Accepted).unwrap());
     assert_eq!(board(&mut store), 1);
     let receipt = store
@@ -199,7 +200,14 @@ fn correction_requeues_only_matching_receipts_and_routes_new_ones() {
     );
     let corrected = store.claim(60).unwrap().unwrap();
     assert!(corrected.attempt > old.attempt);
-    assert_eq!(store.claim_case(&corrected, 0).unwrap().input, "r2");
+    assert_eq!(
+        store
+            .renew_and_claim_case(&corrected, 60, 0)
+            .unwrap()
+            .unwrap()
+            .input,
+        "r2"
+    );
     assert!(store.finish(&corrected, RunResult::Accepted).unwrap());
     assert_eq!(
         store

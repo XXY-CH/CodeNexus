@@ -226,9 +226,11 @@ pub(super) struct PracticeService {
 }
 
 impl PracticeService {
-    pub(super) fn new(url: &str, auth_workers: usize, auth_queue: usize) -> Result<Self> {
+    pub(super) fn new(
+        url: &str, practice_workers: usize, practice_queue: usize, auth_workers: usize, auth_queue: usize,
+    ) -> Result<Self> {
         Ok(Self {
-            practice: Self::start_pool(url, "practice-http", 4, 512)?,
+            practice: Self::start_pool(url, "practice-http", practice_workers, practice_queue)?,
             credentials: Self::start_pool(url, "auth-http", auth_workers, auth_queue)?,
         })
     }

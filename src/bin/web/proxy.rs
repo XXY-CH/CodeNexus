@@ -22,12 +22,16 @@ use hyper_util::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{empty, LegacyRoute};
+use super::{empty, ClientIp, LegacyRoute};
 
 const SAMPLE_BODY_LIMIT: usize = 400 * 1024;
 const SAMPLE_RESPONSE_LIMIT: usize = 512 * 1024;
+// Cap concurrent HTTP/1.1 requests independently of the admitted burst.
+const POLL_CONNECTION_LIMIT: usize = 64;
+const POLL_SLOT_WAIT: Duration = Duration::from_secs(2);
 const SAMPLE_SESSION_HEADER: &str = "x-codenexus-session";
-pub(super) const INTERNAL_AUTH_HEADER: &str = "x-codenexus-internal-auth";
+const INTERNAL_AUTH_HEADER: &str = "x-codenexus-internal-auth";
+const INTERNAL_CLIENT_IP_HEADER: &str = "x-codenexus-internal-client-ip";
 
 const INTERNAL_AUTH_HEADER_NAME: HeaderName = HeaderName::from_static(INTERNAL_AUTH_HEADER);
 const SAMPLE_SESSION_HEADER_NAME: HeaderName = HeaderName::from_static(SAMPLE_SESSION_HEADER);
@@ -74,6 +78,7 @@ pub(super) struct Proxy {
     authority: Authority,
     internal_auth: Option<HeaderValue>,
     poll: Pool,
+    poll_waiters: Arc<Semaphore>,
     other: Pool,
 }
 
@@ -91,13 +96,15 @@ impl Proxy {
                 Ok::<_, axum::http::header::InvalidHeaderValue>(value)
             })
             .transpose()?;
+        let poll_connections = poll.min(POLL_CONNECTION_LIMIT);
         Ok(Self {
             authority: upstream
                 .to_string()
                 .parse()
                 .expect("socket address authority"),
             internal_auth,
-            poll: Pool::new(poll),
+            poll: Pool::new(poll_connections),
+            poll_waiters: Arc::new(Semaphore::new(poll - poll_connections)),
             other: Pool::new(other),
         })
     }
@@ -112,8 +119,21 @@ impl Proxy {
         } else {
             &self.other
         };
-        let Ok(slot) = Arc::clone(&pool.slots).try_acquire_owned() else {
-            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        let slot = match Arc::clone(&pool.slots).try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) if route == LegacyRoute::Poll => {
+                let Ok(_waiter) = self.poll_waiters.try_acquire() else {
+                    return empty(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                let Ok(Ok(slot)) =
+                    tokio::time::timeout(POLL_SLOT_WAIT, Arc::clone(&pool.slots).acquire_owned())
+                        .await
+                else {
+                    return empty(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                slot
+            }
+            Err(_) => return empty(StatusCode::SERVICE_UNAVAILABLE),
         };
         let (mut parts, body) = request.into_parts();
         let mut uri_parts = parts.uri.into_parts();
@@ -137,6 +157,13 @@ impl Proxy {
             parts
                 .headers
                 .insert(INTERNAL_AUTH_HEADER_NAME.clone(), auth.clone());
+            if route == LegacyRoute::Credentials {
+                let Some(&ClientIp(ip)) = parts.extensions.get() else {
+                    return empty(StatusCode::INTERNAL_SERVER_ERROR);
+                };
+                let client_ip = HeaderValue::from_str(&ip.to_string()).expect("validated IP");
+                parts.headers.insert(INTERNAL_CLIENT_IP_HEADER, client_ip);
+            }
         }
         let forward_body =
             if parts.method == Method::GET || parts.method == Method::HEAD || body.is_end_stream() {
@@ -155,6 +182,7 @@ impl Proxy {
         strip_hop_headers(&mut parts.headers, false);
         parts.headers.remove(header::SET_COOKIE);
         parts.headers.remove(&INTERNAL_AUTH_HEADER_NAME);
+        parts.headers.remove(INTERNAL_CLIENT_IP_HEADER);
         let body = if body.is_end_stream() {
             drop(slot);
             Body::empty()
@@ -337,6 +365,7 @@ fn is_forwarding_header(name: &HeaderName) -> bool {
                 | "x-cluster-client-ip"
                 | "x-original-url"
                 | "x-rewrite-url"
+                | INTERNAL_CLIENT_IP_HEADER
                 | super::CLIENT_IP_HEADER
         )
 }
@@ -357,9 +386,72 @@ fn strip_forwarding_headers(headers: &mut HeaderMap) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use axum::{routing::{get, post}, Router};
+    use std::future::{poll_fn, Future};
+
+    use axum::{
+        routing::{get, post},
+        Router,
+    };
     use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn poll_waits_for_upstream_capacity_with_a_bounded_queue() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Proxy::new(
+            listener.local_addr().unwrap(),
+            POLL_CONNECTION_LIMIT + 1,
+            1,
+            None,
+        )
+        .unwrap();
+        let busy = proxy
+            .poll
+            .slots
+            .try_acquire_many(POLL_CONNECTION_LIMIT as u32)
+            .unwrap();
+        let _other_busy = proxy.other.slots.try_acquire().unwrap();
+        let path = "/v2/submissions/example/status";
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    path,
+                    get(|headers: HeaderMap| async move {
+                        assert_eq!(headers[header::AUTHORIZATION], "Bearer poll-fixture");
+                        "{}"
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let request = || {
+            Request::get(path)
+                .header(header::AUTHORIZATION, "Bearer poll-fixture")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut waiting = std::pin::pin!(proxy.forward(request(), LegacyRoute::Poll));
+        assert!(poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        assert_eq!(
+            proxy.forward(request(), LegacyRoute::Poll).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            proxy.forward(request(), LegacyRoute::Other).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(busy);
+        let response = waiting.await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(to_bytes(response.into_body(), 2).await.unwrap(), "{}");
+        assert_eq!(proxy.poll_waiters.available_permits(), 1);
+        server.abort();
+    }
 
     #[tokio::test]
     async fn sample_proxy_rebuilds_headers_and_bounds_uploads() {
@@ -427,13 +519,14 @@ mod tests {
             Some("internal-shared-secret-token-0123456789"),
         )
         .unwrap();
-        let upstream = get(|request: Request<Body>| async move {
+        let upstream = post(|request: Request<Body>| async move {
             let headers = request.headers();
             assert_eq!(headers[header::AUTHORIZATION], "Bearer valid-session");
             assert_eq!(
                 headers[INTERNAL_AUTH_HEADER],
                 "internal-shared-secret-token-0123456789"
             );
+            assert_eq!(headers[INTERNAL_CLIENT_IP_HEADER], "192.0.2.1");
             for forbidden in [
                 "cookie",
                 "x-custom-hop",
@@ -450,17 +543,21 @@ mod tests {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::SET_COOKIE, "evil=1")
                 .header(INTERNAL_AUTH_HEADER, "leaked")
+                .header(INTERNAL_CLIENT_IP_HEADER, "192.0.2.1")
                 .body(Body::from("{}"))
                 .unwrap()
         });
         let server = tokio::spawn(async move {
-            axum::serve(listener, Router::new().route("/v2/me/profile", upstream))
+            axum::serve(listener, Router::new().route("/v2/sessions", upstream))
                 .await
                 .unwrap();
         });
-        let request = Request::get("/v2/me/profile")
+        let request = Request::post("/v2/sessions")
             .header(header::AUTHORIZATION, "Bearer valid-session")
-            .header(header::CONNECTION, "authorization, x-custom-hop, x-codenexus-internal-auth")
+            .header(
+                header::CONNECTION,
+                "authorization, x-custom-hop, x-codenexus-internal-auth, x-codenexus-internal-client-ip",
+            )
             .header("x-custom-hop", "must-strip")
             .header(header::COOKIE, "session=strip-me")
             .header("x-forwarded-for", "1.2.3.4")
@@ -470,12 +567,15 @@ mod tests {
             .header("x-original-url", "/admin")
             .header(super::super::CLIENT_IP_HEADER, "1.2.3.4")
             .header(INTERNAL_AUTH_HEADER, "forged-internal-secret")
+            .header(INTERNAL_CLIENT_IP_HEADER, "1.2.3.4")
+            .extension(ClientIp("192.0.2.1".parse().unwrap()))
             .body(Body::empty())
             .unwrap();
-        let response = proxy.forward(request, LegacyRoute::Other).await;
+        let response = proxy.forward(request, LegacyRoute::Credentials).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(!response.headers().contains_key(header::SET_COOKIE));
         assert!(!response.headers().contains_key(INTERNAL_AUTH_HEADER));
+        assert!(!response.headers().contains_key(INTERNAL_CLIENT_IP_HEADER));
         server.abort();
     }
 }

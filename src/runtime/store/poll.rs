@@ -3,22 +3,27 @@ use std::time::Duration;
 use postgres::{Client, Statement};
 use serde_json::Value;
 
-use super::{accounts::digest, connect_client, score, Result, Status, StmtKey, Store};
+use super::{
+    accounts::{session_pepper_enabled, BatchSessionDigests},
+    connect_client, score, Result, Status, StmtKey, Store,
+};
 use crate::runtime::poll::{PollOutcome, MAX_BATCH_SIZE};
 
 // Keep lookups proportional to the batch. The lateral LIMITs leave the
 // primary-key probes parameterized even when PostgreSQL selects a generic plan.
-const STATUS_QUERY: &str = "
+macro_rules! status_query {
+    ($input:literal, $match_digest:literal) => {
+        concat!("
     SELECT active.account_id IS NOT NULL, owned.id, owned.problem_id, owned.revision,
            CASE WHEN task.result IS NOT NULL THEN 'finished'
                 WHEN task.lease_until > statement_timestamp() THEN 'running'
                 ELSE 'queued' END, task.result, task.submission_id, task.partial_score
-    FROM unnest($1::bytea[], $2::text[]) WITH ORDINALITY AS request(token_digest, id, ordinal)
+    FROM ", $input, "
     LEFT JOIN LATERAL (
         SELECT s.account_id
         FROM public.codenexus_v2_sessions AS s
         JOIN public.codenexus_v2_accounts AS a ON a.id = s.account_id
-        WHERE s.token_digest = request.token_digest
+        WHERE ", $match_digest, "
           AND s.expires_at > statement_timestamp() AND a.enabled
         LIMIT 1
     ) AS active ON true
@@ -36,7 +41,18 @@ const STATUS_QUERY: &str = "
         WHERE owned.language = 'cpp' AND submission_id = owned.id
         LIMIT 1
     ) AS task ON true
-    ORDER BY request.ordinal";
+    ORDER BY request.ordinal")
+    };
+}
+
+const STATUS_QUERY: &str = status_query!(
+    "unnest($1::bytea[], $2::text[]) WITH ORDINALITY AS request(token_digest, id, ordinal)",
+    "s.token_digest = request.token_digest"
+);
+const PEPPERED_STATUS_QUERY: &str = status_query!(
+    "unnest($1::bytea[], $2::text[], $3::bytea[]) WITH ORDINALITY AS request(token_digest, id, legacy_digest, ordinal)",
+    "s.token_digest IN (request.token_digest, request.legacy_digest)"
+);
 
 impl Store {
     /// Read owner statuses in input order under one PostgreSQL statement snapshot.
@@ -52,7 +68,12 @@ impl Store {
     }
 
     pub(in crate::runtime) fn prepare_status_batch(&mut self) -> Result<Statement> {
-        self.prepare_cached(StmtKey::StatusBatch, STATUS_QUERY)
+        let query = if session_pepper_enabled() {
+            PEPPERED_STATUS_QUERY
+        } else {
+            STATUS_QUERY
+        };
+        self.prepare_cached(StmtKey::StatusBatch, query)
     }
 
     pub(in crate::runtime) fn status_batch_prepared<'a>(
@@ -60,12 +81,13 @@ impl Store {
         statement: &Statement,
         requests: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Result<Vec<PollOutcome>> {
-        let (tokens, ids): (Vec<_>, Vec<_>) = requests
-            .map(|(token, id)| {
-                let id = (!id.contains('\0')).then_some(id);
-                (digest(token), id)
-            })
-            .unzip();
+        let capacity = requests.size_hint().0;
+        let mut tokens = BatchSessionDigests::with_capacity(capacity);
+        let mut ids = Vec::with_capacity(capacity);
+        for (token, id) in requests {
+            tokens.push(token);
+            ids.push((!id.contains('\0')).then_some(id));
+        }
         query_statuses(&mut self.client, statement, &tokens, &ids)
     }
 
@@ -84,12 +106,14 @@ impl Store {
 fn query_statuses(
     client: &mut Client,
     statement: &Statement,
-    tokens: &[Option<Vec<u8>>],
+    tokens: &BatchSessionDigests,
     ids: &[Option<&str>],
 ) -> Result<Vec<PollOutcome>> {
-    client
-        .query(statement, &[&tokens, &ids])?
-        .into_iter()
+    let rows = match &tokens.legacy {
+        Some(legacy) => client.query(statement, &[&tokens.primary, &ids, legacy])?,
+        None => client.query(statement, &[&tokens.primary, &ids])?,
+    };
+    rows.into_iter()
         .map(|row| {
             if !row.get::<_, bool>(0) {
                 return Ok(PollOutcome::Unauthorized);

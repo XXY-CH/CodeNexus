@@ -90,10 +90,9 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
                 details.cases.push(record);
                 continue;
             }
-            if !store.renew(claim, LEASE_SECONDS)? {
+            let Some(case) = store.renew_and_claim_case(claim, LEASE_SECONDS, case_index)? else {
                 return Ok(());
-            }
-            let case = store.claim_case(claim, case_index)?;
+            };
             let learner = match &program {
                 Some(binary) => runner::LearnerProgram::Cpp(binary),
                 None => runner::LearnerProgram::Python(&claim.source),

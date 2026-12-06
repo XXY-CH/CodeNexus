@@ -74,13 +74,14 @@ def wait_database(container):
             time.sleep(0.2)
 
 
-def wait_server(process, binds):
+def wait_server(process, binds, *, headers=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + 30
     for bind in binds:
+        request = urllib.request.Request(f"http://{bind}/healthz", headers=headers or {})
         while True:
             try:
-                with opener.open(f"http://{bind}/healthz", timeout=1) as response:
+                with opener.open(request, timeout=1) as response:
                     if response.status == 200:
                         break
             except (OSError, urllib.error.URLError):
@@ -123,6 +124,8 @@ def main():
     parser.add_argument("--mixed", action="store_true", help="run concurrent classroom, contest and Python judging workload during the polling interval")
     parser.add_argument("--web", action="store_true",
                         help="poll through eight local codenexus-web gateways using browser session cookies")
+    parser.add_argument("--web-poll-upstream", type=int,
+                        help="override each gateway's poll request budget (default: use the gateway setting)")
     parser.add_argument("--python-image", default="public.ecr.aws/docker/library/python:3.12-alpine")
     parser.add_argument("--judge-workers", type=int, default=4, choices=range(1, 65), metavar="1..64")
     args = parser.parse_args()
@@ -130,6 +133,8 @@ def main():
         parser.error("mixed load needs one connection count and positive poll rounds")
     if args.mixed and args.web:
         parser.error("web and mixed modes are measured separately")
+    if args.web_poll_upstream is not None and (not args.web or not 1 <= args.web_poll_upstream <= 100_000):
+        parser.error("--web-poll-upstream requires --web and a budget of 1..100000")
     if min(args.connections) < 2 or min(args.workers, args.batch, args.queue) < 1:
         parser.error("use at least two connections and positive workers, batch, and queue")
     if min(args.rounds, args.sustained_reads, args.poll_rounds) < 0:
@@ -181,8 +186,9 @@ def main():
                         "CODENEXUS_WEB_STATIC_DIR": str(ROOT / "prototype"),
                         "CODENEXUS_WEB_POLL_RATE": "24000",
                         "CODENEXUS_WEB_POLL_BURST": "32000",
-                        "CODENEXUS_WEB_POLL_UPSTREAM": "4096",
                     })
+                    if args.web_poll_upstream is not None:
+                        web_env["CODENEXUS_WEB_POLL_UPSTREAM"] = str(args.web_poll_upstream)
                     for address, upstream in zip(web_binds, binds, strict=True):
                         gateway = subprocess.Popen([ROOT / "target/release/codenexus-web"], cwd=ROOT,
                             env=web_env | {
@@ -224,7 +230,7 @@ def main():
                                   "gateway_processes": len(web_binds),
                                   "gateway_poll_rate_per_source": 24_000 if args.web else None,
                                   "gateway_poll_burst_per_source": 32_000 if args.web else None,
-                                  "gateway_poll_upstream_per_process": 4096 if args.web else None,
+                                  "gateway_poll_upstream_per_process": args.web_poll_upstream,
                                   "judge_workers": args.judge_workers if args.mixed else 0}), flush=True)
                 for count in args.connections:
                     sustained = args.sustained_reads if count <= 300 else 0

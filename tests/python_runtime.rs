@@ -215,7 +215,12 @@ fn python_runtime_postgres_docker() {
 
     let infra_id = "runtime-infra";
     store.enqueue(&python(infra_id, SUM)).unwrap();
-    run_worker(&url, "not a valid Docker image reference");
+    // The worker validates the reference at startup. A missing local image
+    // exercises the runtime fault path because the runner uses --pull=never.
+    run_worker(
+        &url,
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    );
     let failed = status(&mut store, infra_id);
     assert_eq!(failed.state, "finished");
     assert_eq!(failed.result, Some(RunResult::SystemError));

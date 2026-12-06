@@ -43,7 +43,7 @@ def database(prefix, image):
 
 
 @contextmanager
-def practice_fixture(binary=None):
+def practice_fixture(binary=None, *, status_env=None):
     with database(
         "practice", os.environ.get("CODENEXUS_POSTGRES_IMAGE", "postgres:16-alpine")
     ) as (name, url):
@@ -64,10 +64,8 @@ def practice_fixture(binary=None):
                 input=statement,
             )
 
-        subprocess.run([ROOT / "target/release/codenexus-init"], check=True,
-                       env=os.environ | {"CODENEXUS_DATABASE_URL": url})
         address = loopback_binds()[0]
-        env = os.environ | {
+        env = os.environ | (status_env or {}) | {
             "CODENEXUS_DATABASE_URL": url,
             "CODENEXUS_STATUS_BIND": address,
         }
