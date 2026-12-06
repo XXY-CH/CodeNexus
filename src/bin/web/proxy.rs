@@ -9,8 +9,9 @@ use std::{
 use axum::{
     body::{to_bytes, Body},
     http::{
-        header, uri::Authority, HeaderMap, HeaderName, HeaderValue, Method, Request, Response,
-        StatusCode, Uri,
+        header,
+        uri::{Authority, Scheme},
+        HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
     },
 };
 use bytes::Bytes;
@@ -21,11 +22,27 @@ use hyper_util::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{empty, legacy_route, LegacyRoute};
+use super::{empty, LegacyRoute};
 
 const SAMPLE_BODY_LIMIT: usize = 400 * 1024;
 const SAMPLE_RESPONSE_LIMIT: usize = 512 * 1024;
 const SAMPLE_SESSION_HEADER: &str = "x-codenexus-session";
+pub(super) const INTERNAL_AUTH_HEADER: &str = "x-codenexus-internal-auth";
+
+const INTERNAL_AUTH_HEADER_NAME: HeaderName = HeaderName::from_static(INTERNAL_AUTH_HEADER);
+const SAMPLE_SESSION_HEADER_NAME: HeaderName = HeaderName::from_static(SAMPLE_SESSION_HEADER);
+const HOP_HEADERS: [HeaderName; 10] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    HeaderName::from_static("proxy-connection"),
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+    HeaderName::from_static("http2-settings"),
+];
 
 #[derive(Clone)]
 struct Pool {
@@ -38,9 +55,10 @@ impl Pool {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(2)));
         connector.set_nodelay(true);
+        connector.set_keepalive(Some(Duration::from_secs(30)));
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(capacity)
             .retry_canceled_requests(false)
             .build(connector);
@@ -54,52 +72,79 @@ impl Pool {
 #[derive(Clone)]
 pub(super) struct Proxy {
     authority: Authority,
+    internal_auth: Option<HeaderValue>,
     poll: Pool,
     other: Pool,
 }
 
 impl Proxy {
-    pub(super) fn new(upstream: SocketAddr, poll: usize, other: usize) -> Self {
-        Self {
+    pub(super) fn new(
+        upstream: SocketAddr,
+        poll: usize,
+        other: usize,
+        internal_auth: Option<&str>,
+    ) -> codenexus_core::runtime::Result<Self> {
+        let internal_auth = internal_auth
+            .map(|token| {
+                let mut value = HeaderValue::from_str(token)?;
+                value.set_sensitive(true);
+                Ok::<_, axum::http::header::InvalidHeaderValue>(value)
+            })
+            .transpose()?;
+        Ok(Self {
             authority: upstream
                 .to_string()
                 .parse()
                 .expect("socket address authority"),
+            internal_auth,
             poll: Pool::new(poll),
             other: Pool::new(other),
-        }
+        })
     }
 
-    pub(super) async fn forward(&self, request: Request<Body>) -> Response<Body> {
-        let pool =
-            if legacy_route(request.method(), request.uri().path()) == Some(LegacyRoute::Poll) {
-                &self.poll
-            } else {
-                &self.other
-            };
-        let Ok(slot) = pool.slots.clone().try_acquire_owned() else {
+    pub(super) async fn forward(
+        &self,
+        request: Request<Body>,
+        route: LegacyRoute,
+    ) -> Response<Body> {
+        let pool = if route == LegacyRoute::Poll {
+            &self.poll
+        } else {
+            &self.other
+        };
+        let Ok(slot) = Arc::clone(&pool.slots).try_acquire_owned() else {
             return empty(StatusCode::SERVICE_UNAVAILABLE);
         };
         let (mut parts, body) = request.into_parts();
-        let Some(path) = parts.uri.path_and_query().cloned() else {
+        let mut uri_parts = parts.uri.into_parts();
+        if uri_parts.path_and_query.is_none() {
             return empty(StatusCode::BAD_REQUEST);
-        };
-        let Ok(uri) = Uri::builder()
-            .scheme("http")
-            .authority(self.authority.clone())
-            .path_and_query(path)
-            .build()
-        else {
+        }
+        uri_parts.scheme = Some(Scheme::HTTP);
+        uri_parts.authority = Some(self.authority.clone());
+        let Ok(uri) = Uri::from_parts(uri_parts) else {
             return empty(StatusCode::BAD_REQUEST);
         };
         parts.uri = uri;
         parts.version = hyper::Version::HTTP_11;
-        strip_hop_headers(&mut parts.headers);
+        strip_hop_headers(&mut parts.headers, true);
         parts.headers.remove(header::HOST);
         parts.headers.remove(header::COOKIE);
-        parts.headers.remove(SAMPLE_SESSION_HEADER);
+        parts.headers.remove(&SAMPLE_SESSION_HEADER_NAME);
+        parts.headers.remove(&INTERNAL_AUTH_HEADER_NAME);
         strip_forwarding_headers(&mut parts.headers);
-        let request = Request::from_parts(parts, Body::new(StreamBody { body, _slot: None }));
+        if let Some(auth) = &self.internal_auth {
+            parts
+                .headers
+                .insert(INTERNAL_AUTH_HEADER_NAME.clone(), auth.clone());
+        }
+        let forward_body =
+            if parts.method == Method::GET || parts.method == Method::HEAD || body.is_end_stream() {
+                Body::empty()
+            } else {
+                Body::new(StreamBody { body, _slot: None })
+            };
+        let request = Request::from_parts(parts, forward_body);
         let response =
             match tokio::time::timeout(Duration::from_secs(45), pool.client.request(request)).await
             {
@@ -107,11 +152,18 @@ impl Proxy {
                 _ => return empty(StatusCode::SERVICE_UNAVAILABLE),
             };
         let (mut parts, body) = response.into_parts();
-        strip_hop_headers(&mut parts.headers);
-        let body = Body::new(StreamBody {
-            body: Body::new(body),
-            _slot: Some(slot),
-        });
+        strip_hop_headers(&mut parts.headers, false);
+        parts.headers.remove(header::SET_COOKIE);
+        parts.headers.remove(&INTERNAL_AUTH_HEADER_NAME);
+        let body = if body.is_end_stream() {
+            drop(slot);
+            Body::empty()
+        } else {
+            Body::new(StreamBody {
+                body,
+                _slot: Some(slot),
+            })
+        };
         Response::from_parts(parts, body)
     }
 }
@@ -209,14 +261,17 @@ impl SampleProxy {
     }
 }
 
-struct StreamBody {
-    body: Body,
+struct StreamBody<B> {
+    body: B,
     _slot: Option<OwnedSemaphorePermit>,
 }
 
-impl HttpBody for StreamBody {
+impl<B> HttpBody for StreamBody<B>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+{
     type Data = Bytes;
-    type Error = axum::Error;
+    type Error = B::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -239,41 +294,60 @@ impl HttpBody for StreamBody {
     }
 }
 
-fn strip_hop_headers(headers: &mut HeaderMap) {
-    let nominated: Vec<_> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
-        .collect();
-    for name in nominated {
+fn strip_hop_headers(headers: &mut HeaderMap, is_request: bool) {
+    if headers.contains_key(header::CONNECTION) {
+        let nominated: Vec<_> = headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+            .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
+            .filter(|name| {
+                // Prevent clients from smuggling away gateway-managed or framing headers via `Connection:`.
+                !is_request
+                    || !matches!(
+                        *name,
+                        header::AUTHORIZATION
+                            | header::CONTENT_TYPE
+                            | header::CONTENT_LENGTH
+                    ) && *name != INTERNAL_AUTH_HEADER_NAME
+            })
+            .collect();
+        for name in nominated {
+            headers.remove(name);
+        }
+    }
+    let had_transfer_encoding = headers.contains_key(header::TRANSFER_ENCODING);
+    for name in &HOP_HEADERS {
         headers.remove(name);
     }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
+    if is_request && had_transfer_encoding {
+        headers.remove(header::CONTENT_LENGTH);
     }
 }
 
+fn is_forwarding_header(name: &HeaderName) -> bool {
+    let raw = name.as_str();
+    raw.starts_with("x-forwarded-")
+        || matches!(
+            raw,
+            "forwarded"
+                | "x-real-ip"
+                | "true-client-ip"
+                | "cf-connecting-ip"
+                | "x-cluster-client-ip"
+                | "x-original-url"
+                | "x-rewrite-url"
+                | super::CLIENT_IP_HEADER
+        )
+}
+
 fn strip_forwarding_headers(headers: &mut HeaderMap) {
+    if !headers.keys().any(is_forwarding_header) {
+        return;
+    }
     let names: Vec<_> = headers
         .keys()
-        .filter(|name| {
-            name.as_str().starts_with("x-forwarded-")
-                || matches!(
-                    name.as_str(),
-                    "forwarded" | "x-real-ip" | super::CLIENT_IP_HEADER
-                )
-        })
+        .filter(|name| is_forwarding_header(name))
         .cloned()
         .collect();
     for name in names {
@@ -284,7 +358,7 @@ fn strip_forwarding_headers(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{routing::post, Router};
+    use axum::{routing::{get, post}, Router};
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -340,6 +414,68 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_header_smuggling_and_injects_internal_auth() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = Proxy::new(
+            listener.local_addr().unwrap(),
+            2,
+            2,
+            Some("internal-shared-secret-token-0123456789"),
+        )
+        .unwrap();
+        let upstream = get(|request: Request<Body>| async move {
+            let headers = request.headers();
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer valid-session");
+            assert_eq!(
+                headers[INTERNAL_AUTH_HEADER],
+                "internal-shared-secret-token-0123456789"
+            );
+            for forbidden in [
+                "cookie",
+                "x-custom-hop",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "forwarded",
+                "x-real-ip",
+                "x-original-url",
+                super::super::CLIENT_IP_HEADER,
+            ] {
+                assert!(!headers.contains_key(forbidden), "{forbidden}");
+            }
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::SET_COOKIE, "evil=1")
+                .header(INTERNAL_AUTH_HEADER, "leaked")
+                .body(Body::from("{}"))
+                .unwrap()
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/v2/me/profile", upstream))
+                .await
+                .unwrap();
+        });
+        let request = Request::get("/v2/me/profile")
+            .header(header::AUTHORIZATION, "Bearer valid-session")
+            .header(header::CONNECTION, "authorization, x-custom-hop, x-codenexus-internal-auth")
+            .header("x-custom-hop", "must-strip")
+            .header(header::COOKIE, "session=strip-me")
+            .header("x-forwarded-for", "1.2.3.4")
+            .header("x-forwarded-host", "evil.example")
+            .header("forwarded", "for=1.2.3.4")
+            .header("x-real-ip", "1.2.3.4")
+            .header("x-original-url", "/admin")
+            .header(super::super::CLIENT_IP_HEADER, "1.2.3.4")
+            .header(INTERNAL_AUTH_HEADER, "forged-internal-secret")
+            .body(Body::empty())
+            .unwrap();
+        let response = proxy.forward(request, LegacyRoute::Other).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert!(!response.headers().contains_key(INTERNAL_AUTH_HEADER));
         server.abort();
     }
 }

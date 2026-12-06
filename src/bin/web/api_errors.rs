@@ -60,6 +60,10 @@ pub(super) async fn format_response(request: Request, next: Next) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
         "x-request-id",
         HeaderValue::from_str(&id).expect("hex request ID"),
     );

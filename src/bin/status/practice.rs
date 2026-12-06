@@ -8,7 +8,7 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use bytes::Bytes;
 use codenexus_core::{
-    identity::LoginError,
+    identity::{zeroize_string, LoginError},
     runtime::store::{PracticeInput, PracticeReceipt, Registration, MAX_PRACTICE_BATCH},
 };
 use codenexus_core::{
@@ -27,6 +27,12 @@ use tokio::sync::oneshot;
 pub(super) struct LoginInput {
     id: String,
     password: String,
+}
+
+impl Drop for LoginInput {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.password);
+    }
 }
 
 pub(super) enum Action {
@@ -86,6 +92,9 @@ impl Action {
             .filter(|field| !field.is_empty())
         {
             let (key, raw) = field.split_once('=')?;
+            if !super::valid_escapes(raw) {
+                return None;
+            }
             let raw = raw.replace('+', " ");
             let value = percent_encoding::percent_decode_str(&raw)
                 .decode_utf8()
@@ -244,7 +253,7 @@ impl PracticeService {
                         let mut jobs = if let Some(deferred) = pending.take() {
                             vec![deferred]
                         } else {
-                            let rx = receive.lock().unwrap();
+                            let rx = receive.lock().unwrap_or_else(|err| err.into_inner());
                             let Ok(first) = rx.recv() else { break };
                             let submit = matches!(first.read, Action::Submit(_));
                             let mut jobs = vec![first];

@@ -29,7 +29,7 @@ async fn history(
     let limit = query.limit.unwrap_or(25);
     if query.instance.is_empty()
         || query.instance.len() > 80
-        || query.instance.contains('\0')
+        || query.instance.chars().any(char::is_control)
         || query.before.is_some_and(|id| id <= 0)
         || !(1..=100).contains(&limit)
     {

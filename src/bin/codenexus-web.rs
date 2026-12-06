@@ -4,19 +4,22 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    extract::{connect_info::Connected, ConnectInfo, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
+    serve::{IncomingStream, Listener},
     Router,
 };
 use codenexus_core::runtime::Result;
-use tokio::net::TcpListener;
+use percent_encoding::percent_decode_str;
+use tokio::net::{TcpListener, TcpStream};
 use tower_http::services::ServeDir;
 use url::{Host, Url};
 
@@ -56,15 +59,74 @@ use browser::BrowserService;
 use proxy::{Proxy, SampleProxy};
 
 const CLIENT_IP_HEADER: &str = "x-codenexus-client-ip";
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+const PERMISSIONS_POLICY: HeaderName = HeaderName::from_static("permissions-policy");
+const API_CSP: HeaderValue = HeaderValue::from_static(
+    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+);
+const APP_CSP: HeaderValue = HeaderValue::from_static(
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+);
+const NOSNIFF: HeaderValue = HeaderValue::from_static("nosniff");
+const DENY_FRAME: HeaderValue = HeaderValue::from_static("DENY");
+const REFERRER_SAME_ORIGIN: HeaderValue = HeaderValue::from_static("same-origin");
+const PERMISSIONS_RESTRICT: HeaderValue =
+    HeaderValue::from_static("camera=(), microphone=(), geolocation=()");
+const HSTS_HEADER: HeaderValue = HeaderValue::from_static("max-age=31536000; includeSubDomains");
+
+struct GatewayState {
+    proxy: Proxy,
+    samples: Option<SampleProxy>,
+    static_files: ServeDir,
+}
 
 #[derive(Clone)]
 struct WebState {
     browser: BrowserService,
     analysis: analysis::Model,
-    proxy: Proxy,
-    samples: Option<SampleProxy>,
     origin: HeaderValue,
-    static_files: ServeDir,
+    gateway: Arc<GatewayState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeerAddr(SocketAddr);
+
+struct NoDelayListener(TcpListener);
+
+impl Connected<IncomingStream<'_, NoDelayListener>> for PeerAddr {
+    fn connect_info(stream: IncomingStream<'_, NoDelayListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+impl Listener for NoDelayListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(error) => {
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::Interrupted
+                    ) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,11 +177,53 @@ fn empty(status: StatusCode) -> Response {
 
 fn same_origin(headers: &HeaderMap, trusted: &HeaderValue) -> bool {
     let mut origins = headers.get_all(header::ORIGIN).iter();
-    origins.next() == Some(trusted) && origins.next().is_none()
+    if origins.next() != Some(trusted) || origins.next().is_some() {
+        return false;
+    }
+    let mut fetch_sites = headers.get_all(&SEC_FETCH_SITE).iter();
+    if let Some(site) = fetch_sites.next() {
+        if fetch_sites.next().is_some()
+            || !site
+                .to_str()
+                .is_ok_and(|value| value.eq_ignore_ascii_case("same-origin"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn bearer_header(token: &str) -> HeaderValue {
+    debug_assert_eq!(token.len(), 43);
+    let mut buf = [0u8; 50];
+    buf[..7].copy_from_slice(b"Bearer ");
+    buf[7..].copy_from_slice(token.as_bytes());
+    let mut value = HeaderValue::from_bytes(&buf).expect("validated session token");
+    value.set_sensitive(true);
+    value
+}
+
+fn valid_static_path(path: &str) -> bool {
+    if !path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || !personal::valid_escapes(path)
+    {
+        return false;
+    }
+    let Ok(decoded) = percent_decode_str(path).decode_utf8() else {
+        return false;
+    };
+    if decoded.contains('\\') || decoded.contains('\0') {
+        return false;
+    }
+    !decoded
+        .split('/')
+        .any(|segment| segment == ".." || segment.starts_with('.'))
 }
 
 async fn sample_request(State(state): State<WebState>, request: Request) -> Response {
-    let Some(samples) = state.samples else {
+    let Some(samples) = state.gateway.samples.as_ref() else {
         return empty(StatusCode::NOT_FOUND);
     };
     if request.uri().query().is_some() {
@@ -133,26 +237,27 @@ async fn sample_request(State(state): State<WebState>, request: Request) -> Resp
     samples.forward(request, &token).await
 }
 
-async fn legacy_or_static(State(mut state): State<WebState>, mut request: Request) -> Response {
+async fn legacy_or_static(State(state): State<WebState>, mut request: Request) -> Response {
     let path = request.uri().path();
-    if legacy_route(request.method(), path).is_some() {
+    if let Some(route) = legacy_route(request.method(), path) {
         if !request.headers().contains_key(header::AUTHORIZATION) {
             if let Some(token) = browser::session_token(request.headers()) {
                 if request.method() != Method::GET && !same_origin(request.headers(), &state.origin)
                 {
                     return empty(StatusCode::FORBIDDEN);
                 }
-                let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
-                    .expect("validated session token");
-                authorization.set_sensitive(true);
+                let authorization = bearer_header(token);
                 request
                     .headers_mut()
                     .insert(header::AUTHORIZATION, authorization);
             }
         }
-        return state.proxy.forward(request).await;
+        return state.gateway.proxy.forward(request, route).await;
     }
     if path == "/healthz" || path == "/v2" || path.starts_with("/v2/") {
+        return empty(StatusCode::NOT_FOUND);
+    }
+    if !valid_static_path(path) {
         return empty(StatusCode::NOT_FOUND);
     }
     // The prototype uses hash navigation and relative asset URLs.
@@ -167,15 +272,12 @@ async fn legacy_or_static(State(mut state): State<WebState>, mut request: Reques
                     .any(|item| item.trim().split(';').next() == Some("text/html"))
             })
         });
-    let Ok(response) = state.static_files.try_call(request).await else {
+    let mut static_files = state.gateway.static_files.clone();
+    let Ok(response) = static_files.try_call(request).await else {
         return empty(StatusCode::INTERNAL_SERVER_ERROR);
     };
     if page && response.status() == StatusCode::NOT_FOUND {
-        let Ok(response) = state
-            .static_files
-            .try_call(Request::new(Body::empty()))
-            .await
-        else {
+        let Ok(response) = static_files.try_call(Request::new(Body::empty())).await else {
             return empty(StatusCode::INTERNAL_SERVER_ERROR);
         };
         return response.map(Body::new);
@@ -185,6 +287,7 @@ async fn legacy_or_static(State(mut state): State<WebState>, mut request: Reques
 
 struct Limits {
     trusted_proxy: Option<IpAddr>,
+    https_origin: bool,
     credentials: IpAdmission,
     poll: IpAdmission,
     other: IpAdmission,
@@ -202,29 +305,45 @@ impl Limits {
     }
 }
 
+fn apply_security_headers(response: &mut Response, api_path: bool, https_origin: bool) {
+    let headers = response.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, NOSNIFF);
+    headers.insert(header::X_FRAME_OPTIONS, DENY_FRAME);
+    headers.insert(header::REFERRER_POLICY, REFERRER_SAME_ORIGIN);
+    headers.insert(PERMISSIONS_POLICY, PERMISSIONS_RESTRICT);
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        if api_path { API_CSP } else { APP_CSP },
+    );
+    if https_origin {
+        headers.insert(header::STRICT_TRANSPORT_SECURITY, HSTS_HEADER);
+    }
+}
+
 async fn admit(
     State(limits): State<Arc<Limits>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>,
     request: Request,
     next: Next,
 ) -> Response {
+    let path = request.uri().path();
+    let api_path = path == "/healthz" || path == "/v2" || path.starts_with("/v2/");
     let Some(ip) = limits.client_ip(request.headers(), peer.ip()) else {
-        return empty(StatusCode::BAD_REQUEST);
+        let mut response = empty(StatusCode::BAD_REQUEST);
+        apply_security_headers(&mut response, api_path, limits.https_origin);
+        return response;
     };
-    let limit = match legacy_route(request.method(), request.uri().path()) {
+    let limit = match legacy_route(request.method(), path) {
         Some(LegacyRoute::Poll) => &limits.poll,
         Some(LegacyRoute::Credentials) => &limits.credentials,
         _ if request.method() == Method::POST
-            && matches!(
-                request.uri().path(),
-                "/v2/browser/students" | "/v2/browser/session"
-            ) =>
+            && matches!(path, "/v2/browser/students" | "/v2/browser/session") =>
         {
             &limits.credentials
         }
         _ => &limits.other,
     };
-    match limit.admit(ip) {
+    let mut response = match limit.admit(ip) {
         Admission::Allowed => next.run(request).await,
         Admission::RateLimited(seconds) => {
             let mut response = empty(StatusCode::TOO_MANY_REQUESTS);
@@ -234,7 +353,9 @@ async fn admit(
             response
         }
         Admission::AtCapacity => empty(StatusCode::SERVICE_UNAVAILABLE),
-    }
+    };
+    apply_security_headers(&mut response, api_path, limits.https_origin);
+    response
 }
 
 fn optional_setting(name: &str) -> Result<Option<String>> {
@@ -242,6 +363,14 @@ fn optional_setting(name: &str) -> Result<Option<String>> {
         Ok(value) => Ok(Some(value)),
         Err(env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+fn bool_setting(name: &str) -> Result<bool> {
+    match optional_setting(name)?.as_deref() {
+        None | Some("") | Some("0") | Some("false") | Some("FALSE") => Ok(false),
+        Some("1") | Some("true") | Some("TRUE") => Ok(true),
+        Some(_) => Err(format!("{name} must be 0, 1, false, or true").into()),
     }
 }
 
@@ -256,7 +385,31 @@ fn setting(name: &str, default: usize, max: usize) -> Result<usize> {
     Ok(value)
 }
 
-fn origin(value: &str) -> Result<HeaderValue> {
+fn setting_or_zero(name: &str, default: u64, max: u64) -> Result<u64> {
+    let value = optional_setting(name)?
+        .map(|value| value.parse())
+        .transpose()?
+        .unwrap_or(default);
+    if value > max {
+        return Err(format!("{name} must be between 0 and {max}").into());
+    }
+    Ok(value)
+}
+
+fn is_lan_host(host: Option<Host<&str>>) -> bool {
+    match host {
+        Some(Host::Domain(domain)) => {
+            domain == "localhost" || domain.ends_with(".local") || !domain.contains('.')
+        }
+        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Some(Host::Ipv6(ip)) => {
+            ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+        None => false,
+    }
+}
+
+fn origin_with_policy(value: &str, allow_insecure_http: bool) -> Result<(HeaderValue, bool)> {
     let url = Url::parse(value)?;
     let loopback = match url.host() {
         Some(Host::Domain(host)) => host == "localhost",
@@ -264,14 +417,20 @@ fn origin(value: &str) -> Result<HeaderValue> {
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     };
-    if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
-        || url.origin().ascii_serialization() != value
-    {
+    let https = url.scheme() == "https";
+    let http_allowed =
+        url.scheme() == "http" && (loopback || (allow_insecure_http && is_lan_host(url.host())));
+    if !(https || http_allowed) || url.origin().ascii_serialization() != value {
         return Err(
             "CODENEXUS_WEB_ORIGIN must be an exact HTTPS origin or a loopback HTTP origin".into(),
         );
     }
-    Ok(HeaderValue::from_str(value)?)
+    Ok((HeaderValue::from_str(value)?, https))
+}
+
+#[cfg(test)]
+fn origin(value: &str) -> Result<HeaderValue> {
+    origin_with_policy(value, false).map(|(header, _)| header)
 }
 
 fn socket(name: &str, default: &str) -> Result<SocketAddr> {
@@ -288,6 +447,13 @@ fn static_files(path: &Path) -> Result<ServeDir> {
     Ok(ServeDir::new(path))
 }
 
+fn validate_secret_token(name: &str, token: &str) -> Result<()> {
+    if !(32..=256).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(format!("{name} must contain 32 to 256 visible ASCII characters").into());
+    }
+    Ok(())
+}
+
 fn sample_proxy() -> Result<Option<SampleProxy>> {
     let Some(upstream) = optional_setting("CODENEXUS_WEB_SAMPLES_UPSTREAM")? else {
         return Ok(None);
@@ -297,11 +463,7 @@ fn sample_proxy() -> Result<Option<SampleProxy>> {
         return Err("CODENEXUS_WEB_SAMPLES_UPSTREAM must be a loopback socket address".into());
     }
     let token = env::var("CODENEXUS_SAMPLES_TOKEN")?;
-    if !(32..=256).contains(&token.len()) || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(
-            "CODENEXUS_SAMPLES_TOKEN must contain 32 to 256 visible ASCII characters".into(),
-        );
-    }
+    validate_secret_token("CODENEXUS_SAMPLES_TOKEN", &token)?;
     Ok(Some(SampleProxy::new(
         upstream,
         &token,
@@ -316,7 +478,10 @@ async fn main() -> Result<()> {
     if !upstream.ip().is_loopback() || upstream.port() == 0 {
         return Err("CODENEXUS_WEB_UPSTREAM must be a loopback socket address".into());
     }
-    let origin = origin(&env::var("CODENEXUS_WEB_ORIGIN")?)?;
+    let allow_insecure_cookie = bool_setting("CODENEXUS_ALLOW_INSECURE_COOKIE")?;
+    let (origin, https_origin) =
+        origin_with_policy(&env::var("CODENEXUS_WEB_ORIGIN")?, allow_insecure_cookie)?;
+    browser::configure_cookie_mode(allow_insecure_cookie && !https_origin);
     let static_dir = PathBuf::from(
         optional_setting("CODENEXUS_WEB_STATIC_DIR")?.unwrap_or_else(|| "prototype".into()),
     );
@@ -326,6 +491,7 @@ async fn main() -> Result<()> {
         trusted_proxy: optional_setting("CODENEXUS_WEB_TRUSTED_PROXY")?
             .map(|value| value.parse::<IpAddr>().map(|ip| ip.to_canonical()))
             .transpose()?,
+        https_origin,
         credentials: IpAdmission::new(
             setting("CODENEXUS_WEB_AUTH_RATE", 4, 10_000)?,
             setting("CODENEXUS_WEB_AUTH_BURST", 16, 100_000)?,
@@ -342,16 +508,24 @@ async fn main() -> Result<()> {
             peers,
         ),
     });
+    let internal_auth = optional_setting("CODENEXUS_INTERNAL_AUTH_TOKEN")?
+        .filter(|value| !value.is_empty());
+    if let Some(token) = &internal_auth {
+        validate_secret_token("CODENEXUS_INTERNAL_AUTH_TOKEN", token)?;
+    }
     let proxy = Proxy::new(
         upstream,
         setting("CODENEXUS_WEB_POLL_UPSTREAM", 2048, 100_000)?,
         setting("CODENEXUS_WEB_OTHER_UPSTREAM", 128, 100_000)?,
-    );
+        internal_auth.as_deref(),
+    )?;
     let db_url = env::var("CODENEXUS_DATABASE_URL")?;
+    let cache_ttl_ms = setting_or_zero("CODENEXUS_SESSION_CACHE_TTL_MS", 0, 10_000)?;
     let browser = BrowserService::new(
         &db_url,
-        setting("CODENEXUS_WEB_STORE_WORKERS", 2, 32)?,
+        setting("CODENEXUS_WEB_STORE_WORKERS", 4, 32)?,
         setting("CODENEXUS_WEB_STORE_QUEUE", 64, 4096)?,
+        Duration::from_millis(cache_ttl_ms),
     )?;
     let samples = sample_proxy()?;
     let mut router = personal::router()
@@ -381,15 +555,17 @@ async fn main() -> Result<()> {
         .with_state(WebState {
             browser,
             analysis: analysis::Model::from_env(),
-            proxy,
-            samples,
             origin,
-            static_files: files,
+            gateway: Arc::new(GatewayState {
+                proxy,
+                samples,
+                static_files: files,
+            }),
         });
-    let listener = TcpListener::bind(bind).await?;
+    let listener = NoDelayListener(TcpListener::bind(bind).await?);
     axum::serve(
         listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
+        router.into_make_service_with_connect_info::<PeerAddr>(),
     )
     .await?;
     Ok(())
@@ -400,17 +576,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cookie_writes_require_one_exact_origin() {
+    fn cookie_writes_require_one_exact_origin_and_valid_fetch_site() {
         let trusted = origin("https://practice.example").unwrap();
         let mut headers = HeaderMap::new();
         assert!(!same_origin(&headers, &trusted));
         headers.append(header::ORIGIN, trusted.clone());
         assert!(same_origin(&headers, &trusted));
+        headers.insert(SEC_FETCH_SITE, HeaderValue::from_static("same-origin"));
+        assert!(same_origin(&headers, &trusted));
+        headers.insert(SEC_FETCH_SITE, HeaderValue::from_static("cross-site"));
+        assert!(!same_origin(&headers, &trusted));
+        headers.insert(SEC_FETCH_SITE, HeaderValue::from_static("same-site"));
+        assert!(!same_origin(&headers, &trusted));
+        headers.insert(SEC_FETCH_SITE, HeaderValue::from_static("same-origin"));
+        headers.append(SEC_FETCH_SITE, HeaderValue::from_static("same-origin"));
+        assert!(!same_origin(&headers, &trusted));
+        headers.remove(SEC_FETCH_SITE);
         headers.append(header::ORIGIN, trusted.clone());
         assert!(!same_origin(&headers, &trusted));
         assert!(origin("https://practice.example/").is_err());
         assert!(origin("http://practice.example").is_err());
         assert!(origin("http://localhost:8080").is_ok());
+        assert!(origin_with_policy("http://192.168.1.50:8080", false).is_err());
+        assert!(origin_with_policy("http://192.168.1.50:8080", true).is_ok());
+        assert!(origin_with_policy("http://8.8.8.8:8080", true).is_err());
+    }
+
+    #[test]
+    fn static_path_blocks_traversal_and_dotfiles() {
+        assert!(valid_static_path("/"));
+        assert!(valid_static_path("/app.js"));
+        assert!(valid_static_path("/assets/logo.svg"));
+        assert!(!valid_static_path("/../Cargo.toml"));
+        assert!(!valid_static_path("/%2e%2e/Cargo.toml"));
+        assert!(!valid_static_path("/.env"));
+        assert!(!valid_static_path("/.git/config"));
+        assert!(!valid_static_path("/sub/.hidden"));
+        assert!(!valid_static_path("/foo\\bar"));
+        assert!(!valid_static_path("/%ZZ"));
+    }
+
+    #[test]
+    fn security_headers_differentiate_api_app_and_hsts() {
+        let mut api_res = empty(StatusCode::OK);
+        apply_security_headers(&mut api_res, true, true);
+        assert_eq!(api_res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(api_res.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(api_res.headers()[header::REFERRER_POLICY], "same-origin");
+        assert_eq!(api_res.headers()[header::CONTENT_SECURITY_POLICY], API_CSP);
+        assert_eq!(
+            api_res.headers()[header::STRICT_TRANSPORT_SECURITY],
+            HSTS_HEADER
+        );
+
+        let mut app_res = empty(StatusCode::OK);
+        apply_security_headers(&mut app_res, false, false);
+        assert_eq!(app_res.headers()[header::CONTENT_SECURITY_POLICY], APP_CSP);
+        assert!(!app_res
+            .headers()
+            .contains_key(header::STRICT_TRANSPORT_SECURITY));
     }
 
     #[test]
@@ -420,6 +644,7 @@ mod tests {
         let claimed = IpAddr::from([198, 51, 100, 1]);
         let limits = Limits {
             trusted_proxy: Some(proxy),
+            https_origin: false,
             credentials: IpAdmission::new(1, 1, 1),
             poll: IpAdmission::new(1, 1, 1),
             other: IpAdmission::new(1, 1, 1),

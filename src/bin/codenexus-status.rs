@@ -13,19 +13,117 @@ mod admission;
 mod practice;
 use admission::{Admission, IpAdmission};
 use bytes::Bytes;
-use codenexus_core::runtime::{
-    poll::{PollConfig, PollDispatcher, PollOutcome},
-    Result,
+use codenexus_core::{
+    identity::ct_eq,
+    runtime::{
+        poll::{PollConfig, PollDispatcher, PollOutcome},
+        Result,
+    },
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-    body::Incoming, header, server::conn::http1, service::service_fn, Method, Request, Response,
-    StatusCode,
+    body::Incoming, header, server::conn::http1, service::service_fn, HeaderMap, Method, Request,
+    Response, StatusCode,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use percent_encoding::percent_decode_str;
 use practice::{Action, PracticeService};
+use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
+
+const INTERNAL_AUTH_HEADER: &str = "x-codenexus-internal-auth";
+
+const B64URL_CHAR: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = b'A';
+    while b <= b'Z' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'z' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'0';
+    while b <= b'9' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    table[b'-' as usize] = true;
+    table[b'_' as usize] = true;
+    table
+};
+
+const B64URL_LAST_CHAR: [bool; 256] = {
+    let mut table = [false; 256];
+    let valid = b"AEIMQUYcgkosw048";
+    let mut i = 0;
+    while i < valid.len() {
+        table[valid[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn valid_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 43 || !B64URL_LAST_CHAR[bytes[42] as usize] {
+        return false;
+    }
+    bytes[..42].iter().all(|&b| B64URL_CHAR[b as usize])
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum BearerHeader<'a> {
+    Missing,
+    Invalid,
+    Valid(&'a str),
+}
+
+fn extract_bearer(headers: &HeaderMap) -> BearerHeader<'_> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first) = values.next() else {
+        return BearerHeader::Missing;
+    };
+    if values.next().is_some() {
+        return BearerHeader::Invalid;
+    }
+    match first
+        .to_str()
+        .ok()
+        .and_then(|value| value.strip_prefix("Bearer "))
+    {
+        Some(token) if valid_token(token) => BearerHeader::Valid(token),
+        _ => BearerHeader::Invalid,
+    }
+}
+
+fn verify_internal_auth(headers: &HeaderMap, expected_digest: Option<&[u8; 32]>) -> bool {
+    let Some(expected) = expected_digest else {
+        return true;
+    };
+    let mut values = headers.get_all(INTERNAL_AUTH_HEADER).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let actual: [u8; 32] = Sha256::digest(first.as_bytes()).into();
+    ct_eq(&actual, expected)
+}
+
+fn valid_escapes(value: &str) -> bool {
+    value.bytes().enumerate().all(|(index, byte)| {
+        byte != b'%'
+            || value
+                .as_bytes()
+                .get(index + 1..index + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    })
+}
 
 fn reply(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
     let mut res = Response::new(Full::new(body));
@@ -38,9 +136,14 @@ fn reply(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
+    res.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn route(
     request: Request<Incoming>,
     pool: &PollDispatcher,
@@ -48,15 +151,18 @@ async fn route(
     uploads: &Semaphore,
     auth: &IpAdmission,
     auth_uploads: &Semaphore,
+    internal_auth: Option<&[u8; 32]>,
     peer: IpAddr,
 ) -> Response<Full<Bytes>> {
     let empty = |status| reply(status, Bytes::new());
     let path = request.uri().path();
-    let bearer = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "));
+    if request.method() == Method::GET && path == "/healthz" {
+        return reply(StatusCode::OK, Bytes::from_static(b"{}"));
+    }
+    if !verify_internal_auth(request.headers(), internal_auth) {
+        return empty(StatusCode::UNAUTHORIZED);
+    }
+    let bearer = extract_bearer(request.headers());
     if request.method() == Method::POST
         && matches!(
             path,
@@ -70,7 +176,7 @@ async fn route(
         let credentials = register || path == "/v2/sessions";
         let token = match (credentials, bearer) {
             (true, _) => String::new(),
-            (false, Some(token)) if token.len() == 43 => token.to_owned(),
+            (false, BearerHeader::Valid(token)) => token.to_owned(),
             _ => return empty(StatusCode::UNAUTHORIZED),
         };
         let permit = if credentials {
@@ -105,7 +211,10 @@ async fn route(
         .await
         {
             Ok(Ok(body)) => body.to_bytes(),
-            Ok(Err(_)) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                return empty(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            Ok(Err(_)) => return empty(StatusCode::BAD_REQUEST),
             Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
         };
         let read = if register {
@@ -126,9 +235,6 @@ async fn route(
     if request.method() != Method::GET {
         return empty(StatusCode::METHOD_NOT_ALLOWED);
     }
-    if path == "/healthz" {
-        return reply(StatusCode::OK, Bytes::from_static(b"{}"));
-    }
     let read = match path {
         "/v2/judge/languages" if request.uri().query().is_none() => Some(Action::Languages),
         "/v2/judge/languages" => return empty(StatusCode::BAD_REQUEST),
@@ -144,14 +250,18 @@ async fn route(
         },
         _ if path.starts_with("/v2/problems/") => {
             let raw = &path["/v2/problems/".len()..];
+            if raw.is_empty()
+                || raw.len() > 4096
+                || raw.contains('/')
+                || !valid_escapes(raw)
+                || request.uri().query().is_some()
+            {
+                return empty(StatusCode::BAD_REQUEST);
+            }
             let Ok(id) = percent_decode_str(raw).decode_utf8() else {
                 return empty(StatusCode::BAD_REQUEST);
             };
-            if raw.contains('/')
-                || id.is_empty()
-                || id.contains('\0')
-                || request.uri().query().is_some()
-            {
+            if id.is_empty() || id.contains('\0') {
                 return empty(StatusCode::BAD_REQUEST);
             }
             Some(Action::Problem(id.into_owned()))
@@ -160,9 +270,9 @@ async fn route(
     };
     if let Some(read) = read {
         let token = match bearer {
-            Some(token) if token.len() == 43 => token,
-            None if !request.headers().contains_key(header::AUTHORIZATION) => "",
-            _ => return empty(StatusCode::UNAUTHORIZED),
+            BearerHeader::Valid(token) => token,
+            BearerHeader::Missing => "",
+            BearerHeader::Invalid => return empty(StatusCode::UNAUTHORIZED),
         };
         let (code, body) = personal.dispatch(token, read).await;
         return reply(code, body);
@@ -176,7 +286,11 @@ async fn route(
     if !matches!(resource, "status" | "details") {
         return empty(StatusCode::NOT_FOUND);
     }
-    if segment.is_empty() || segment.len() > 4096 || segment.contains('/') {
+    if segment.is_empty()
+        || segment.len() > 4096
+        || segment.contains('/')
+        || !valid_escapes(segment)
+    {
         return empty(StatusCode::BAD_REQUEST);
     }
     let Ok(id) = percent_decode_str(segment).decode_utf8() else {
@@ -185,7 +299,7 @@ async fn route(
     if id.contains('\0') {
         return empty(StatusCode::BAD_REQUEST);
     }
-    let Some(token) = bearer else {
+    let BearerHeader::Valid(token) = bearer else {
         return empty(StatusCode::UNAUTHORIZED);
     };
     if resource == "details" {
@@ -211,6 +325,22 @@ async fn route(
     }
 }
 
+fn optional_setting(name: &str) -> Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn bool_setting(name: &str) -> Result<bool> {
+    match optional_setting(name)?.as_deref() {
+        None | Some("") | Some("0") | Some("false") | Some("FALSE") => Ok(false),
+        Some("1") | Some("true") | Some("TRUE") => Ok(true),
+        Some(_) => Err(format!("{name} must be 0, 1, false, or true").into()),
+    }
+}
+
 fn setting(name: &str, default: usize) -> Result<usize> {
     match env::var(name) {
         Ok(value) => Ok(value.parse()?),
@@ -227,6 +357,24 @@ fn auth_setting(name: &str, default: usize, max: usize) -> Result<usize> {
     Ok(value)
 }
 
+fn parse_bind_addresses(raw: &str, allow_non_loopback: bool) -> Result<Vec<SocketAddr>> {
+    let mut parsed = Vec::new();
+    for address in raw.split(',') {
+        let addr: SocketAddr = address.trim().parse()?;
+        if !allow_non_loopback && !addr.ip().is_loopback() {
+            return Err(
+                "CODENEXUS_STATUS_BIND must be loopback unless CODENEXUS_STATUS_ALLOW_NON_LOOPBACK=1"
+                    .into(),
+            );
+        }
+        parsed.push(addr);
+    }
+    if parsed.is_empty() {
+        return Err("CODENEXUS_STATUS_BIND must not be empty".into());
+    }
+    Ok(parsed)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = PollConfig {
@@ -236,6 +384,22 @@ async fn main() -> Result<()> {
         ..PollConfig::default()
     };
     let url = env::var("CODENEXUS_DATABASE_URL")?;
+    let internal_auth: Option<Arc<[u8; 32]>> = optional_setting("CODENEXUS_INTERNAL_AUTH_TOKEN")?
+        .filter(|value| !value.is_empty())
+        .map(|token| {
+            if !(32..=256).contains(&token.len())
+                || !token.bytes().all(|byte| byte.is_ascii_graphic())
+            {
+                return Err(
+                    "CODENEXUS_INTERNAL_AUTH_TOKEN must contain 32 to 256 visible ASCII characters"
+                        .into(),
+                );
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Arc::new(
+                Sha256::digest(token.as_bytes()).into(),
+            ))
+        })
+        .transpose()?;
     let personal = PracticeService::new(
         &url,
         auth_setting("CODENEXUS_AUTH_WORKERS", 2, 32)?,
@@ -259,28 +423,47 @@ async fn main() -> Result<()> {
     }
     let slots = Arc::new(Semaphore::new(limit));
     let uploads = Arc::new(Semaphore::new(64));
+    let allow_non_loopback = bool_setting("CODENEXUS_STATUS_ALLOW_NON_LOOPBACK")?;
     let addresses = env::var("CODENEXUS_STATUS_BIND").unwrap_or_else(|_| "127.0.0.1:8081".into());
+    let bind_addrs = parse_bind_addresses(&addresses, allow_non_loopback)?;
     let mut listeners = JoinSet::new();
-    for address in addresses.split(',') {
-        let listener = TcpListener::bind(address.trim().parse::<SocketAddr>()?).await?;
+    for address in bind_addrs {
+        let listener = TcpListener::bind(address).await?;
         let pool = Arc::clone(&pool);
         let slots = Arc::clone(&slots);
         let personal = personal.clone();
         let uploads = uploads.clone();
         let auth = auth.clone();
         let auth_uploads = auth_uploads.clone();
+        let internal_auth = internal_auth.clone();
         listeners.spawn(async move {
             loop {
-                let (stream, peer) = listener.accept().await?;
+                let (stream, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        if !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::Interrupted
+                        ) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        continue;
+                    }
+                };
                 let Ok(permit) = slots.clone().try_acquire_owned() else {
                     continue;
                 };
-                stream.set_nodelay(true)?;
+                if stream.set_nodelay(true).is_err() {
+                    continue;
+                }
                 let pool = Arc::clone(&pool);
                 let personal = personal.clone();
                 let uploads = uploads.clone();
                 let auth = auth.clone();
                 let auth_uploads = auth_uploads.clone();
+                let internal_auth = internal_auth.clone();
                 let peer = peer.ip().to_canonical();
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -293,6 +476,7 @@ async fn main() -> Result<()> {
                                 &uploads,
                                 &auth,
                                 &auth_uploads,
+                                internal_auth.as_deref(),
                                 peer,
                             )
                             .await,
@@ -312,4 +496,57 @@ async fn main() -> Result<()> {
     }
     listeners.join_next().await.ok_or("no listeners")???;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use hyper::header::HeaderValue;
+
+    #[test]
+    fn extract_bearer_rejects_duplicates_and_non_canonical_tokens() {
+        let token = URL_SAFE_NO_PAD.encode([11u8; 32]);
+        let mut headers = HeaderMap::new();
+        assert_eq!(extract_bearer(&headers), BearerHeader::Missing);
+
+        let value = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        headers.append(header::AUTHORIZATION, value.clone());
+        assert_eq!(extract_bearer(&headers), BearerHeader::Valid(token.as_str()));
+
+        headers.append(header::AUTHORIZATION, value);
+        assert_eq!(extract_bearer(&headers), BearerHeader::Invalid);
+
+        let mut bad = HeaderMap::new();
+        bad.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}Z", &token[..42])).unwrap(),
+        );
+        assert_eq!(extract_bearer(&bad), BearerHeader::Invalid);
+    }
+
+    #[test]
+    fn verify_internal_auth_uses_constant_time_digest_and_rejects_duplicates() {
+        let secret = "internal-shared-secret-token-0123456789";
+        let digest: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+        let mut headers = HeaderMap::new();
+        assert!(verify_internal_auth(&headers, None));
+        assert!(!verify_internal_auth(&headers, Some(&digest)));
+
+        headers.append(INTERNAL_AUTH_HEADER, HeaderValue::from_static(secret));
+        assert!(verify_internal_auth(&headers, Some(&digest)));
+
+        headers.append(INTERNAL_AUTH_HEADER, HeaderValue::from_static(secret));
+        assert!(!verify_internal_auth(&headers, Some(&digest)));
+
+        headers.insert(INTERNAL_AUTH_HEADER, HeaderValue::from_static("wrong"));
+        assert!(!verify_internal_auth(&headers, Some(&digest)));
+    }
+
+    #[test]
+    fn bind_address_requires_loopback_by_default() {
+        assert!(parse_bind_addresses("127.0.0.1:8081,[::1]:8082", false).is_ok());
+        assert!(parse_bind_addresses("0.0.0.0:8081", false).is_err());
+        assert!(parse_bind_addresses("0.0.0.0:8081", true).is_ok());
+    }
 }

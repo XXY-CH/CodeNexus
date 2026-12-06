@@ -1,7 +1,8 @@
 use std::{
-    sync::{mpsc, Arc, Mutex},
+    collections::HashMap,
+    sync::{mpsc, Arc, Mutex, OnceLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -13,19 +14,59 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use codenexus_core::{
-    identity::{Principal, Role},
+    identity::{zeroize_string, Principal, Role},
     runtime::{store::Store, Result},
 };
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::{sync::oneshot, time::timeout};
 
-use super::{same_origin, WebState};
+use super::{same_origin, LegacyRoute, WebState};
 
-const SESSION_COOKIE: &str = "__Host-codenexus_session";
-const COOKIE_ATTRIBUTES: &str = "Path=/; Secure; HttpOnly; SameSite=Lax";
+const HOST_SESSION_COOKIE: &str = "__Host-codenexus_session";
+const HOST_COOKIE_ATTRIBUTES: &str = "Path=/; Secure; HttpOnly; SameSite=Lax";
+const LAN_SESSION_COOKIE: &str = "codenexus_session";
+const LAN_COOKIE_ATTRIBUTES: &str = "Path=/; HttpOnly; SameSite=Lax";
+const SESSION_CACHE_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CookieMode {
+    HostSecure,
+    LanInsecure,
+}
+
+impl CookieMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::HostSecure => HOST_SESSION_COOKIE,
+            Self::LanInsecure => LAN_SESSION_COOKIE,
+        }
+    }
+
+    fn attributes(self) -> &'static str {
+        match self {
+            Self::HostSecure => HOST_COOKIE_ATTRIBUTES,
+            Self::LanInsecure => LAN_COOKIE_ATTRIBUTES,
+        }
+    }
+}
+
+static COOKIE_MODE: OnceLock<CookieMode> = OnceLock::new();
+
+pub(super) fn configure_cookie_mode(allow_insecure_http: bool) {
+    let mode = if allow_insecure_http {
+        CookieMode::LanInsecure
+    } else {
+        CookieMode::HostSecure
+    };
+    let _ = COOKIE_MODE.set(mode);
+}
+
+fn cookie_mode() -> CookieMode {
+    COOKIE_MODE.get().copied().unwrap_or(CookieMode::HostSecure)
+}
 
 enum SessionCookie<'a> {
     Missing,
@@ -33,11 +74,52 @@ enum SessionCookie<'a> {
     Token(&'a str),
 }
 
-fn valid_token(token: &str) -> bool {
-    token.len() == 43 && URL_SAFE_NO_PAD.decode_slice(token, &mut [0; 32]) == Ok(32)
+// Fast canonical URL-safe base64 (no padding) validation for 32-byte tokens (43 chars).
+// 42 chars carry 252 bits; the 43rd char carries the last 4 bits in its top 4 bits (bottom 2 bits == 0).
+const B64URL_CHAR: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = b'A';
+    while b <= b'Z' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'z' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'0';
+    while b <= b'9' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    table[b'-' as usize] = true;
+    table[b'_' as usize] = true;
+    table
+};
+
+const B64URL_LAST_CHAR: [bool; 256] = {
+    let mut table = [false; 256];
+    let valid = b"AEIMQUYcgkosw048";
+    let mut i = 0;
+    while i < valid.len() {
+        table[valid[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+pub(super) fn valid_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 43 || !B64URL_LAST_CHAR[bytes[42] as usize] {
+        return false;
+    }
+    bytes[..42].iter().all(|&b| B64URL_CHAR[b as usize])
 }
 
-fn session_cookie(headers: &HeaderMap) -> SessionCookie<'_> {
+fn session_cookie_with_mode(headers: &HeaderMap, mode: CookieMode) -> SessionCookie<'_> {
+    let cookie_name = mode.name();
     let mut result = SessionCookie::Missing;
     for pair in headers
         .get_all(header::COOKIE)
@@ -47,7 +129,7 @@ fn session_cookie(headers: &HeaderMap) -> SessionCookie<'_> {
     {
         let pair = pair.trim();
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if name.trim() == SESSION_COOKIE {
+        if name.trim() == cookie_name {
             if !matches!(result, SessionCookie::Missing) || !valid_token(value) {
                 return SessionCookie::Invalid;
             }
@@ -55,6 +137,10 @@ fn session_cookie(headers: &HeaderMap) -> SessionCookie<'_> {
         }
     }
     result
+}
+
+fn session_cookie(headers: &HeaderMap) -> SessionCookie<'_> {
+    session_cookie_with_mode(headers, cookie_mode())
 }
 
 pub(super) fn session_token(headers: &HeaderMap) -> Option<&str> {
@@ -86,14 +172,20 @@ pub(super) fn authenticated_token<'a>(
     Ok(token)
 }
 
-fn set_session_cookie(response: &mut Response, token: Option<&str>) {
+fn set_session_cookie_with_mode(response: &mut Response, token: Option<&str>, mode: CookieMode) {
+    let name = mode.name();
+    let attrs = mode.attributes();
     let value = match token {
-        Some(token) => format!("{SESSION_COOKIE}={token}; {COOKIE_ATTRIBUTES}"),
-        None => format!("{SESSION_COOKIE}=; {COOKIE_ATTRIBUTES}; Max-Age=0"),
+        Some(token) => format!("{name}={token}; {attrs}"),
+        None => format!("{name}=; {attrs}; Max-Age=0"),
     };
     let mut value = HeaderValue::from_str(&value).expect("validated session cookie");
     value.set_sensitive(true);
     response.headers_mut().insert(header::SET_COOKIE, value);
+}
+
+fn set_session_cookie(response: &mut Response, token: Option<&str>) {
+    set_session_cookie_with_mode(response, token, cookie_mode());
 }
 
 enum SessionAction {
@@ -113,15 +205,87 @@ impl SessionAction {
     }
 }
 
+struct CachedSession {
+    principal: Principal,
+    expires_at: Instant,
+}
+
+/// Optional bounded short-TTL session cache keyed by SHA-256 of the bearer token
+/// (never stores raw bearer tokens in memory). Disabled by default (`ttl == 0`) so
+/// direct-DB revocation/expiry is immediately visible unless explicitly opted in.
+struct SessionCache {
+    ttl: Duration,
+    entries: Mutex<HashMap<[u8; 32], CachedSession>>,
+}
+
+impl SessionCache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn key(token: &str) -> [u8; 32] {
+        Sha256::digest(token.as_bytes()).into()
+    }
+
+    fn get(&self, token: &str) -> Option<Principal> {
+        let key = Self::key(token);
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get(&key) {
+            if entry.expires_at > now {
+                return Some(entry.principal.clone());
+            }
+            entries.remove(&key);
+        }
+        None
+    }
+
+    fn insert(&self, token: &str, principal: &Principal) {
+        let key = Self::key(token);
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= SESSION_CACHE_MAX_ENTRIES {
+            entries.retain(|_, entry| entry.expires_at > now);
+            if entries.len() >= SESSION_CACHE_MAX_ENTRIES {
+                entries.clear();
+            }
+        }
+        entries.insert(
+            key,
+            CachedSession {
+                principal: principal.clone(),
+                expires_at: now + self.ttl,
+            },
+        );
+    }
+
+    fn invalidate(&self, token: &str) {
+        let key = Self::key(token);
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+}
+
 type Job = Box<dyn FnOnce(&mut Option<Store>, &str) + Send>;
 
 #[derive(Clone)]
 pub(super) struct BrowserService {
     jobs: mpsc::SyncSender<Job>,
+    session_cache: Option<Arc<SessionCache>>,
 }
 
 impl BrowserService {
-    pub(super) fn new(url: &str, workers: usize, queue: usize) -> Result<Self> {
+    pub(super) fn new(
+        url: &str,
+        workers: usize,
+        queue: usize,
+        cache_ttl: Duration,
+    ) -> Result<Self> {
         if workers == 0 || queue == 0 {
             return Err("browser database workers and queue must be positive".into());
         }
@@ -135,13 +299,20 @@ impl BrowserService {
                 .spawn(move || {
                     let mut connection = None;
                     loop {
-                        let job = receive.lock().unwrap().recv();
+                        let job = receive
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .recv();
                         let Ok(job) = job else { break };
                         job(&mut connection, &url);
                     }
                 })?;
         }
-        Ok(Self { jobs })
+        let session_cache = (!cache_ttl.is_zero()).then(|| Arc::new(SessionCache::new(cache_ttl)));
+        Ok(Self {
+            jobs,
+            session_cache,
+        })
     }
 
     pub(super) async fn dispatch<T: Send + 'static>(
@@ -177,6 +348,10 @@ impl BrowserService {
         token: &str,
         action: SessionAction,
     ) -> std::result::Result<Option<Principal>, StatusCode> {
+        if let Some(cache) = &self.session_cache {
+            // Always invalidate on Revoke and re-validate authoritative DB state on Inspect (bootstrap).
+            cache.invalidate(token);
+        }
         let token = token.to_owned();
         self.dispatch(move |store| action.execute(store, &token))
             .await
@@ -187,12 +362,29 @@ impl BrowserService {
         token: &str,
         action: impl FnOnce(&mut Store, &Principal) -> Result<T> + Send + 'static,
     ) -> std::result::Result<T, StatusCode> {
+        if let Some(cache) = &self.session_cache {
+            if let Some(principal) = cache.get(token) {
+                return self.dispatch(move |store| action(store, &principal)).await;
+            }
+        }
+        let cache = self.session_cache.clone();
         let token = token.to_owned();
         self.dispatch(move |store| {
-            store
-                .session_principal(&token)?
-                .map(|principal| action(store, &principal))
-                .transpose()
+            let principal = store.session_principal(&token)?;
+            match principal {
+                Some(principal) => {
+                    if let Some(cache) = &cache {
+                        cache.insert(&token, &principal);
+                    }
+                    action(store, &principal).map(Some)
+                }
+                None => {
+                    if let Some(cache) = &cache {
+                        cache.invalidate(&token);
+                    }
+                    Ok(None)
+                }
+            }
         })
         .await?
         .ok_or(StatusCode::UNAUTHORIZED)
@@ -220,6 +412,7 @@ async fn register(State(state): State<WebState>, request: Request) -> Response {
 }
 
 async fn login(State(state): State<WebState>, request: Request) -> Response {
+    let previous_token = session_token(request.headers()).map(str::to_owned);
     let response = forward_credentials(&state, request, "/v2/sessions").await;
     if !response.status().is_success() {
         return response;
@@ -235,14 +428,26 @@ async fn login(State(state): State<WebState>, request: Request) -> Response {
     else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
-    let Ok(session) = serde_json::from_slice::<Session>(&body) else {
+    let Ok(mut session) = serde_json::from_slice::<Session>(&body) else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     if !valid_token(&session.token) {
+        zeroize_string(&mut session.token);
         return StatusCode::BAD_GATEWAY.into_response();
+    }
+    // Revoke any previous session cookie on successful re-login to prevent session fixation residue.
+    if let Some(mut previous) = previous_token {
+        if previous != session.token {
+            let _ = state
+                .browser
+                .dispatch_session(&previous, SessionAction::Revoke)
+                .await;
+        }
+        zeroize_string(&mut previous);
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
     set_session_cookie(&mut response, Some(&session.token));
+    zeroize_string(&mut session.token);
     response
 }
 
@@ -256,7 +461,11 @@ async fn forward_credentials(state: &WebState, mut request: Request, path: &str)
     *request.uri_mut() = path.parse().expect("static upstream path");
     request.headers_mut().remove(header::COOKIE);
     request.headers_mut().remove(header::AUTHORIZATION);
-    let mut response = state.proxy.forward(request).await;
+    let mut response = state
+        .gateway
+        .proxy
+        .forward(request, LegacyRoute::Credentials)
+        .await;
     response.headers_mut().remove(header::SET_COOKIE);
     response
 }
@@ -319,6 +528,21 @@ async fn bootstrap(State(state): State<WebState>, headers: HeaderMap) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    #[test]
+    fn fast_valid_token_matches_canonical_base64url_decode() {
+        let valid = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        assert!(valid_token(&valid));
+        assert!(!valid_token(&format!("{}Z", &valid[..42])));
+        assert!(!valid_token(&valid[..42]));
+        for byte in 0u8..=127u8 {
+            let ch = byte as char;
+            let candidate = format!("{}{}", &valid[..42], ch);
+            let decoded = URL_SAFE_NO_PAD.decode_slice(&candidate, &mut [0u8; 32]) == Ok(32);
+            assert_eq!(valid_token(&candidate), decoded, "last char byte={byte}");
+        }
+    }
 
     #[test]
     fn only_a_single_canonical_session_cookie_is_accepted() {
@@ -326,7 +550,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.append(header::COOKIE, HeaderValue::from_static("other=value"));
         assert!(matches!(session_cookie(&headers), SessionCookie::Missing));
-        let cookie = HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}")).unwrap();
+        let cookie = HeaderValue::from_str(&format!("{HOST_SESSION_COOKIE}={token}")).unwrap();
         headers.append(header::COOKIE, cookie.clone());
         assert_eq!(session_token(&headers), Some(token.as_str()));
         headers.append(header::COOKIE, cookie);
@@ -335,19 +559,29 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_writes_require_origin_for_cookie_and_reject_duplicate_bearer() {
+    fn authenticated_writes_require_origin_and_same_origin_fetch_site_for_cookie() {
         let token = URL_SAFE_NO_PAD.encode([7; 32]);
         let origin = HeaderValue::from_static("https://example.test");
         let mut headers = HeaderMap::new();
         headers.append(
             header::COOKIE,
-            HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}")).unwrap(),
+            HeaderValue::from_str(&format!("{HOST_SESSION_COOKIE}={token}")).unwrap(),
         );
         assert_eq!(
             authenticated_token(&headers, &origin, &Method::POST),
             Err(StatusCode::FORBIDDEN)
         );
         headers.insert(header::ORIGIN, origin.clone());
+        assert_eq!(
+            authenticated_token(&headers, &origin, &Method::POST),
+            Ok(token.as_str())
+        );
+        headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            authenticated_token(&headers, &origin, &Method::POST),
+            Err(StatusCode::FORBIDDEN)
+        );
+        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         assert_eq!(
             authenticated_token(&headers, &origin, &Method::POST),
             Ok(token.as_str())
@@ -368,18 +602,46 @@ mod tests {
     }
 
     #[test]
-    fn session_cookie_is_host_scoped_and_can_be_expired() {
+    fn session_cookie_is_host_scoped_by_default_and_supports_opt_in_lan_mode() {
         let token = URL_SAFE_NO_PAD.encode([9; 32]);
         let mut response = StatusCode::NO_CONTENT.into_response();
         set_session_cookie(&mut response, Some(&token));
         assert_eq!(
             response.headers()[header::SET_COOKIE],
-            format!("{SESSION_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax")
+            format!("{HOST_SESSION_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax")
         );
         set_session_cookie(&mut response, None);
         assert_eq!(
             response.headers()[header::SET_COOKIE],
-            format!("{SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
+            format!("{HOST_SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
         );
+
+        let mut lan_response = StatusCode::NO_CONTENT.into_response();
+        set_session_cookie_with_mode(&mut lan_response, Some(&token), CookieMode::LanInsecure);
+        assert_eq!(
+            lan_response.headers()[header::SET_COOKIE],
+            format!("{LAN_SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax")
+        );
+    }
+
+    #[test]
+    fn session_cache_evicts_on_invalidate() {
+        let cache = SessionCache::new(Duration::from_secs(5));
+        let token = URL_SAFE_NO_PAD.encode([3; 32]);
+        let hash = codenexus_core::identity::hash_password("cache-test-password").unwrap();
+        let principal = codenexus_core::identity::login(
+            &codenexus_core::identity::AccountRecord {
+                id: "alice",
+                enabled: true,
+                role: "student",
+                password_hash: &hash,
+            },
+            "cache-test-password",
+        )
+        .unwrap();
+        cache.insert(&token, &principal);
+        assert_eq!(cache.get(&token), Some(principal));
+        cache.invalidate(&token);
+        assert_eq!(cache.get(&token), None);
     }
 }
