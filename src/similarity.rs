@@ -81,8 +81,15 @@ pub fn compare_problems(
     left: &[ReferenceSolution<'_>],
     right: &[ReferenceSolution<'_>],
 ) -> ProblemSimilarity {
-    let left_profiles = left.iter().map(profile).collect::<Vec<_>>();
-    let right_profiles = right.iter().map(profile).collect::<Vec<_>>();
+    let mut parsers = Parsers::default();
+    let left_profiles = left
+        .iter()
+        .map(|reference| profile(reference, &mut parsers))
+        .collect::<Vec<_>>();
+    let right_profiles = right
+        .iter()
+        .map(|reference| profile(reference, &mut parsers))
+        .collect::<Vec<_>>();
     let mut result = ProblemSimilarity {
         status: SimilarityStatus::InsufficientEvidence,
         left_references: left_profiles.iter().map(|(status, _)| *status).collect(),
@@ -138,23 +145,47 @@ struct Fragment {
 }
 
 #[derive(Default)]
+struct Parsers {
+    python: Option<Parser>,
+    cpp: Option<Parser>,
+}
+
+impl Parsers {
+    fn get(&mut self, language: Language) -> &mut Parser {
+        let slot = match language {
+            Language::Python => &mut self.python,
+            Language::Cpp => &mut self.cpp,
+        };
+        slot.get_or_insert_with(|| {
+            let mut parser = Parser::new();
+            let grammar = match language {
+                Language::Python => tree_sitter_python::LANGUAGE.into(),
+                Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            };
+            parser
+                .set_language(&grammar)
+                .expect("bundled grammar uses a supported tree-sitter ABI");
+            parser
+        })
+    }
+}
+
+#[derive(Default)]
 struct Profile {
     fragments: Vec<Fragment>,
+    local_distinct: Vec<u64>,
+    linked_distinct: Vec<(u64, u64)>,
     signals: u8,
 }
 
-fn profile(reference: &ReferenceSolution<'_>) -> (ReferenceStatus, Option<Profile>) {
+fn profile(
+    reference: &ReferenceSolution<'_>,
+    parsers: &mut Parsers,
+) -> (ReferenceStatus, Option<Profile>) {
     if reference.source.len() > MAX_SOURCE_BYTES {
         return (ReferenceStatus::LimitExceeded, None);
     }
-    let mut parser = Parser::new();
-    let grammar = match reference.language {
-        Language::Python => tree_sitter_python::LANGUAGE.into(),
-        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-    };
-    parser
-        .set_language(&grammar)
-        .expect("bundled grammar uses a supported tree-sitter ABI");
+    let parser = parsers.get(reference.language);
     let start = Instant::now();
     let mut exhausted = |_: &ParseState| start.elapsed() >= MAX_PARSE_TIME;
     let options = ParseOptions::new().progress_callback(&mut exhausted);
@@ -170,6 +201,7 @@ fn profile(reference: &ReferenceSolution<'_>) -> (ReferenceStatus, Option<Profil
     }
     let mut profile = Profile::default();
     let mut symbols = HashMap::new();
+    let mut local_scratch = HashMap::new();
     let mut visited = 0;
     if scan(
         tree.root_node(),
@@ -177,6 +209,7 @@ fn profile(reference: &ReferenceSolution<'_>) -> (ReferenceStatus, Option<Profil
         0,
         &mut visited,
         &mut symbols,
+        &mut local_scratch,
         &mut profile,
     )
     .is_none()
@@ -184,12 +217,18 @@ fn profile(reference: &ReferenceSolution<'_>) -> (ReferenceStatus, Option<Profil
         return (ReferenceStatus::LimitExceeded, None);
     }
 
-    let distinct = profile
-        .fragments
-        .iter()
-        .map(|fragment| fragment.local)
-        .collect::<HashSet<_>>();
-    if distinct.len() < MIN_DISTINCT_FRAGMENTS || profile.signals.count_ones() < 2 {
+    let mut seen = HashSet::with_capacity(profile.fragments.len());
+    profile.local_distinct.reserve(profile.fragments.len());
+    profile.linked_distinct.reserve(profile.fragments.len());
+    for fragment in &profile.fragments {
+        if seen.insert(fragment.local) {
+            profile.local_distinct.push(fragment.local);
+            profile
+                .linked_distinct
+                .push((fragment.local, fragment.linked));
+        }
+    }
+    if profile.local_distinct.len() < MIN_DISTINCT_FRAGMENTS || profile.signals.count_ones() < 2 {
         return (ReferenceStatus::InsufficientStructure, None);
     }
     (ReferenceStatus::Usable, Some(profile))
@@ -201,6 +240,7 @@ fn scan<'source>(
     depth: usize,
     visited: &mut usize,
     symbols: &mut HashMap<&'source str, usize>,
+    local_scratch: &mut HashMap<&'source str, usize>,
     profile: &mut Profile,
 ) -> Option<()> {
     *visited += 1;
@@ -212,13 +252,22 @@ fn scan<'source>(
     }
     // Keep unrelated routines from shifting each other's identifier numbers.
     if matches!(node.kind(), "function_definition" | "lambda") {
-        return scan_children(node, source, depth, visited, &mut HashMap::new(), profile);
+        let mut routine_symbols = HashMap::new();
+        return scan_children(
+            node,
+            source,
+            depth,
+            visited,
+            &mut routine_symbols,
+            local_scratch,
+            profile,
+        );
     }
     if statement(node) {
-        let mut local = HashMap::new();
+        local_scratch.clear();
         let mut fingerprint = Fingerprint::default();
         if fingerprint
-            .write(node, None, source, &mut local, symbols)
+            .write(node, None, source, local_scratch, symbols)
             .is_some()
             && fingerprint.signals != 0
         {
@@ -235,7 +284,7 @@ fn scan<'source>(
     if is_identifier(node) {
         symbol_id(symbols, &source[node.byte_range()]);
     }
-    scan_children(node, source, depth, visited, symbols, profile)
+    scan_children(node, source, depth, visited, symbols, local_scratch, profile)
 }
 
 fn scan_children<'source>(
@@ -244,11 +293,20 @@ fn scan_children<'source>(
     depth: usize,
     visited: &mut usize,
     symbols: &mut HashMap<&'source str, usize>,
+    local_scratch: &mut HashMap<&'source str, usize>,
     profile: &mut Profile,
 ) -> Option<()> {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        scan(child, source, depth + 1, visited, symbols, profile)?;
+        scan(
+            child,
+            source,
+            depth + 1,
+            visited,
+            symbols,
+            local_scratch,
+            profile,
+        )?;
     }
     Some(())
 }
@@ -436,33 +494,26 @@ fn compare_profiles(
     left_index: usize,
     right_index: usize,
 ) -> MatchEvidence {
-    let local_left = distinct_in_order(&left.fragments, |fragment| fragment.local);
-    let local_right = distinct_in_order(&right.fragments, |fragment| fragment.local);
-    let linked_left = distinct_in_order(&left.fragments, |fragment| {
-        (fragment.local, fragment.linked)
-    });
-    let linked_right = distinct_in_order(&right.fragments, |fragment| {
-        (fragment.local, fragment.linked)
-    });
-    let distinct_shared_fragments = ordered_overlap(&local_left, &local_right);
-    let distinct_linked_fragments = ordered_overlap(&linked_left, &linked_right);
+    let distinct_shared_fragments = ordered_overlap(&left.local_distinct, &right.local_distinct);
+    let distinct_linked_fragments = ordered_overlap(&left.linked_distinct, &right.linked_distinct);
     MatchEvidence {
         left_index,
         right_index,
         ordered_coverage: 2.0 * distinct_shared_fragments as f64
-            / (local_left.len() + local_right.len()) as f64,
+            / (left.local_distinct.len() + right.local_distinct.len()) as f64,
         linked_coverage: 2.0 * distinct_linked_fragments as f64
-            / (linked_left.len() + linked_right.len()) as f64,
+            / (left.linked_distinct.len() + right.linked_distinct.len()) as f64,
         distinct_shared_fragments,
         distinct_linked_fragments,
     }
 }
 
+#[cfg(test)]
 fn distinct_in_order<T: Copy + Eq + Hash>(
     fragments: &[Fragment],
     key: impl Fn(&Fragment) -> T,
 ) -> Vec<T> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(fragments.len());
     fragments
         .iter()
         .filter(|fragment| seen.insert(fragment.local))
@@ -470,11 +521,36 @@ fn distinct_in_order<T: Copy + Eq + Hash>(
         .collect()
 }
 
-fn ordered_overlap<T: Eq>(left: &[T], right: &[T]) -> usize {
-    let mut lengths = vec![0; right.len() + 1];
-    for left_item in left {
+fn ordered_overlap<T: Eq>(mut left: &[T], mut right: &[T]) -> usize {
+    let mut matched = 0;
+    while let (Some(l), Some(r)) = (left.first(), right.first()) {
+        if l != r {
+            break;
+        }
+        matched += 1;
+        left = &left[1..];
+        right = &right[1..];
+    }
+    while let (Some(l), Some(r)) = (left.last(), right.last()) {
+        if l != r {
+            break;
+        }
+        matched += 1;
+        left = &left[..left.len() - 1];
+        right = &right[..right.len() - 1];
+    }
+    if left.is_empty() || right.is_empty() {
+        return matched;
+    }
+    let (outer, inner) = if left.len() >= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let mut lengths = vec![0; inner.len() + 1];
+    for left_item in outer {
         let mut diagonal = 0;
-        for (index, right_item) in right.iter().enumerate() {
+        for (index, right_item) in inner.iter().enumerate() {
             let previous = lengths[index + 1];
             lengths[index + 1] = if left_item == right_item {
                 diagonal + 1
@@ -484,7 +560,7 @@ fn ordered_overlap<T: Eq>(left: &[T], right: &[T]) -> usize {
             diagonal = previous;
         }
     }
-    lengths[right.len()]
+    matched + lengths[inner.len()]
 }
 
 #[cfg(test)]
@@ -643,5 +719,14 @@ int main() {
         assert_eq!(result.comparable_pairs, 2);
         let best = result.best_match.unwrap();
         assert_eq!((best.left_index, best.right_index), (2, 1));
+    }
+
+    #[test]
+    fn ordered_overlap_prefix_suffix_fast_path_handles_edge_cases() {
+        assert_eq!(ordered_overlap::<u64>(&[], &[1, 2]), 0);
+        assert_eq!(ordered_overlap(&[1, 2, 3], &[1, 2, 3]), 3);
+        assert_eq!(ordered_overlap(&[1, 9, 2, 3], &[1, 2, 8, 3]), 3);
+        assert_eq!(ordered_overlap(&[1, 2, 3, 4, 5], &[1, 3, 5]), 3);
+        assert_eq!(ordered_overlap(&[1, 3, 5], &[1, 2, 3, 4, 5]), 3);
     }
 }

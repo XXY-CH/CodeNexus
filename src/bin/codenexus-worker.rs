@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, thread, time::Duration};
 
 const LEASE_SECONDS: i32 = 60;
-const IDLE_DELAY: Duration = Duration::from_millis(300);
+const MIN_IDLE_DELAY: Duration = Duration::from_millis(15);
+const MAX_IDLE_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -36,15 +37,17 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
     };
     let mut fault = JudgeFault::Unspecified;
     let mut aborted = false;
+    let mut compile_diagnostic = None;
     let program = if claim.language == Language::Cpp {
         if !store.renew(claim, LEASE_SECONDS)? {
             return Ok(());
         }
-        match runner::compile_cpp(image, &claim.source) {
+        match runner::compile_cpp_with_diagnostic(image, &claim.source) {
             Ok(Ok(program)) => Some(program),
-            Ok(Err(result)) => {
+            Ok(Err((result, diagnostic))) => {
                 aborted = true;
                 details.verdict = result;
+                compile_diagnostic = diagnostic;
                 None
             }
             Err(error) => {
@@ -160,14 +163,20 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
         _ => Some(score),
     };
     let diagnostic = if details.verdict == RunResult::CompilationError {
-        if !store.renew(claim, LEASE_SECONDS)? {
-            return Ok(());
-        }
-        match runner::compilation_diagnostic(image, claim.language, &claim.source) {
-            Ok(diagnostic) => diagnostic,
-            Err(error) => {
-                eprintln!("compiler diagnostics unavailable: {error}");
-                None
+        if compile_diagnostic.is_some() {
+            compile_diagnostic
+        } else if claim.language == Language::Cpp {
+            None
+        } else {
+            if !store.renew(claim, LEASE_SECONDS)? {
+                return Ok(());
+            }
+            match runner::compilation_diagnostic(image, claim.language, &claim.source) {
+                Ok(diagnostic) => diagnostic,
+                Err(error) => {
+                    eprintln!("compiler diagnostics unavailable: {error}");
+                    None
+                }
             }
         }
     } else {
@@ -179,6 +188,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
 
 fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBool) -> Result<()> {
     let mut prefer_cpp = false;
+    let mut idle_delay = MIN_IDLE_DELAY;
     while !stop.load(Ordering::Relaxed) {
         let python = (Language::Python3, images.python.as_str());
         let cpp = images.cpp.as_deref().map(|image| (Language::Cpp, image));
@@ -193,12 +203,16 @@ fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBoo
                 judge_claim(&mut store, image, &images.python, &claim)?;
                 prefer_cpp = language == Language::Python3;
                 processed = true;
+                idle_delay = MIN_IDLE_DELAY;
                 break;
             }
         }
         match (processed, mode) {
             (true, Mode::Once) | (false, Mode::Once | Mode::Drain) => break,
-            (false, Mode::Serve) => thread::sleep(IDLE_DELAY),
+            (false, Mode::Serve) => {
+                thread::sleep(idle_delay);
+                idle_delay = (idle_delay * 2).min(MAX_IDLE_DELAY);
+            }
             _ => {}
         }
     }
@@ -228,10 +242,9 @@ fn main() -> Result<()> {
         Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(error.into()),
     };
-    let images = Images {
-        python: env::var("CODENEXUS_PYTHON_IMAGE")?,
-        cpp,
-    };
+    let python = env::var("CODENEXUS_PYTHON_IMAGE")?;
+    runner::validate_docker_image(&python)?;
+    let images = Images { python, cpp };
     let mut first = Store::connect(&url)?;
     first.init()?;
     if mode == Mode::CheckLanguages {

@@ -59,11 +59,17 @@ impl Guest {
 
 impl Drop for Guest {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
+        if let Ok(Some(status)) = self.child.try_wait() {
+            if matches!(
+                status.code(),
+                Some(0 | 42 | 43 | 44 | 45 | 46 | 47 | 90 | 124 | 132 | 134 | 137 | 214)
+            ) {
+                return;
+            }
+        } else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         let mut remove = Command::new("docker");
         remove.args(["rm", "--force", &self.name]);
         let _ = run_command(&mut remove, None, OUTPUT_LIMIT, DOCKER_TIMEOUT);
@@ -163,14 +169,16 @@ pub fn judge_interactive_case_measured(
         ..limits
     };
     let (cmd, name, learner_input) = match program {
-        LearnerProgram::Python(source) => python_command(image, source, hard_limits, true),
-        LearnerProgram::Cpp(binary) => cpp_command(image, binary, hard_limits, true),
+        LearnerProgram::Python(source) => python_command(image, source, hard_limits, true, 0),
+        LearnerProgram::Cpp(binary) => cpp_command(image, binary, hard_limits, true, 0),
     }
     .map_err(|e| (EXECUTION, e))?;
+    validate_docker_image(interactor_image).map_err(|e| (INTERACTOR, e))?;
     let mut learner = Guest::launch(cmd, name).map_err(|e| (EXECUTION, e.into()))?;
     let (mut cmd, name) = docker_container(&[
         "--memory=128m",
         "--memory-swap=128m",
+        RUN_FSIZE_LIMIT,
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
         "--entrypoint=/usr/local/bin/python3",
     ])

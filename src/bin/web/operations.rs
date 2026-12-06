@@ -1,5 +1,7 @@
 use axum::{
-    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    extract::{
+        rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+    },
     http::{Method, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -17,7 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 
-use super::{browser, WebState};
+use super::{browser, teaching, WebState};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +67,7 @@ pub(super) fn router() -> Router<WebState> {
 }
 
 fn identifier(id: &str) -> bool {
-    !id.trim().is_empty() && id.len() <= 4096 && !id.contains('\0')
+    !id.trim().is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control)
 }
 
 impl ScopeQuery {
@@ -118,14 +120,24 @@ fn operation_response(result: Result<Response>) -> Result<Response> {
     }
 }
 
+fn parse_scope_query(uri: &axum::http::Uri) -> std::result::Result<ScopeQuery, StatusCode> {
+    if !teaching::valid_escapes(uri.path())
+        || uri.query().is_some_and(|raw| !teaching::valid_escapes(raw))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Query(query) = Query::<ScopeQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    query.validate()?;
+    Ok(query)
+}
+
 async fn correct(
     State(state): State<WebState>,
-    Query(query): Query<ScopeQuery>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
     let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
         .to_owned();
-    query.validate()?;
+    let query = parse_scope_query(request.uri())?;
     let input: Correction = body(request, &state).await?;
     if ![
         &input.problem_id,
@@ -194,13 +206,13 @@ async fn correct(
 
 async fn handle(
     State(state): State<WebState>,
-    Path(id): Path<String>,
-    Query(query): Query<ScopeQuery>,
+    path: std::result::Result<Path<String>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
     let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
         .to_owned();
-    query.validate()?;
+    let query = parse_scope_query(request.uri())?;
+    let Path(id) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
     if !identifier(&id) {
         return Err(StatusCode::BAD_REQUEST);
     }

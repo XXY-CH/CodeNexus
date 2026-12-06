@@ -96,6 +96,13 @@ async fn replace_references(
 ) -> HttpResult<Response> {
     let token = authoring::token(&state, &request)?.to_owned();
     let key = revision_key(path, request.uri())?;
+    let preflight = authoring::teacher(&state, &token, |_, _| {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await?;
+    if preflight.status() != StatusCode::NO_CONTENT {
+        return Ok(preflight);
+    }
     let permit = REFERENCE_UPLOADS
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -121,6 +128,13 @@ async fn replace_references(
 
 async fn compare(State(state): State<WebState>, request: Request) -> HttpResult<Response> {
     let token = authoring::token(&state, &request)?.to_owned();
+    let preflight = authoring::teacher(&state, &token, |_, _| {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await?;
+    if preflight.status() != StatusCode::NO_CONTENT {
+        return Ok(preflight);
+    }
     let permit = COMPARISONS
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

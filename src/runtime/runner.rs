@@ -61,6 +61,8 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 const BATCH_STDOUT_LIMIT: usize = super::store::MAX_CASE_BYTES;
 const CPP_ARTIFACT_LIMIT: usize = 8 * 1024 * 1024;
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(8);
+const RUN_FSIZE_LIMIT: &str = "--ulimit=fsize=16777216:16777216";
+const COMPILE_FSIZE_LIMIT: &str = "--ulimit=fsize=33554432:33554432";
 
 #[derive(Default)]
 pub struct CaseMetrics {
@@ -147,16 +149,32 @@ selector = selectors.DefaultSelector()
 selector.register(stderr_read, selectors.EVENT_READ)
 stderr_bytes = 0
 
-def forward_stderr():
-    global stderr_bytes
-    if not selector.select(0):
+def write_all(fd, data):
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            break
+        written += n
+    return written
+
+stderr_open = True
+
+def forward_stderr(timeout=0.0):
+    global stderr_bytes, stderr_open
+    if not stderr_open:
+        if timeout > 0:
+            time.sleep(timeout)
+        return
+    if not selector.select(timeout):
         return
     data = os.read(stderr_read, 8192)
     if data:
-        os.write(2, data)
-        stderr_bytes += len(data)
+        stderr_bytes += write_all(2, data)
     else:
         selector.unregister(stderr_read)
+        stderr_open = False
 
 def finish(status):
     try:
@@ -169,16 +187,21 @@ def finish(status):
     if value > 0:
         trailer = f"\nCODENEXUS_PEAK_BYTES={value}\n".encode("ascii")
         if stderr_bytes + len(trailer) <= 65536:
-            os.write(2, trailer)
+            write_all(2, trailer)
             os._exit(status + 90)
     os._exit(status)
 
-while time.monotonic() < deadline:
-    forward_stderr()
+while True:
+    now = time.monotonic()
+    if now >= deadline:
+        break
+    forward_stderr(0.0)
     pid, status = os.waitpid(child, os.WNOHANG)
     if pid != 0:
         for _ in range(9):
-            forward_stderr()
+            if not stderr_open:
+                break
+            forward_stderr(0.0)
         try:
             with open("/sys/fs/cgroup/memory.events", encoding="ascii") as events:
                 if any(line.startswith("oom_kill ") and int(line.split()[1]) > 0 for line in events):
@@ -186,7 +209,10 @@ while time.monotonic() < deadline:
         except OSError:
             pass
         finish(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 42)
-    time.sleep(0.005)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    forward_stderr(min(0.005, remaining))
 finish(124)
 "#;
 
@@ -220,8 +246,8 @@ fn run_python(
     limits: ExecutionLimits,
     stdout_limit: usize,
 ) -> Result<CaseOutput> {
-    let (mut run, name, mut stdin) = python_command(image, source, limits, false)?;
-    stdin.extend(input.as_bytes());
+    let (mut run, name, mut stdin) = python_command(image, source, limits, false, input.len())?;
+    stdin.extend_from_slice(input.as_bytes());
     run_learner(&mut run, &name, stdin, limits, stdout_limit)
 }
 
@@ -230,13 +256,16 @@ fn python_command(
     source: &str,
     limits: ExecutionLimits,
     interactive: bool,
+    extra_stdin_bytes: usize,
 ) -> Result<(Command, String, Vec<u8>)> {
-    let mut stdin = Vec::with_capacity(4 + source.len());
-    stdin.extend(u32::try_from(source.len())?.to_be_bytes());
-    stdin.extend(source.as_bytes());
+    validate_docker_image(image)?;
+    let mut stdin = Vec::with_capacity(4 + source.len() + extra_stdin_bytes);
+    stdin.extend_from_slice(&u32::try_from(source.len())?.to_be_bytes());
+    stdin.extend_from_slice(source.as_bytes());
     let (mut run, name) = docker_container(&[
         &format!("--memory={}m", limits.memory_mib),
         &format!("--memory-swap={}m", limits.memory_mib),
+        RUN_FSIZE_LIMIT,
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
         "--entrypoint=/usr/local/bin/python3",
     ])?;
@@ -328,10 +357,11 @@ fn learner_exit(code: Option<i32>) -> (Option<i32>, bool) {
 }
 
 // Keep judge-controlled exit codes separate from compiler and program exits.
+// Compiler resource caps defend against template/constexpr recursion and diagnostic bombs.
 const CPP_COMPILE: &str = r#"
 test -x /usr/local/bin/g++ || exit 125
 cat > submission.cpp || exit 125
-timeout --signal=KILL 5s /usr/local/bin/g++ -O2 -std=c++17 -pipe submission.cpp -o submission >&2
+timeout --signal=KILL 5s /usr/local/bin/g++ -O2 -std=c++17 -pipe -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=1000000 -fmax-errors=20 submission.cpp -o submission >&2
 status=$?
 case "$status" in
     0) cat submission || exit 125 ;;
@@ -361,10 +391,37 @@ case "$status" in
 esac
 "#;
 
+/// Reject malformed, empty, or flag-like Docker image references before passing them to `docker run`.
+pub fn validate_docker_image(image: &str) -> Result<()> {
+    if image.is_empty()
+        || image.len() > 256
+        || image.starts_with('-')
+        || !image.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-' | b'@')
+        })
+    {
+        return Err("Docker image reference must be a valid non-flag image name or digest".into());
+    }
+    Ok(())
+}
+
 pub fn validate_cpp_image(image: &str) -> Result<()> {
-    let digest = image
-        .strip_prefix("sha256:")
-        .or_else(|| image.rsplit_once("@sha256:").map(|(_, digest)| digest));
+    validate_docker_image(image)?;
+    let digest = if let Some(digest) = image.strip_prefix("sha256:") {
+        Some(digest)
+    } else if let Some((repo, digest)) = image.rsplit_once("@sha256:") {
+        if repo.is_empty()
+            || repo.contains('@')
+            || repo.starts_with(['-', '/', ':', '.'])
+            || repo.ends_with(['/', ':'])
+        {
+            None
+        } else {
+            Some(digest)
+        }
+    } else {
+        None
+    };
     if !digest.is_some_and(|digest| {
         digest.len() == 64
             && digest
@@ -385,6 +442,21 @@ pub fn compile_cpp(
     Ok(compile_cpp_output(image, source)?.map_err(|(result, _)| result))
 }
 
+/// Compile C++ source once and return any source-only compilation diagnostic on failure.
+pub fn compile_cpp_with_diagnostic(
+    image: &str,
+    source: &str,
+) -> Result<std::result::Result<CppProgram, (RunResult, Option<CompilationDiagnostic>)>> {
+    Ok(compile_cpp_output(image, source)?.map_err(|(result, stderr)| {
+        let diagnostic = if result == RunResult::CompilationError {
+            diagnostics::from_stderr(&stderr)
+        } else {
+            None
+        };
+        (result, diagnostic)
+    }))
+}
+
 type CompileOutcome = std::result::Result<CppProgram, (RunResult, Vec<u8>)>;
 
 fn compile_cpp_output(image: &str, source: &str) -> Result<CompileOutcome> {
@@ -392,6 +464,7 @@ fn compile_cpp_output(image: &str, source: &str) -> Result<CompileOutcome> {
     let (mut run, name) = docker_container(&[
         "--memory=512m",
         "--memory-swap=512m",
+        COMPILE_FSIZE_LIMIT,
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
         "--entrypoint=/bin/bash",
     ])?;
@@ -439,8 +512,8 @@ fn run_cpp(
     limits: ExecutionLimits,
     stdout_limit: usize,
 ) -> Result<CaseOutput> {
-    let (mut run, name, mut stdin) = cpp_command(image, program, limits, false)?;
-    stdin.extend(input.as_bytes());
+    let (mut run, name, mut stdin) = cpp_command(image, program, limits, false, input.len())?;
+    stdin.extend_from_slice(input.as_bytes());
     run_learner(&mut run, &name, stdin, limits, stdout_limit)
 }
 
@@ -449,11 +522,13 @@ fn cpp_command(
     program: &CppProgram,
     limits: ExecutionLimits,
     interactive: bool,
+    extra_stdin_bytes: usize,
 ) -> Result<(Command, String, Vec<u8>)> {
     validate_cpp_image(image)?;
     let (mut run, name) = docker_container(&[
         &format!("--memory={}m", limits.memory_mib),
         &format!("--memory-swap={}m", limits.memory_mib),
+        RUN_FSIZE_LIMIT,
         "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=16m",
         "--entrypoint=/bin/bash",
     ])?;
@@ -471,27 +546,25 @@ fn cpp_command(
         LEARNER_SUPERVISOR,
         &limits.time_ms.to_string(),
     ]);
-    Ok((run, name, program.0.clone()))
+    let mut stdin = Vec::with_capacity(program.0.len() + extra_stdin_bytes);
+    stdin.extend_from_slice(&program.0);
+    Ok((run, name, stdin))
 }
 
-fn docker_container(resources: &[&str]) -> Result<(Command, String)> {
-    let mut random = [0; 16];
-    OsRng.try_fill_bytes(&mut random)?;
-    let name = format!("codenexus-judge-{:032x}", u128::from_be_bytes(random));
-    let mut run = Command::new("docker");
-    run.args([
+fn docker_base_args(name: &str, resources: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = [
         "run",
         "--rm",
         "--interactive",
         "--pull=never",
         "--name",
-        &name,
+        name,
         "--network=none",
         "--ipc=none",
         "--read-only",
         "--user=65534:65534",
         "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
+        "--security-opt=no-new-privileges:true",
         "--pids-limit=32",
         "--cpus=1",
         "--ulimit=nofile=64:64",
@@ -499,8 +572,11 @@ fn docker_container(resources: &[&str]) -> Result<(Command, String)> {
         "--log-driver=none",
         "--no-healthcheck",
         "--workdir=/tmp",
-    ]);
-    run.args(resources);
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    args.extend(resources.iter().map(|flag| (*flag).to_owned()));
     // Docker can inject proxy settings (including credentials) from CLI config.
     for proxy in [
         "HTTP_PROXY",
@@ -514,8 +590,18 @@ fn docker_container(resources: &[&str]) -> Result<(Command, String)> {
         "all_proxy",
         "no_proxy",
     ] {
-        run.args(["--env", &format!("{proxy}=")]);
+        args.push("--env".to_owned());
+        args.push(format!("{proxy}="));
     }
+    args
+}
+
+fn docker_container(resources: &[&str]) -> Result<(Command, String)> {
+    let mut random = [0; 16];
+    OsRng.try_fill_bytes(&mut random)?;
+    let name = format!("codenexus-judge-{:032x}", u128::from_be_bytes(random));
+    let mut run = Command::new("docker");
+    run.args(docker_base_args(&name, resources));
     Ok((run, name))
 }
 
@@ -583,6 +669,7 @@ fn run_command(
         Arc::clone(&overflow),
     );
     let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1u64;
     loop {
         if overflow.load(Ordering::Acquire) {
             let _ = child.kill();
@@ -606,7 +693,8 @@ fn run_command(
             child.wait()?;
             return Ok(CommandResult::Timeout);
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms + 1).min(5);
     }
 }
 
@@ -623,4 +711,81 @@ fn read_bounded(
         }
         Ok(bytes)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_sandbox_enforces_isolation_and_resource_hardening_flags() {
+        let args = docker_base_args(
+            "codenexus-judge-test",
+            &[
+                "--memory=128m",
+                "--memory-swap=128m",
+                RUN_FSIZE_LIMIT,
+                "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
+            ],
+        );
+        for required in [
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            "--ipc=none",
+            "--read-only",
+            "--user=65534:65534",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--pids-limit=32",
+            "--ulimit=nofile=64:64",
+            "--ulimit=core=0:0",
+            RUN_FSIZE_LIMIT,
+            "--memory=128m",
+            "--memory-swap=128m",
+            "--log-driver=none",
+        ] {
+            assert!(
+                args.iter().any(|arg| arg == required),
+                "missing required sandbox flag: {required}"
+            );
+        }
+        assert!(args.iter().any(|arg| arg == "HTTP_PROXY="));
+        assert!(args.iter().any(|arg| arg == "HTTPS_PROXY="));
+    }
+
+    #[test]
+    fn image_validators_reject_flag_injection_and_malformed_digests() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(validate_docker_image("public.ecr.aws/docker/library/python:3.12-alpine").is_ok());
+        assert!(validate_docker_image("").is_err());
+        assert!(validate_docker_image("--privileged").is_err());
+        assert!(validate_docker_image("python:3.12 --privileged").is_err());
+        assert!(validate_docker_image("python:3.12\n--privileged").is_err());
+
+        assert!(validate_cpp_image(&format!("sha256:{digest}")).is_ok());
+        assert!(validate_cpp_image(&format!("gcc@sha256:{digest}")).is_ok());
+        assert!(validate_cpp_image(&format!("public.ecr.aws/docker/library/gcc@sha256:{digest}")).is_ok());
+        // Reject unpinned, flag-like, or empty-repo digest references.
+        assert!(validate_cpp_image("gcc:14").is_err());
+        assert!(validate_cpp_image(&format!("@sha256:{digest}")).is_err());
+        assert!(validate_cpp_image(&format!("-bad@sha256:{digest}")).is_err());
+        assert!(validate_cpp_image(&format!("bad name@sha256:{digest}")).is_err());
+        assert!(validate_cpp_image(&format!("a@b@sha256:{digest}")).is_err());
+    }
+
+    #[test]
+    fn cpp_compile_script_enforces_compiler_bomb_caps() {
+        for flag in [
+            "-ftemplate-depth=",
+            "-fconstexpr-depth=",
+            "-fconstexpr-ops-limit=",
+            "-fmax-errors=",
+        ] {
+            assert!(
+                CPP_COMPILE.contains(flag),
+                "CPP_COMPILE missing bomb protection flag: {flag}"
+            );
+        }
+    }
 }

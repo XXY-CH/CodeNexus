@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, Query, Request, State},
     http::{Method, StatusCode},
@@ -8,7 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::{browser, WebState};
+use super::{browser, teaching, WebState};
 
 type HttpResult<T> = Result<T, StatusCode>;
 
@@ -32,8 +34,16 @@ struct Page {
 
 async fn practice_rankings(
     State(state): State<WebState>,
-    Query(page): Query<Page>,
+    request: Request,
 ) -> HttpResult<impl IntoResponse> {
+    let uri = request.uri();
+    if uri
+        .query()
+        .is_some_and(|raw| !teaching::valid_escapes(raw))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Query(page) = Query::<Page>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
     let offset = page.offset.unwrap_or(0);
     let limit = page.limit.unwrap_or(20);
     if !(0..=i64::MAX - 100).contains(&offset) || !(1..=100).contains(&limit) {
@@ -67,12 +77,16 @@ async fn preferences(State(state): State<WebState>, request: Request) -> HttpRes
             .map(|preferences| Json(preferences).into_response());
     }
 
-    let Json(input) = Json::<PreferencesInput>::from_request(request, &state)
-        .await
-        .map_err(|error| match error.status() {
-            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-            status => status,
-        })?;
+    let Json(input) = tokio::time::timeout(
+        Duration::from_secs(5),
+        Json::<PreferencesInput>::from_request(request, &state),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|error| match error.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    })?;
     state
         .browser
         .dispatch_authenticated(&token, move |store, viewer| {

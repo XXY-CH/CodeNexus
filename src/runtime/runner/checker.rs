@@ -1,8 +1,9 @@
 use super::{
-    docker_container, elapsed_ms, run_container, run_cpp, run_python, CaseMetrics, CommandResult,
-    CppProgram, ExecutionLimits, Result, RunResult, TestCase, BATCH_STDOUT_LIMIT, DOCKER_TIMEOUT,
-    OUTPUT_LIMIT,
+    docker_container, elapsed_ms, run_container, run_cpp, run_python, validate_docker_image,
+    CaseMetrics, CommandResult, CppProgram, ExecutionLimits, Result, RunResult, TestCase,
+    BATCH_STDOUT_LIMIT, DOCKER_TIMEOUT, OUTPUT_LIMIT, RUN_FSIZE_LIMIT,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use crate::runtime::store::JudgeFault;
 use crate::runtime::RuntimeError;
 use std::time::Instant;
@@ -67,15 +68,16 @@ pub fn judge_case_measured(
 
 // The protocol travels over stdin. Docker's argv contains no case or checker data.
 const CHECKER: &str = r#"
-import contextlib, json, os, signal, sys
+import base64, contextlib, json, os, signal, sys
 signal.signal(signal.SIGALRM, lambda *_: os._exit(125))
 signal.alarm(2)
 try:
-    source, problem_input, expected, actual = json.load(sys.stdin)
+    source, problem_input, expected, actual_b64 = json.load(sys.stdin)
+    actual = base64.b64decode(actual_b64, validate=True)
     namespace = {'__name__': 'checker'}
     with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
         exec(compile(source, 'checker.py', 'exec'), namespace)
-        decision = namespace['check'](problem_input, expected, bytes(actual))
+        decision = namespace['check'](problem_input, expected, actual)
     if type(decision) is not bool:
         os._exit(125)
     os.write(1, b'AC' if decision else b'WA')
@@ -90,10 +92,13 @@ pub(super) fn check_output(
     case: &TestCase,
     actual: &[u8],
 ) -> Result<RunResult> {
-    let payload = serde_json::to_vec(&(checker, &case.input, &case.expected, actual))?;
+    validate_docker_image(image)?;
+    let actual_b64 = STANDARD.encode(actual);
+    let payload = serde_json::to_vec(&(checker, &case.input, &case.expected, &actual_b64))?;
     let (mut command, name) = docker_container(&[
         "--memory=128m",
         "--memory-swap=128m",
+        RUN_FSIZE_LIMIT,
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
         "--entrypoint=/usr/local/bin/python3",
     ])?;

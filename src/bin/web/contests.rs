@@ -1,8 +1,11 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use axum::{
-    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    extract::{
+        rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+    },
     http::{Method, StatusCode},
+    middleware,
     response::{IntoResponse, Response},
     routing::{on, MethodFilter, MethodRouter},
     Json, Router,
@@ -74,6 +77,7 @@ pub(super) fn router() -> Router<WebState> {
         )
         .route(&format!("{CONTEST}/scoreboard"), route(M::GET, Scoreboard))
         .route(&format!("{CONTEST}/unfreeze"), route(M::POST, Unfreeze))
+        .route_layer(middleware::from_fn(browser::no_store))
         .layer(DefaultBodyLimit::max(MAX_SOURCE_BYTES * 6 + 32768))
 }
 
@@ -81,11 +85,9 @@ fn route(methods: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
     on(
         methods,
         move |State(state): State<WebState>,
-              path: Path<HashMap<String, String>>,
+              path: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
               request: Request| async move {
-            serve(state, resource, path.0, request)
-                .await
-                .into_response()
+            serve(state, resource, path, request).await.into_response()
         },
     )
 }
@@ -93,7 +95,7 @@ fn route(methods: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
 async fn serve(
     state: WebState,
     resource: Resource,
-    mut path: HashMap<String, String>,
+    path: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,
 ) -> HttpResult<Response> {
     let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
@@ -103,6 +105,7 @@ async fn serve(
     if !valid_escapes(uri.path()) || uri.query().is_some_and(|query| !valid_escapes(query)) {
         return Err(invalid);
     }
+    let Path(mut path) = path.map_err(|_| invalid)?;
     let action = match resource {
         Resource::Directory if request.method() != Method::POST => {
             let Query(page) = Query::<DirectoryQuery>::try_from_uri(uri).map_err(|_| invalid)?;
@@ -172,8 +175,9 @@ async fn serve(
 }
 
 async fn body<T: DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
-    Json::<T>::from_request(request, state)
+    tokio::time::timeout(Duration::from_secs(10), Json::<T>::from_request(request, state))
         .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map(|Json(value)| value)
         .map_err(|error| match error.status() {
             StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,

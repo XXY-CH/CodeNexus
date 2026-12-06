@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use axum::{
     extract::{
         rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
     },
     http::{header, StatusCode, Uri},
+    middleware,
     response::{IntoResponse, Response},
     routing::{on, MethodFilter, MethodRouter},
     Json, Router,
@@ -72,6 +73,7 @@ pub(super) fn router() -> Router<WebState> {
             &format!("{ASSIGNMENT}/submissions/{{id}}/source"),
             route(M::GET, Source),
         )
+        .route_layer(middleware::from_fn(browser::no_store))
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
 }
 
@@ -245,8 +247,9 @@ pub(super) async fn parse_body<T: DeserializeOwned>(
     state: &WebState,
     request: Request,
 ) -> HttpResult<Json<T>> {
-    Json::<T>::from_request(request, state)
+    tokio::time::timeout(Duration::from_secs(10), Json::<T>::from_request(request, state))
         .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|error| match error.status() {
             StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
             status => status,
@@ -429,12 +432,13 @@ impl AssignmentAction {
                 Some(csv) => (
                     [
                         (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                         (
                             header::CONTENT_DISPOSITION,
                             "attachment; filename=\"assignment-grades.csv\"",
                         ),
                     ],
-                    csv,
+                    harden_csv_formula_cells(&csv),
                 )
                     .into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
@@ -451,5 +455,131 @@ impl AssignmentAction {
                 found(store.assignment_submission_source(actor, &class, &id, &submission)?)
             }
         })
+    }
+}
+
+/// Defense-in-depth CSV formula injection guard at the HTTP export boundary.
+/// Preserves RFC-4180 quoting and already-escaped (`'`) cells while neutralizing
+/// any cell starting with spreadsheet formula triggers (`=`, `+`, `-`, `@`, `|`, `\t`, `\r`, `\n`).
+fn harden_csv_formula_cells(csv: &str) -> String {
+    let mut out = String::with_capacity(csv.len());
+    let bytes = csv.as_bytes();
+    let mut i = 0;
+    let mut row = 0usize;
+    while i < bytes.len() {
+        let mut col = 0usize;
+        loop {
+            if col > 0 {
+                out.push(',');
+            }
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+                let mut raw = String::new();
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                            raw.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        let ch = csv[i..].chars().next().unwrap();
+                        raw.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                out.push('"');
+                if row > 0 && needs_csv_formula_prefix(&raw, true) {
+                    out.push('\'');
+                }
+                for ch in raw.chars() {
+                    if ch == '"' {
+                        out.push('"');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            } else {
+                let start = i;
+                while i < bytes.len() && !matches!(bytes[i], b',' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                let cell = &csv[start..i];
+                if row > 0 && needs_csv_formula_prefix(cell, false) {
+                    out.push('"');
+                    out.push('\'');
+                    for ch in cell.chars() {
+                        if ch == '"' {
+                            out.push('"');
+                        }
+                        out.push(ch);
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(cell);
+                }
+            }
+            col += 1;
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'\r' {
+            out.push('\r');
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'\n' {
+            out.push('\n');
+            i += 1;
+        }
+        row += 1;
+    }
+    out
+}
+
+fn needs_csv_formula_prefix(cell: &str, quoted: bool) -> bool {
+    if cell.is_empty() || cell.starts_with('\'') {
+        return false;
+    }
+    if !quoted
+        && cell
+            .strip_prefix('-')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    cell.trim_start()
+        .starts_with(['=', '+', '-', '@', '|'])
+        || cell.starts_with(['\t', '\r', '\n'])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_formula_hardening_escapes_triggers_and_is_idempotent() {
+        let input = concat!(
+            "class_id,learner_id,deadline,score\r\n",
+            "\"c1\",\"'=absent,\"\"csv\"\"\",100,0\r\n",
+            "\"c1\",\"|cmd\",-50,+1+1\r\n",
+            "\"c1\",\"  @SUM(A1)\",0,\t=1\r\n",
+        );
+        let hardened = harden_csv_formula_cells(input);
+        assert_eq!(
+            hardened,
+            concat!(
+                "class_id,learner_id,deadline,score\r\n",
+                "\"c1\",\"'=absent,\"\"csv\"\"\",100,0\r\n",
+                "\"c1\",\"'|cmd\",-50,\"'+1+1\"\r\n",
+                "\"c1\",\"'  @SUM(A1)\",0,\"'\t=1\"\r\n",
+            )
+        );
+        // Running twice must not double-escape already neutralized cells.
+        assert_eq!(harden_csv_formula_cells(&hardened), hardened);
     }
 }

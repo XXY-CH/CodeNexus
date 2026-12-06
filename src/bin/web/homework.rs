@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use axum::{
     extract::{rejection::PathRejection, DefaultBodyLimit, Path, Request, State},
     http::StatusCode,
+    middleware,
     response::{IntoResponse, Response},
     routing::{on, MethodFilter, MethodRouter},
     Json, Router,
@@ -45,6 +46,7 @@ pub(super) fn router() -> Router<WebState> {
         .route(&format!("{DETAIL}/publish"), route(M::POST, Publish))
         .route(&format!("{DETAIL}/grade"), route(M::GET, Grade))
         .route(&format!("{DETAIL}/report"), route(M::GET, Report))
+        .route_layer(middleware::from_fn(browser::no_store))
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 

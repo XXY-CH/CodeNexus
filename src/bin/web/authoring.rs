@@ -442,7 +442,10 @@ async fn change_visibility(
     let token = token(&state, &request)?.to_owned();
     let id = parameter(path, request.uri())?;
     let revision = revision(request.uri())?;
-    let visibility = match body(&state, request).await? {
+    let visibility = match timeout(Duration::from_secs(5), body(&state, request))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)??
+    {
         PublicationInput::Scoped {} => ProblemPublication::Scoped,
         PublicationInput::PublicNow {} => ProblemPublication::PublicNow,
         PublicationInput::PublicAt { public_at } => ProblemPublication::PublicAt(public_at),

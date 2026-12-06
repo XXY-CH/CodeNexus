@@ -96,13 +96,19 @@ struct Shared {
 
 impl Shared {
     fn next_batch(&self, batch: &mut Vec<Job>) {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             let Some(first) = queue.jobs.front() else {
                 if queue.closed {
                     return;
                 }
-                queue = self.ready.wait(queue).unwrap();
+                queue = self
+                    .ready
+                    .wait(queue)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 continue;
             };
             let wait = self
@@ -112,9 +118,16 @@ impl Shared {
             if queue.closed || queue.jobs.len() >= self.config.batch_size || wait.is_zero() {
                 let count = queue.jobs.len().min(self.config.batch_size);
                 batch.extend(queue.jobs.drain(..count));
+                if !queue.jobs.is_empty() {
+                    self.ready.notify_one();
+                }
                 return;
             }
-            queue = self.ready.wait_timeout(queue, wait).unwrap().0;
+            queue = self
+                .ready
+                .wait_timeout(queue, wait)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
         }
     }
 }
@@ -191,7 +204,11 @@ impl PollDispatcher {
 
     /// Enqueue one owner read and return its independent asynchronous reply.
     pub fn submit(&self, token: &str, id: &str) -> std::result::Result<PollReply, PollError> {
-        let mut queue = self.shared.queue.lock().unwrap();
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if queue.closed {
             return Err(PollError::Closed);
         }
@@ -213,14 +230,18 @@ impl PollDispatcher {
         let count = queue.jobs.len();
         drop(queue);
         if count == 1 || count.is_multiple_of(self.shared.config.batch_size) {
-            self.shared.ready.notify_all();
+            self.shared.ready.notify_one();
         }
         Ok(receive)
     }
 
     /// Reject new requests and wake workers to drain every accepted request.
     pub fn close(&self) {
-        self.shared.queue.lock().unwrap().closed = true;
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed = true;
         self.shared.ready.notify_all();
     }
 
@@ -229,7 +250,13 @@ impl PollDispatcher {
             accepted: self.shared.accepted.load(Relaxed),
             batches: self.shared.batches.load(Relaxed),
             database_errors: self.shared.database_errors.load(Relaxed),
-            queued: self.shared.queue.lock().unwrap().jobs.len(),
+            queued: self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .jobs
+                .len(),
         }
     }
 }
@@ -288,5 +315,13 @@ fn run_batch(
             }
         }
     }
-    shared.queue.lock().unwrap().outstanding_id_bytes -= id_bytes;
+    self_outstanding_release(shared, id_bytes);
+}
+
+fn self_outstanding_release(shared: &Shared, id_bytes: usize) {
+    shared
+        .queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .outstanding_id_bytes -= id_bytes;
 }

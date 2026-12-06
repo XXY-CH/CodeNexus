@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use axum::{
     extract::{rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Request, State},
@@ -146,12 +149,13 @@ mod tests {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.trim().is_empty() && !id.contains('\0')
+    id.len() <= 4096 && !id.trim().is_empty() && !id.chars().any(char::is_control)
 }
 
 async fn body<T: serde::de::DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
-    Json::<T>::from_request(request, state)
+    tokio::time::timeout(Duration::from_secs(10), Json::<T>::from_request(request, state))
         .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map(|Json(value)| value)
         .map_err(|error| match error.status() {
             StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,

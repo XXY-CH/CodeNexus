@@ -22,7 +22,7 @@ use codenexus_core::{
     identity::{Principal, Role},
     judging::SubmissionContext,
     runtime::{
-        runner::{validate_cpp_image, SampleExecution},
+        runner::{validate_cpp_image, validate_docker_image, SampleExecution},
         store::{SampleRequest, Store},
         Result,
     },
@@ -40,6 +40,8 @@ const BODY_LIMIT: usize = 400 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(35);
 const SESSION: &str = "x-codenexus-session";
+const TOKEN_DOMAIN: &[u8] = b"codenexus-samples-token-v1:";
+const MAX_ID_BYTES: usize = 4096;
 
 type HttpResult<T> = std::result::Result<T, StatusCode>;
 
@@ -47,11 +49,27 @@ struct Service {
     credential: [u8; 32],
     database: String,
     db_slots: Arc<Semaphore>,
+    db_pool: Arc<Mutex<Vec<Store>>>,
     request_slots: Semaphore,
     execution_slots: Arc<Semaphore>,
     active_accounts: Arc<Mutex<HashSet<String>>>,
     python: Option<String>,
     cpp: Option<String>,
+}
+
+fn credential_digest(token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(TOKEN_DOMAIN);
+    hasher.update(token.as_bytes());
+    hasher.finalize().into()
+}
+
+fn ct_eq_32(actual: &[u8; 32], expected: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&a, &b) in actual.iter().zip(expected.iter()) {
+        diff |= std::hint::black_box(a ^ b);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 #[derive(Deserialize)]
@@ -124,7 +142,9 @@ impl Scope {
 }
 
 fn identifier(value: &str) -> bool {
-    !value.trim().is_empty() && !value.contains('\0')
+    value.len() <= MAX_ID_BYTES
+        && !value.trim().is_empty()
+        && !value.chars().any(char::is_control)
 }
 
 struct Execution {
@@ -135,7 +155,10 @@ struct Execution {
 
 impl Drop for Execution {
     fn drop(&mut self) {
-        self.accounts.lock().unwrap().remove(&self.id);
+        self.accounts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -144,13 +167,7 @@ impl Service {
         let authenticated = single_header(headers, header::AUTHORIZATION.as_str())
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|token| {
-                Sha256::digest(token.as_bytes())
-                    .iter()
-                    .zip(self.credential)
-                    .fold(0, |diff, (actual, expected)| diff | (*actual ^ expected))
-                    == 0
-            });
+            .is_some_and(|token| ct_eq_32(&credential_digest(token), &self.credential));
         if !peer.ip().is_loopback() || !authenticated {
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -162,7 +179,10 @@ impl Service {
     }
 
     fn reserve_execution(&self, principal: &Principal) -> HttpResult<Execution> {
-        let mut active = self.active_accounts.lock().unwrap();
+        let mut active = self
+            .active_accounts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if active.contains(principal.id()) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
@@ -205,10 +225,24 @@ impl Service {
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         };
         let database = self.database.clone();
+        let pool = self.db_pool.clone();
         task::spawn_blocking(move || {
             let _slot = slot;
-            let mut store = Store::connect_for_reads(&database).map_err(backend_error)?;
-            operation(&mut store)
+            let pooled = pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop();
+            let mut store = match pooled {
+                Some(store) => store,
+                None => Store::connect_for_reads(&database).map_err(backend_error)?,
+            };
+            let outcome = operation(&mut store);
+            if !matches!(outcome, Err(StatusCode::SERVICE_UNAVAILABLE)) {
+                pool.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(store);
+            }
+            outcome
         })
         .await
         .map_err(backend_error)?
@@ -394,6 +428,10 @@ async fn response_policy(request: Request, next: axum::middleware::Next) -> Resp
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     response
 }
 
@@ -434,6 +472,9 @@ async fn main() -> Result<()> {
     }
     let database = env::var("CODENEXUS_DATABASE_URL")?;
     let python = optional_env("CODENEXUS_PYTHON_IMAGE")?;
+    if let Some(image) = &python {
+        validate_docker_image(image)?;
+    }
     let cpp = optional_env("CODENEXUS_CPP_IMAGE")?;
     if let Some(image) = &cpp {
         validate_cpp_image(image)?;
@@ -441,9 +482,10 @@ async fn main() -> Result<()> {
     let db_slots = capacity("CODENEXUS_SAMPLES_DB_CONCURRENCY", 4)?;
     let execution_slots = capacity("CODENEXUS_SAMPLES_CONCURRENCY", 2)?;
     let service = Arc::new(Service {
-        credential: Sha256::digest(secret.as_bytes()).into(),
+        credential: credential_digest(&secret),
         database,
         db_slots: Arc::new(Semaphore::new(db_slots)),
+        db_pool: Arc::new(Mutex::new(Vec::with_capacity(db_slots))),
         request_slots: Semaphore::new(db_slots + execution_slots),
         execution_slots: Arc::new(Semaphore::new(execution_slots)),
         active_accounts: Arc::new(Mutex::new(HashSet::new())),
@@ -462,4 +504,31 @@ async fn main() -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_digest_comparison_and_domain_separation() {
+        let a = credential_digest("alpha-secret-token-with-sufficient-length");
+        let b = credential_digest("alpha-secret-token-with-sufficient-length");
+        let c = credential_digest("beta-secret-token-with-sufficient-length");
+        let raw_sha256: [u8; 32] =
+            Sha256::digest(b"alpha-secret-token-with-sufficient-length").into();
+        assert!(ct_eq_32(&a, &b));
+        assert!(!ct_eq_32(&a, &c));
+        assert!(!ct_eq_32(&a, &raw_sha256));
+    }
+
+    #[test]
+    fn identifier_rejects_control_chars_and_oversized_values() {
+        assert!(identifier("problem-1"));
+        assert!(!identifier(""));
+        assert!(!identifier("   "));
+        assert!(!identifier("bad\nid"));
+        assert!(!identifier("bad\0id"));
+        assert!(!identifier(&"a".repeat(MAX_ID_BYTES + 1)));
+    }
 }

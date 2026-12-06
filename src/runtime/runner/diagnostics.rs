@@ -1,6 +1,6 @@
 use super::{
-    compile_cpp_output, docker_container, run_container, CommandResult, Result, RunResult,
-    TextPreview, DOCKER_TIMEOUT, OUTPUT_LIMIT,
+    compile_cpp_output, docker_container, run_container, validate_docker_image, CommandResult,
+    Result, RunResult, TextPreview, DOCKER_TIMEOUT, OUTPUT_LIMIT, RUN_FSIZE_LIMIT,
 };
 use crate::ide::Language;
 
@@ -11,6 +11,15 @@ impl CompilationDiagnostic {
     pub fn preview(&self) -> &TextPreview {
         &self.0
     }
+}
+
+pub(super) fn from_stderr(stderr: &[u8]) -> Option<CompilationDiagnostic> {
+    if stderr.is_empty() {
+        return None;
+    }
+    Some(CompilationDiagnostic(TextPreview::new(
+        &String::from_utf8_lossy(stderr),
+    )))
 }
 
 /// Source-only compilation for an owner-visible message. No case input, expected
@@ -26,9 +35,11 @@ pub fn compilation_diagnostic(
             _ => return Ok(None),
         },
         Language::Python3 => {
+            validate_docker_image(image)?;
             let (mut run, name) = docker_container(&[
                 "--memory=128m",
                 "--memory-swap=128m",
+                RUN_FSIZE_LIMIT,
                 "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
                 "--entrypoint=/usr/local/bin/python3",
             ])?;
@@ -47,10 +58,5 @@ pub fn compilation_diagnostic(
             }
         }
     };
-    if stderr.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(CompilationDiagnostic(TextPreview::new(
-        &String::from_utf8_lossy(&stderr),
-    ))))
+    Ok(from_stderr(&stderr))
 }
