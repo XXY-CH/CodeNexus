@@ -195,22 +195,29 @@ impl Store {
             .start()?;
         lock_school(&mut tx, school_id)?;
         let teachers = teacher_ids.iter().cloned().collect::<BTreeSet<_>>();
-        verify_accounts(&mut tx, &BTreeSet::new(), &teachers)?;
+        if !teachers.is_empty() {
+            verify_accounts(&mut tx, &BTreeSet::new(), &teachers)?;
+        }
         tx.execute(
             "DELETE FROM public.codenexus_v2_school_admins WHERE school_id = $1",
             &[&school_id],
         )?;
-        tx.execute(
-            "INSERT INTO public.codenexus_v2_school_admins (school_id, teacher_id)
-             SELECT $1, unnest($2::text[])",
-            &[&school_id, &teachers.iter().collect::<Vec<_>>()],
-        )?;
+        if !teachers.is_empty() {
+            tx.execute(
+                "INSERT INTO public.codenexus_v2_school_admins (school_id, teacher_id)
+                 SELECT $1, unnest($2::text[])",
+                &[&school_id, &teachers.iter().collect::<Vec<_>>()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     /// Current effective grants for trusted service code.
     pub fn school_admins(&mut self, school_id: &str) -> Result<SchoolAdministrators> {
+        if school_id.is_empty() || school_id.contains('\0') {
+            return Ok(SchoolAdministrators::default());
+        }
         load_grants(&mut self.client, school_id)
     }
 
@@ -224,8 +231,9 @@ impl Store {
             .client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
+            .read_only(true)
             .start()?;
-        lock_school(&mut tx, &scope.school_id)?;
+        lock_school_shared(&mut tx, &scope.school_id)?;
         let grants = load_grants(&mut tx, &scope.school_id)?;
         if !grants.can_administer(actor, &scope.school_id) {
             return Err(SchoolRosterError::AccessDenied.into());
@@ -361,6 +369,17 @@ pub(super) fn lock_school(tx: &mut Transaction<'_>, school_id: &str) -> Result<(
     }
     tx.query_one(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 1129207347::bigint))",
+        &[&school_id],
+    )?;
+    Ok(())
+}
+
+fn lock_school_shared(tx: &mut Transaction<'_>, school_id: &str) -> Result<()> {
+    if school_id.trim().is_empty() || school_id.contains('\0') {
+        return Err("invalid school ID".into());
+    }
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 1129207347::bigint))",
         &[&school_id],
     )?;
     Ok(())

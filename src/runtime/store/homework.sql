@@ -36,3 +36,18 @@ $$;
 CREATE UNIQUE INDEX IF NOT EXISTS codenexus_v2_assignment_homework_idx
     ON public.codenexus_v2_assignments (class_id, homework_id, homework_position)
     WHERE homework_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_assignments_class_c
+    ON public.codenexus_v2_assignments (class_id, assignment_id COLLATE "C")
+    WHERE homework_id IS NULL;
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_homework_class_c
+    ON public.codenexus_v2_homework (class_id, homework_id COLLATE "C");
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_homework_students_gin
+    ON public.codenexus_v2_homework USING gin (students)
+    WHERE students IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_homework_teachers_gin
+    ON public.codenexus_v2_homework USING gin (teachers)
+    WHERE teachers IS NOT NULL;

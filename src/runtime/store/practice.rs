@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::{Digest, Sha256};
 
-use super::{language_id, Principal, Result, Store};
+use super::{language_id, Principal, Result, StmtKey, Store};
 use crate::ide::{Language, MAX_SOURCE_BYTES};
 
 pub enum PracticeReceipt {
@@ -34,14 +34,7 @@ impl Store {
         let id = format!("practice-{}", URL_SAFE_NO_PAD.encode(digest.finalize()));
         let lang = language_id(language);
         let bytes = source.as_bytes();
-        let statement = match &self.practice_insert {
-            Some(statement) => statement.clone(),
-            None => {
-                let statement = self.client.prepare(PRACTICE_INSERT)?;
-                self.practice_insert = Some(statement.clone());
-                statement
-            }
-        };
+        let statement = self.prepare_cached(StmtKey::PracticeInsert, PRACTICE_INSERT)?;
         let receipt = self.client.query_one(
             &statement,
             &[&id, &owner, &problem, &revision, &bytes, &lang],

@@ -1,8 +1,6 @@
 use std::fmt::Write;
 
-use postgres::IsolationLevel;
-
-use super::{assignment_grades, AssignmentReport, Principal, Result, Role, Store};
+use super::{decode_learner_report_at, AssignmentReport, Principal, Result, Role, Store};
 use crate::classroom::{
     analyze, ClassroomAggregate, ClassroomAnalysis, ClassroomProblem, Counts, EnrollmentCounts,
     InsightProvider,
@@ -61,39 +59,105 @@ impl Store {
         assignment_id: Option<&str>,
         mut visit: impl FnMut(AssignmentReport),
     ) -> Result<bool> {
-        if principal.role() != Role::Teacher {
+        if principal.role() != Role::Teacher
+            || class_id.is_empty()
+            || class_id.contains('\0')
+            || assignment_id.is_some_and(|id| id.contains('\0'))
+        {
             return Ok(false);
         }
-        let mut tx = self
-            .client
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()?;
-        let rows = tx.query(
-            "SELECT assignment_id, problem_id, revision, deadline, students
-            FROM public.codenexus_v2_assignments WHERE class_id=$1 AND $2=ANY(teachers)
-            AND ($3::text IS NULL OR assignment_id=$3) ORDER BY assignment_id COLLATE \"C\"",
-            &[&class_id, &principal.id(), &assignment_id],
+        let system_error = serde_json::to_value(RunResult::SystemError)?;
+        // Aggregate every matching assignment and its frozen student roster in a single snapshot query.
+        let rows = self.client.query(
+            "WITH target_assignments AS (
+                 SELECT assignment_id, problem_id, revision, deadline, students,
+                        row_number() OVER (ORDER BY assignment_id COLLATE \"C\") AS assignment_order
+                 FROM public.codenexus_v2_assignments
+                 WHERE class_id = $1 AND $2 = ANY(teachers)
+                   AND ($3::text IS NULL OR assignment_id = $3)
+             ), enrolled AS (
+                 SELECT ta.assignment_order, ta.assignment_id, ta.problem_id, ta.revision, ta.deadline,
+                        student.id AS learner_id, student.roster_order
+                 FROM target_assignments AS ta
+                 LEFT JOIN LATERAL unnest(ta.students) WITH ORDINALITY AS student(id, roster_order) ON true
+             ), attempts AS (
+                 SELECT submission.assignment_id, submission.id, submission.learner_id,
+                        submission.received_at, task.result,
+                        CASE WHEN task.result IS NULL OR task.result = '\"system_error\"'::jsonb THEN NULL
+                             WHEN task.result = '\"accepted\"'::jsonb THEN 10000
+                             ELSE coalesce(task.partial_score, 0) END AS score_basis_points,
+                        submission.received_at <= ta.deadline AS on_time
+                 FROM target_assignments AS ta
+                 JOIN public.codenexus_v2_submissions AS submission
+                   ON submission.class_id = $1
+                  AND submission.assignment_id = ta.assignment_id
+                  AND submission.learner_id = ANY(ta.students)
+                 JOIN LATERAL (
+                     SELECT result, partial_score FROM public.codenexus_v2_tasks
+                     WHERE submission.language = 'python3' AND submission_id = submission.id
+                     UNION ALL
+                     SELECT result, partial_score FROM public.codenexus_v2_cpp_tasks
+                     WHERE submission.language = 'cpp' AND submission_id = submission.id
+                     LIMIT 1
+                 ) AS task ON true
+             ), activity AS (
+                 SELECT assignment_id, learner_id,
+                        bool_or(result IS NULL) AS has_pending,
+                        bool_or(result IS NOT DISTINCT FROM $4) AS has_system_error
+                 FROM attempts GROUP BY assignment_id, learner_id
+             ), best AS (
+                 SELECT DISTINCT ON (assignment_id, learner_id, on_time)
+                        assignment_id, learner_id, on_time, id, received_at, result, score_basis_points
+                 FROM attempts
+                 WHERE result IS NOT NULL AND result <> $4
+                 ORDER BY assignment_id, learner_id, on_time, score_basis_points DESC, received_at, id COLLATE \"C\"
+             )
+             SELECT e.assignment_id, e.problem_id, e.revision, e.deadline,
+                    e.learner_id, activity.learner_id IS NOT NULL,
+                    COALESCE(activity.has_pending, false),
+                    COALESCE(activity.has_system_error, false),
+                    on_time.id, on_time.received_at, on_time.result, on_time.score_basis_points,
+                    late.id, late.received_at, late.result, late.score_basis_points
+             FROM enrolled AS e
+             LEFT JOIN activity
+               ON activity.assignment_id = e.assignment_id AND activity.learner_id = e.learner_id
+             LEFT JOIN best AS on_time
+               ON on_time.assignment_id = e.assignment_id AND on_time.learner_id = e.learner_id AND on_time.on_time
+             LEFT JOIN best AS late
+               ON late.assignment_id = e.assignment_id AND late.learner_id = e.learner_id AND NOT late.on_time
+             ORDER BY e.assignment_order, e.roster_order",
+            &[&class_id, &principal.id(), &assignment_id, &system_error],
         )?;
-        let matched = !rows.is_empty();
-        for row in rows {
-            let assignment_id: &str = row.get("assignment_id");
-            let deadline = row.get("deadline");
-            let students: Vec<&str> = row.get("students");
-            let learners =
-                assignment_grades(&mut tx, class_id, assignment_id, deadline, &students)?;
-            visit(AssignmentReport {
-                class_id: class_id.to_owned(),
-                assignment_id: assignment_id.to_owned(),
-                problem_id: row.get("problem_id"),
-                revision: row.get("revision"),
-                deadline,
-                learners,
-            });
+        if rows.is_empty() {
+            return Ok(false);
         }
-        tx.commit()?;
-        Ok(matched)
+        let mut current: Option<AssignmentReport> = None;
+        for row in &rows {
+            let row_assignment_id: &str = row.get(0);
+            if current
+                .as_ref()
+                .is_some_and(|report| report.assignment_id != row_assignment_id)
+            {
+                if let Some(report) = current.take() {
+                    visit(report);
+                }
+            }
+            let report = current.get_or_insert_with(|| AssignmentReport {
+                class_id: class_id.to_owned(),
+                assignment_id: row_assignment_id.to_owned(),
+                problem_id: row.get(1),
+                revision: row.get(2),
+                deadline: row.get(3),
+                learners: Vec::new(),
+            });
+            if row.get::<_, Option<&str>>(4).is_some() {
+                report.learners.push(decode_learner_report_at(row, 4)?);
+            }
+        }
+        if let Some(report) = current {
+            visit(report);
+        }
+        Ok(true)
     }
 
     /// Tags come from the assigned revision. Only judged outcomes contribute
@@ -104,7 +168,12 @@ impl Store {
         class_id: &str,
         assignment_id: &str,
     ) -> Result<Option<ClassroomAggregate>> {
-        if principal.role() != Role::Teacher {
+        if principal.role() != Role::Teacher
+            || class_id.is_empty()
+            || class_id.contains('\0')
+            || assignment_id.is_empty()
+            || assignment_id.contains('\0')
+        {
             return Ok(None);
         }
         let row = self.client.query_opt(

@@ -12,3 +12,10 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_saved_problems (
     PRIMARY KEY (owner, list_key, problem_id),
     FOREIGN KEY (owner, list_key) REFERENCES public.codenexus_v2_personal_lists (owner, list_key) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_personal_lists_owner_c
+    ON public.codenexus_v2_personal_lists (owner, list_key COLLATE "C") INCLUDE (title)
+    WHERE list_key <> '';
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_saved_problems_shelf_c
+    ON public.codenexus_v2_saved_problems (owner, list_key, problem_id COLLATE "C");

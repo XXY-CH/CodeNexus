@@ -2,13 +2,67 @@ use postgres::IsolationLevel;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Result, RunResult, Store};
+use super::{Result, RunResult, StmtKey, Store};
 use crate::ide::FormalSubmission;
 use crate::identity::{Principal, Role};
 use crate::judging::SubmissionContext;
 use crate::roster::{ClassLabel, RosterSnapshot};
 
 mod reporting;
+
+const MY_ASSIGNMENTS_STUDENT_SQL: &str = "SELECT class_id, assignment_id, problem_id, revision, deadline
+ FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY(students)
+   AND homework_id IS NULL
+   AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
+ ORDER BY assignment_id COLLATE \"C\" LIMIT $4";
+
+const MY_ASSIGNMENTS_TEACHER_SQL: &str = "SELECT class_id, assignment_id, problem_id, revision, deadline
+ FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY(teachers)
+   AND homework_id IS NULL
+   AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
+ ORDER BY assignment_id COLLATE \"C\" LIMIT $4";
+
+const ASSIGNMENT_DETAIL_STUDENT_SQL: &str = "SELECT class_id, assignment_id, problem_id, revision, deadline
+ FROM public.codenexus_v2_assignments WHERE class_id = $1 AND assignment_id = $2
+   AND $3 = ANY(students)";
+
+const ASSIGNMENT_DETAIL_TEACHER_SQL: &str = "SELECT class_id, assignment_id, problem_id, revision, deadline
+ FROM public.codenexus_v2_assignments WHERE class_id = $1 AND assignment_id = $2
+   AND $3 = ANY(teachers)";
+
+const ASSIGNMENT_SUBMISSION_HISTORY_SQL: &str = "SELECT s.id, s.received_at, s.problem_id, s.revision, s.language,
+        'assignment'::text,
+        CASE WHEN s.id IS NULL THEN NULL
+             WHEN s.result IS NOT NULL THEN 'finished'
+             WHEN s.lease_until > statement_timestamp() THEN 'running'
+             ELSE 'queued' END,
+        s.result, s.partial_score
+ FROM public.codenexus_v2_assignments a
+ LEFT JOIN LATERAL (
+     SELECT sub.id, sub.received_at, sub.problem_id, sub.revision, sub.language,
+            t.result, t.lease_until, t.partial_score
+     FROM (
+         SELECT id, received_at, problem_id, revision, language
+         FROM public.codenexus_v2_submissions
+         WHERE learner_id = $4 AND class_id = a.class_id AND assignment_id = a.assignment_id
+           AND ($6::bigint IS NULL OR (received_at, id COLLATE \"C\") < ($6, $7::text))
+         ORDER BY received_at DESC, id COLLATE \"C\" DESC
+         LIMIT $5
+     ) sub
+     JOIN LATERAL (
+         SELECT result, lease_until, partial_score FROM public.codenexus_v2_tasks
+         WHERE sub.language = 'python3' AND submission_id = sub.id
+         UNION ALL
+         SELECT result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks
+         WHERE sub.language = 'cpp' AND submission_id = sub.id
+         LIMIT 1
+     ) t ON true
+     ORDER BY sub.received_at DESC, sub.id COLLATE \"C\" DESC
+ ) s ON true
+ WHERE a.class_id = $1 AND a.assignment_id = $2
+   AND (($8 AND $3 = ANY(a.teachers)) OR (NOT $8 AND $3 = ANY(a.students)))
+   AND $4 = ANY(a.students)
+ ORDER BY s.received_at DESC, s.id COLLATE \"C\" DESC";
 
 #[derive(Clone, Copy)]
 pub struct AssignmentDefinition<'a> {
@@ -124,8 +178,11 @@ impl Store {
             .class_id(class)
             .ok_or(AssignmentPublishError::ClassNotFound)?;
         if assignment.assignment_id.trim().is_empty()
+            || assignment.assignment_id.contains('\0')
             || assignment.problem_id.trim().is_empty()
+            || assignment.problem_id.contains('\0')
             || assignment.revision.trim().is_empty()
+            || assignment.revision.contains('\0')
         {
             return Err(AssignmentPublishError::Invalid.into());
         }
@@ -250,16 +307,25 @@ impl Store {
         if !(1..=100).contains(&limit) {
             return Err("assignment limit must be 1..100".into());
         }
-        let sql = format!(
-            "SELECT class_id, assignment_id, problem_id, revision, deadline
-            FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY({})
-              AND homework_id IS NULL
-              AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
-            ORDER BY assignment_id COLLATE \"C\" LIMIT $4",
-            member_column(principal)
-        );
+        if after.is_some_and(|v| v.contains('\0')) {
+            return Err("invalid assignment cursor".into());
+        }
+        if class_id.is_empty() || class_id.contains('\0') {
+            return Ok(AssignmentPage {
+                assignments: Vec::new(),
+                next: None,
+            });
+        }
+        let stmt = match principal.role() {
+            Role::Teacher => {
+                self.prepare_cached(StmtKey::MyAssignmentsTeacher, MY_ASSIGNMENTS_TEACHER_SQL)?
+            }
+            Role::Student => {
+                self.prepare_cached(StmtKey::MyAssignmentsStudent, MY_ASSIGNMENTS_STUDENT_SQL)?
+            }
+        };
         let rows = self.client.query(
-            &sql,
+            &stmt,
             &[&class_id, &principal.id(), &after, &(i64::from(limit) + 1)],
         )?;
         let more = rows.len() > usize::from(limit);
@@ -281,15 +347,26 @@ impl Store {
         class_id: &str,
         assignment_id: &str,
     ) -> Result<Option<AssignmentDetail>> {
-        let sql = format!(
-            "SELECT class_id, assignment_id, problem_id, revision, deadline
-            FROM public.codenexus_v2_assignments WHERE class_id = $1 AND assignment_id = $2
-              AND $3 = ANY({})",
-            member_column(principal)
-        );
+        if class_id.is_empty()
+            || class_id.contains('\0')
+            || assignment_id.is_empty()
+            || assignment_id.contains('\0')
+        {
+            return Ok(None);
+        }
+        let stmt = match principal.role() {
+            Role::Teacher => self.prepare_cached(
+                StmtKey::AssignmentDetailTeacher,
+                ASSIGNMENT_DETAIL_TEACHER_SQL,
+            )?,
+            Role::Student => self.prepare_cached(
+                StmtKey::AssignmentDetailStudent,
+                ASSIGNMENT_DETAIL_STUDENT_SQL,
+            )?,
+        };
         Ok(self
             .client
-            .query_opt(&sql, &[&class_id, &assignment_id, &principal.id()])?
+            .query_opt(&stmt, &[&class_id, &assignment_id, &principal.id()])?
             .as_ref()
             .map(AssignmentDetail::from_row))
     }
@@ -301,21 +378,62 @@ impl Store {
         class_id: &str,
         assignment_id: &str,
     ) -> Result<Option<LearnerAssignmentReport>> {
-        if principal.role() != Role::Student {
+        if principal.role() != Role::Student
+            || class_id.is_empty()
+            || class_id.contains('\0')
+            || assignment_id.is_empty()
+            || assignment_id.contains('\0')
+        {
             return Ok(None);
         }
-        let Some(assignment) = self.assignment_detail(principal, class_id, assignment_id)? else {
-            return Ok(None);
-        };
-        let students = [principal.id()];
-        let mut grades = assignment_grades(
-            &mut self.client,
-            class_id,
-            assignment_id,
-            assignment.deadline,
-            &students,
+        let system_error = serde_json::to_value(RunResult::SystemError)?;
+        let row = self.client.query_opt(
+            "WITH target AS (
+                 SELECT class_id, assignment_id, deadline
+                 FROM public.codenexus_v2_assignments
+                 WHERE class_id = $1 AND assignment_id = $2 AND $3 = ANY(students)
+             ), attempts AS (
+                 SELECT submission.id, submission.received_at, task.result,
+                        CASE WHEN task.result IS NULL OR task.result = '\"system_error\"'::jsonb THEN NULL
+                             WHEN task.result = '\"accepted\"'::jsonb THEN 10000
+                             ELSE coalesce(task.partial_score, 0) END AS score_basis_points,
+                        submission.received_at <= target.deadline AS on_time
+                 FROM target
+                 JOIN public.codenexus_v2_submissions AS submission
+                   ON submission.class_id = target.class_id
+                  AND submission.assignment_id = target.assignment_id
+                  AND submission.learner_id = $3
+                 JOIN LATERAL (
+                     SELECT result, partial_score FROM public.codenexus_v2_tasks
+                     WHERE submission.language = 'python3' AND submission_id = submission.id
+                     UNION ALL
+                     SELECT result, partial_score FROM public.codenexus_v2_cpp_tasks
+                     WHERE submission.language = 'cpp' AND submission_id = submission.id
+                     LIMIT 1
+                 ) AS task ON true
+             ), activity AS (
+                 SELECT bool_or(result IS NULL) AS has_pending,
+                        bool_or(result IS NOT DISTINCT FROM $4) AS has_system_error
+                 FROM attempts HAVING count(*) > 0
+             ), best AS (
+                 SELECT DISTINCT ON (on_time)
+                        on_time, id, received_at, result, score_basis_points
+                 FROM attempts
+                 WHERE result IS NOT NULL AND result <> $4
+                 ORDER BY on_time, score_basis_points DESC, received_at, id COLLATE \"C\"
+             )
+             SELECT $3::text, activity.has_pending IS NOT NULL,
+                    COALESCE(activity.has_pending, false),
+                    COALESCE(activity.has_system_error, false),
+                    on_time.id, on_time.received_at, on_time.result, on_time.score_basis_points,
+                    late.id, late.received_at, late.result, late.score_basis_points
+             FROM target
+             LEFT JOIN activity ON true
+             LEFT JOIN best AS on_time ON on_time.on_time
+             LEFT JOIN best AS late ON NOT late.on_time",
+            &[&class_id, &assignment_id, &principal.id(), &system_error],
         )?;
-        Ok(grades.pop())
+        row.as_ref().map(decode_learner_report).transpose()
     }
 
     /// Discover every attempt for one enrolled learner, including those absent
@@ -329,26 +447,53 @@ impl Store {
         before: Option<&super::HistoryCursor>,
         limit: u16,
     ) -> Result<Option<super::HistoryPage>> {
-        if principal.role() == Role::Student && principal.id() != learner_id {
-            return Ok(None);
+        if !(1..=100).contains(&limit) {
+            return Err("history limit must be 1..100".into());
         }
-        let sql = format!(
-            "SELECT 1 FROM public.codenexus_v2_assignments WHERE class_id=$1
-            AND assignment_id=$2 AND $3=ANY({}) AND $4=ANY(students)",
-            member_column(principal)
-        );
-        if self
-            .client
-            .query_opt(
-                &sql,
-                &[&class_id, &assignment_id, &principal.id(), &learner_id],
-            )?
-            .is_none()
+        if before.is_some_and(|c| c.submission_id.contains('\0')) {
+            return Err("invalid history cursor".into());
+        }
+        if (principal.role() == Role::Student && principal.id() != learner_id)
+            || class_id.is_empty()
+            || class_id.contains('\0')
+            || assignment_id.is_empty()
+            || assignment_id.contains('\0')
+            || learner_id.is_empty()
+            || learner_id.contains('\0')
         {
             return Ok(None);
         }
-        self.learner_history(learner_id, Some((class_id, assignment_id)), before, limit)
-            .map(Some)
+        let count = i64::from(limit) + 1;
+        let is_teacher = principal.role() == Role::Teacher;
+        let before_at = before.map(|c| c.received_at);
+        let before_id = before.map(|c| c.submission_id.as_str());
+        let stmt = self.prepare_cached(
+            StmtKey::AssignmentSubmissionHistory,
+            ASSIGNMENT_SUBMISSION_HISTORY_SQL,
+        )?;
+        let rows = self.client.query(
+            &stmt,
+            &[
+                &class_id,
+                &assignment_id,
+                &principal.id(),
+                &learner_id,
+                &count,
+                &before_at,
+                &before_id,
+                &is_teacher,
+            ],
+        )?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        if rows[0].get::<_, Option<&str>>(0).is_none() {
+            return Ok(Some(super::HistoryPage {
+                entries: Vec::new(),
+                next: None,
+            }));
+        }
+        super::history::decode_history_rows(rows, limit).map(Some)
     }
 
     /// Only teachers in this assignment's publication snapshot can read a submission's source.
@@ -359,7 +504,14 @@ impl Store {
         assignment_id: &str,
         submission_id: &str,
     ) -> Result<Option<AssignmentSubmissionSource>> {
-        if principal.role() != Role::Teacher {
+        if principal.role() != Role::Teacher
+            || class_id.is_empty()
+            || class_id.contains('\0')
+            || assignment_id.is_empty()
+            || assignment_id.contains('\0')
+            || submission_id.is_empty()
+            || submission_id.contains('\0')
+        {
             return Ok(None);
         }
         let row = self.client.query_opt(
@@ -398,70 +550,102 @@ impl Store {
     }
 }
 
-fn member_column(principal: &Principal) -> &'static str {
-    match principal.role() {
-        Role::Teacher => "teachers",
-        Role::Student => "students",
-    }
-}
-
-pub(super) fn assignment_grades(
+pub(super) fn assignment_grades_batch(
     client: &mut impl postgres::GenericClient,
     class_id: &str,
-    assignment_id: &str,
-    deadline: i64,
+    assignments: &[(&str, i64)],
     students: &[&str],
-) -> Result<Vec<LearnerAssignmentReport>> {
+) -> Result<Vec<Vec<LearnerAssignmentReport>>> {
+    if assignments.is_empty() {
+        return Ok(Vec::new());
+    }
+    if students.is_empty() {
+        return Ok((0..assignments.len()).map(|_| Vec::new()).collect());
+    }
+    let assignment_ids: Vec<&str> = assignments.iter().map(|(id, _)| *id).collect();
+    let deadlines: Vec<i64> = assignments.iter().map(|(_, d)| *d).collect();
     let system_error = serde_json::to_value(RunResult::SystemError)?;
     let rows = client.query(
-        "WITH attempts AS (
-                 SELECT submission.id, submission.learner_id, submission.received_at,
-                        task.result, task.score_basis_points, submission.received_at <= $3 AS on_time
-                 FROM public.codenexus_v2_submissions AS submission
-                 JOIN public.codenexus_v2_all_tasks AS task ON task.submission_id = submission.id
-                 WHERE submission.class_id = $1 AND submission.assignment_id = $2
-                       AND submission.learner_id = ANY($5::text[])
-             ), activity AS (
-                 SELECT learner_id, bool_or(result IS NULL) AS has_pending,
-                        bool_or(result IS NOT DISTINCT FROM $4) AS has_system_error
-                 FROM attempts GROUP BY learner_id
-             ), best AS (
-                 SELECT DISTINCT ON (learner_id, on_time)
-                        learner_id, on_time, id, received_at, result, score_basis_points
-                 FROM attempts
-                 WHERE result IS NOT NULL AND result <> $4
-                 ORDER BY learner_id, on_time, score_basis_points DESC, received_at, id COLLATE \"C\"
-             )
-             SELECT student.id, activity.learner_id IS NOT NULL,
-                    COALESCE(activity.has_pending, false),
-                    COALESCE(activity.has_system_error, false),
-                    on_time.id, on_time.received_at, on_time.result, on_time.score_basis_points,
-                    late.id, late.received_at, late.result, late.score_basis_points
-             FROM unnest($5::text[]) WITH ORDINALITY AS student(id, roster_order)
-             LEFT JOIN activity ON activity.learner_id = student.id
-             LEFT JOIN best AS on_time ON on_time.learner_id = student.id AND on_time.on_time
-             LEFT JOIN best AS late ON late.learner_id = student.id AND NOT late.on_time
-             ORDER BY student.roster_order",
-        &[
-            &class_id,
-            &assignment_id,
-            &deadline,
-            &system_error,
-            &students,
-        ],
+        "WITH target_assignments AS (
+             SELECT assignment_id, deadline, ord AS assignment_order
+             FROM unnest($2::text[], $3::bigint[]) WITH ORDINALITY AS a(assignment_id, deadline, ord)
+         ), attempts AS (
+             SELECT submission.assignment_id, submission.id, submission.learner_id,
+                    submission.received_at, task.result,
+                    CASE WHEN task.result IS NULL OR task.result = '\"system_error\"'::jsonb THEN NULL
+                         WHEN task.result = '\"accepted\"'::jsonb THEN 10000
+                         ELSE coalesce(task.partial_score, 0) END AS score_basis_points,
+                    submission.received_at <= ta.deadline AS on_time
+             FROM target_assignments AS ta
+             JOIN public.codenexus_v2_submissions AS submission
+               ON submission.class_id = $1
+              AND submission.assignment_id = ta.assignment_id
+              AND submission.learner_id = ANY($5::text[])
+             JOIN LATERAL (
+                 SELECT result, partial_score FROM public.codenexus_v2_tasks
+                 WHERE submission.language = 'python3' AND submission_id = submission.id
+                 UNION ALL
+                 SELECT result, partial_score FROM public.codenexus_v2_cpp_tasks
+                 WHERE submission.language = 'cpp' AND submission_id = submission.id
+                 LIMIT 1
+             ) AS task ON true
+         ), activity AS (
+             SELECT assignment_id, learner_id,
+                    bool_or(result IS NULL) AS has_pending,
+                    bool_or(result IS NOT DISTINCT FROM $4) AS has_system_error
+             FROM attempts GROUP BY assignment_id, learner_id
+         ), best AS (
+             SELECT DISTINCT ON (assignment_id, learner_id, on_time)
+                    assignment_id, learner_id, on_time, id, received_at, result, score_basis_points
+             FROM attempts
+             WHERE result IS NOT NULL AND result <> $4
+             ORDER BY assignment_id, learner_id, on_time, score_basis_points DESC, received_at, id COLLATE \"C\"
+         )
+         SELECT student.id, activity.learner_id IS NOT NULL,
+                COALESCE(activity.has_pending, false),
+                COALESCE(activity.has_system_error, false),
+                on_time.id, on_time.received_at, on_time.result, on_time.score_basis_points,
+                late.id, late.received_at, late.result, late.score_basis_points
+         FROM target_assignments AS ta
+         CROSS JOIN unnest($5::text[]) WITH ORDINALITY AS student(id, roster_order)
+         LEFT JOIN activity
+           ON activity.assignment_id = ta.assignment_id AND activity.learner_id = student.id
+         LEFT JOIN best AS on_time
+           ON on_time.assignment_id = ta.assignment_id AND on_time.learner_id = student.id AND on_time.on_time
+         LEFT JOIN best AS late
+           ON late.assignment_id = ta.assignment_id AND late.learner_id = student.id AND NOT late.on_time
+         ORDER BY ta.assignment_order, student.roster_order",
+        &[&class_id, &assignment_ids, &deadlines, &system_error, &students],
     )?;
-    rows.iter()
-        .map(|row| {
-            Ok(LearnerAssignmentReport {
-                learner_id: row.get(0),
-                has_submission: row.get(1),
-                has_pending: row.get(2),
-                has_system_error: row.get(3),
-                on_time: grade(row, 4)?,
-                late: grade(row, 8)?,
-            })
-        })
-        .collect()
+    let mut grouped = Vec::with_capacity(assignments.len());
+    let mut iter = rows.iter();
+    for _ in 0..assignments.len() {
+        let mut group = Vec::with_capacity(students.len());
+        for _ in 0..students.len() {
+            let row = iter.next().ok_or("missing batched learner grade row")?;
+            group.push(decode_learner_report(row)?);
+        }
+        grouped.push(group);
+    }
+    Ok(grouped)
+}
+
+pub(super) fn decode_learner_report_at(
+    row: &postgres::Row,
+    offset: usize,
+) -> Result<LearnerAssignmentReport> {
+    Ok(LearnerAssignmentReport {
+        learner_id: row.get(offset),
+        has_submission: row.get(offset + 1),
+        has_pending: row.get(offset + 2),
+        has_system_error: row.get(offset + 3),
+        on_time: grade(row, offset + 4)?,
+        late: grade(row, offset + 8)?,
+    })
+}
+
+fn decode_learner_report(row: &postgres::Row) -> Result<LearnerAssignmentReport> {
+    decode_learner_report_at(row, 0)
 }
 
 fn grade(row: &postgres::Row, column: usize) -> Result<Option<AssignmentGrade>> {

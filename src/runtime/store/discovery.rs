@@ -2,8 +2,42 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::{catalog::entry, CatalogPage, Principal, Result, Store};
+use super::{catalog::entry, CatalogPage, Principal, Result, StmtKey, Store};
 use crate::progression::Difficulty;
+
+const CATALOG_PAGE_SQL: &str = "SELECT problem_id,revision,title,difficulty,tags FROM public.codenexus_v2_visible_catalog catalog
+ WHERE ($1::text IS NULL OR problem_id COLLATE \"C\">$1)
+   AND ($2::text IS NULL OR tags @> ARRAY[$2::text])
+   AND ($3::text IS NULL OR difficulty=$3)
+   AND ($4::text IS NULL OR problem_id=$4)
+   AND ($5::text IS NULL OR strpos(lower(title),lower($5))>0)
+   AND ($6::boolean IS NULL OR $6=EXISTS (
+        SELECT 1 FROM public.codenexus_v2_practice_evidence e
+        WHERE e.problem_id=catalog.problem_id AND e.owner=$8))
+   AND ($7::boolean IS NULL OR $7=EXISTS (
+        SELECT 1 FROM public.codenexus_v2_practice_evidence e
+        WHERE e.problem_id=catalog.problem_id AND e.owner=$8 AND e.solved))
+ ORDER BY problem_id COLLATE \"C\" LIMIT $9";
+
+const PUBLIC_SOLVED_BY_DIFFICULTY_SQL: &str = "SELECT c.difficulty, count(*) FROM (
+     SELECT DISTINCT e.problem_id FROM public.codenexus_v2_practice_evidence e
+     WHERE e.owner=$1 AND e.solved
+ ) solved JOIN public.codenexus_v2_visible_catalog c USING (problem_id)
+ GROUP BY c.difficulty";
+
+/// Escape SQL LIKE metacharacters (`\`, `%`, `_`) so untrusted search terms
+/// match literally when used with `ESCAPE '\'`.
+#[allow(dead_code)]
+pub(crate) fn escape_like_literal(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,20 +97,39 @@ impl Store {
             (Some(PracticeProgress::Solved), None) => (None, Some(true)),
             (Some(_), Some(_)) => return Err("choose either progress or solved".into()),
         };
+        if filter.after.as_deref().is_some_and(|v| v.contains('\0')) {
+            return Err("invalid catalog cursor".into());
+        }
+        if [
+            filter.tag.as_deref(),
+            filter.problem_id.as_deref(),
+            filter.title.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| v.contains('\0') || v.len() > 1024)
+        {
+            return Ok(CatalogPage {
+                problems: Vec::new(),
+                next: None,
+            });
+        }
         let difficulty = serde_json::to_value(filter.difficulty)?;
+        let stmt = self.prepare_cached(StmtKey::CatalogPage, CATALOG_PAGE_SQL)?;
         let rows = self.client.query(
-            "SELECT problem_id,revision,title,difficulty,tags FROM public.codenexus_v2_visible_catalog catalog
-             WHERE ($1::text IS NULL OR problem_id COLLATE \"C\">$1) AND ($2::text IS NULL OR $2=ANY(tags))
-               AND ($3::text IS NULL OR difficulty=$3) AND ($4::text IS NULL OR problem_id=$4)
-               AND ($5::text IS NULL OR strpos(lower(title),lower($5))>0)
-               AND ($6::boolean IS NULL OR $6=EXISTS (
-                    SELECT 1 FROM public.codenexus_v2_practice_evidence e
-                    WHERE e.problem_id=catalog.problem_id AND e.owner=$8))
-               AND ($7::boolean IS NULL OR $7=EXISTS (
-                    SELECT 1 FROM public.codenexus_v2_practice_evidence e
-                    WHERE e.problem_id=catalog.problem_id AND e.owner=$8 AND e.solved))
-             ORDER BY problem_id COLLATE \"C\" LIMIT $9",
-            &[&filter.after,&filter.tag,&difficulty.as_str(),&filter.problem_id,&filter.title,&attempted,&solved,&owner,&(i64::from(limit)+1)])?;
+            &stmt,
+            &[
+                &filter.after,
+                &filter.tag,
+                &difficulty.as_str(),
+                &filter.problem_id,
+                &filter.title,
+                &attempted,
+                &solved,
+                &owner,
+                &(i64::from(limit) + 1),
+            ],
+        )?;
         catalog_page_from_rows(&rows, limit)
     }
 
@@ -86,14 +139,11 @@ impl Store {
         &mut self,
         viewer: &Principal,
     ) -> Result<BTreeMap<String, i64>> {
-        let rows = self.client.query(
-            "SELECT c.difficulty, count(*) FROM (
-                 SELECT DISTINCT e.problem_id FROM public.codenexus_v2_practice_evidence e
-                 WHERE e.owner=$1 AND e.solved
-             ) solved JOIN public.codenexus_v2_visible_catalog c USING (problem_id)
-             GROUP BY c.difficulty",
-            &[&viewer.id()],
+        let stmt = self.prepare_cached(
+            StmtKey::PublicSolvedByDifficulty,
+            PUBLIC_SOLVED_BY_DIFFICULTY_SQL,
         )?;
+        let rows = self.client.query(&stmt, &[&viewer.id()])?;
         Ok(rows
             .into_iter()
             .map(|row| (row.get(0), row.get(1)))

@@ -1,7 +1,27 @@
-use super::{ExecutionLimits, Principal, Result, Store, SubmissionContext};
+use super::{ExecutionLimits, Principal, Result, StmtKey, Store, SubmissionContext};
 use crate::ide::{
     run_public_sample, AuthorizedProblem, JobReceipt, Language, PublicSample, PublicSampleJob,
 };
+
+const SAMPLE_RESULT_SQL: &str =
+    "SELECT feedback FROM public.codenexus_v2_sample_results WHERE job_id=$1 AND owner_id=$2";
+
+const COMPILATION_DIAGNOSTIC_SQL: &str = "SELECT d.message, d.truncated
+ FROM public.codenexus_v2_submissions s
+ JOIN LATERAL (
+     SELECT attempt, result FROM public.codenexus_v2_tasks
+     WHERE s.language='python3' AND submission_id=s.id
+     UNION ALL
+     SELECT attempt, result FROM public.codenexus_v2_cpp_tasks
+     WHERE s.language='cpp' AND submission_id=s.id
+     LIMIT 1
+ ) t ON true
+ JOIN public.codenexus_v2_compile_diagnostics d
+   ON d.submission_id=s.id AND d.attempt=t.attempt
+ LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=s.contest_id
+ WHERE s.id=$1 AND s.learner_id=$2 AND t.result='\"compilation_error\"'::jsonb
+   AND (NOT $3 OR s.contest_id IS NULL OR (extract(epoch from statement_timestamp()) >= c.ends_at
+        AND (c.freeze_at IS NULL OR c.unfrozen)))";
 
 pub struct SampleRequest<'a> {
     pub problem_id: &'a str,
@@ -29,7 +49,9 @@ impl Store {
         enabled: &[Language],
         request: SampleRequest<'_>,
     ) -> Result<Option<PreparedSample>> {
-        let Some(detail) = self.scoped_problem(principal, scope, request.problem_id)? else {
+        let Some((detail, checker, interactor)) =
+            self.scoped_problem_with_judge(principal, scope, request.problem_id)?
+        else {
             return Ok(None);
         };
         if detail.entry.revision != request.revision {
@@ -60,16 +82,11 @@ impl Store {
             request.source,
             request.sample_id,
         )?;
-        let row = self.client.query_one(
-            "SELECT checker_source,interactor_source FROM public.codenexus_v2_problem_versions
-             WHERE problem_id=$1 AND revision=$2",
-            &[&request.problem_id, &request.revision],
-        )?;
         Ok(Some(PreparedSample {
             job,
             limits: detail.limits,
-            checker: row.get(0),
-            interactor: row.get(1),
+            checker,
+            interactor,
         }))
     }
 }
@@ -153,7 +170,11 @@ impl Store {
         principal: &Principal,
         job_id: &str,
     ) -> Result<Option<crate::runtime::runner::SampleExecution>> {
-        let row = self.client.query_opt("SELECT feedback FROM public.codenexus_v2_sample_results WHERE job_id=$1 AND owner_id=$2", &[&job_id, &principal.id()])?;
+        if job_id.is_empty() || job_id.contains('\0') {
+            return Ok(None);
+        }
+        let stmt = self.prepare_cached(StmtKey::SampleResult, SAMPLE_RESULT_SQL)?;
+        let row = self.client.query_opt(&stmt, &[&job_id, &principal.id()])?;
         row.map(|row| Ok(serde_json::from_slice(row.get::<_, &[u8]>(0))?))
             .transpose()
     }
@@ -184,14 +205,15 @@ impl Store {
         submission_id: &str,
         respect_contest_visibility: bool,
     ) -> Result<Option<crate::runtime::runner::TextPreview>> {
-        let row = self.client.query_opt("SELECT d.message,d.truncated FROM public.codenexus_v2_compile_diagnostics d
-            JOIN public.codenexus_v2_all_tasks t USING(submission_id,attempt)
-            JOIN public.codenexus_v2_submissions s ON s.id=t.submission_id
-            LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=s.contest_id
-            WHERE d.submission_id=$1 AND s.learner_id=$2 AND t.result='\"compilation_error\"'::jsonb
-                AND (NOT $3 OR s.contest_id IS NULL OR (extract(epoch from statement_timestamp()) >= c.ends_at
-                    AND (c.freeze_at IS NULL OR c.unfrozen)))",
-            &[&submission_id, &principal.id(), &respect_contest_visibility])?;
+        if submission_id.is_empty() || submission_id.contains('\0') {
+            return Ok(None);
+        }
+        let stmt =
+            self.prepare_cached(StmtKey::CompilationDiagnostic, COMPILATION_DIAGNOSTIC_SQL)?;
+        let row = self.client.query_opt(
+            &stmt,
+            &[&submission_id, &principal.id(), &respect_contest_visibility],
+        )?;
         row.map(|r| {
             Ok(crate::runtime::runner::TextPreview {
                 text: String::from_utf8(r.get(0))?,

@@ -192,45 +192,67 @@ impl Store {
             }
             members.students.sort_unstable();
             members.teachers.sort_unstable();
-            for (position, problem) in (1_i16..).zip(definition.problems.iter()) {
-                if let Err(error) = super::catalog::authorize_problem_binding(
-                    &mut tx,
-                    actor,
-                    &problem.problem_id,
-                    &problem.revision,
-                ) {
-                    if error.is::<super::catalog::ProblemBindingUnavailable>() {
-                        return Err(Error::ProblemNotFound.into());
-                    }
-                    return Err(error);
+            let bindings: Vec<_> = definition
+                .problems
+                .iter()
+                .map(|problem| (problem.problem_id.as_str(), problem.revision.as_str()))
+                .collect();
+            if let Err(error) =
+                super::catalog::authorize_problem_bindings(&mut tx, actor, &bindings)
+            {
+                if error.is::<super::catalog::ProblemBindingUnavailable>() {
+                    return Err(Error::ProblemNotFound.into());
                 }
-                loop {
+                return Err(error);
+            }
+            let problem_ids: Vec<&str> = definition
+                .problems
+                .iter()
+                .map(|p| p.problem_id.as_str())
+                .collect();
+            let revisions: Vec<&str> = definition
+                .problems
+                .iter()
+                .map(|p| p.revision.as_str())
+                .collect();
+            let positions: Vec<i16> = (1_i16..=i16::try_from(definition.problems.len())?).collect();
+            loop {
+                let mut ids = Vec::with_capacity(definition.problems.len());
+                for _ in 0..definition.problems.len() {
                     let mut random = [0; 16];
                     OsRng.try_fill_bytes(&mut random)?;
-                    let id = format!("homework-question-{}", URL_SAFE_NO_PAD.encode(random));
-                    let inserted = tx.execute(
-                        "INSERT INTO public.codenexus_v2_assignments
-                             (class_id, assignment_id, problem_id, revision, deadline, students,
-                              teachers, homework_id, homework_position, allow_late)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                         ON CONFLICT (class_id, assignment_id) DO NOTHING",
-                        &[
-                            &class_id,
-                            &id,
-                            &problem.problem_id,
-                            &problem.revision,
-                            &definition.deadline,
-                            &members.students,
-                            &members.teachers,
-                            &homework_id,
-                            &position,
-                            &definition.allow_late,
-                        ],
-                    )?;
-                    if inserted == 1 {
-                        break;
-                    }
+                    ids.push(format!("homework-question-{}", URL_SAFE_NO_PAD.encode(random)));
                 }
+                let inserted = tx.execute(
+                    "INSERT INTO public.codenexus_v2_assignments
+                         (class_id, assignment_id, problem_id, revision, deadline, students,
+                          teachers, homework_id, homework_position, allow_late)
+                     SELECT $1, q.id, q.problem_id, q.revision, $5, $6, $7, $8, q.pos, $9
+                     FROM unnest($2::text[], $3::text[], $4::text[], $10::smallint[])
+                          AS q(id, problem_id, revision, pos)
+                     ON CONFLICT (class_id, assignment_id) DO NOTHING",
+                    &[
+                        &class_id,
+                        &ids,
+                        &problem_ids,
+                        &revisions,
+                        &definition.deadline,
+                        &members.students,
+                        &members.teachers,
+                        &homework_id,
+                        &definition.allow_late,
+                        &positions,
+                    ],
+                )?;
+                if usize::try_from(inserted)? == definition.problems.len() {
+                    break;
+                }
+                // Roll back any partial batch on the improbable 128-bit ID collision before retrying.
+                tx.execute(
+                    "DELETE FROM public.codenexus_v2_assignments
+                     WHERE class_id = $1 AND homework_id = $2",
+                    &[&class_id, &homework_id],
+                )?;
             }
             tx.execute(
                 "UPDATE public.codenexus_v2_homework SET students = $3, teachers = $4
@@ -280,7 +302,12 @@ impl Store {
         class_id: &str,
         homework_id: &str,
     ) -> Result<Option<Vec<LearnerAssignmentReport>>> {
-        if actor.role() != Role::Student {
+        if actor.role() != Role::Student
+            || class_id.is_empty()
+            || class_id.contains('\0')
+            || homework_id.is_empty()
+            || homework_id.contains('\0')
+        {
             return Ok(None);
         }
         let mut tx = self
@@ -292,15 +319,15 @@ impl Store {
         let Some((homework, _)) = load(&mut tx, actor, class_id, homework_id)? else {
             return Ok(None);
         };
-        let mut reports = Vec::with_capacity(homework.questions.len());
-        for question in homework.questions {
-            let mut rows = super::teaching::assignment_grades(
-                &mut tx,
-                class_id,
-                &question.assignment_id,
-                homework.definition.deadline,
-                &[actor.id()],
-            )?;
+        let targets: Vec<(&str, i64)> = homework
+            .questions
+            .iter()
+            .map(|q| (q.assignment_id.as_str(), homework.definition.deadline))
+            .collect();
+        let batched =
+            super::teaching::assignment_grades_batch(&mut tx, class_id, &targets, &[actor.id()])?;
+        let mut reports = Vec::with_capacity(batched.len());
+        for mut rows in batched {
             reports.push(rows.pop().ok_or("missing enrolled learner grade")?);
         }
         tx.commit()?;
@@ -313,7 +340,12 @@ impl Store {
         class_id: &str,
         homework_id: &str,
     ) -> Result<Option<Vec<AssignmentReport>>> {
-        if actor.role() != Role::Teacher {
+        if actor.role() != Role::Teacher
+            || class_id.is_empty()
+            || class_id.contains('\0')
+            || homework_id.is_empty()
+            || homework_id.contains('\0')
+        {
             return Ok(None);
         }
         let mut tx = self
@@ -326,19 +358,20 @@ impl Store {
             return Ok(None);
         };
         let students: Vec<_> = students.iter().map(String::as_str).collect();
+        let targets: Vec<(&str, i64)> = homework
+            .questions
+            .iter()
+            .map(|q| (q.assignment_id.as_str(), homework.definition.deadline))
+            .collect();
+        let batched =
+            super::teaching::assignment_grades_batch(&mut tx, class_id, &targets, &students)?;
         let mut reports = Vec::with_capacity(homework.questions.len());
-        for (question, problem) in homework
+        for ((question, problem), learners) in homework
             .questions
             .into_iter()
             .zip(homework.definition.problems)
+            .zip(batched)
         {
-            let learners = super::teaching::assignment_grades(
-                &mut tx,
-                class_id,
-                &question.assignment_id,
-                homework.definition.deadline,
-                &students,
-            )?;
             reports.push(AssignmentReport {
                 class_id: class_id.into(),
                 assignment_id: question.assignment_id,

@@ -2,10 +2,18 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use super::{Result, Store};
+use super::{Result, StmtKey, Store};
 use crate::ide::FormalSubmission;
 use crate::identity::{Principal, Role};
 use crate::judging::SubmissionContext;
+
+const REGISTER_CONTEST_SQL: &str =
+    "INSERT INTO public.codenexus_v2_contest_registrations (contest_id, learner_id)
+     SELECT contest_id, $2 FROM public.codenexus_v2_contests
+     WHERE contest_id = $1 AND EXTRACT(EPOCH FROM statement_timestamp()) >= registration_opens_at
+       AND EXTRACT(EPOCH FROM statement_timestamp()) < COALESCE(registration_closes_at, ends_at)
+       AND public.codenexus_v2_contest_eligible(contest_id, eligibility_policy IS NULL, $2)
+     ON CONFLICT (contest_id, learner_id) DO NOTHING";
 
 mod directory;
 mod eligibility;
@@ -109,6 +117,8 @@ impl Store {
             return Err("contest publication requires an authenticated teacher".into());
         }
         if contest.contest_id.trim().is_empty()
+            || contest.contest_id.len() > 256
+            || contest.contest_id.contains('\0')
             || contest.starts_at < 0
             || contest.ends_at <= contest.starts_at
             || contest.ends_at > i64::MAX / MICROS_PER_SECOND
@@ -117,7 +127,7 @@ impl Store {
             })
             || options
                 .title
-                .is_some_and(|t| t.trim().is_empty() || t.len() > 256)
+                .is_some_and(|t| t.trim().is_empty() || t.len() > 256 || t.contains('\0'))
             || options.registration_opens_at < 0
             || options.registration_closes_at.unwrap_or(contest.ends_at)
                 <= options.registration_opens_at
@@ -132,7 +142,9 @@ impl Store {
         let mut requested_problems = BTreeSet::new();
         for problem in contest.problems {
             if problem.problem_id.trim().is_empty()
+                || problem.problem_id.contains('\0')
                 || problem.revision.trim().is_empty()
+                || problem.revision.contains('\0')
                 || !requested_problems.insert(problem.problem_id)
             {
                 return Err(ContestError::Invalid(
@@ -167,13 +179,12 @@ impl Store {
         )?;
         if inserted == 1 {
             eligibility.snapshot(&mut transaction, principal, contest.contest_id)?;
-            for problem in contest.problems {
-                super::catalog::authorize_problem_binding(
-                    &mut transaction,
-                    principal,
-                    problem.problem_id,
-                    problem.revision,
-                )
+            let bindings: Vec<_> = contest
+                .problems
+                .iter()
+                .map(|problem| (problem.problem_id, problem.revision))
+                .collect();
+            super::catalog::authorize_problem_bindings(&mut transaction, principal, &bindings)
                 .map_err(|error| {
                     if error.is::<super::catalog::ProblemBindingUnavailable>() {
                         ContestError::AccessDenied(
@@ -184,12 +195,15 @@ impl Store {
                         error
                     }
                 })?;
-                transaction.execute(
-                    "INSERT INTO public.codenexus_v2_contest_problems
-                         (contest_id, problem_id, revision) VALUES ($1, $2, $3)",
-                    &[&contest.contest_id, &problem.problem_id, &problem.revision],
-                )?;
-            }
+            let problem_ids: Vec<_> = contest.problems.iter().map(|p| p.problem_id).collect();
+            let revisions: Vec<_> = contest.problems.iter().map(|p| p.revision).collect();
+            transaction.execute(
+                "INSERT INTO public.codenexus_v2_contest_problems
+                     (contest_id, problem_id, revision)
+                 SELECT $1, problem_id, revision
+                 FROM unnest($2::text[], $3::text[]) AS t(problem_id, revision)",
+                &[&contest.contest_id, &problem_ids, &revisions],
+            )?;
         } else {
             let identical: bool = transaction
                 .query_one(
@@ -234,17 +248,18 @@ impl Store {
         if principal.role() != Role::Student {
             return Err("contest registration requires an authenticated student".into());
         }
-        let mut transaction = self.client.transaction()?;
-        transaction.execute(
-            "INSERT INTO public.codenexus_v2_contest_registrations (contest_id, learner_id)
-             SELECT contest_id, $2 FROM public.codenexus_v2_contests
-             WHERE contest_id = $1 AND EXTRACT(EPOCH FROM statement_timestamp()) >= registration_opens_at
-               AND EXTRACT(EPOCH FROM statement_timestamp()) < COALESCE(registration_closes_at, ends_at)
-               AND public.codenexus_v2_contest_eligible(contest_id, eligibility_policy IS NULL, $2)
-             ON CONFLICT (contest_id, learner_id) DO NOTHING",
-            &[&contest_id, &principal.id()],
-        )?;
-        if transaction
+        if contest_id.is_empty() || contest_id.contains('\0') {
+            return Err(ContestError::Conflict("contest registration is unavailable").into());
+        }
+        let stmt = self.prepare_cached(StmtKey::RegisterContest, REGISTER_CONTEST_SQL)?;
+        let inserted = self.client.execute(&stmt, &[&contest_id, &principal.id()])?;
+        if inserted == 1 {
+            return Ok(());
+        }
+        // Only issue a second read when no row was inserted (idempotent retry,
+        // concurrent winner, closed window, or ineligible learner).
+        if self
+            .client
             .query_opt(
                 "SELECT 1 FROM public.codenexus_v2_active_contest_registrations
                  WHERE contest_id = $1 AND learner_id = $2",
@@ -254,7 +269,6 @@ impl Store {
         {
             return Err(ContestError::Conflict("contest registration is unavailable").into());
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -309,6 +323,12 @@ impl Store {
     pub fn unfreeze_contest(&mut self, principal: &Principal, contest_id: &str) -> Result<()> {
         if principal.role() != Role::Teacher {
             return Err("only the contest organizer can unfreeze the scoreboard".into());
+        }
+        if contest_id.is_empty() || contest_id.contains('\0') {
+            return Err(ContestError::Conflict(
+                "only the organizer of an ended contest can unfreeze its scoreboard",
+            )
+            .into());
         }
         let updated = self.client.execute(
             "UPDATE public.codenexus_v2_contests SET unfrozen = true

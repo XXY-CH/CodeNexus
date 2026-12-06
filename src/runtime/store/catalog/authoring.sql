@@ -72,7 +72,8 @@ CREATE OR REPLACE VIEW public.codenexus_v2_visible_catalog AS
     UNION ALL
     SELECT a.problem_id, v.revision, v.title, v.statement, v.difficulty, v.tags, v.samples
     FROM public.codenexus_v2_problem_authors a CROSS JOIN LATERAL (
-        SELECT s.* FROM public.codenexus_v2_problem_statements s
+        SELECT s.revision, s.title, s.statement, s.difficulty, s.tags, s.samples
+        FROM public.codenexus_v2_problem_statements s
         WHERE s.problem_id=a.problem_id AND s.public_at <= statement_timestamp()
         ORDER BY s.public_at DESC, s.publication_order DESC LIMIT 1
     ) v;
@@ -86,3 +87,17 @@ CREATE OR REPLACE VIEW public.codenexus_v2_scoped_statements AS
     WHERE NOT EXISTS (SELECT 1 FROM public.codenexus_v2_problem_authors a WHERE a.problem_id=c.problem_id)
       AND NOT EXISTS (SELECT 1 FROM public.codenexus_v2_problem_statements s
                       WHERE s.problem_id=c.problem_id AND s.revision=c.revision);
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_teacher_problems_c
+    ON public.codenexus_v2_problem_authors (teacher_id, problem_id COLLATE "C");
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_problem_authors_id_c
+    ON public.codenexus_v2_problem_authors (problem_id COLLATE "C");
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_problem_statements_tags
+    ON public.codenexus_v2_problem_statements USING gin (tags)
+    WHERE public_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_problem_statements_difficulty
+    ON public.codenexus_v2_problem_statements (difficulty, problem_id COLLATE "C")
+    WHERE public_at IS NOT NULL;

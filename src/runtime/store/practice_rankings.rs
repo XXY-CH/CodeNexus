@@ -1,6 +1,28 @@
 use serde::Serialize;
 
-use super::{Principal, Result, Store};
+use super::{Principal, Result, StmtKey, Store};
+
+const PRACTICE_RANKINGS_SQL: &str = r#"WITH distinct_solves AS (
+    SELECT DISTINCT n.account_id, n.display_name, e.problem_id
+    FROM public.codenexus_v2_practice_ranking_names n
+    JOIN public.codenexus_v2_accounts a ON a.id=n.account_id AND a.enabled
+    JOIN public.codenexus_v2_practice_evidence e ON e.owner=n.account_id AND e.solved
+), scores AS (
+    SELECT d.account_id, d.display_name, count(*) AS solved
+    FROM distinct_solves d
+    WHERE EXISTS (
+        SELECT 1 FROM public.codenexus_v2_visible_catalog c
+        WHERE c.problem_id=d.problem_id
+    )
+    GROUP BY d.account_id, d.display_name
+)
+SELECT rank() OVER (ORDER BY solved DESC) AS rank, display_name, solved
+FROM scores
+ORDER BY solved DESC, display_name COLLATE "C", account_id COLLATE "C"
+LIMIT $2 OFFSET $1"#;
+
+const RANKING_PREFERENCES_SQL: &str =
+    "SELECT display_name FROM public.codenexus_v2_practice_ranking_names WHERE account_id=$1";
 
 #[derive(Debug, Serialize)]
 pub struct PracticeRankingEntry {
@@ -25,21 +47,10 @@ impl Store {
         if !(0..=i64::MAX - 100).contains(&offset) || !(1..=100).contains(&limit) {
             return Err("invalid practice rankings page".into());
         }
-        let rows = self.client.query(
-            r#"WITH scores AS (
-                SELECT n.account_id, n.display_name, count(DISTINCT e.problem_id) AS solved
-                FROM public.codenexus_v2_practice_ranking_names n
-                JOIN public.codenexus_v2_accounts a ON a.id=n.account_id AND a.enabled
-                JOIN public.codenexus_v2_practice_evidence e ON e.owner=n.account_id AND e.solved
-                JOIN public.codenexus_v2_visible_catalog c ON c.problem_id=e.problem_id
-                GROUP BY n.account_id, n.display_name
-            )
-            SELECT rank() OVER (ORDER BY solved DESC) AS rank, display_name, solved
-            FROM scores
-            ORDER BY solved DESC, display_name COLLATE "C", account_id COLLATE "C"
-            LIMIT $2 OFFSET $1"#,
-            &[&offset, &(i64::from(limit) + 1)],
-        )?;
+        let stmt = self.prepare_cached(StmtKey::PracticeRankings, PRACTICE_RANKINGS_SQL)?;
+        let rows = self
+            .client
+            .query(&stmt, &[&offset, &(i64::from(limit) + 1)])?;
         let next_offset = (rows.len() > usize::from(limit)).then_some(offset + i64::from(limit));
         let entries = rows
             .iter()
@@ -57,10 +68,11 @@ impl Store {
     }
 
     pub fn ranking_preferences(&mut self, viewer: &Principal) -> Result<RankingPreferences> {
-        let display_name = self.client.query_opt(
-            "SELECT display_name FROM public.codenexus_v2_practice_ranking_names WHERE account_id=$1",
-            &[&viewer.id()],
-        )?.map(|row| row.get("display_name"));
+        let stmt = self.prepare_cached(StmtKey::RankingPreferences, RANKING_PREFERENCES_SQL)?;
+        let display_name = self
+            .client
+            .query_opt(&stmt, &[&viewer.id()])?
+            .map(|row| row.get("display_name"));
         Ok(RankingPreferences { display_name })
     }
 

@@ -1,8 +1,34 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand_core::{OsRng, RngCore};
 
-use super::{language_id, practice, Principal, Result, Store};
+use super::{language_id, practice, Principal, Result, StmtKey, Store};
 use crate::{ide::Language, identity::Role};
+
+const SUBMIT_ASSIGNMENT_SQL: &str = "WITH eligible AS (
+    SELECT class_id, assignment_id, problem_id, revision,
+           floor(extract(epoch FROM statement_timestamp()))::bigint AS received_at,
+           allow_late, deadline
+    FROM public.codenexus_v2_assignments
+    WHERE class_id = $1 AND assignment_id = $2 AND $3 = ANY(students)
+ ), inserted AS (
+    INSERT INTO public.codenexus_v2_submissions
+        (class_id, assignment_id, learner_id, assignment_request_key, language,
+         source, id, problem_id, revision, received_at)
+    SELECT class_id, assignment_id, $3, $4, $5, $6, $7, problem_id, revision, received_at
+    FROM eligible
+    WHERE (allow_late OR received_at <= deadline)
+      AND public.codenexus_v2_language_enabled($5)
+    ON CONFLICT (class_id, assignment_id, learner_id, assignment_request_key)
+        WHERE assignment_request_key IS NOT NULL DO NOTHING
+    RETURNING id, language
+ ), python_tasks AS (
+     INSERT INTO public.codenexus_v2_tasks (submission_id)
+     SELECT id FROM inserted WHERE language = 'python3'
+ ), cpp_tasks AS (
+     INSERT INTO public.codenexus_v2_cpp_tasks (submission_id)
+     SELECT id FROM inserted WHERE language = 'cpp'
+ ) SELECT EXISTS (SELECT FROM inserted),
+          EXISTS (SELECT FROM eligible WHERE NOT allow_late AND received_at > deadline)";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AssignmentReceipt {
@@ -48,34 +74,8 @@ impl Store {
             &source.as_bytes(),
             &id,
         ];
-        let inserted = self.client.query_one(
-            "WITH eligible AS (
-                SELECT class_id, assignment_id, problem_id, revision,
-                       floor(extract(epoch FROM statement_timestamp()))::bigint AS received_at,
-                       allow_late, deadline
-                FROM public.codenexus_v2_assignments
-                WHERE class_id = $1 AND assignment_id = $2 AND $3 = ANY(students)
-             ), inserted AS (
-                INSERT INTO public.codenexus_v2_submissions
-                    (class_id, assignment_id, learner_id, assignment_request_key, language,
-                     source, id, problem_id, revision, received_at)
-                SELECT class_id, assignment_id, $3, $4, $5, $6, $7, problem_id, revision, received_at
-                FROM eligible
-                WHERE (allow_late OR received_at <= deadline)
-                  AND public.codenexus_v2_language_enabled($5)
-                ON CONFLICT (class_id, assignment_id, learner_id, assignment_request_key)
-                    WHERE assignment_request_key IS NOT NULL DO NOTHING
-                RETURNING id, language
-             ), python_tasks AS (
-                 INSERT INTO public.codenexus_v2_tasks (submission_id)
-                 SELECT id FROM inserted WHERE language = 'python3'
-             ), cpp_tasks AS (
-                 INSERT INTO public.codenexus_v2_cpp_tasks (submission_id)
-                 SELECT id FROM inserted WHERE language = 'cpp'
-             ) SELECT EXISTS (SELECT FROM inserted),
-                      EXISTS (SELECT FROM eligible WHERE NOT allow_late AND received_at > deadline)",
-            params,
-        )?;
+        let stmt = self.prepare_cached(StmtKey::SubmitAssignment, SUBMIT_ASSIGNMENT_SQL)?;
+        let inserted = self.client.query_one(&stmt, params)?;
         if inserted.get(0) {
             return Ok(AssignmentReceipt::Queued(id));
         }

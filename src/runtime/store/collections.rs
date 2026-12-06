@@ -1,6 +1,15 @@
 use serde::Serialize;
 
-use super::{discovery::catalog_page_from_rows, CatalogPage, Principal, Result, Store};
+use super::{discovery::catalog_page_from_rows, CatalogPage, Principal, Result, StmtKey, Store};
+
+const MY_PROBLEM_LISTS_SQL: &str = "SELECT list_key,title FROM public.codenexus_v2_personal_lists
+ WHERE owner=$1 AND list_key<>'' AND ($2::text IS NULL OR list_key COLLATE \"C\">$2)
+ ORDER BY list_key COLLATE \"C\" LIMIT $3";
+
+const SAVED_PROBLEMS_SQL: &str = "SELECT p.problem_id,p.revision,p.title,p.difficulty,p.tags
+ FROM public.codenexus_v2_saved_problems i JOIN public.codenexus_v2_visible_catalog p USING (problem_id)
+ WHERE i.owner=$1 AND i.list_key=$2 AND ($3::text IS NULL OR i.problem_id COLLATE \"C\">$3)
+ ORDER BY i.problem_id COLLATE \"C\" LIMIT $4";
 
 #[derive(Clone, Copy)]
 pub enum ProblemShelf<'a> {
@@ -79,12 +88,12 @@ impl Store {
         after: Option<&str>,
         limit: u16,
     ) -> Result<PersonalListsPage> {
-        let rows = self.client.query(
-            "SELECT list_key,title FROM public.codenexus_v2_personal_lists
-            WHERE owner=$1 AND list_key<>'' AND ($2::text IS NULL OR list_key COLLATE \"C\">$2)
-            ORDER BY list_key COLLATE \"C\" LIMIT $3",
-            &[&viewer.id(), &after, &page_limit(limit)?],
-        )?;
+        if after.is_some_and(|v| v.contains('\0')) {
+            return Err("invalid list cursor".into());
+        }
+        let page = page_limit(limit)?;
+        let stmt = self.prepare_cached(StmtKey::MyProblemLists, MY_PROBLEM_LISTS_SQL)?;
+        let rows = self.client.query(&stmt, &[&viewer.id(), &after, &page])?;
         let more = rows.len() > usize::from(limit);
         let lists: Vec<_> = rows
             .into_iter()
@@ -106,6 +115,9 @@ impl Store {
         problem_id: &str,
     ) -> Result<bool> {
         let key = shelf.key()?;
+        if problem_id.is_empty() || problem_id.contains('\0') {
+            return Ok(false);
+        }
         let mut tx = self.client.transaction()?;
         if matches!(shelf, ProblemShelf::Favorites) {
             tx.execute(
@@ -136,7 +148,11 @@ impl Store {
         shelf: ProblemShelf<'_>,
         problem_id: &str,
     ) -> Result<()> {
-        self.client.execute("DELETE FROM public.codenexus_v2_saved_problems WHERE owner=$1 AND list_key=$2 AND problem_id=$3", &[&viewer.id(), &shelf.key()?, &problem_id])?;
+        let key = shelf.key()?;
+        if problem_id.contains('\0') {
+            return Ok(());
+        }
+        self.client.execute("DELETE FROM public.codenexus_v2_saved_problems WHERE owner=$1 AND list_key=$2 AND problem_id=$3", &[&viewer.id(), &key, &problem_id])?;
         Ok(())
     }
 
@@ -148,10 +164,15 @@ impl Store {
         after: Option<&str>,
         limit: u16,
     ) -> Result<CatalogPage> {
-        let rows = self.client.query("SELECT p.problem_id,p.revision,p.title,p.difficulty,p.tags
-            FROM public.codenexus_v2_saved_problems i JOIN public.codenexus_v2_visible_catalog p USING (problem_id)
-            WHERE i.owner=$1 AND i.list_key=$2 AND ($3::text IS NULL OR i.problem_id COLLATE \"C\">$3)
-            ORDER BY i.problem_id COLLATE \"C\" LIMIT $4", &[&viewer.id(), &shelf.key()?, &after, &page_limit(limit)?])?;
+        let key = shelf.key()?;
+        if after.is_some_and(|v| v.contains('\0')) {
+            return Err("invalid list cursor".into());
+        }
+        let page = page_limit(limit)?;
+        let stmt = self.prepare_cached(StmtKey::SavedProblems, SAVED_PROBLEMS_SQL)?;
+        let rows = self
+            .client
+            .query(&stmt, &[&viewer.id(), &key, &after, &page])?;
         catalog_page_from_rows(&rows, limit)
     }
 }

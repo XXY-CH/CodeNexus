@@ -1,4 +1,8 @@
-use postgres::{Client, IsolationLevel, NoTls, Transaction};
+use std::net::IpAddr;
+use std::time::Duration;
+
+use postgres::config::{Host, SslMode};
+use postgres::{Client, IsolationLevel, NoTls, Statement, Transaction};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -84,11 +88,56 @@ fn validate_judge_cases(cases: &[TestCase]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum StmtKey {
+    Status = 0,
+    StatusBatch,
+    ClaimPython,
+    ClaimCpp,
+    ClaimDetail,
+    ClaimCase,
+    RenewPython,
+    RenewCpp,
+    PracticeInsert,
+    PracticeBatch,
+    PracticeReplay,
+    SubmitAssignment,
+    SubmitContest,
+    PublicProblem,
+    CatalogPage,
+    PublicSolvedByDifficulty,
+    PracticeRankings,
+    RankingPreferences,
+    HistoryOwn,
+    HistoryOwnBefore,
+    HistoryAssignment,
+    HistoryAssignmentBefore,
+    OwnSubmissionSource,
+    OwnJudgeDetails,
+    SampleResult,
+    CompilationDiagnostic,
+    MyProblemLists,
+    SavedProblems,
+    Contests,
+    ContestInfo,
+    ContestProblems,
+    LegacyHistoryPage,
+    MyAssignmentsStudent,
+    MyAssignmentsTeacher,
+    AssignmentDetailStudent,
+    AssignmentDetailTeacher,
+    AssignmentSubmissionHistory,
+    RegisterContest,
+}
+
+impl StmtKey {
+    const COUNT: usize = 38;
+}
+
 pub struct Store {
     client: Client,
     standings: standings::StandingsCache,
-    practice_insert: Option<postgres::Statement>,
-    practice_batch: Option<postgres::Statement>,
+    statements: [Option<Statement>; StmtKey::COUNT],
 }
 
 pub struct Claim {
@@ -128,13 +177,6 @@ fn limits_from_row(row: &postgres::Row) -> Result<ExecutionLimits> {
     )
 }
 
-fn task_table(language: Language) -> &'static str {
-    match language {
-        Language::Python3 => "public.codenexus_v2_tasks",
-        Language::Cpp => "public.codenexus_v2_cpp_tasks",
-    }
-}
-
 fn language_id(language: Language) -> &'static str {
     match language {
         Language::Python3 => "python3",
@@ -142,14 +184,263 @@ fn language_id(language: Language) -> &'static str {
     }
 }
 
+const INSERT_PYTHON_TASK_SQL: &str =
+    "INSERT INTO public.codenexus_v2_tasks (submission_id) VALUES ($1)";
+const INSERT_CPP_TASK_SQL: &str =
+    "INSERT INTO public.codenexus_v2_cpp_tasks (submission_id) VALUES ($1)";
+
+const CLAIM_PYTHON_SQL: &str = "WITH next_task AS (
+     SELECT submission_id FROM public.codenexus_v2_tasks
+     WHERE result IS NULL
+       AND (lease_until IS NULL OR lease_until <= statement_timestamp())
+     ORDER BY queued_at, submission_id
+     LIMIT 1 FOR UPDATE SKIP LOCKED
+ )
+ UPDATE public.codenexus_v2_tasks AS task
+ SET attempt = task.attempt + 1,
+     lease_until = clock_timestamp() + $1::integer * INTERVAL '1 second'
+ FROM next_task
+ WHERE task.submission_id = next_task.submission_id
+ RETURNING task.submission_id, task.attempt";
+
+const CLAIM_CPP_SQL: &str = "WITH next_task AS (
+     SELECT submission_id FROM public.codenexus_v2_cpp_tasks
+     WHERE result IS NULL
+       AND (lease_until IS NULL OR lease_until <= statement_timestamp())
+     ORDER BY queued_at, submission_id
+     LIMIT 1 FOR UPDATE SKIP LOCKED
+ )
+ UPDATE public.codenexus_v2_cpp_tasks AS task
+ SET attempt = task.attempt + 1,
+     lease_until = clock_timestamp() + $1::integer * INTERVAL '1 second'
+ FROM next_task
+ WHERE task.submission_id = next_task.submission_id
+ RETURNING task.submission_id, task.attempt";
+
+const CLAIM_DETAIL_SQL: &str = "SELECT submission.source, version.problem_id, version.revision, version.case_count,
+        version.time_limit_ms, version.memory_limit_mib, version.subtasks,
+        version.checker_source, version.interactor_source
+ FROM public.codenexus_v2_submissions AS submission
+ JOIN public.codenexus_v2_problem_versions AS version
+   ON version.problem_id = submission.problem_id
+  AND version.revision = COALESCE(submission.judge_revision, submission.revision)
+ WHERE submission.id = $1";
+
+const CLAIM_CASE_SQL: &str = "SELECT payload FROM public.codenexus_v2_judge_cases
+ WHERE problem_id = $1 AND revision = $2 AND case_index = $3";
+
+const FINISH_LOCK_PYTHON_SQL: &str = "SELECT attempt, result, partial_score FROM public.codenexus_v2_tasks
+ WHERE submission_id = $1 FOR UPDATE";
+const FINISH_LOCK_CPP_SQL: &str = "SELECT attempt, result, partial_score FROM public.codenexus_v2_cpp_tasks
+ WHERE submission_id = $1 FOR UPDATE";
+
+const FINISH_UPDATE_PYTHON_SQL: &str = "UPDATE public.codenexus_v2_tasks SET result = $3, lease_until = NULL, partial_score=$4
+ WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
+   AND lease_until > clock_timestamp()";
+const FINISH_UPDATE_CPP_SQL: &str = "UPDATE public.codenexus_v2_cpp_tasks SET result = $3, lease_until = NULL, partial_score=$4
+ WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
+   AND lease_until > clock_timestamp()";
+
+const RENEW_PYTHON_SQL: &str = "UPDATE public.codenexus_v2_tasks
+ SET lease_until = GREATEST(lease_until,
+     clock_timestamp() + $3::integer * INTERVAL '1 second')
+ WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
+   AND lease_until > clock_timestamp()";
+
+const RENEW_CPP_SQL: &str = "UPDATE public.codenexus_v2_cpp_tasks
+ SET lease_until = GREATEST(lease_until,
+     clock_timestamp() + $3::integer * INTERVAL '1 second')
+ WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
+   AND lease_until > clock_timestamp()";
+
+const STATUS_SQL: &str = "SELECT submission.id, submission.problem_id, submission.revision,
+        CASE WHEN task.result IS NOT NULL THEN 'finished'
+             WHEN task.lease_until > statement_timestamp() THEN 'running'
+             ELSE 'queued' END,
+        task.result, task.partial_score
+ FROM public.codenexus_v2_submissions AS submission
+ JOIN LATERAL (
+     SELECT result, lease_until, partial_score FROM public.codenexus_v2_tasks
+     WHERE submission.language = 'python3' AND submission_id = submission.id
+     UNION ALL
+     SELECT result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks
+     WHERE submission.language = 'cpp' AND submission_id = submission.id
+     LIMIT 1
+ ) AS task ON true
+ WHERE submission.id = $1 AND submission.learner_id = $2";
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<IpAddr>()
+        .is_ok_and(|addr| addr.is_loopback())
+}
+
+/// Remove embedded userinfo passwords and libpq `password=...` tokens from a
+/// PostgreSQL connection string or error message before logging or returning it.
+pub fn redact_database_url(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = &rest[scheme_pos + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#', ' ', '\t', '\r', '\n'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            output.push_str(&rest[..scheme_pos + 3]);
+            output.push_str("[redacted]@");
+            output.push_str(&authority[at_pos + 1..]);
+            rest = &after_scheme[authority_end..];
+        } else {
+            output.push_str(&rest[..scheme_pos + 3 + authority_end]);
+            rest = &after_scheme[authority_end..];
+        }
+    }
+    output.push_str(rest);
+    redact_kv_passwords(&output)
+}
+
+fn redact_kv_passwords(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("password") {
+        let start = cursor + rel;
+        let after_key = start + "password".len();
+        let boundary_ok = start == 0
+            || matches!(
+                bytes[start - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'?' | b'&' | b';' | b',' | b'('
+            );
+        let mut eq_pos = after_key;
+        while eq_pos < bytes.len() && matches!(bytes[eq_pos], b' ' | b'\t') {
+            eq_pos += 1;
+        }
+        if !boundary_ok || eq_pos >= bytes.len() || bytes[eq_pos] != b'=' {
+            out.push_str(&input[cursor..after_key]);
+            cursor = after_key;
+            continue;
+        }
+        let mut val_start = eq_pos + 1;
+        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        out.push_str(&input[cursor..val_start]);
+        out.push_str("[redacted]");
+        let mut val_end = val_start;
+        if val_end < bytes.len() && bytes[val_end] == b'\'' {
+            val_end += 1;
+            while val_end < bytes.len() {
+                if bytes[val_end] == b'\\' {
+                    val_end += 1;
+                    if let Some(ch) = input[val_end..].chars().next() {
+                        val_end += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[val_end] == b'\'' {
+                    val_end += 1;
+                    break;
+                }
+                val_end += 1;
+            }
+        } else {
+            while val_end < bytes.len()
+                && !matches!(
+                    bytes[val_end],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'&' | b';' | b')'
+                )
+            {
+                val_end += 1;
+            }
+        }
+        cursor = val_end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+pub(super) fn parse_database_config(
+    url: &str,
+    default_connect_timeout: Duration,
+    allow_insecure_remote: bool,
+) -> Result<postgres::Config> {
+    if url.trim().is_empty() || url.contains('\0') {
+        return Err("invalid PostgreSQL connection configuration".into());
+    }
+    let mut config: postgres::Config = url
+        .parse()
+        .map_err(|_| "invalid PostgreSQL connection configuration")?;
+    if !matches!(config.get_ssl_mode(), SslMode::Disable | SslMode::Prefer) {
+        return Err(
+            "PostgreSQL TLS (sslmode=require) is not supported by this NoTls build; route through a loopback TLS proxy/tunnel"
+                .into(),
+        );
+    }
+    let has_remote_tcp = config
+        .get_hosts()
+        .iter()
+        .any(|host| matches!(host, Host::Tcp(name) if !is_loopback_host(name)));
+    if has_remote_tcp && config.get_ssl_mode() != SslMode::Disable && !allow_insecure_remote {
+        return Err(
+            "refusing unencrypted NoTls connection to non-loopback PostgreSQL host; use a loopback TLS proxy/tunnel or set sslmode=disable / CODENEXUS_ALLOW_INSECURE_REMOTE_DB=1"
+                .into(),
+        );
+    }
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(default_connect_timeout);
+    }
+    config.keepalives(true);
+    config.keepalives_idle(Duration::from_secs(30));
+    Ok(config)
+}
+
+pub(super) fn connect_client(url: &str, default_connect_timeout: Duration) -> Result<Client> {
+    let allow_insecure_remote =
+        std::env::var("CODENEXUS_ALLOW_INSECURE_REMOTE_DB").ok().as_deref() == Some("1");
+    let config = parse_database_config(url, default_connect_timeout, allow_insecure_remote)?;
+    config
+        .connect(NoTls)
+        .map_err(|err| redact_database_url(&format!("database connection failed: {err}")).into())
+}
+
 impl Store {
-    pub fn connect(url: &str) -> Result<Self> {
-        Ok(Self {
-            client: Client::connect(url, NoTls)?,
+    fn from_client(client: Client) -> Self {
+        Self {
+            client,
             standings: standings::StandingsCache::default(),
-            practice_insert: None,
-            practice_batch: None,
-        })
+            statements: std::array::from_fn(|_| None),
+        }
+    }
+
+    pub(super) fn prepare_cached(
+        &mut self,
+        key: StmtKey,
+        sql: &'static str,
+    ) -> Result<Statement> {
+        let index = key as usize;
+        if let Some(statement) = &self.statements[index] {
+            return Ok(statement.clone());
+        }
+        let statement = self.client.prepare(sql)?;
+        self.statements[index] = Some(statement.clone());
+        Ok(statement)
+    }
+
+    pub fn connect(url: &str) -> Result<Self> {
+        Ok(Self::from_client(connect_client(
+            url,
+            Duration::from_secs(10),
+        )?))
     }
 
     pub fn init(&mut self) -> Result<()> {
@@ -172,6 +463,8 @@ impl Store {
         transaction.batch_execute(include_str!("store/practice_evidence.sql"))?;
         transaction.batch_execute(include_str!("store/practice_rankings.sql"))?;
         transaction.commit()?;
+        self.statements = std::array::from_fn(|_| None);
+        self.standings = standings::StandingsCache::default();
         Ok(())
     }
 
@@ -190,7 +483,11 @@ impl Store {
         subtasks: &[super::Subtask],
     ) -> Result<()> {
         super::subtasks::validate_subtasks(subtasks, cases.len())?;
-        if problem.trim().is_empty() || revision.trim().is_empty() {
+        if problem.trim().is_empty()
+            || revision.trim().is_empty()
+            || problem.contains('\0')
+            || revision.contains('\0')
+        {
             return Err("problem and revision are required".into());
         }
         if cases.is_empty() {
@@ -300,13 +597,11 @@ impl Store {
             params,
         )?;
         if inserted == 1 {
-            transaction.execute(
-                &format!(
-                    "INSERT INTO {} (submission_id) VALUES ($1)",
-                    task_table(language)
-                ),
-                &[&submission.id()],
-            )?;
+            let insert_task_sql = match language {
+                Language::Python3 => INSERT_PYTHON_TASK_SQL,
+                Language::Cpp => INSERT_CPP_TASK_SQL,
+            };
+            transaction.execute(insert_task_sql, &[&submission.id()])?;
         } else {
             let existing = transaction.query_opt(
                 "SELECT learner_id = $2 AND problem_id = $3 AND revision = $4
@@ -337,44 +632,21 @@ impl Store {
         if lease_secs <= 0 {
             return Err("lease duration must be positive".into());
         }
+        let claim_stmt = match language {
+            Language::Python3 => self.prepare_cached(StmtKey::ClaimPython, CLAIM_PYTHON_SQL)?,
+            Language::Cpp => self.prepare_cached(StmtKey::ClaimCpp, CLAIM_CPP_SQL)?,
+        };
+        let detail_stmt = self.prepare_cached(StmtKey::ClaimDetail, CLAIM_DETAIL_SQL)?;
         let mut transaction = self
             .client
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
-        let table = task_table(language);
-        let row = transaction.query_opt(
-            &format!(
-                "WITH next_task AS (
-                 SELECT submission_id FROM {table}
-                 WHERE result IS NULL
-                   AND (lease_until IS NULL OR lease_until <= statement_timestamp())
-                 ORDER BY queued_at, submission_id
-                 LIMIT 1 FOR UPDATE SKIP LOCKED
-             )
-             UPDATE {table} AS task
-             SET attempt = task.attempt + 1,
-                 lease_until = clock_timestamp() + $1::integer * INTERVAL '1 second'
-             FROM next_task
-             WHERE task.submission_id = next_task.submission_id
-             RETURNING task.submission_id, task.attempt"
-            ),
-            &[&lease_secs],
-        )?;
+        let row = transaction.query_opt(&claim_stmt, &[&lease_secs])?;
         let claim = if let Some(task) = row {
             let submission_id: String = task.get(0);
             // Read the effective revision after locking the task, using a fresh snapshot.
-            let row = transaction.query_one(
-                "SELECT submission.source, version.problem_id, version.revision, version.case_count,
-                        version.time_limit_ms, version.memory_limit_mib, version.subtasks,
-                        version.checker_source, version.interactor_source
-                 FROM public.codenexus_v2_submissions AS submission
-                 JOIN public.codenexus_v2_problem_versions AS version
-                   ON version.problem_id = submission.problem_id
-                  AND version.revision = COALESCE(submission.judge_revision, submission.revision)
-                 WHERE submission.id = $1",
-                &[&submission_id],
-            )?;
+            let row = transaction.query_one(&detail_stmt, &[&submission_id])?;
             let claim = Claim {
                 submission_id,
                 attempt: task.get(1),
@@ -401,9 +673,9 @@ impl Store {
         if index >= claim.case_count {
             return Err("test case index is outside the claimed revision".into());
         }
+        let stmt = self.prepare_cached(StmtKey::ClaimCase, CLAIM_CASE_SQL)?;
         let row = self.client.query_one(
-            "SELECT payload FROM public.codenexus_v2_judge_cases
-             WHERE problem_id = $1 AND revision = $2 AND case_index = $3",
+            &stmt,
             &[&claim.problem_id, &claim.revision, &i32::try_from(index)?],
         )?;
         Ok(serde_json::from_value(row.get(0))?)
@@ -494,15 +766,12 @@ impl Store {
         let failed = result == RunResult::SystemError;
         let result = serde_json::to_value(result)?;
         let mut transaction = self.client.transaction()?;
-        let table = task_table(claim.language);
+        let (lock_sql, update_sql) = match claim.language {
+            Language::Python3 => (FINISH_LOCK_PYTHON_SQL, FINISH_UPDATE_PYTHON_SQL),
+            Language::Cpp => (FINISH_LOCK_CPP_SQL, FINISH_UPDATE_CPP_SQL),
+        };
         // Check the database clock after acquiring the lock, so waiting cannot extend a lease.
-        let task = transaction.query_opt(
-            &format!(
-                "SELECT attempt, result, partial_score FROM {table}
-             WHERE submission_id = $1 FOR UPDATE"
-            ),
-            &[&claim.submission_id],
-        )?;
+        let task = transaction.query_opt(lock_sql, &[&claim.submission_id])?;
         let Some(task) = task else {
             return Ok(false);
         };
@@ -513,11 +782,7 @@ impl Store {
             return Ok(completed == result && task.get::<_, Option<i16>>(2) == partial);
         }
         let updated = transaction.execute(
-            &format!(
-                "UPDATE {table} SET result = $3, lease_until = NULL, partial_score=$4
-             WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
-               AND lease_until > clock_timestamp()"
-            ),
+            update_sql,
             &[&claim.submission_id, &claim.attempt, &result, &partial],
         )?;
         if let Some(message) = diagnostic.filter(|_| updated == 1).map(|d| d.preview()) {
@@ -550,44 +815,24 @@ impl Store {
         if lease_secs <= 0 {
             return Err("lease duration must be positive".into());
         }
-        let mut transaction = self.client.transaction()?;
-        let table = task_table(claim.language);
-        let task = transaction.query_opt(
-            &format!(
-                "SELECT submission_id FROM {table}
-             WHERE submission_id = $1 AND attempt = $2 AND result IS NULL FOR UPDATE"
-            ),
-            &[&claim.submission_id, &claim.attempt],
-        )?;
-        if task.is_none() {
-            return Ok(false);
-        }
-        let updated = transaction.execute(
-            &format!(
-                "UPDATE {table}
-             SET lease_until = GREATEST(lease_until,
-                 clock_timestamp() + $3::integer * INTERVAL '1 second')
-             WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
-               AND lease_until > clock_timestamp()"
-            ),
-            &[&claim.submission_id, &claim.attempt, &lease_secs],
-        )?;
-        transaction.commit()?;
+        let stmt = match claim.language {
+            Language::Python3 => self.prepare_cached(StmtKey::RenewPython, RENEW_PYTHON_SQL)?,
+            Language::Cpp => self.prepare_cached(StmtKey::RenewCpp, RENEW_CPP_SQL)?,
+        };
+        // A single UPDATE acquires the row lock and re-evaluates clock_timestamp()
+        // against the locked tuple, eliminating explicit BEGIN/SELECT/COMMIT round trips.
+        let updated = self
+            .client
+            .execute(&stmt, &[&claim.submission_id, &claim.attempt, &lease_secs])?;
         Ok(updated == 1)
     }
 
     pub fn status(&mut self, principal: &Principal, id: &str) -> Result<Option<Status>> {
-        let row = self.client.query_opt(
-            "SELECT submission.id, submission.problem_id, submission.revision,
-                    CASE WHEN task.result IS NOT NULL THEN 'finished'
-                         WHEN task.lease_until > statement_timestamp() THEN 'running'
-                         ELSE 'queued' END,
-                    task.result, task.score_basis_points
-             FROM public.codenexus_v2_submissions AS submission
-             JOIN public.codenexus_v2_all_tasks AS task ON task.submission_id = submission.id
-             WHERE submission.id = $1 AND submission.learner_id = $2",
-            &[&id, &principal.id()],
-        )?;
+        if id.is_empty() || id.contains('\0') {
+            return Ok(None);
+        }
+        let stmt = self.prepare_cached(StmtKey::Status, STATUS_SQL)?;
+        let row = self.client.query_opt(&stmt, &[&id, &principal.id()])?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -596,9 +841,10 @@ impl Store {
             .map(serde_json::from_value)
             .transpose()?;
         let score_basis_points = row
-            .try_get::<_, Option<i32>>(5)?
+            .try_get::<_, Option<i16>>(5)?
             .map(u16::try_from)
-            .transpose()?;
+            .transpose()?
+            .or_else(|| result.and_then(score));
         Ok(Some(Status {
             submission_id: row.get(0),
             problem_id: row.get(1),
@@ -619,5 +865,157 @@ fn score(result: RunResult) -> Option<u16> {
         RunResult::Accepted => Some(crate::judging::JudgeResult::FULL_SCORE),
         RunResult::SystemError => None,
         _ => Some(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ide::PublicSample;
+    use crate::progression::Difficulty;
+
+    #[test]
+    fn redacts_uri_and_kv_database_passwords() {
+        assert_eq!(
+            redact_database_url("postgres://admin:s3cr3t@127.0.0.1:5432/codenexus"),
+            "postgres://[redacted]@127.0.0.1:5432/codenexus"
+        );
+        assert_eq!(
+            redact_database_url(
+                "connect failed for postgresql://user:p@ss:word@db.example.com/oj?sslmode=require"
+            ),
+            "connect failed for postgresql://[redacted]@db.example.com/oj?sslmode=require"
+        );
+        assert_eq!(
+            redact_database_url("host=127.0.0.1 user=postgres password=topsecret dbname=oj"),
+            "host=127.0.0.1 user=postgres password=[redacted] dbname=oj"
+        );
+        assert_eq!(
+            redact_database_url("host=127.0.0.1 password='with \\'quotes\\' inside' dbname=oj"),
+            "host=127.0.0.1 password=[redacted] dbname=oj"
+        );
+        assert_eq!(
+            redact_database_url("host=127.0.0.1 PASSWORD = 'spaced \\'secret\\'' dbname=oj"),
+            "host=127.0.0.1 PASSWORD = [redacted] dbname=oj"
+        );
+        assert_eq!(
+            redact_database_url("host=127.0.0.1 password='unclosed\\é"),
+            "host=127.0.0.1 password=[redacted]"
+        );
+        assert_eq!(
+            redact_database_url("password authentication failed for user postgres"),
+            "password authentication failed for user postgres"
+        );
+        assert_eq!(
+            redact_database_url("postgres://127.0.0.1:5432/codenexus?password=qsecret&sslmode=disable"),
+            "postgres://127.0.0.1:5432/codenexus?password=[redacted]&sslmode=disable"
+        );
+        assert_eq!(
+            redact_database_url("postgres://127.0.0.1:5432/codenexus"),
+            "postgres://127.0.0.1:5432/codenexus"
+        );
+    }
+
+    #[test]
+    fn enforces_loopback_and_tls_transport_policy() {
+        let timeout = Duration::from_secs(5);
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.1.5"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("db.internal"));
+        assert!(!is_loopback_host("10.0.0.5"));
+
+        // Loopback connects cleanly and gets a bounded default timeout.
+        let cfg = parse_database_config("postgres://u:p@127.0.0.1:5432/oj", timeout, false)
+            .expect("loopback URL should parse");
+        assert_eq!(cfg.get_connect_timeout(), Some(&timeout));
+
+        // sslmode=require must fail closed under NoTls.
+        let err = parse_database_config(
+            "postgres://u:supersecret@127.0.0.1:5432/oj?sslmode=require",
+            timeout,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("sslmode=require"));
+        assert!(!err.contains("supersecret"));
+
+        // Remote plaintext host without explicit opt-in fails closed.
+        let err = parse_database_config(
+            "postgres://u:supersecret@10.0.0.42:5432/oj",
+            timeout,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("non-loopback"));
+        assert!(!err.contains("supersecret"));
+
+        // Explicit sslmode=disable or allow_insecure_remote allows remote host.
+        assert!(parse_database_config(
+            "postgres://u:p@10.0.0.42:5432/oj?sslmode=disable",
+            timeout,
+            false
+        )
+        .is_ok());
+        assert!(parse_database_config(
+            "postgres://u:p@10.0.0.42:5432/oj",
+            timeout,
+            true
+        )
+        .is_ok());
+
+        // Malformed URL never leaks credentials in its error.
+        let err = parse_database_config("postgres://u:my_secret_pw@:badport", timeout, false)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("my_secret_pw"));
+    }
+
+    #[test]
+    fn escapes_sql_like_wildcards_literally() {
+        assert_eq!(discovery::escape_like_literal(""), "");
+        assert_eq!(discovery::escape_like_literal("plain"), "plain");
+        assert_eq!(discovery::escape_like_literal("100%_a\\b"), "100\\%\\_a\\\\b");
+        assert_eq!(discovery::escape_like_literal("%%%___"), "\\%\\%\\%\\_\\_\\_");
+        assert_eq!(discovery::escape_like_literal("算法_100%\\测试"), "算法\\_100\\%\\\\测试");
+    }
+
+    #[test]
+    fn statement_cache_keys_fit_within_slot_table() {
+        assert!((StmtKey::RegisterContest as usize) < StmtKey::COUNT);
+        assert_eq!(StmtKey::RegisterContest as usize + 1, StmtKey::COUNT);
+    }
+
+    #[test]
+    fn rejects_nul_bytes_in_problem_metadata_and_samples() {
+        let valid_sample = PublicSample::new("s1".into(), "1 2\n".into(), "3\n".into()).unwrap();
+        let bad_sample = PublicSample::new("s1".into(), "1\0 2".into(), "3\n".into()).unwrap();
+        let ok_problem = PublicProblem {
+            problem_id: "p1",
+            revision: "v1",
+            title: "A+B",
+            statement: "Add two numbers",
+            difficulty: Difficulty::Basic,
+            tags: &["math"],
+            samples: &[valid_sample],
+        };
+        assert!(catalog::validate_metadata_for_test(&ok_problem, false).is_ok());
+
+        let bad_title = PublicProblem {
+            title: "A+B\0",
+            ..ok_problem
+        };
+        assert!(catalog::validate_metadata_for_test(&bad_title, false).is_err());
+
+        let bad_sample_problem = PublicProblem {
+            samples: &[bad_sample],
+            ..ok_problem
+        };
+        assert!(catalog::validate_metadata_for_test(&bad_sample_problem, false).is_err());
     }
 }

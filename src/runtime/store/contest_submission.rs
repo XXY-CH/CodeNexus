@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand_core::{OsRng, RngCore};
 
-use super::{language_id, practice, Principal, Result, Store};
+use super::{language_id, practice, Principal, Result, StmtKey, Store};
 use crate::{ide::Language, identity::Role};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,9 +55,11 @@ impl Store {
             &source.as_bytes(),
             &id,
         ];
-        let inserted = self
-            .client
-            .query_one(include_str!("contest_submission.sql"), params)?;
+        let stmt = self.prepare_cached(
+            StmtKey::SubmitContest,
+            include_str!("contest_submission.sql"),
+        )?;
+        let inserted = self.client.query_one(&stmt, params)?;
         if let Some(received_at_us) = inserted.get::<_, Option<i64>>("received_at_us") {
             return Ok(Queued {
                 id,

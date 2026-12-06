@@ -77,3 +77,7 @@ DROP TRIGGER IF EXISTS codenexus_v2_enforce_contest_eligibility
 CREATE TRIGGER codenexus_v2_enforce_contest_eligibility BEFORE INSERT OR UPDATE OF contest_id, learner_id
     ON public.codenexus_v2_contest_registrations
     FOR EACH ROW EXECUTE FUNCTION public.codenexus_v2_enforce_contest_eligibility();
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_contest_pending_invites
+    ON public.codenexus_v2_contest_eligible_students (contest_id, learner_id)
+    WHERE invitation_pending;

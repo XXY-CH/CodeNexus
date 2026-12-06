@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::{Result, Store};
+use super::{Result, StmtKey, Store};
 use crate::runtime::runner::ExecutionLimits;
 use crate::{ide::PublicSample, progression::Difficulty};
 
@@ -55,7 +55,9 @@ pub(super) fn entry(row: &postgres::Row) -> Result<CatalogEntry> {
 
 mod authoring;
 use authoring::lock_problem;
-pub(crate) use authoring::{authorize_problem_binding, ProblemBindingUnavailable};
+pub(crate) use authoring::{
+    authorize_problem_binding, authorize_problem_bindings, ProblemBindingUnavailable,
+};
 pub use authoring::{AuthoringError, DraftDetail, ProblemPublication, TeacherRevision};
 
 fn detail(row: &postgres::Row) -> Result<ProblemDetail> {
@@ -73,28 +75,38 @@ fn detail(row: &postgres::Row) -> Result<ProblemDetail> {
 fn validate_metadata(problem: &PublicProblem<'_>, draft: bool) -> Result<()> {
     if [problem.problem_id, problem.revision, problem.title]
         .iter()
-        .any(|v| v.trim().is_empty() || v.len() > 256)
+        .any(|v| v.trim().is_empty() || v.len() > 256 || v.contains('\0'))
         || (!draft && problem.statement.trim().is_empty())
         || problem.statement.len() > 256 * 1024
+        || problem.statement.contains('\0')
         || problem.tags.len() > 32
         || problem
             .tags
             .iter()
-            .any(|v| v.trim().is_empty() || v.len() > 128)
+            .any(|v| v.trim().is_empty() || v.len() > 128 || v.contains('\0'))
         || problem.samples.len() > 16
     {
         return Err("invalid public problem metadata".into());
     }
     let mut ids = std::collections::BTreeSet::new();
-    if problem
-        .samples
-        .iter()
-        .any(|s| s.id().len() > 256 || !ids.insert(s.id()))
-    {
+    if problem.samples.iter().any(|s| {
+        s.id().len() > 256
+            || s.id().contains('\0')
+            || s.input().contains('\0')
+            || s.expected().contains('\0')
+            || !ids.insert(s.id())
+    }) {
         return Err("invalid public sample IDs".into());
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) fn validate_metadata_for_test(problem: &PublicProblem<'_>, draft: bool) -> Result<()> {
+    validate_metadata(problem, draft)
+}
+
+const PUBLIC_PROBLEM_SQL: &str = "SELECT problem_id,revision,title,difficulty,tags,statement,samples,time_limit_ms,memory_limit_mib FROM public.codenexus_v2_visible_catalog JOIN public.codenexus_v2_problem_versions USING(problem_id,revision) WHERE problem_id=$1";
 
 impl Store {
     /// A trusted publisher explicitly selects the visible revision and its public samples.
@@ -134,7 +146,14 @@ impl Store {
     }
 
     pub fn public_problem(&mut self, id: &str) -> Result<Option<ProblemDetail>> {
-        self.client.query_opt("SELECT problem_id,revision,title,difficulty,tags,statement,samples,time_limit_ms,memory_limit_mib FROM public.codenexus_v2_visible_catalog JOIN public.codenexus_v2_problem_versions USING(problem_id,revision) WHERE problem_id=$1", &[&id])?
-            .as_ref().map(detail).transpose()
+        if id.is_empty() || id.contains('\0') {
+            return Ok(None);
+        }
+        let stmt = self.prepare_cached(StmtKey::PublicProblem, PUBLIC_PROBLEM_SQL)?;
+        self.client
+            .query_opt(&stmt, &[&id])?
+            .as_ref()
+            .map(detail)
+            .transpose()
     }
 }

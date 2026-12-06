@@ -103,18 +103,60 @@ pub(crate) fn authorize_problem_binding(
     problem: &str,
     revision: &str,
 ) -> Result<()> {
+    authorize_problem_bindings(tx, principal, &[(problem, revision)])
+}
+
+/// Authorize a batch of `(problem_id, revision)` bindings in a single SQL query.
+pub(crate) fn authorize_problem_bindings(
+    tx: &mut Transaction<'_>,
+    principal: &Principal,
+    bindings: &[(&str, &str)],
+) -> Result<()> {
     require_teacher(principal)?;
-    let allowed: bool = tx.query_one("SELECT EXISTS (
-        SELECT FROM public.codenexus_v2_problem_versions v
-        LEFT JOIN public.codenexus_v2_problem_authors a USING(problem_id)
-        WHERE v.problem_id=$1 AND v.revision=$2 AND (
-            (a.teacher_id=$3 AND EXISTS (SELECT FROM public.codenexus_v2_problem_statements s
-                WHERE s.problem_id=$1 AND s.revision=$2))
-            OR (a.teacher_id IS NULL AND EXISTS (SELECT FROM public.codenexus_v2_legacy_problem_grants g
-                WHERE g.problem_id=$1 AND g.revision=$2 AND g.teacher_id=$3))
-            OR EXISTS (SELECT FROM public.codenexus_v2_visible_catalog c WHERE c.problem_id=$1 AND c.revision=$2)
-        ))", &[&problem,&revision,&principal.id()])?.get(0);
-    if !allowed {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    if bindings
+        .iter()
+        .any(|(problem, revision)| problem.contains('\0') || revision.contains('\0'))
+    {
+        return Err(ProblemBindingUnavailable.into());
+    }
+    let mut unique = std::collections::BTreeSet::new();
+    let mut problems = Vec::with_capacity(bindings.len());
+    let mut revisions = Vec::with_capacity(bindings.len());
+    for &(problem, revision) in bindings {
+        if unique.insert((problem, revision)) {
+            problems.push(problem);
+            revisions.push(revision);
+        }
+    }
+    let expected = i64::try_from(problems.len())?;
+    let allowed: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM unnest($1::text[], $2::text[]) AS req(problem_id, revision)
+             JOIN public.codenexus_v2_problem_versions v
+               ON v.problem_id = req.problem_id AND v.revision = req.revision
+             LEFT JOIN public.codenexus_v2_problem_authors a
+               ON a.problem_id = v.problem_id
+             WHERE (
+                 (a.teacher_id = $3 AND EXISTS (
+                     SELECT FROM public.codenexus_v2_problem_statements s
+                     WHERE s.problem_id = v.problem_id AND s.revision = v.revision
+                 ))
+                 OR (a.teacher_id IS NULL AND EXISTS (
+                     SELECT FROM public.codenexus_v2_legacy_problem_grants g
+                     WHERE g.problem_id = v.problem_id AND g.revision = v.revision AND g.teacher_id = $3
+                 ))
+                 OR EXISTS (
+                     SELECT FROM public.codenexus_v2_visible_catalog c
+                     WHERE c.problem_id = v.problem_id AND c.revision = v.revision
+                 )
+             )",
+            &[&problems, &revisions, &principal.id()],
+        )?
+        .get(0);
+    if allowed != expected {
         return Err(ProblemBindingUnavailable.into());
     }
     Ok(())
@@ -472,20 +514,104 @@ impl Store {
         scope: &SubmissionContext,
         problem: &str,
     ) -> Result<Option<ProblemDetail>> {
+        if problem.is_empty() || problem.contains('\0') {
+            return Ok(None);
+        }
         let teacher = principal.role() == Role::Teacher;
-        let row=match scope {
+        let row = match scope {
             SubmissionContext::PublicPractice => return self.public_problem(problem),
-            SubmissionContext::ClassAssignment{ class_id, assignment_id } => self.client.query_opt("SELECT s.*,v.time_limit_ms,v.memory_limit_mib FROM public.codenexus_v2_scoped_statements s
-                JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
-                JOIN public.codenexus_v2_assignments a USING(problem_id,revision)
-                WHERE s.problem_id=$1 AND a.class_id=$2 AND a.assignment_id=$3
-                AND (( $5 AND $4=ANY(a.teachers)) OR (NOT $5 AND $4=ANY(a.students)))", &[&problem,class_id,assignment_id,&principal.id(),&teacher])?,
-            SubmissionContext::Contest{contest_id} => self.client.query_opt("SELECT s.*,v.time_limit_ms,v.memory_limit_mib FROM public.codenexus_v2_scoped_statements s
-                JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
-                JOIN public.codenexus_v2_visible_contest_problems($2,$3,$4) p USING(problem_id,revision)
-                WHERE s.problem_id=$1", &[&problem,contest_id,&principal.id(),&teacher])?,
+            SubmissionContext::ClassAssignment {
+                class_id,
+                assignment_id,
+            } => {
+                if class_id.contains('\0') || assignment_id.contains('\0') {
+                    return Ok(None);
+                }
+                self.client.query_opt(
+                    "SELECT s.problem_id, s.revision, s.title, s.difficulty, s.tags, s.statement, s.samples,
+                            v.time_limit_ms, v.memory_limit_mib
+                     FROM public.codenexus_v2_scoped_statements s
+                     JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
+                     JOIN public.codenexus_v2_assignments a USING(problem_id,revision)
+                     WHERE s.problem_id=$1 AND a.class_id=$2 AND a.assignment_id=$3
+                       AND (( $5 AND $4=ANY(a.teachers)) OR (NOT $5 AND $4=ANY(a.students)))",
+                    &[&problem, class_id, assignment_id, &principal.id(), &teacher],
+                )?
+            }
+            SubmissionContext::Contest { contest_id } => {
+                if contest_id.contains('\0') {
+                    return Ok(None);
+                }
+                self.client.query_opt(
+                    "SELECT s.problem_id, s.revision, s.title, s.difficulty, s.tags, s.statement, s.samples,
+                            v.time_limit_ms, v.memory_limit_mib
+                     FROM public.codenexus_v2_scoped_statements s
+                     JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
+                     JOIN public.codenexus_v2_visible_contest_problems($2,$3,$4) p USING(problem_id,revision)
+                     WHERE s.problem_id=$1",
+                    &[&problem, contest_id, &principal.id(), &teacher],
+                )?
+            }
         };
         row.as_ref().map(detail).transpose()
+    }
+
+    /// Resolve a scoped problem along with its custom judge sources in one query.
+    pub(crate) fn scoped_problem_with_judge(
+        &mut self,
+        principal: &Principal,
+        scope: &SubmissionContext,
+        problem: &str,
+    ) -> Result<Option<(ProblemDetail, Option<String>, Option<String>)>> {
+        if problem.is_empty() || problem.contains('\0') {
+            return Ok(None);
+        }
+        let teacher = principal.role() == Role::Teacher;
+        let row = match scope {
+            SubmissionContext::PublicPractice => self.client.query_opt(
+                "SELECT c.problem_id, c.revision, c.title, c.difficulty, c.tags, c.statement, c.samples,
+                        v.time_limit_ms, v.memory_limit_mib, v.checker_source, v.interactor_source
+                 FROM public.codenexus_v2_visible_catalog c
+                 JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
+                 WHERE c.problem_id=$1",
+                &[&problem],
+            )?,
+            SubmissionContext::ClassAssignment {
+                class_id,
+                assignment_id,
+            } => {
+                if class_id.contains('\0') || assignment_id.contains('\0') {
+                    return Ok(None);
+                }
+                self.client.query_opt(
+                    "SELECT s.problem_id, s.revision, s.title, s.difficulty, s.tags, s.statement, s.samples,
+                            v.time_limit_ms, v.memory_limit_mib, v.checker_source, v.interactor_source
+                     FROM public.codenexus_v2_scoped_statements s
+                     JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
+                     JOIN public.codenexus_v2_assignments a USING(problem_id,revision)
+                     WHERE s.problem_id=$1 AND a.class_id=$2 AND a.assignment_id=$3
+                       AND (( $5 AND $4=ANY(a.teachers)) OR (NOT $5 AND $4=ANY(a.students)))",
+                    &[&problem, class_id, assignment_id, &principal.id(), &teacher],
+                )?
+            }
+            SubmissionContext::Contest { contest_id } => {
+                if contest_id.contains('\0') {
+                    return Ok(None);
+                }
+                self.client.query_opt(
+                    "SELECT s.problem_id, s.revision, s.title, s.difficulty, s.tags, s.statement, s.samples,
+                            v.time_limit_ms, v.memory_limit_mib, v.checker_source, v.interactor_source
+                     FROM public.codenexus_v2_scoped_statements s
+                     JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
+                     JOIN public.codenexus_v2_visible_contest_problems($2,$3,$4) p USING(problem_id,revision)
+                     WHERE s.problem_id=$1",
+                    &[&problem, contest_id, &principal.id(), &teacher],
+                )?
+            }
+        };
+        row.as_ref()
+            .map(|r| Ok((detail(r)?, r.get(9), r.get(10))))
+            .transpose()
     }
 }
 

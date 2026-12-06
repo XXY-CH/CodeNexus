@@ -1,5 +1,8 @@
 //! Initialize or upgrade the database without starting an HTTP server or worker.
-use codenexus_core::runtime::{store::Store, Result};
+use codenexus_core::runtime::{
+    store::{redact_database_url, Store},
+    Result,
+};
 
 fn main() -> Result<()> {
     let cpp_enabled = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
@@ -8,7 +11,10 @@ fn main() -> Result<()> {
         [arg] if arg == "--disable-cpp" => Some(false),
         _ => return Err("usage: codenexus-init [--enable-cpp | --disable-cpp]".into()),
     };
-    let mut store = Store::connect(&std::env::var("CODENEXUS_DATABASE_URL")?)?;
+    let database_url = std::env::var("CODENEXUS_DATABASE_URL")
+        .map_err(|_| "CODENEXUS_DATABASE_URL environment variable is required")?;
+    let mut store = Store::connect(&database_url)
+        .map_err(|err| redact_database_url(&err.to_string()))?;
     store.init()?;
     if let Some(enabled) = cpp_enabled {
         store.set_cpp_enabled(enabled)?;

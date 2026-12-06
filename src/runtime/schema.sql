@@ -229,3 +229,57 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_judge_details (
     details jsonb NOT NULL CHECK (jsonb_typeof(details) = 'object'),
     PRIMARY KEY (submission_id,attempt)
 );
+
+-- Covering partial indexes for worker lease claiming (skip leased tasks without heap fetches)
+-- and partial indexes for accepted tasks (index-only lookups in practice progress and rankings).
+CREATE INDEX IF NOT EXISTS codenexus_v2_pending_tasks_lease
+    ON public.codenexus_v2_tasks (queued_at, submission_id) INCLUDE (lease_until)
+    WHERE result IS NULL;
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_pending_cpp_tasks_lease
+    ON public.codenexus_v2_cpp_tasks (queued_at, submission_id) INCLUDE (lease_until)
+    WHERE result IS NULL;
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_tasks_accepted
+    ON public.codenexus_v2_tasks (submission_id)
+    WHERE result = '"accepted"'::jsonb;
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_cpp_tasks_accepted
+    ON public.codenexus_v2_cpp_tasks (submission_id)
+    WHERE result = '"accepted"'::jsonb;
+
+-- Covering assignment submission index for ordered learner history and grade aggregation.
+CREATE INDEX IF NOT EXISTS codenexus_v2_assignment_submissions_history
+    ON public.codenexus_v2_submissions
+        (class_id, assignment_id, learner_id, received_at DESC, id COLLATE "C" DESC)
+    INCLUDE (language)
+    WHERE class_id IS NOT NULL;
+
+-- Covering public-practice progress index with language for task-table pruning.
+CREATE INDEX IF NOT EXISTS codenexus_v2_owner_practice_progress_lang
+    ON public.codenexus_v2_submissions (learner_id, problem_id) INCLUDE (id, language)
+    WHERE class_id IS NULL AND contest_id IS NULL;
+
+-- Reverse lookup indexes for student registration collision checks and organizer/entrant queries.
+CREATE INDEX IF NOT EXISTS codenexus_v2_contest_registrations_learner
+    ON public.codenexus_v2_contest_registrations (learner_id, contest_id);
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_contests_organizer
+    ON public.codenexus_v2_contests (organizer_id, contest_id);
+
+-- GIN membership indexes for assignment roster checks.
+CREATE INDEX IF NOT EXISTS codenexus_v2_assignments_students_gin
+    ON public.codenexus_v2_assignments USING gin (students);
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_assignments_teachers_gin
+    ON public.codenexus_v2_assignments USING gin (teachers);
+
+-- Public catalog pagination (COLLATE "C"), difficulty filter, and tag GIN search.
+CREATE INDEX IF NOT EXISTS codenexus_v2_public_catalog_id_c
+    ON public.codenexus_v2_public_catalog (problem_id COLLATE "C");
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_public_catalog_difficulty
+    ON public.codenexus_v2_public_catalog (difficulty, problem_id COLLATE "C");
+
+CREATE INDEX IF NOT EXISTS codenexus_v2_public_catalog_tags
+    ON public.codenexus_v2_public_catalog USING gin (tags);

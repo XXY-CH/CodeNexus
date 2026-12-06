@@ -2,7 +2,20 @@ use postgres::Transaction;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{task_table, Language, Principal, Result, RunResult, Store};
+use super::{Language, Principal, Result, RunResult, Store};
+
+const REJUDGE_LOCK_PYTHON_SQL: &str =
+    "SELECT attempt,result,partial_score FROM public.codenexus_v2_tasks WHERE submission_id=$1 FOR UPDATE";
+const REJUDGE_LOCK_CPP_SQL: &str =
+    "SELECT attempt,result,partial_score FROM public.codenexus_v2_cpp_tasks WHERE submission_id=$1 FOR UPDATE";
+const REJUDGE_RESET_PYTHON_SQL: &str =
+    "UPDATE public.codenexus_v2_tasks SET result=NULL, partial_score=NULL, queued_at=clock_timestamp(),
+     lease_until=CASE WHEN attempt=0 THEN NULL ELSE '-infinity'::timestamptz END
+     WHERE submission_id=$1";
+const REJUDGE_RESET_CPP_SQL: &str =
+    "UPDATE public.codenexus_v2_cpp_tasks SET result=NULL, partial_score=NULL, queued_at=clock_timestamp(),
+     lease_until=CASE WHEN attempt=0 THEN NULL ELSE '-infinity'::timestamptz END
+     WHERE submission_id=$1";
 use crate::identity::Role;
 
 mod correction;
@@ -97,6 +110,10 @@ impl Store {
     ) -> Result<Option<OperationalSubmission>> {
         let mut tx = self.client.transaction()?;
         let prefix = authorize(&mut tx, actor, scope)?;
+        if id.is_empty() || id.contains('\0') {
+            tx.commit()?;
+            return Ok(None);
+        }
         let row = tx.query_opt(
             "SELECT s.problem_id, s.revision, s.language, t.attempt, t.result,
                     CASE WHEN t.result='\"system_error\"'::jsonb THEN 'system_error'
@@ -106,8 +123,19 @@ impl Store {
                     + (SELECT count(*) FROM public.codenexus_v2_correction_attempts WHERE submission_id=s.id),
                     (SELECT count(*) FROM public.codenexus_v2_judge_faults WHERE submission_id=s.id),
                     fault.attempt, fault.reason, floor(extract(epoch from fault.recorded_at))::bigint,
-                    t.score_basis_points, coalesce(s.judge_revision, s.revision)
-             FROM public.codenexus_v2_submissions s JOIN public.codenexus_v2_all_tasks t ON t.submission_id=s.id
+                    CASE WHEN t.result IS NULL OR t.result='\"system_error\"'::jsonb THEN NULL
+                         WHEN t.result='\"accepted\"'::jsonb THEN 10000
+                         ELSE coalesce(t.partial_score, 0) END,
+                    coalesce(s.judge_revision, s.revision)
+             FROM public.codenexus_v2_submissions s
+             JOIN LATERAL (
+                 SELECT attempt, lease_until, result, partial_score FROM public.codenexus_v2_tasks
+                 WHERE s.language='python3' AND submission_id=s.id
+                 UNION ALL
+                 SELECT attempt, lease_until, result, partial_score FROM public.codenexus_v2_cpp_tasks
+                 WHERE s.language='cpp' AND submission_id=s.id
+                 LIMIT 1
+             ) t ON true
              LEFT JOIN LATERAL (SELECT attempt,reason,recorded_at FROM public.codenexus_v2_judge_faults
                  WHERE submission_id=s.id ORDER BY attempt DESC LIMIT 1) fault ON true
              WHERE s.id=$1 AND ($2::text IS NULL OR starts_with(s.class_id,$2))",
@@ -169,6 +197,10 @@ impl Store {
         validate_rejudge_key(key)?;
         let mut tx = self.client.transaction()?;
         let prefix = authorize(&mut tx, actor, scope)?;
+        if id.is_empty() || id.contains('\0') {
+            tx.commit()?;
+            return Ok(RejudgeOutcome::NotFound);
+        }
         let submission = tx.query_opt(
             "SELECT language FROM public.codenexus_v2_submissions
              WHERE id=$1 AND ($2::text IS NULL OR starts_with(class_id,$2))",
@@ -182,11 +214,11 @@ impl Store {
             "python3" => Language::Python3,
             _ => return Err("unknown submission language".into()),
         };
-        let table = task_table(language);
-        let task = tx.query_one(
-            &format!("SELECT attempt,result,partial_score FROM {table} WHERE submission_id=$1 FOR UPDATE"),
-            &[&id],
-        )?;
+        let (lock_sql, reset_sql) = match language {
+            Language::Python3 => (REJUDGE_LOCK_PYTHON_SQL, REJUDGE_RESET_PYTHON_SQL),
+            Language::Cpp => (REJUDGE_LOCK_CPP_SQL, REJUDGE_RESET_CPP_SQL),
+        };
+        let task = tx.query_one(lock_sql, &[&id])?;
         let attempt: i64 = task.get(0);
         let previous: Option<Value> = task.get(1);
         let inserted = tx.execute(
@@ -209,14 +241,7 @@ impl Store {
         }
         // An expired lease fences the old worker immediately. The next claim
         // increments the original attempt counter, even across a process restart.
-        tx.execute(
-            &format!(
-                "UPDATE {table} SET result=NULL, partial_score=NULL, queued_at=clock_timestamp(),
-                     lease_until=CASE WHEN attempt=0 THEN NULL ELSE '-infinity'::timestamptz END
-                     WHERE submission_id=$1"
-            ),
-            &[&id],
-        )?;
+        tx.execute(reset_sql, &[&id])?;
         tx.commit()?;
         Ok(RejudgeOutcome::Requeued)
     }
@@ -268,6 +293,9 @@ pub(super) fn authorize(
     // Row locks serialize revocation or account disable with the operation.
     match scope {
         OperationScope::School(id) => {
+            if id.trim().is_empty() || id.contains('\0') {
+                return Err(OperationError::AccessDenied.into());
+            }
             tx.query_opt(
                 "SELECT 1 FROM public.codenexus_v2_school_admins g
                  JOIN public.codenexus_v2_accounts a ON a.id=g.teacher_id

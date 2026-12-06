@@ -1,5 +1,12 @@
-use super::{Principal, Result, Store};
+use super::{Principal, Result, StmtKey, Store};
 use serde::Serialize;
+
+const LEGACY_HISTORY_PAGE_SQL: &str =
+    "SELECT h.source_id,h.problem_id,h.submitted_at,h.language,h.status,h.source_score
+ FROM public.codenexus_v2_legacy_receipts h
+ JOIN public.codenexus_v2_visible_catalog c ON c.problem_id=h.problem_id
+ WHERE h.owner=$1 AND h.instance=$2 AND ($3::bigint IS NULL OR h.source_id<$3)
+ ORDER BY h.source_id DESC LIMIT $4";
 
 /// The source timestamp and score retain the source site's units and meaning.
 #[derive(Debug, Serialize)]
@@ -42,12 +49,15 @@ impl Store {
         if !(1..=100).contains(&limit) {
             return Err("history limit must be 1..100".into());
         }
+        if instance.contains('\0') {
+            return Ok(LegacyHistoryPage {
+                entries: Vec::new(),
+                next: None,
+            });
+        }
+        let stmt = self.prepare_cached(StmtKey::LegacyHistoryPage, LEGACY_HISTORY_PAGE_SQL)?;
         let rows = self.client.query(
-            "SELECT h.source_id,h.problem_id,h.submitted_at,h.language,h.status,h.source_score
-             FROM public.codenexus_v2_legacy_receipts h
-             JOIN public.codenexus_v2_visible_catalog c ON c.problem_id=h.problem_id
-             WHERE h.owner=$1 AND h.instance=$2 AND ($3::bigint IS NULL OR h.source_id<$3)
-             ORDER BY h.source_id DESC LIMIT $4",
+            &stmt,
             &[&principal.id(), &instance, &before, &(i64::from(limit) + 1)],
         )?;
         let more = rows.len() > usize::from(limit);

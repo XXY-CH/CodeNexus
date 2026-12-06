@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use postgres::{Client, Statement};
 use serde_json::Value;
 
-use super::{accounts::digest, score, Result, Status, Store};
+use super::{accounts::digest, connect_client, score, Result, Status, StmtKey, Store};
 use crate::runtime::poll::{PollOutcome, MAX_BATCH_SIZE};
 
 // Keep lookups proportional to the batch. The lateral LIMITs leave the
@@ -50,7 +52,7 @@ impl Store {
     }
 
     pub(in crate::runtime) fn prepare_status_batch(&mut self) -> Result<Statement> {
-        Ok(self.client.prepare(STATUS_QUERY)?)
+        self.prepare_cached(StmtKey::StatusBatch, STATUS_QUERY)
     }
 
     pub(in crate::runtime) fn status_batch_prepared<'a>(
@@ -73,16 +75,9 @@ impl Store {
 
     /// Open a bounded-timeout connection for interactive read services.
     pub fn connect_for_reads(url: &str) -> Result<Self> {
-        let mut config: postgres::Config = url.parse()?;
-        config.connect_timeout(std::time::Duration::from_secs(5));
-        let mut client = config.connect(postgres::NoTls)?;
+        let mut client = connect_client(url, Duration::from_secs(5))?;
         client.batch_execute("SET statement_timeout = '5s'")?;
-        Ok(Self {
-            client,
-            standings: super::standings::StandingsCache::default(),
-            practice_insert: None,
-            practice_batch: None,
-        })
+        Ok(Self::from_client(client))
     }
 }
 

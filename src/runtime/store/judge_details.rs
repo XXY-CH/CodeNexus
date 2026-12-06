@@ -1,7 +1,23 @@
 use serde::{Deserialize, Serialize};
 
-use super::{OperationScope, Principal, Result, RunResult, Store};
+use super::{OperationScope, Principal, Result, RunResult, StmtKey, Store};
 use crate::identity::Role;
+
+const OWN_JUDGE_DETAILS_SQL: &str = "SELECT d.details
+ FROM public.codenexus_v2_submissions s
+ JOIN LATERAL (
+     SELECT attempt, result FROM public.codenexus_v2_tasks
+     WHERE s.language='python3' AND submission_id=s.id
+     UNION ALL
+     SELECT attempt, result FROM public.codenexus_v2_cpp_tasks
+     WHERE s.language='cpp' AND submission_id=s.id
+     LIMIT 1
+ ) t ON true
+ JOIN public.codenexus_v2_judge_details d ON d.submission_id=s.id AND d.attempt=t.attempt
+ LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=s.contest_id
+ WHERE s.id=$1 AND s.learner_id=$2 AND t.result IS NOT NULL
+   AND (s.contest_id IS NULL OR (extract(epoch from statement_timestamp()) >= c.ends_at
+        AND (c.freeze_at IS NULL OR c.unfrozen)))";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,17 +59,12 @@ impl Store {
         principal: &Principal,
         id: &str,
     ) -> Result<Option<JudgeAttemptDetails>> {
+        if id.is_empty() || id.contains('\0') {
+            return Ok(None);
+        }
+        let stmt = self.prepare_cached(StmtKey::OwnJudgeDetails, OWN_JUDGE_DETAILS_SQL)?;
         self.client
-            .query_opt(
-                "SELECT d.details FROM public.codenexus_v2_judge_details d
-             JOIN public.codenexus_v2_submissions s ON s.id=d.submission_id
-             JOIN public.codenexus_v2_all_tasks t ON t.submission_id=s.id AND t.attempt=d.attempt
-             LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=s.contest_id
-             WHERE s.id=$1 AND s.learner_id=$2 AND t.result IS NOT NULL
-               AND (s.contest_id IS NULL OR (extract(epoch from statement_timestamp()) >= c.ends_at
-                    AND (c.freeze_at IS NULL OR c.unfrozen)))",
-                &[&id, &principal.id()],
-            )?
+            .query_opt(&stmt, &[&id, &principal.id()])?
             .map(|row| serde_json::from_value(row.get(0)).map_err(Into::into))
             .transpose()
     }
@@ -64,7 +75,7 @@ impl Store {
         contest_id: &str,
         id: &str,
     ) -> Result<Vec<JudgeAttemptDetails>> {
-        if principal.role() != Role::Teacher {
+        if principal.role() != Role::Teacher || contest_id.contains('\0') || id.contains('\0') {
             return Ok(Vec::new());
         }
         let rows = self.client.query(
@@ -85,7 +96,11 @@ impl Store {
         assignment_id: &str,
         id: &str,
     ) -> Result<Vec<JudgeAttemptDetails>> {
-        if principal.role() != Role::Teacher {
+        if principal.role() != Role::Teacher
+            || class_id.contains('\0')
+            || assignment_id.contains('\0')
+            || id.contains('\0')
+        {
             return Ok(Vec::new());
         }
         let rows = self.client.query(
@@ -108,6 +123,10 @@ impl Store {
     ) -> Result<Vec<JudgeAttemptDetails>> {
         let mut tx = self.client.transaction()?;
         let prefix = super::operations::authorize(&mut tx, principal, scope)?;
+        if id.is_empty() || id.contains('\0') {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
         let rows = tx.query(
             "SELECT d.details FROM public.codenexus_v2_judge_details d
              JOIN public.codenexus_v2_submissions s ON s.id=d.submission_id

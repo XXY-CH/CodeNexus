@@ -24,12 +24,13 @@ struct Version {
     cutoff_us: Option<i64>,
 }
 
+const MAX_CACHED_SCOREBOARDS: usize = 16;
+
 #[derive(Default)]
 pub(super) struct StandingsCache {
     access: Option<Statement>,
     batch_access: Option<Statement>,
-    full: Option<(Version, Arc<ContestScoreboard>)>,
-    frozen: Option<(Version, Arc<ContestScoreboard>)>,
+    entries: Vec<(Version, Arc<ContestScoreboard>)>,
 }
 
 fn authorize(
@@ -62,6 +63,9 @@ impl Store {
         principal: &Principal,
         contest_id: &str,
     ) -> Result<Option<ContestScoreboard>> {
+        if contest_id.is_empty() || contest_id.contains('\0') {
+            return Ok(None);
+        }
         let statement = match &self.standings.access {
             Some(statement) => statement.clone(),
             None => {
@@ -73,15 +77,8 @@ impl Store {
         let Some(version) = authorize(&mut self.client, &statement, principal, contest_id)? else {
             return Ok(None);
         };
-        let cached = if version.cutoff_us.is_some() {
-            &self.standings.frozen
-        } else {
-            &self.standings.full
-        };
-        if let Some((cached_version, board)) = cached {
-            if *cached_version == version && board.contest_id == contest_id {
-                return Ok(Some(board.as_ref().clone()));
-            }
+        if let Some(board) = self.standings.cached(contest_id, version) {
+            return Ok(Some(board.as_ref().clone()));
         }
 
         // Keep the version and rows in the same PostgreSQL snapshot on cache misses.
@@ -96,12 +93,7 @@ impl Store {
         };
         let board = calculate(&mut transaction, contest_id, &version)?;
         transaction.commit()?;
-        let cache = if version.cutoff_us.is_some() {
-            &mut self.standings.frozen
-        } else {
-            &mut self.standings.full
-        };
-        *cache = Some((version, Arc::new(board.clone())));
+        self.standings.insert(version, Arc::new(board.clone()));
         Ok(Some(board))
     }
 }
@@ -141,14 +133,26 @@ fn viewer_versions(
 
 impl StandingsCache {
     fn cached(&self, contest: &str, version: Version) -> Option<Arc<ContestScoreboard>> {
-        let slot = if version.cutoff_us.is_some() {
-            &self.frozen
-        } else {
-            &self.full
-        };
-        slot.as_ref()
-            .filter(|(key, board)| *key == version && board.contest_id == contest)
+        self.entries
+            .iter()
+            .find(|(key, board)| *key == version && board.contest_id == contest)
             .map(|(_, board)| Arc::clone(board))
+    }
+
+    fn insert(&mut self, version: Version, board: Arc<ContestScoreboard>) {
+        let frozen = version.cutoff_us.is_some();
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(key, existing)| {
+                existing.contest_id == board.contest_id && (key.cutoff_us.is_some() == frozen)
+            })
+        {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= MAX_CACHED_SCOREBOARDS {
+            self.entries.pop();
+        }
+        self.entries.insert(0, (version, board));
     }
 }
 
@@ -164,6 +168,9 @@ impl Store {
         }
         if viewers.is_empty() {
             return Ok(Vec::new());
+        }
+        if contest.is_empty() || contest.contains('\0') {
+            return Ok(vec![None; viewers.len()]);
         }
         let (ids, teachers): (Vec<_>, Vec<_>) = viewers
             .iter()
@@ -200,12 +207,7 @@ impl Store {
         for version in versions.iter().flatten() {
             if self.standings.cached(contest, *version).is_none() {
                 let board = Arc::new(calculate(&mut tx, contest, version)?);
-                let slot = if version.cutoff_us.is_some() {
-                    &mut self.standings.frozen
-                } else {
-                    &mut self.standings.full
-                };
-                *slot = Some((*version, board));
+                self.standings.insert(*version, board);
             }
         }
         tx.commit()?;
@@ -320,3 +322,53 @@ fn calculate_ioi(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn board(id: &str, frozen: bool) -> Arc<ContestScoreboard> {
+        Arc::new(ContestScoreboard {
+            contest_id: id.to_owned(),
+            frozen,
+            rows: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn standings_cache_holds_multiple_contests_and_evicts_bounded() {
+        let mut cache = StandingsCache::default();
+        let v_full = Version {
+            starts_at_us: 1,
+            ioi: false,
+            revision: 1,
+            cutoff_us: None,
+        };
+        let v_frozen = Version {
+            cutoff_us: Some(100),
+            ..v_full
+        };
+        cache.insert(v_full, board("c1", false));
+        cache.insert(v_frozen, board("c1", true));
+        cache.insert(v_full, board("c2", false));
+        assert!(cache.cached("c1", v_full).is_some());
+        assert!(cache.cached("c1", v_frozen).is_some());
+        assert!(cache.cached("c2", v_full).is_some());
+
+        // Revision bump invalidates old cached entry for the same contest/freeze view.
+        let v_next = Version {
+            revision: 2,
+            ..v_full
+        };
+        assert!(cache.cached("c1", v_next).is_none());
+        cache.insert(v_next, board("c1", false));
+        assert!(cache.cached("c1", v_next).is_some());
+        assert!(cache.cached("c1", v_full).is_none());
+
+        // Bounded eviction caps memory at MAX_CACHED_SCOREBOARDS.
+        for i in 0..(MAX_CACHED_SCOREBOARDS + 5) {
+            cache.insert(v_full, board(&format!("contest-{i}"), false));
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_SCOREBOARDS);
+    }
+}

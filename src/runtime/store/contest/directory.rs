@@ -1,7 +1,7 @@
 use postgres::Row;
 use serde::Serialize;
 
-use super::{Principal, Result, Role, Store};
+use super::{Principal, Result, Role, StmtKey, Store};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -114,17 +114,31 @@ const IOI_RULES: ContestRules = ContestRules {
     freeze: FREEZE_RULE,
 };
 
-const CONTEST_INFO: &str = "SELECT c.contest_id, coalesce(c.title, c.contest_id) AS title,
-    c.starts_at, c.ends_at, c.freeze_at, c.registration_opens_at, c.format = 'IOI' AS is_ioi,
-    coalesce(c.registration_closes_at, c.ends_at) AS registration_closes_at,
-    extract(epoch FROM statement_timestamp()) >= c.registration_opens_at AND
-        extract(epoch FROM statement_timestamp()) < coalesce(c.registration_closes_at, c.ends_at) AS registration_open,
-    NOT $2 AND public.codenexus_v2_contest_eligible(
-        c.contest_id, c.eligibility_policy IS NULL, $1) AS registration_eligible,
-    NOT $2 AND EXISTS (SELECT FROM public.codenexus_v2_active_contest_registrations r
-        WHERE r.contest_id=c.contest_id AND r.learner_id=$1) AS registered,
-    $2 AND c.organizer_id=$1 AS organizer, c.spectator_scoreboard
-    FROM public.codenexus_v2_contests c";
+macro_rules! contest_info_sql {
+    ($tail:literal) => {
+        concat!(
+            "SELECT c.contest_id, coalesce(c.title, c.contest_id) AS title,
+                c.starts_at, c.ends_at, c.freeze_at, c.registration_opens_at, c.format = 'IOI' AS is_ioi,
+                coalesce(c.registration_closes_at, c.ends_at) AS registration_closes_at,
+                extract(epoch FROM statement_timestamp()) >= c.registration_opens_at AND
+                    extract(epoch FROM statement_timestamp()) < coalesce(c.registration_closes_at, c.ends_at) AS registration_open,
+                NOT $2 AND public.codenexus_v2_contest_eligible(
+                    c.contest_id, c.eligibility_policy IS NULL, $1) AS registration_eligible,
+                NOT $2 AND EXISTS (SELECT FROM public.codenexus_v2_active_contest_registrations r
+                    WHERE r.contest_id=c.contest_id AND r.learner_id=$1) AS registered,
+                $2 AND c.organizer_id=$1 AS organizer, c.spectator_scoreboard
+                FROM public.codenexus_v2_contests c ",
+            $tail
+        )
+    };
+}
+
+const CONTESTS_SQL: &str = contest_info_sql!(
+    "WHERE $3::text IS NULL OR c.contest_id COLLATE \"C\" > $3
+     ORDER BY c.contest_id COLLATE \"C\" LIMIT $4"
+);
+const CONTEST_INFO_SQL: &str = contest_info_sql!("WHERE c.contest_id = $3");
+const CONTEST_PROBLEMS_SQL: &str = "SELECT problem_id, revision FROM public.codenexus_v2_visible_contest_problems($1,$2,$3) ORDER BY problem_id COLLATE \"C\"";
 
 impl Store {
     /// A signed-in viewer can discover published schedules and rules before registering.
@@ -137,12 +151,12 @@ impl Store {
         if !(1..=100).contains(&limit) {
             return Err("contest list limit must be 1..100".into());
         }
-        let sql = format!(
-            "{CONTEST_INFO} WHERE $3::text IS NULL OR c.contest_id COLLATE \"C\" > $3
-                          ORDER BY c.contest_id COLLATE \"C\" LIMIT $4"
-        );
+        if after.is_some_and(|v| v.contains('\0')) {
+            return Err("invalid contest cursor".into());
+        }
+        let stmt = self.prepare_cached(StmtKey::Contests, CONTESTS_SQL)?;
         let rows = self.client.query(
-            &sql,
+            &stmt,
             &[
                 &viewer.id(),
                 &(viewer.role() == Role::Teacher),
@@ -167,11 +181,14 @@ impl Store {
         viewer: &Principal,
         contest_id: &str,
     ) -> Result<Option<ContestInfo>> {
-        let sql = format!("{CONTEST_INFO} WHERE c.contest_id = $3");
+        if contest_id.is_empty() || contest_id.contains('\0') {
+            return Ok(None);
+        }
+        let stmt = self.prepare_cached(StmtKey::ContestInfo, CONTEST_INFO_SQL)?;
         Ok(self
             .client
             .query_opt(
-                &sql,
+                &stmt,
                 &[&viewer.id(), &(viewer.role() == Role::Teacher), &contest_id],
             )?
             .as_ref()
@@ -185,8 +202,14 @@ impl Store {
         viewer: &Principal,
         contest_id: &str,
     ) -> Result<Vec<ContestProblemVersion>> {
-        let rows = self.client.query("SELECT problem_id, revision FROM public.codenexus_v2_visible_contest_problems($1,$2,$3) ORDER BY problem_id COLLATE \"C\"",
-            &[&contest_id,&viewer.id(),&(viewer.role() == Role::Teacher)])?;
+        if contest_id.is_empty() || contest_id.contains('\0') {
+            return Ok(Vec::new());
+        }
+        let stmt = self.prepare_cached(StmtKey::ContestProblems, CONTEST_PROBLEMS_SQL)?;
+        let rows = self.client.query(
+            &stmt,
+            &[&contest_id, &viewer.id(), &(viewer.role() == Role::Teacher)],
+        )?;
         Ok(rows
             .iter()
             .map(|row| ContestProblemVersion {

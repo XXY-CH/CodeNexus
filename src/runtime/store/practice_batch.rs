@@ -1,4 +1,4 @@
-use super::{accounts::digest, PracticeReceipt, Result, Store};
+use super::{accounts::digest, PracticeReceipt, Result, StmtKey, Store};
 
 pub const MAX_PRACTICE_BATCH: usize = 64;
 
@@ -53,11 +53,10 @@ impl Store {
             languages.push(valid.then_some(r.language.as_str()));
             sources.push(valid.then_some(r.source.as_bytes()));
         }
-        if self.practice_batch.is_none() {
-            self.practice_batch = Some(self.client.prepare(include_str!("practice_batch.sql"))?);
-        }
+        let batch_stmt =
+            self.prepare_cached(StmtKey::PracticeBatch, include_str!("practice_batch.sql"))?;
         let rows = self.client.query(
-            self.practice_batch.as_ref().unwrap(),
+            &batch_stmt,
             &[&tokens, &keys, &problems, &revisions, &languages, &sources],
         )?;
         let mut outcomes = Vec::with_capacity(rows.len());
@@ -85,8 +84,9 @@ impl Store {
             let revisions: Vec<_> = pending.clone().map(|r| r.revision.as_str()).collect();
             let languages: Vec<_> = pending.clone().map(|r| r.language.as_str()).collect();
             let sources: Vec<_> = pending.map(|r| r.source.as_bytes()).collect();
+            let replay_stmt = self.prepare_cached(StmtKey::PracticeReplay, REPLAY)?;
             for ((i, id), row) in positions.into_iter().zip(ids.iter()).zip(self.client.query(
-                REPLAY,
+                &replay_stmt,
                 &[&ids, &owners, &problems, &revisions, &languages, &sources],
             )?) {
                 outcomes[i] = Some(match row.get::<_, Option<bool>>(0) {
