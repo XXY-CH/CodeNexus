@@ -479,6 +479,14 @@ fn sample_proxy() -> Result<Option<SampleProxy>> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Initialize tracing subscriber with environment filter
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let bind = socket("CODENEXUS_WEB_BIND", "127.0.0.1:8080")?;
     let upstream = socket("CODENEXUS_WEB_UPSTREAM", "127.0.0.1:8081")?;
     if !upstream.ip().is_loopback() || upstream.port() == 0 {

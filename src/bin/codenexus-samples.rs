@@ -28,6 +28,7 @@ use codenexus_core::{
     },
 };
 use rand_core::{OsRng, RngCore};
+use tracing::error;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -257,7 +258,7 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderVal
 }
 
 fn backend_error(error: impl std::fmt::Display) -> StatusCode {
-    eprintln!("sample service error: {error}");
+    error!("sample service error: {error}");
     StatusCode::SERVICE_UNAVAILABLE
 }
 
@@ -456,6 +457,14 @@ fn capacity(name: &str, default: usize) -> Result<usize> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Initialize tracing subscriber with environment filter
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let address: SocketAddr = optional_env("CODENEXUS_SAMPLES_ADDR")?
         .unwrap_or_else(|| "127.0.0.1:3013".into())
         .parse()?;

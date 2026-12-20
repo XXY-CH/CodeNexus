@@ -408,6 +408,14 @@ fn parse_bind_addresses(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Initialize tracing subscriber with environment filter
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let internal_auth: Option<Arc<[u8; 32]>> = optional_setting("CODENEXUS_INTERNAL_AUTH_TOKEN")?
         .filter(|value| !value.is_empty())
         .map(|token| {

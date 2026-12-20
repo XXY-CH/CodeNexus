@@ -5,6 +5,14 @@ use codenexus_core::runtime::{
 };
 
 fn main() -> Result<()> {
+    // Initialize tracing subscriber with environment filter
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let cpp_enabled = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => None,
         [arg] if arg == "--enable-cpp" => Some(true),

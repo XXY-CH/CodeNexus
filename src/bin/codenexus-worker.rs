@@ -8,6 +8,7 @@ use codenexus_core::runtime::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, thread, time::Duration};
+use tracing::error;
 
 const LEASE_SECONDS: i32 = 60;
 const MIN_IDLE_DELAY: Duration = Duration::from_millis(15);
@@ -51,10 +52,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
                 None
             }
             Err(error) => {
-                eprintln!(
-                    "{:?} compiler infrastructure error: {error}",
-                    claim.language
-                );
+                error!(?claim.language, "compiler infrastructure error: {error}");
                 aborted = true;
                 details.verdict = RunResult::SystemError;
                 fault = JudgeFault::CompilerInfrastructure;
@@ -124,10 +122,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
             let verdict = match verdict {
                 Ok(verdict) => verdict,
                 Err((reason, error)) => {
-                    eprintln!(
-                        "{:?} execution infrastructure error: {error}",
-                        claim.language
-                    );
+                    error!(?claim.language, "execution infrastructure error: {error}");
                     fault = reason;
                     RunResult::SystemError
                 }
@@ -173,7 +168,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
             match runner::compilation_diagnostic(image, claim.language, &claim.source) {
                 Ok(diagnostic) => diagnostic,
                 Err(error) => {
-                    eprintln!("compiler diagnostics unavailable: {error}");
+                    error!("compiler diagnostics unavailable: {error}");
                     None
                 }
             }
@@ -219,6 +214,14 @@ fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBoo
 }
 
 fn main() -> Result<()> {
+    // Initialize tracing subscriber with environment filter
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let mode = match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => Mode::Serve,
         [arg] if arg == "--once" => Mode::Once,

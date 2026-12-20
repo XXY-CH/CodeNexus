@@ -455,10 +455,13 @@ impl Store {
     }
 
     pub fn connect(url: &str) -> Result<Self> {
-        Ok(Self::from_client(connect_client(
-            url,
-            Duration::from_secs(10),
-        )?))
+        let mut client = connect_client(url, Duration::from_secs(10))?;
+        client.batch_execute(
+            "SET statement_timeout = '60s' 
+             SET idle_in_transaction_session_timeout = '60s' 
+             SET lock_timeout = '30s'"
+        )?;
+        Ok(Self::from_client(client))
     }
 
     pub fn init(&mut self) -> Result<()> {
