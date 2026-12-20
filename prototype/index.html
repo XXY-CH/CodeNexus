@@ -56,30 +56,26 @@
           <button class="nav-item" type="button" data-nav="ide">
             <span class="nav-item__label">做题</span>
           </button>
-          <button class="nav-item" type="button" data-nav="profile">
-            <span class="nav-item__label">个人</span>
-          </button>
-        </div>
-        <div class="nav-group">
-          <div class="nav-group__label">班级教学</div>
-          <button class="nav-item" type="button" data-nav="classroom">
-            <span class="nav-item__label">班级作业</span>
+          <button class="nav-item" type="button" data-nav="leaderboard">
+            <span class="nav-item__label">排名</span>
           </button>
         </div>
       </nav>
 
       <div class="sidebar__foot" id="sidebar-foot">
         <button class="user-chip-btn" id="persona-popover-btn" type="button" data-action="toggle-persona-popover" aria-expanded="false" aria-controls="persona-popover">
-          <span class="user-chip__avatar" aria-hidden="true">吴</span>
-          <span class="user-chip__meta">
-            <span class="user-chip__name">吴老师</span>
-            <span class="user-chip__sub">能手 / AC 88</span>
+          <span class="user-chip">
+            <span class="user-chip__avatar" aria-hidden="true">访</span>
+            <span class="user-chip__meta">
+              <span class="user-chip__name">未登录</span>
+              <span class="user-chip__sub">登录 / 注册</span>
+            </span>
           </span>
         </button>
       </div>
     </aside>
     <div class="sidebar-scrim" data-action="close-menu" aria-hidden="true"></div>
-    <div class="persona-popover" id="persona-popover" role="region" aria-label="角色视角与演示状态" hidden></div>
+    <div class="persona-popover" id="persona-popover" role="region" aria-label="账号菜单" hidden></div>
 
     <div class="main-col">
       <header class="topbar">
@@ -101,12 +97,12 @@
             </svg>
           </button>
           <div class="breadcrumb" aria-label="当前位置">
-            <span class="breadcrumb__current" id="topbar-crumb">概览 / 首页</span>
+            <span class="breadcrumb__current" id="topbar-crumb">首页</span>
           </div>
         </div>
 
         <div class="topbar__right">
-          <button class="cmd-trigger" type="button" data-action="open-cmd" aria-label="打开命令面板">
+          <button class="cmd-trigger" type="button" data-action="open-cmd" aria-label="打开快速跳转">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
               <circle cx="7" cy="7" r="4.5"/>
               <path d="m10.5 10.5 3 3"/>
@@ -123,32 +119,34 @@
       </header>
 
       <main class="workspace" id="app-main" tabindex="-1">
-        <header class="page-head">
-          <div class="page-head__title">
-            <h1>首页</h1>
-          </div>
-        </header>
+        <div class="skeleton-stack" aria-label="正在连接服务">
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row"></div>
+          <div class="skeleton-row"></div>
+        </div>
       </main>
     </div>
   </div>
 
   <div id="drawer-root"></div>
 
-  <dialog class="cmd-dialog" id="cmd-dialog" aria-label="命令面板">
-    <div class="cmd-dialog__head">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-        <circle cx="7" cy="7" r="4.5"/>
-        <path d="m10.5 10.5 3 3"/>
-      </svg>
-      <label class="visually-hidden" for="cmd-input">搜索页面、题目、竞赛或命令</label>
-      <input id="cmd-input" class="cmd-dialog__input" type="search" placeholder="跳转页面、题号（如 P1014）、竞赛或切换角色…" autocomplete="off">
-      <kbd class="kbd">Esc</kbd>
-    </div>
-    <div class="cmd-dialog__body" id="cmd-body"></div>
-    <div class="cmd-dialog__foot">
-      <span>↑↓ 选择</span>
-      <span>↵ 打开</span>
-      <span>⌘B 切换侧栏</span>
+  <dialog class="cmd-dialog" id="cmd-dialog" aria-label="快速跳转">
+    <div class="cmd-dialog__surface">
+      <div class="cmd-dialog__head">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5"/>
+          <path d="m10.5 10.5 3 3"/>
+        </svg>
+        <label class="visually-hidden" for="cmd-input">搜索页面、题目或竞赛</label>
+        <input id="cmd-input" class="cmd-dialog__input" type="search" placeholder="搜索页面、题号或竞赛…" autocomplete="off">
+        <kbd class="kbd">Esc</kbd>
+      </div>
+      <div class="cmd-dialog__body" id="cmd-body"></div>
+      <div class="cmd-dialog__foot">
+        <span>↑↓ 选择</span>
+        <span>↵ 打开</span>
+        <span>⌘B 切换侧栏</span>
+      </div>
     </div>
   </dialog>
 

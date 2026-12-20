@@ -1,0 +1,2082 @@
+// Contests, Classroom, Authoring, Ops & Inspector Views (100% Real Backend Data)
+import * as API from "./api.js";
+import {
+  DIFFICULTIES,
+  ICONS,
+  escapeHtml,
+  safeHref,
+  formatBytesSize,
+  renderApiBanner,
+  renderDifficultyBadge,
+  renderVerdictBadge,
+  renderContestStatusBadge,
+  renderStatePanel,
+  computeContestProgress,
+} from "./data.js";
+
+function renderOfflineBanner(state) {
+  if (state.live.backendOnline !== false) return "";
+  return renderApiBanner(
+    state.live.globalError || { message: "未能连接到 CodeNexus 后端服务，请确认 codenexus-web 已启动。", requestId: null },
+    "error",
+    `<button class="btn btn--sm" type="button" data-action="retry-bootstrap">重新连接</button>`
+  );
+}
+
+// ─── View 4: Contests List ───────────────────────────────────────────────
+export function renderContestsView(state, ctx) {
+  const viewer = ctx.getViewer();
+
+  if (!viewer.canSubmit) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>竞赛</h1></div></header>
+      ${renderOfflineBanner(state)}
+      ${renderStatePanel({
+        title: "登录后查看竞赛",
+        description: "赛事列表、报名、赛题与榜单需要登录账号。",
+        actionsHtml: `<button class="btn btn--primary" type="button" data-nav="auth">登录 / 注册</button>`,
+      })}
+    `;
+  }
+
+  const allContests = state.live.contests;
+  const filtered = allContests.filter((c) => {
+    if (state.contestFilter === "active") return c.status === "running" || c.status === "frozen";
+    if (state.contestFilter === "upcoming") return c.status === "upcoming";
+    if (state.contestFilter === "ended") return c.status === "ended";
+    return true;
+  });
+
+  const activeCount = allContests.filter((c) => c.status === "running" || c.status === "frozen").length;
+  const featured =
+    allContests.find((c) => c.status === "frozen" || c.status === "running") ||
+    allContests[0] ||
+    null;
+  const featPct = computeContestProgress(featured);
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title"><h1>竞赛</h1></div>
+      <div class="page-head__actions">
+        ${
+          viewer.isTeacher
+            ? `<button class="btn btn--primary" type="button" data-nav="create-contest">${ICONS.plus}<span>新建比赛</span></button>`
+            : ""
+        }
+      </div>
+    </header>
+
+    ${renderOfflineBanner(state) || renderApiBanner(state.live.contestsError)}
+
+    ${
+      featured
+        ? `
+      <section class="contest-strip" aria-label="焦点赛事">
+        <div class="contest-strip__inner">
+          <div class="contest-strip__main">
+            <div class="contest-strip__top">
+              ${renderContestStatusBadge(featured.status, featured.statusLabel)}
+              ${featured.title && featured.title !== featured.id ? `<span class="contest-strip__code">${escapeHtml(featured.id)}</span>` : ""}
+              <h2 class="contest-strip__title">${escapeHtml(featured.title || featured.id)}</h2>
+            </div>
+            <div class="contest-strip__progress">
+              <div class="contest-strip__track" role="progressbar" aria-valuenow="${featPct}" aria-valuemin="0" aria-valuemax="100" aria-label="比赛时间进度">
+                <div class="contest-strip__fill" style="width: ${featPct}%;"></div>
+              </div>
+              <div class="contest-strip__times">
+                <span>${escapeHtml(String(featured.startTime).slice(5, 16) || "—")} 开赛</span>
+                <span class="is-freeze">${featured.freezeAt ? `${escapeHtml(String(featured.freezeTime).slice(11, 16))} 封榜` : "不封榜"}</span>
+                <span>${escapeHtml(String(featured.endTime).slice(5, 16) || "—")} 结束</span>
+              </div>
+            </div>
+          </div>
+          <div class="contest-strip__actions">
+            ${
+              featured.registrationOpen && featured.registrationEligible && !featured.isRegistered
+                ? `<button class="btn btn--primary" type="button" data-register-contest="${escapeHtml(featured.id)}">报名参赛</button>`
+                : `<button class="btn btn--primary" type="button" data-open-contest="${escapeHtml(featured.id)}">${featured.status === "ended" ? "进入补题" : "进入赛场"}</button>`
+            }
+          </div>
+        </div>
+      </section>
+    `
+        : ""
+    }
+
+    <div class="tablist" role="tablist" aria-label="按比赛状态筛选">
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "all"}" data-contest-filter="all">全部 <span class="tab__count">${allContests.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "active"}" data-contest-filter="active">进行中 <span class="tab__count">${activeCount}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "upcoming"}" data-contest-filter="upcoming">报名中</button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestFilter === "ended"}" data-contest-filter="ended">已结束</button>
+    </div>
+
+    ${
+      state.live.contestsLoading && allContests.length === 0
+        ? `<section class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></section>`
+        : filtered.length === 0
+        ? renderStatePanel({
+            title: allContests.length === 0 ? "暂无比赛" : "该分类下暂无比赛",
+            description: allContests.length === 0 ? "当前账号下暂无可见赛事。" : "切换其他状态标签查看比赛。",
+            actionsHtml: allContests.length > 0 ? `<button class="btn" type="button" data-contest-filter="all">查看全部</button>` : "",
+          })
+        : `
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>比赛</th>
+              <th class="hide-sm">状态</th>
+              <th class="hide-sm">赛制</th>
+              <th class="hide-sm">时间</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${filtered
+              .map(
+                (c) => `
+              <tr>
+                <td>
+                  <a class="problem-link" href="${safeHref(`#view=contest-room&contest=${encodeURIComponent(c.id)}`)}" data-open-contest="${escapeHtml(c.id)}">
+                    ${c.title && c.title !== c.id ? `<span class="cell-code hide-sm">${escapeHtml(c.id)}</span>` : ""}
+                    <span>${escapeHtml(c.title || c.id)}</span>
+                  </a>
+                </td>
+                <td class="hide-sm">${renderContestStatusBadge(c.status, c.statusLabel)}</td>
+                <td class="hide-sm"><span class="cell-code">${escapeHtml(c.format)}</span> · ${escapeHtml(c.visibility)}</td>
+                <td class="hide-sm"><span class="cell-code">${escapeHtml(String(c.startTime).slice(5, 16))} ~ ${escapeHtml(String(c.endTime).slice(11, 16))}</span></td>
+                <td class="num">
+                  ${
+                    c.registrationOpen && c.registrationEligible && !c.isRegistered
+                      ? `<button class="btn btn--sm btn--primary" type="button" data-register-contest="${escapeHtml(c.id)}">报名</button>`
+                      : `<button class="btn btn--sm" type="button" data-open-contest="${escapeHtml(c.id)}">${c.status === "ended" ? "补题" : "进入"}</button>`
+                  }
+                </td>
+              </tr>
+            `
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+      ${
+        state.live.contestsNext
+          ? `
+        <div class="pager-bar">
+          <span class="pager-bar__meta">已加载 ${allContests.length} 场</span>
+          <button class="btn btn--sm" type="button" data-action="load-more-contests" ${state.live.contestsLoading ? "disabled" : ""}>加载更多</button>
+        </div>
+      `
+          : ""
+      }
+    `
+    }
+  `;
+}
+
+// ─── View 5: Contest Room ────────────────────────────────────────────────
+export function renderContestRoomView(state, ctx) {
+  const contest = ctx.getContest(state.activeContestId);
+  if (!contest) {
+    return `
+      <header class="page-head">
+        <div class="page-head__title"><h1>竞赛</h1></div>
+        <div class="page-head__actions"><button class="btn" type="button" data-nav="contests">返回列表</button></div>
+      </header>
+      ${renderOfflineBanner(state) || renderApiBanner(state.live.contestRoomError) || `<section class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></section>`}
+    `;
+  }
+
+  const probs = state.live.contestProblems || [];
+  const sb = state.live.contestScoreboard;
+  const rows = sb?.rows || [];
+  const isIoi = contest.format === "IOI";
+  const mySubs = state.live.submissions.filter((s) => s.context === "竞赛");
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title">
+        <h1>${escapeHtml(contest.title && contest.title !== contest.id ? `${contest.id} ${contest.title}` : contest.id)}</h1>
+        <p class="page-head__sub">${escapeHtml(contest.format)}${contest.freezeAt ? ` · 封榜 ${escapeHtml(String(contest.freezeTime).slice(11, 16))}` : ""}</p>
+      </div>
+      <div class="page-head__actions">
+        <button class="btn" type="button" data-nav="contests">竞赛列表</button>
+        ${
+          contest.isOrganizer && contest.frozen
+            ? `<button class="btn" type="button" data-action="unfreeze-contest" data-contest-id="${escapeHtml(contest.id)}">解除封榜</button>`
+            : ""
+        }
+        ${
+          contest.registrationOpen && contest.registrationEligible && !contest.isRegistered
+            ? `<button class="btn btn--primary" type="button" data-register-contest="${escapeHtml(contest.id)}">报名</button>`
+            : probs.length > 0
+            ? `<button class="btn btn--primary" type="button" data-open-contest-problem="${escapeHtml(probs[0].problemId)}" data-contest-letter="${escapeHtml(probs[0].letter)}">作答 ${escapeHtml(probs[0].letter)} 题</button>`
+            : ""
+        }
+      </div>
+    </header>
+
+    ${renderApiBanner(state.live.contestRoomError)}
+
+    <div class="scope-bar" role="region" aria-label="赛事信息">
+      <div class="scope-field">
+        <label>状态</label>
+        <div class="scope-value">${renderContestStatusBadge(contest.status, contest.statusLabel)}</div>
+      </div>
+      <div class="scope-field">
+        <label>比赛时间</label>
+        <div class="scope-value"><span class="cell-code">${escapeHtml(contest.startTime)} ~ ${escapeHtml(String(contest.endTime).slice(11))}</span></div>
+      </div>
+      <div class="scope-field">
+        <label>赛制</label>
+        <div class="scope-value"><span class="cell-code">${escapeHtml(contest.format)}</span></div>
+      </div>
+    </div>
+
+    <div class="tablist" role="tablist" aria-label="比赛内视图">
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "problems"}" data-ctab="problems">赛题 <span class="tab__count">${probs.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "scoreboard"}" data-ctab="scoreboard">${sb?.frozen ? "榜单（封榜中）" : "榜单"} <span class="tab__count">${rows.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "submissions"}" data-ctab="submissions">我的提交 <span class="tab__count">${mySubs.length}</span></button>
+      ${
+        contest.isOrganizer
+          ? `<button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "invitations"}" data-ctab="invitations">受邀确认 <span class="tab__count">${state.live.contestInvitations.length}</span></button>`
+          : ""
+      }
+    </div>
+
+    ${
+      state.contestTab === "invitations" && contest.isOrganizer
+        ? `
+      ${renderApiBanner(state.live.invitationsError)}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>待确认账号</th>
+              <th>状态</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              state.live.contestInvitations.length === 0
+                ? `<tr><td colspan="3">当前暂无待确认的受邀选手。</td></tr>`
+                : state.live.contestInvitations
+                    .map(
+                      (learnerId) => `
+                  <tr>
+                    <td class="cell-code">${escapeHtml(learnerId)}</td>
+                    <td><span class="rule-badge verdict--partial">待确认</span></td>
+                    <td class="num"><button class="btn btn--sm btn--primary" type="button" data-confirm-invitation="${escapeHtml(learnerId)}" data-contest-id="${escapeHtml(contest.id)}">确认资格</button></td>
+                  </tr>
+                `
+                    )
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+    `
+        : state.contestTab === "scoreboard"
+        ? rows.length === 0
+          ? renderStatePanel({ title: "暂无榜单记录", description: "开赛并产生有效提交后自动更新。" })
+          : `
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名次</th>
+                <th>选手</th>
+                <th class="num">${isIoi ? "总分" : "过题"}</th>
+                <th class="num">${isIoi ? "基点" : "罚时"}</th>
+                ${isIoi ? probs.map((p) => `<th class="num hide-sm">${escapeHtml(p.letter)}</th>`).join("") : ""}
+              </tr>
+            </thead>
+            <tbody>
+              ${rows
+                .map((r, i) => {
+                  const totalScore = isIoi ? API.formatBasisPoints(r.total_basis_points) : r.solved;
+                  const pScores = r.problem_basis_points || {};
+                  return `
+                  <tr>
+                    <td class="rank-num">#${r.rank ?? i + 1}</td>
+                    <td>${escapeHtml(r.learner_id)}</td>
+                    <td class="num rank-num">${totalScore ?? 0}</td>
+                    <td class="num cell-code">${isIoi ? (r.total_basis_points ?? 0) : (r.penalty_minutes ?? 0)}</td>
+                    ${isIoi ? probs.map((p) => `<td class="num cell-code hide-sm">${API.formatBasisPoints(pScores[p.problemId]) ?? "—"}</td>`).join("") : ""}
+                  </tr>
+                `;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+        : state.contestTab === "submissions"
+        ? `
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>提交编号</th>
+              <th>题目</th>
+              <th>判定</th>
+              <th class="num">得分</th>
+              <th class="num hide-sm">接收时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              mySubs.length === 0
+                ? `<tr><td colspan="5">暂无个人竞赛提交。</td></tr>`
+                : mySubs
+                    .map(
+                      (s) => `
+                  <tr>
+                    <td class="cell-code">${escapeHtml(s.id)}</td>
+                    <td class="cell-code">${escapeHtml(s.problemId)}</td>
+                    <td>${renderVerdictBadge(s.verdict)}</td>
+                    <td class="num cell-code">${s.score ?? "—"}</td>
+                    <td class="num cell-code hide-sm">${escapeHtml(s.receivedAt)}</td>
+                  </tr>
+                `
+                    )
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+    `
+        : `
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>编号</th>
+              <th>题目</th>
+              <th class="hide-sm">版本</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              probs.length === 0
+                ? `<tr><td colspan="4">比赛未开始或当前账号尚未报名。</td></tr>`
+                : probs
+                    .map(
+                      (p) => `
+                  <tr>
+                    <td class="rank-num">${escapeHtml(p.letter)}</td>
+                    <td><a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(p.problemId)}`)}" data-open-contest-problem="${escapeHtml(p.problemId)}" data-contest-letter="${escapeHtml(p.letter)}">${escapeHtml(p.title)}</a></td>
+                    <td class="cell-code hide-sm">${escapeHtml(p.version)}</td>
+                    <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-open-contest-problem="${escapeHtml(p.problemId)}" data-contest-letter="${escapeHtml(p.letter)}">${contest.status === "ended" ? "补题" : "进入"}</button></td>
+                  </tr>
+                `
+                    )
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+    `
+    }
+  `;
+}
+
+// ─── View 6: Create Contest Form ─────────────────────────────────────────
+export function renderCreateContestView(state, ctx) {
+  const viewer = ctx.getViewer();
+  if (!viewer.isTeacher) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>新建比赛</h1></div></header>
+      ${renderStatePanel({
+        title: "需要教师权限",
+        description: "请使用教师账号登录后创建比赛。",
+        actionsHtml: `<button class="btn btn--primary" type="button" data-nav="auth">前往登录</button>`,
+      })}
+    `;
+  }
+
+  const f = state.contestForm;
+  const availableProblems = state.live.problems;
+  const selectedProblems = f.selectedProblemIds
+    .map((id) => availableProblems.find((p) => p.id === id))
+    .filter(Boolean);
+  const classes = state.live.classes || [];
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title"><h1>新建比赛</h1></div>
+      <div class="page-head__actions">
+        <button class="btn" type="button" data-nav="contests">竞赛列表</button>
+      </div>
+    </header>
+
+    <div class="form-layout">
+      <form id="form-create-contest" class="form-stack" novalidate>
+        <section class="form-section">
+          <div class="tray__head"><h2 class="tray__title">基本信息</h2></div>
+          <div class="form-section__card">
+            <div class="form-grid">
+              <div class="form-field form-field--full">
+                <label for="cc-title">比赛名称</label>
+                <input id="cc-title" class="field-input" type="text" required value="${escapeHtml(f.title)}" placeholder="输入比赛标题">
+              </div>
+
+              <div class="form-field">
+                <label for="cc-format">赛制</label>
+                <select id="cc-format" class="field-select">
+                  <option value="ACM" ${f.format === "ACM" ? "selected" : ""}>ACM</option>
+                  <option value="IOI" ${f.format === "IOI" ? "selected" : ""}>IOI</option>
+                </select>
+              </div>
+
+              <div class="form-field">
+                <label for="cc-vis">报名资格</label>
+                <select id="cc-vis" class="field-select">
+                  <option value="open" ${f.eligibilityKind === "open" ? "selected" : ""}>公开报名</option>
+                  <option value="restricted" ${f.eligibilityKind === "restricted" ? "selected" : ""}>指定范围 / 邀请名单</option>
+                </select>
+              </div>
+
+              ${
+                f.eligibilityKind === "restricted"
+                  ? `
+                <div class="form-field">
+                  <label for="cc-roster-class">限定班级（选填）</label>
+                  <select id="cc-roster-class" class="field-select">
+                    <option value="">不限班级（仅按邀请名单）</option>
+                    ${classes
+                      .map(
+                        (c) =>
+                          `<option value="${escapeHtml(c.class_id)}" ${f.rosterClassId === c.class_id ? "selected" : ""}>${escapeHtml(`${c.academic_year} ${c.grade}年级 ${c.label}`)}</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="cc-invited">受邀学生账号（逗号分隔，选填）</label>
+                  <input id="cc-invited" class="field-input" type="text" value="${escapeHtml(f.invitedStudents)}" placeholder="如 student-1, student-2">
+                </div>
+              `
+                  : ""
+              }
+
+              <div class="form-field">
+                <label for="cc-start">开始时间</label>
+                <input id="cc-start" class="field-input" type="text" value="${escapeHtml(f.startTime)}" placeholder="YYYY-MM-DD HH:MM">
+              </div>
+              <div class="form-field">
+                <label for="cc-freeze">封榜时间（选填）</label>
+                <input id="cc-freeze" class="field-input" type="text" value="${escapeHtml(f.freezeTime)}" placeholder="YYYY-MM-DD HH:MM">
+              </div>
+              <div class="form-field">
+                <label for="cc-end">结束时间</label>
+                <input id="cc-end" class="field-input" type="text" value="${escapeHtml(f.endTime)}" placeholder="YYYY-MM-DD HH:MM">
+              </div>
+              <div class="form-field">
+                <label>旁观榜单</label>
+                <label class="check-row">
+                  <input id="cc-spectator" type="checkbox" ${f.spectatorScoreboard ? "checked" : ""}>
+                  <span>允许未报名账号查看榜单</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <div class="tray__head"><h2 class="tray__title">选择赛题</h2></div>
+          <div class="form-section__card">
+            ${
+              availableProblems.length === 0
+                ? `<p class="page-head__sub">暂无可选题目，请先发布题目。</p>`
+                : `
+              <div class="picker-list">
+                ${availableProblems
+                  .map((p) => {
+                    const idx = f.selectedProblemIds.indexOf(p.id);
+                    const checked = idx >= 0;
+                    const letter = checked ? String.fromCharCode(65 + idx) : "";
+                    return `
+                      <div class="picker-item">
+                        <div class="picker-item__left">
+                          <label class="check-row">
+                            <input type="checkbox" data-pick-contest-problem="${escapeHtml(p.id)}" ${checked ? "checked" : ""}>
+                            <span class="picker-letter ${checked ? "" : "picker-letter--empty"}">${checked ? letter : "—"}</span>
+                            <span class="cell-code">${escapeHtml(p.id)}</span>
+                            <span>${escapeHtml(p.title)}</span>
+                          </label>
+                        </div>
+                        <div class="picker-item__right">
+                          <span class="picker-diff-slot">${renderDifficultyBadge(p.difficulty)}</span>
+                          <span class="cell-code">${escapeHtml(p.version)}</span>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join("")}
+              </div>
+            `
+            }
+          </div>
+        </section>
+
+        ${f.error ? renderApiBanner(f.error, "error") : ""}
+        ${f.createdId ? renderApiBanner(`已发布比赛 ${f.createdId}。`, "ok") : ""}
+
+        <div class="form-actions">
+          <button class="btn btn--primary" type="submit">发布比赛</button>
+          ${f.createdId ? `<button class="btn" type="button" data-open-contest="${escapeHtml(f.createdId)}">进入赛场</button>` : ""}
+        </div>
+      </form>
+
+      <aside class="insight-panel" aria-label="赛题编排预览">
+        <div class="tray__head"><h2 class="tray__title">赛题顺序 (${selectedProblems.length})</h2></div>
+        <div class="insight-panel__inner">
+          ${
+            selectedProblems.length === 0
+              ? `<p class="page-head__sub">请至少勾选 1 道题目。</p>`
+              : `
+            <div class="picker-list">
+              ${selectedProblems
+                .map(
+                  (p, idx) => `
+                <div class="picker-item">
+                  <div class="picker-item__left">
+                    <span class="picker-letter">${String.fromCharCode(65 + idx)}</span>
+                    <span>${escapeHtml(p.title)}</span>
+                  </div>
+                  <span class="cell-code">${escapeHtml(p.version)}</span>
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+          `
+          }
+        </div>
+      </aside>
+    </div>
+  `;
+}
+
+// ─── View 7: Create Assignment Form ──────────────────────────────────────
+export function renderCreateAssignmentView(state, ctx) {
+  const viewer = ctx.getViewer();
+  if (!viewer.isTeacher) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>新建作业</h1></div></header>
+      ${renderStatePanel({
+        title: "需要教师权限",
+        description: "请使用任课教师账号登录后发布班级作业。",
+        actionsHtml: `<button class="btn btn--primary" type="button" data-nav="auth">前往登录</button>`,
+      })}
+    `;
+  }
+
+  const f = state.assignmentForm;
+  const availableProblems = state.live.problems;
+  const availableClasses = state.live.classes.map((c) => ({
+    id: c.class_id,
+    label: `${c.academic_year || ""} ${c.grade ? `${c.grade}年级` : ""} ${c.label || c.class_id}`.trim(),
+  }));
+  if (availableClasses.length > 0 && !availableClasses.some((c) => c.id === f.classroomId)) {
+    f.classroomId = availableClasses[0].id;
+  }
+  const selectedProblems = f.selectedProblemIds
+    .map((id) => availableProblems.find((p) => p.id === id))
+    .filter(Boolean);
+
+  const tagMap = new Map();
+  for (const p of selectedProblems) {
+    for (const t of new Set(p.tags)) {
+      tagMap.set(t, (tagMap.get(t) || 0) + 1);
+    }
+  }
+  const tagRows = Array.from(tagMap.entries()).map(([tag, count]) => ({ tag, count }));
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title"><h1>新建作业</h1></div>
+      <div class="page-head__actions">
+        <button class="btn" type="button" data-nav="classroom">班级作业</button>
+      </div>
+    </header>
+
+    <div class="form-layout">
+      <form id="form-create-assignment" class="form-stack" novalidate>
+        <section class="form-section">
+          <div class="tray__head"><h2 class="tray__title">作业信息</h2></div>
+          <div class="form-section__card">
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="ca-class">目标班级</label>
+                <select id="ca-class" class="field-select">
+                  ${
+                    availableClasses.length === 0
+                      ? `<option value="">暂无任课班级</option>`
+                      : availableClasses
+                          .map((c) => `<option value="${escapeHtml(c.id)}" ${f.classroomId === c.id ? "selected" : ""}>${escapeHtml(c.label)}</option>`)
+                          .join("")
+                  }
+                </select>
+              </div>
+
+              <div class="form-field">
+                <label for="ca-publish">发布状态</label>
+                <select id="ca-publish" class="field-select">
+                  <option value="published" ${f.publishMode === "published" ? "selected" : ""}>立即发布</option>
+                  <option value="draft" ${f.publishMode === "draft" ? "selected" : ""}>保存草稿</option>
+                </select>
+              </div>
+
+              <div class="form-field form-field--full">
+                <label for="ca-title">作业标题</label>
+                <input id="ca-title" class="field-input" type="text" required value="${escapeHtml(f.title)}" placeholder="输入作业标题">
+              </div>
+
+              <div class="form-field">
+                <label for="ca-deadline">截止时间</label>
+                <input id="ca-deadline" class="field-input" type="text" value="${escapeHtml(f.deadline)}" placeholder="YYYY-MM-DD HH:MM">
+              </div>
+
+              <div class="form-field">
+                <label>补交规则</label>
+                <label class="check-row">
+                  <input id="ca-upsolve" type="checkbox" ${f.allowUpsolving ? "checked" : ""}>
+                  <span>允许截止后补交</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <div class="tray__head"><h2 class="tray__title">选择题目 (${selectedProblems.length})</h2></div>
+          <div class="form-section__card">
+            ${
+              availableProblems.length === 0
+                ? `<p class="page-head__sub">暂无可选题目。</p>`
+                : `
+              <div class="picker-list">
+                ${availableProblems
+                  .map((p) => {
+                    const checked = f.selectedProblemIds.includes(p.id);
+                    return `
+                      <div class="picker-item">
+                        <div class="picker-item__left">
+                          <label class="check-row">
+                            <input type="checkbox" data-pick-assignment-problem="${escapeHtml(p.id)}" ${checked ? "checked" : ""}>
+                            <span class="cell-code">${escapeHtml(p.id)}</span>
+                            <span>${escapeHtml(p.title)}</span>
+                          </label>
+                        </div>
+                        <div class="picker-item__right">
+                          ${p.tags.length > 0 ? `<span class="tag-chip hide-sm">${escapeHtml(p.tags.join(" / "))}</span>` : ""}
+                          <span class="picker-diff-slot">${renderDifficultyBadge(p.difficulty)}</span>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join("")}
+              </div>
+            `
+            }
+          </div>
+        </section>
+
+        ${f.error ? renderApiBanner(f.error, "error") : ""}
+        ${f.createdId ? renderApiBanner(`已创建作业 ${f.createdId}。`, "ok") : ""}
+
+        <div class="form-actions">
+          <button class="btn btn--primary" type="submit">创建作业</button>
+          <button class="btn" type="button" data-action="save-hw-draft">保存草稿</button>
+          ${
+            f.createdId
+              ? `<button class="btn" type="button" data-open-assignment="${escapeHtml(f.createdId)}" data-open-class="${escapeHtml(f.classroomId)}">查看核分</button>`
+              : ""
+          }
+        </div>
+      </form>
+
+      <aside class="insight-panel" aria-label="标签分布预览">
+        <div class="tray__head"><h2 class="tray__title">标签分布</h2></div>
+        <div class="insight-panel__inner">
+          ${
+            tagRows.length === 0
+              ? `<p class="page-head__sub">勾选题目后显示标签覆盖分布。</p>`
+              : `
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>标签</th>
+                    <th class="num">题数</th>
+                    <th class="num">占比</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${tagRows
+                    .map(
+                      (r) => `
+                    <tr>
+                      <td>${escapeHtml(r.tag)}</td>
+                      <td class="num">${r.count}</td>
+                      <td class="num cell-code">${Math.round((r.count / Math.max(selectedProblems.length, 1)) * 100)}%</td>
+                    </tr>
+                  `
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>
+          `
+          }
+        </div>
+      </aside>
+    </div>
+  `;
+}
+
+// ─── View 8: Teacher Problem Authoring ───────────────────────────────────
+export function renderCreateProblemView(state, ctx) {
+  const viewer = ctx.getViewer();
+  if (!viewer.isTeacher) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>出题与版本管理</h1></div></header>
+      ${renderStatePanel({
+        title: "需要教师权限",
+        description: "请使用教师账号登录后访问出题与查重工作台。",
+        actionsHtml: `<button class="btn btn--primary" type="button" data-nav="auth">前往登录</button>`,
+      })}
+    `;
+  }
+
+  const f = state.problemForm;
+  const tab = state.problemAuthorTab;
+  const teacherProbs = state.live.teacherProblems;
+  const selectedPid = state.authorSelectedPid || teacherProbs[0] || "";
+  const revisions = selectedPid ? (state.live.revisionsByProblem[selectedPid] || []) : [];
+  const sim = state.authorSim;
+  const simStatusMap = {
+    structural_candidate: { label: "结构高度疑似", cls: "verdict--wa" },
+    weak_evidence: { label: "弱结构证据", cls: "verdict--partial" },
+    insufficient_evidence: { label: "证据不足", cls: "verdict--none" },
+  };
+  const simSt = sim.result ? (simStatusMap[sim.result.status] || { label: sim.result.status || "—", cls: "verdict--none" }) : null;
+  const best = sim.result?.best_match || null;
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title"><h1>出题与版本管理</h1></div>
+      <div class="page-head__actions">
+        <button class="btn" type="button" data-nav="problems">公开题库</button>
+      </div>
+    </header>
+
+    <div class="tablist" role="tablist" aria-label="教师出题功能切换">
+      <button class="tab" type="button" role="tab" aria-selected="${tab === "revisions"}" data-author-tab="revisions">我的题目 <span class="tab__count">${teacherProbs.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${tab === "draft"}" data-author-tab="draft">编辑草稿</button>
+      <button class="tab" type="button" role="tab" aria-selected="${tab === "import"}" data-author-tab="import">快捷导入 <span class="tab__count">${state.problemImport.queue.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${tab === "similarity"}" data-author-tab="similarity">参考解与查重</button>
+    </div>
+
+    ${renderApiBanner(state.live.authorError)}
+    ${state.live.authorNotice ? renderApiBanner(state.live.authorNotice, "ok") : ""}
+
+    ${
+      tab === "revisions"
+        ? `
+      <div class="split-panel-layout">
+        <aside class="split-panel-side" aria-label="我的题目列表">
+          <div class="tray__head"><h2 class="tray__title">已创建题目</h2></div>
+          <div class="split-panel-side__inner">
+            ${
+              teacherProbs.length === 0
+                ? `<p class="page-head__sub">暂无题目，可在「编辑草稿」或「快捷导入」中创建。</p>`
+                : `
+              <div class="list-nav">
+                ${teacherProbs
+                  .map(
+                    (pid) => `
+                  <button class="list-nav-item" type="button" data-select-author-pid="${escapeHtml(pid)}" aria-current="${selectedPid === pid ? "true" : "false"}">
+                    <span class="cell-code">${escapeHtml(pid)}</span>
+                  </button>
+                `
+                  )
+                  .join("")}
+              </div>
+            `
+            }
+          </div>
+        </aside>
+
+        <section class="split-panel-main" aria-label="版本列表">
+          <div class="ai-action-row">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <h2>版本列表</h2>
+              ${selectedPid ? `<code class="inline-code-pill">${escapeHtml(selectedPid)}</code>` : ""}
+            </div>
+            <div class="ai-action-row__controls">
+              <label for="author-pub-vis" class="visually-hidden">目标可见性</label>
+              <select id="author-pub-vis" class="field-select">
+                <option value="public_now" ${state.authorPubVisibility === "public_now" ? "selected" : ""}>立即公开</option>
+                <option value="scoped" ${state.authorPubVisibility === "scoped" ? "selected" : ""}>仅授权范围</option>
+                <option value="public_at" ${state.authorPubVisibility === "public_at" ? "selected" : ""}>定时公开</option>
+              </select>
+              ${
+                state.authorPubVisibility === "public_at"
+                  ? `<input id="author-pub-at" class="field-input" type="text" value="${escapeHtml(state.authorPubAt)}" placeholder="YYYY-MM-DD HH:MM" aria-label="定时公开时间">`
+                  : ""
+              }
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>版本</th>
+                  <th>标题</th>
+                  <th>状态</th>
+                  <th class="hide-sm">公开时间</th>
+                  <th class="num">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  revisions.length === 0
+                    ? `<tr><td colspan="5">暂无版本记录。</td></tr>`
+                    : revisions
+                        .map(
+                          (r) => `
+                      <tr>
+                        <td class="cell-code">${escapeHtml(r.revision)}</td>
+                        <td>${escapeHtml(r.title || selectedPid)}</td>
+                        <td><span class="rule-badge ${r.published ? "verdict--ac" : "verdict--partial"}">${r.published ? "已发布" : "草稿"}</span></td>
+                        <td class="cell-code hide-sm">${r.public_at ? API.formatUnixTime(r.public_at) : "—"}</td>
+                        <td class="num">
+                          <span style="display: inline-flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end;">
+                            <button class="btn btn--quiet btn--sm" type="button" data-load-author-rev="${escapeHtml(r.revision)}" data-author-pid="${escapeHtml(selectedPid)}" data-is-published="${r.published ? "1" : "0"}">载入</button>
+                            <button class="btn btn--quiet btn--sm" type="button" data-export-author-rev="${escapeHtml(r.revision)}" data-author-pid="${escapeHtml(selectedPid)}" data-is-published="${r.published ? "1" : "0"}">导出</button>
+                            ${r.published ? `<button class="btn btn--sm" type="button" data-update-pub="${escapeHtml(r.revision)}" data-author-pid="${escapeHtml(selectedPid)}">更新可见性</button>` : ""}
+                          </span>
+                        </td>
+                      </tr>
+                    `
+                        )
+                        .join("")
+                }
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    `
+        : tab === "import"
+        ? renderProblemImportTab(state)
+        : tab === "similarity"
+        ? renderSimilarityTab(state, sim, simSt, best)
+        : renderProblemDraftTab(state, f, teacherProbs)
+    }
+  `;
+}
+
+function renderProblemImportTab(state) {
+  const imp = state.problemImport;
+  const selectedCount = imp.queue.filter((q) => q.selected && !q.item.oversize).length;
+  const statusLabels = {
+    pending: { text: "待导入", cls: "verdict--none" },
+    importing: { text: "导入中", cls: "verdict--partial" },
+    saved: { text: "已保存", cls: "verdict--ac" },
+    published: { text: "已发布", cls: "verdict--ac" },
+    error: { text: "失败", cls: "verdict--wa" },
+  };
+  return `
+    ${renderApiBanner(imp.error)}
+    ${imp.notice ? renderApiBanner(imp.notice, "ok") : ""}
+
+    <div class="import-grid">
+      <div class="dropzone" id="import-dropzone" role="region" aria-label="题包文件拖放区">
+        <div class="dropzone__inner">
+          <strong class="dropzone__title">拖入题包或批量测试文件</strong>
+          <p class="dropzone__hint">支持 Hydro / UOJ (.zip)、FPS (.xml)、CodeNexus (.json)、Markdown (.md) 或 .in / .out / .ans，单题上限 16 MiB。</p>
+          <div class="dropzone__actions">
+            <input id="import-file-input" class="visually-hidden" type="file" multiple accept=".zip,.xml,.json,.md,.in,.out,.ans,.txt">
+            <label class="btn btn--primary" for="import-file-input">选择文件</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="import-md-panel">
+        <div class="import-md-panel__inner">
+          <div class="form-field">
+            <label for="import-md-input">粘贴 Markdown 题面</label>
+            <textarea id="import-md-input" class="field-textarea" placeholder="# 题目名称&#10;时间限制: 1000ms&#10;内存限制: 256MB&#10;&#10;题目描述...&#10;&#10;## 样例输入&#10;\`\`\`&#10;1&#10;\`\`\`&#10;## 样例输出&#10;\`\`\`&#10;2&#10;\`\`\`">${escapeHtml(imp.mdText)}</textarea>
+          </div>
+          <div class="form-actions">
+            <button class="btn btn--primary" type="button" data-action="import-parse-md">解析加入清单</button>
+            <button class="btn" type="button" data-action="import-md-to-form">填入草稿表单</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <section class="import-queue" aria-label="待导入清单">
+      <div class="import-queue__bar">
+        <h2>待导入清单 (${imp.queue.length})</h2>
+        <div class="import-queue__controls">
+          <label for="import-publish-mode" class="visually-hidden">批量发布策略</label>
+          <select id="import-publish-mode" class="field-select">
+            <option value="draft" ${imp.publishMode === "draft" ? "selected" : ""}>仅保存草稿</option>
+            <option value="scoped" ${imp.publishMode === "scoped" ? "selected" : ""}>发布为私题</option>
+            <option value="public_now" ${imp.publishMode === "public_now" ? "selected" : ""}>立即公开发布</option>
+          </select>
+          <button class="btn btn--primary" type="button" data-action="run-batch-import" ${imp.busy || selectedCount === 0 ? "disabled" : ""}>${imp.busy ? "导入中…" : `导入已选 (${selectedCount})`}</button>
+          <button class="btn btn--quiet" type="button" data-action="clear-import-queue" ${imp.busy || imp.queue.length === 0 ? "disabled" : ""}>清空</button>
+        </div>
+      </div>
+
+      ${
+        imp.queue.length === 0
+          ? renderStatePanel({ title: "待导入清单为空", description: "拖入文件或粘贴 Markdown 题面即可加入清单。" })
+          : `
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>选</th>
+                <th>题号</th>
+                <th>标题与来源</th>
+                <th>难度</th>
+                <th class="num hide-sm">样例 / 隐藏 / 参考解</th>
+                <th class="num hide-sm">体积</th>
+                <th>状态</th>
+                <th class="num">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${imp.queue
+                .map((q) => {
+                  const it = q.item;
+                  const st = statusLabels[q.status] || statusLabels.pending;
+                  const orphanText = (it.orphans || []).length > 0 ? `孤立文件：${it.orphans.join(", ")}` : "";
+                  const warnText = (it.warnings || []).join("；");
+                  return `
+                  <tr>
+                    <td><input type="checkbox" data-import-toggle="${escapeHtml(q.uid)}" ${q.selected ? "checked" : ""} ${it.oversize ? "disabled" : ""} aria-label="选择 ${escapeHtml(it.problem_id)}"></td>
+                    <td><input class="field-input import-id-input" type="text" data-import-pid="${escapeHtml(q.uid)}" value="${escapeHtml(it.problem_id)}" aria-label="题号"></td>
+                    <td>
+                      <div style="display: flex; flex-direction: column; gap: 2px;">
+                        <span><strong>${escapeHtml(it.title || it.problem_id)}</strong> <code class="inline-code-pill">${escapeHtml(it.sourceFormat || "import")}</code></span>
+                        ${it.oversize ? `<span class="import-warn import-warn--error">超过 16 MiB 上限</span>` : ""}
+                        ${orphanText ? `<span class="import-warn">${escapeHtml(orphanText)}</span>` : ""}
+                        ${warnText ? `<span class="import-warn">${escapeHtml(warnText)}</span>` : ""}
+                        ${q.status === "error" && q.statusMsg ? `<span class="import-warn import-warn--error">${escapeHtml(q.statusMsg)}</span>` : ""}
+                      </div>
+                    </td>
+                    <td>
+                      <select class="field-select import-diff-select" data-import-diff="${escapeHtml(q.uid)}" aria-label="难度">
+                        ${Object.values(DIFFICULTIES)
+                          .map((d) => `<option value="${d.key}" ${it.difficulty === d.key ? "selected" : ""}>${d.label}</option>`)
+                          .join("")}
+                      </select>
+                    </td>
+                    <td class="num cell-code hide-sm">${(it.samples || []).length} / ${(it.hidden_cases || []).length} / ${(it.references || []).length}</td>
+                    <td class="num hide-sm"><span class="cell-code ${it.oversize ? "import-warn--error" : ""}">${formatBytesSize(it.sizeBytes)}</span></td>
+                    <td><span class="rule-badge ${st.cls}">${escapeHtml(st.text)}</span></td>
+                    <td class="num">
+                      <span style="display: inline-flex; gap: 4px;">
+                        <button class="btn btn--quiet btn--sm" type="button" data-import-to-form="${escapeHtml(q.uid)}">载入</button>
+                        <button class="btn btn--quiet btn--sm" type="button" data-import-remove="${escapeHtml(q.uid)}">移除</button>
+                      </span>
+                    </td>
+                  </tr>
+                `;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+      }
+    </section>
+  `;
+}
+
+function renderSimilarityTab(state, sim, simSt, best) {
+  return `
+    <div class="form-stack">
+      <section class="form-section">
+        <div class="tray__head">
+          <h2 class="tray__title">参考解管理（最多 4 份）</h2>
+          <div class="ai-action-row__controls">
+            <button class="btn btn--sm" type="button" data-action="load-refs">读取</button>
+            <button class="btn btn--sm" type="button" data-action="add-ref-row">+ 添加</button>
+            <button class="btn btn--sm btn--primary" type="button" data-action="save-refs" ${state.live.authorBusy ? "disabled" : ""}>保存</button>
+          </div>
+        </div>
+        <div class="form-section__card">
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="ref-pid">题号</label>
+              <input id="ref-pid" class="field-input" type="text" value="${escapeHtml(state.authorRefPid)}" placeholder="输入题号">
+            </div>
+            <div class="form-field">
+              <label for="ref-rev">版本</label>
+              <input id="ref-rev" class="field-input" type="text" value="${escapeHtml(state.authorRefRev)}" placeholder="v1">
+            </div>
+          </div>
+          <div class="case-list">
+            ${state.authorRefs
+              .map(
+                (r, idx) => `
+              <div class="case-row">
+                <div class="case-row__head">
+                  <span>参考解 <span class="cell-code">#${idx + 1}</span></span>
+                  <div style="display: inline-flex; gap: 6px; align-items: center;">
+                    <select class="field-select" data-ref-lang="${idx}" aria-label="参考解语言">
+                      <option value="python3" ${r.language === "python3" ? "selected" : ""}>Python 3</option>
+                      <option value="cpp" ${r.language === "cpp" ? "selected" : ""}>C++</option>
+                    </select>
+                    ${state.authorRefs.length > 1 ? `<button class="case-row__remove" type="button" data-remove-ref="${idx}">移除</button>` : ""}
+                  </div>
+                </div>
+                <textarea class="field-textarea field-textarea--mono" data-ref-src="${idx}" placeholder="粘贴参考解源码…">${escapeHtml(r.source)}</textarea>
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
+      </section>
+
+      <section class="form-section">
+        <div class="tray__head">
+          <h2 class="tray__title">结构查重对比</h2>
+          <div class="ai-action-row__controls">
+            <select id="sim-lang" class="field-select" aria-label="源码语言">
+              <option value="python3" ${sim.lang === "python3" ? "selected" : ""}>Python 3</option>
+              <option value="cpp" ${sim.lang === "cpp" ? "selected" : ""}>C++</option>
+            </select>
+            <button class="btn btn--sm btn--primary" type="button" data-action="run-similarity" ${sim.busy ? "disabled" : ""}>${sim.busy ? "分析中…" : "执行查重"}</button>
+          </div>
+        </div>
+        <div class="form-section__card">
+          ${renderApiBanner(sim.error)}
+          <div class="sim-grid">
+            <div class="sim-col">
+              <h3>左侧基准</h3>
+              <div class="form-grid">
+                <div class="form-field">
+                  <label for="sim-left-pid">题号</label>
+                  <input id="sim-left-pid" class="field-input" type="text" value="${escapeHtml(sim.leftPid)}" placeholder="输入题号">
+                </div>
+                <div class="form-field">
+                  <label for="sim-left-rev">版本</label>
+                  <input id="sim-left-rev" class="field-input" type="text" value="${escapeHtml(sim.leftRev)}" placeholder="v1">
+                </div>
+                <div class="form-field form-field--full">
+                  <label for="sim-left-src">临时覆盖源码（留空读取服务端参考解）</label>
+                  <textarea id="sim-left-src" class="field-textarea field-textarea--mono" placeholder="可选：粘贴待测代码">${escapeHtml(sim.leftOverride)}</textarea>
+                </div>
+              </div>
+            </div>
+            <div class="sim-col">
+              <h3>右侧对照</h3>
+              <div class="form-grid">
+                <div class="form-field">
+                  <label for="sim-right-pid">题号</label>
+                  <input id="sim-right-pid" class="field-input" type="text" value="${escapeHtml(sim.rightPid)}" placeholder="输入题号">
+                </div>
+                <div class="form-field">
+                  <label for="sim-right-rev">版本</label>
+                  <input id="sim-right-rev" class="field-input" type="text" value="${escapeHtml(sim.rightRev)}" placeholder="v1">
+                </div>
+                <div class="form-field form-field--full">
+                  <label for="sim-right-src">临时覆盖源码（留空读取服务端参考解）</label>
+                  <textarea id="sim-right-src" class="field-textarea field-textarea--mono" placeholder="可选：粘贴对照代码">${escapeHtml(sim.rightOverride)}</textarea>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          ${
+            sim.result
+              ? `
+            <div class="sim-result-strip" role="status" aria-live="polite">
+              <div class="sim-metric">
+                <span class="sim-metric__label">判定结论</span>
+                <div style="margin-top: 4px;"><span class="rule-badge ${simSt.cls}">${escapeHtml(simSt.label)}</span></div>
+              </div>
+              <div class="sim-metric">
+                <span class="sim-metric__label">顺序覆盖率</span>
+                <span class="sim-metric__value">${best ? `${(best.ordered_coverage * 100).toFixed(1)}%` : "—"}</span>
+              </div>
+              <div class="sim-metric">
+                <span class="sim-metric__label">关联覆盖率</span>
+                <span class="sim-metric__value">${best ? `${(best.linked_coverage * 100).toFixed(1)}%` : "—"}</span>
+              </div>
+              <div class="sim-metric">
+                <span class="sim-metric__label">共享 / 关联片段</span>
+                <span class="sim-metric__value">${best ? `${best.distinct_shared_fragments} / ${best.distinct_linked_fragments}` : "0 / 0"}</span>
+              </div>
+            </div>
+          `
+              : ""
+          }
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function renderProblemDraftTab(state, f, teacherProbs) {
+  return `
+    <div class="form-layout">
+      <form id="form-create-problem" class="form-stack" novalidate>
+        <section class="form-section">
+          <div class="tray__head"><h2 class="tray__title">基本信息与限制</h2></div>
+          <div class="form-section__card">
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="cp-id">题号</label>
+                <input id="cp-id" class="field-input" type="text" value="${escapeHtml(f.id)}" placeholder="留空自动生成">
+              </div>
+
+              <div class="form-field">
+                <label for="cp-rev">草稿版本</label>
+                <input id="cp-rev" class="field-input" type="text" value="${escapeHtml(f.revision || "v1")}" placeholder="v1">
+              </div>
+
+              <div class="form-field">
+                <label for="cp-vis">发布策略</label>
+                <select id="cp-vis" class="field-select">
+                  <option value="public" ${f.visibility === "public" ? "selected" : ""}>公开发布</option>
+                  <option value="class" ${f.visibility === "class" ? "selected" : ""}>仅授权范围私题</option>
+                  <option value="draft" ${f.visibility === "draft" ? "selected" : ""}>仅保存草稿</option>
+                </select>
+              </div>
+
+              <div class="form-field">
+                <label for="cp-diff">难度</label>
+                <select id="cp-diff" class="field-select">
+                  ${Object.values(DIFFICULTIES)
+                    .map((d) => `<option value="${d.key}" ${f.difficulty === d.key ? "selected" : ""}>${d.label}</option>`)
+                    .join("")}
+                </select>
+              </div>
+
+              <div class="form-field form-field--full">
+                <label for="cp-title">题目标题</label>
+                <input id="cp-title" class="field-input" type="text" required value="${escapeHtml(f.title)}" placeholder="输入题目标题">
+              </div>
+
+              <div class="form-field">
+                <label for="cp-tags">算法标签（逗号分隔）</label>
+                <input id="cp-tags" class="field-input" type="text" value="${escapeHtml(f.tags)}" placeholder="如 前缀和, 二分">
+              </div>
+
+              <div class="form-field">
+                <label for="cp-time">时间限制 (ms)</label>
+                <input id="cp-time" class="field-input" type="number" min="50" max="10000" value="${f.timeLimitMs}">
+              </div>
+
+              <div class="form-field">
+                <label for="cp-mem">内存限制 (MB)</label>
+                <input id="cp-mem" class="field-input" type="number" min="16" max="512" value="${f.memoryLimitMb}">
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <div class="tray__head">
+            <h2 class="tray__title">判题模式</h2>
+            <button class="btn btn--sm" type="button" data-action="save-judge-mode">仅保存模式</button>
+          </div>
+          <div class="form-section__card">
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="cp-judge-mode">模式</label>
+                <select id="cp-judge-mode" class="field-select">
+                  <option value="text" ${f.judgeMode === "text" ? "selected" : ""}>标准文本比对</option>
+                  <option value="checker" ${f.judgeMode === "checker" ? "selected" : ""}>自定义 Checker (Python)</option>
+                  <option value="interactive" ${f.judgeMode === "interactive" ? "selected" : ""}>交互题 Interactor (Python)</option>
+                </select>
+              </div>
+              ${
+                f.judgeMode !== "text"
+                  ? `
+                <div class="form-field form-field--full">
+                  <label for="cp-judge-source">${f.judgeMode === "checker" ? "Checker Python 源码" : "Interactor Python 源码"}</label>
+                  <textarea id="cp-judge-source" class="field-textarea field-textarea--mono">${escapeHtml(f.judgeSource || "")}</textarea>
+                </div>
+              `
+                  : ""
+              }
+            </div>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <div class="tray__head"><h2 class="tray__title">题面与公开样例</h2></div>
+          <div class="form-section__card">
+            <div class="form-grid">
+              <div class="form-field form-field--full">
+                <label for="cp-statement">题目描述</label>
+                <textarea id="cp-statement" class="field-textarea" placeholder="输入题面、输入输出格式与数据范围…">${escapeHtml(f.statement)}</textarea>
+              </div>
+              <div class="form-field">
+                <label for="cp-in">公开样例输入</label>
+                <textarea id="cp-in" class="field-textarea field-textarea--mono">${escapeHtml(f.sampleIn)}</textarea>
+              </div>
+              <div class="form-field">
+                <label for="cp-out">公开样例输出</label>
+                <textarea id="cp-out" class="field-textarea field-textarea--mono">${escapeHtml(f.sampleOut)}</textarea>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="form-section">
+          <div class="tray__head">
+            <h2 class="tray__title">隐藏测试点</h2>
+            <button class="btn btn--sm" type="button" data-action="add-hidden-case">+ 添加用例</button>
+          </div>
+          <div class="form-section__card">
+            <div class="dropzone dropzone--compact" id="case-dropzone" role="region" aria-label="隐藏测试点拖放区">
+              <div class="dropzone__inner">
+                <div>
+                  <span class="dropzone__title" style="font-size: var(--text-sm);">拖入 .in / .out / .ans 或 .zip 自动配对</span>
+                  ${state.problemImport.caseDropNotice ? `<div class="import-warn" role="status">${escapeHtml(state.problemImport.caseDropNotice)}</div>` : ""}
+                  ${state.problemImport.caseDropWarnings.length > 0 ? `<div class="import-warn import-warn--error">${escapeHtml(state.problemImport.caseDropWarnings.join("；"))}</div>` : ""}
+                </div>
+                <div class="dropzone__actions">
+                  <input id="case-files-input" class="visually-hidden" type="file" multiple accept=".in,.out,.ans,.txt,.zip">
+                  <label class="btn btn--sm" for="case-files-input">选择文件</label>
+                </div>
+              </div>
+            </div>
+            <div class="case-list">
+              ${(f.hiddenCases || [])
+                .map(
+                  (c, idx) => `
+                <div class="case-row">
+                  <div class="case-row__head">
+                    <span>测试点 <span class="cell-code">#${idx + 1}</span></span>
+                    ${(f.hiddenCases || []).length > 1 ? `<button class="case-row__remove" type="button" data-remove-hidden-case="${idx}">移除</button>` : ""}
+                  </div>
+                  <div class="case-row__grid">
+                    <div class="form-field">
+                      <label for="cp-hc-in-${idx}">输入</label>
+                      <textarea id="cp-hc-in-${idx}" class="field-textarea field-textarea--mono" data-hc-in="${idx}">${escapeHtml(c.input)}</textarea>
+                    </div>
+                    <div class="form-field">
+                      <label for="cp-hc-out-${idx}">期望输出</label>
+                      <textarea id="cp-hc-out-${idx}" class="field-textarea field-textarea--mono" data-hc-out="${idx}">${escapeHtml(c.expected)}</textarea>
+                    </div>
+                  </div>
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+          </div>
+        </section>
+
+        ${f.error ? renderApiBanner(f.error, "error") : ""}
+        ${f.createdId ? renderApiBanner(`已保存 ${f.createdId} (${f.revision || "v1"})。`, "ok") : ""}
+
+        <div class="form-actions">
+          <button class="btn btn--primary" type="submit">保存并发布</button>
+          <button class="btn" type="button" data-action="save-problem-draft">仅保存草稿</button>
+          <button class="btn btn--quiet" type="button" data-action="export-draft-json">导出 JSON</button>
+          ${f.createdId ? `<button class="btn" type="button" data-open-problem="${escapeHtml(f.createdId)}" data-context="public">打开题目</button>` : ""}
+        </div>
+      </form>
+
+      <aside class="insight-panel" aria-label="我的题目">
+        <div class="tray__head"><h2 class="tray__title">我的题目 (${teacherProbs.length})</h2></div>
+        <div class="insight-panel__inner" style="padding: 4px;">
+          ${
+            teacherProbs.length === 0
+              ? `<p class="page-head__sub" style="padding: 12px;">尚未创建题目。</p>`
+              : `
+            <div class="home-quick-list">
+              ${teacherProbs
+                .map(
+                  (pid) => `
+                <button class="home-quick-btn" type="button" data-select-author-pid="${escapeHtml(pid)}" data-switch-to-revisions="1">
+                  <span class="cell-code">${escapeHtml(pid)}</span>
+                  <span class="user-level__tier">版本</span>
+                </button>
+              `
+                )
+                .join("")}
+            </div>
+          `
+          }
+        </div>
+      </aside>
+    </div>
+  `;
+}
+
+// ─── View 11: Classroom & School Roster ──────────────────────────────────
+export function renderSchoolRosterPanelHtml(state) {
+  const rf = state.rosterForm;
+  const snap = rf.snapshot;
+  const isPromote = rf.mode === "promote";
+
+  return `
+    <section class="form-section" aria-label="校级学年名册管理">
+      <div class="tray__head">
+        <h2 class="tray__title">校级学年名册管理</h2>
+        <button class="btn btn--sm" type="button" data-action="load-roster" ${rf.busy ? "disabled" : ""}>查询名册</button>
+      </div>
+      <div class="form-section__card">
+        ${renderApiBanner(rf.error)}
+        ${rf.notice ? renderApiBanner(rf.notice, "ok") : ""}
+
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="roster-school">学校 ID</label>
+            <input id="roster-school" class="field-input" type="text" value="${escapeHtml(rf.schoolId)}" placeholder="输入学校 ID">
+          </div>
+          <div class="form-field">
+            <label for="roster-year">学年</label>
+            <input id="roster-year" class="field-input" type="number" min="2020" max="2040" value="${rf.academicYear}">
+          </div>
+          <div class="form-field">
+            <label for="roster-grade">年级</label>
+            <select id="roster-grade" class="field-select">
+              <option value="10" ${Number(rf.grade) === 10 ? "selected" : ""}>高一 (10)</option>
+              <option value="11" ${Number(rf.grade) === 11 ? "selected" : ""}>高二 (11)</option>
+              <option value="12" ${Number(rf.grade) === 12 ? "selected" : ""}>高三 (12)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="roster-mode">操作类型</label>
+            <select id="roster-mode" class="field-select">
+              <option value="initialize" ${rf.mode === "initialize" ? "selected" : ""}>初始化高一数字班</option>
+              <option value="regroup" ${rf.mode === "regroup" ? "selected" : ""}>分班重组 (A/B 班)</option>
+              <option value="promote" ${rf.mode === "promote" ? "selected" : ""}>升年级指派教师</option>
+            </select>
+          </div>
+        </div>
+
+        ${
+          snap
+            ? `
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>班级 ID</th>
+                  <th>班号</th>
+                  <th>任课教师</th>
+                  <th class="num">学生人数</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  (snap.classes || []).length === 0
+                    ? `<tr><td colspan="4">该学年年级尚无已登记班级。</td></tr>`
+                    : (snap.classes || [])
+                        .map(
+                          (c) => `
+                      <tr>
+                        <td class="cell-code">${escapeHtml(c.class_id || "—")}</td>
+                        <td class="cell-code">${escapeHtml(c.label)}</td>
+                        <td class="cell-code">${escapeHtml((c.teachers || []).join(", ") || "—")}</td>
+                        <td class="num cell-code">${(c.students || []).length}</td>
+                      </tr>
+                    `
+                        )
+                        .join("")
+                }
+              </tbody>
+            </table>
+          </div>
+        `
+            : ""
+        }
+
+        <div class="ai-action-row">
+          <h3>${isPromote ? "目标班号与任课教师" : "班级名册（逗号分隔账号）"}</h3>
+          <button class="btn btn--sm" type="button" data-action="add-roster-row">+ 添加班级行</button>
+        </div>
+
+        <div class="roster-form-grid">
+          ${rf.rows
+            .map(
+              (row, idx) => `
+            <div class="roster-row">
+              <div class="form-field">
+                <label for="rr-label-${idx}">班号</label>
+                <input id="rr-label-${idx}" class="field-input" type="text" data-roster-label="${idx}" value="${escapeHtml(row.label)}" placeholder="${Number(rf.grade) === 10 ? "如 1" : "如 A1"}">
+              </div>
+              ${
+                !isPromote
+                  ? `
+                <div class="form-field">
+                  <label for="rr-stu-${idx}">学生账号列表</label>
+                  <input id="rr-stu-${idx}" class="field-input" type="text" data-roster-students="${idx}" value="${escapeHtml(row.students)}" placeholder="输入学生账号，逗号分隔">
+                </div>
+              `
+                  : ""
+              }
+              <div class="form-field">
+                <label for="rr-tea-${idx}">任课教师账号列表</label>
+                <input id="rr-tea-${idx}" class="field-input" type="text" data-roster-teachers="${idx}" value="${escapeHtml(row.teachers)}" placeholder="输入教师账号，逗号分隔">
+              </div>
+              ${rf.rows.length > 1 ? `<button class="roster-row__remove" type="button" data-remove-roster-row="${idx}">移除</button>` : ""}
+            </div>
+          `
+            )
+            .join("")}
+        </div>
+
+        <div class="form-actions">
+          <button class="btn btn--primary" type="button" data-action="submit-roster" ${rf.busy ? "disabled" : ""}>${rf.busy ? "提交中…" : isPromote ? "执行升年级指派" : rf.mode === "regroup" ? "提交分班重组" : "提交初始化名册"}</button>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+export function renderClassroomView(state, ctx) {
+  const viewer = ctx.getViewer();
+  if (!viewer.hasClassroom) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>班级教学</h1></div></header>
+      ${renderOfflineBanner(state)}
+      ${renderStatePanel({
+        title: "登录后查看班级作业",
+        description: "请先登录教师或学生账号。",
+        actionsHtml: `<button class="btn btn--primary" type="button" data-nav="auth">登录</button>`,
+      })}
+    `;
+  }
+
+  const classes = state.live.classes || [];
+  if (state.live.classroomLoading && classes.length === 0) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>${viewer.isTeacher ? "班级作业" : "我的作业"}</h1></div></header>
+      <section class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></section>
+    `;
+  }
+
+  if (classes.length === 0) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>${viewer.isTeacher ? "班级作业" : "我的作业"}</h1></div></header>
+      ${renderApiBanner(state.live.classroomError)}
+      ${renderStatePanel({
+        title: "暂无已加入的班级",
+        description: "当前账号尚未关联任何学年班级名册。",
+      })}
+      ${viewer.isTeacher ? `<div style="margin-top: var(--space-lg);">${renderSchoolRosterPanelHtml(state)}</div>` : ""}
+    `;
+  }
+
+  const cls = classes.find((c) => c.class_id === state.classroomId) || classes[0];
+  const items = state.live.assignmentsByClass[cls.class_id] || [];
+  const activeItem = items.find((x) => x.id === state.assignmentId) || items[0] || null;
+  const rep = state.live.assignmentReport;
+  const grade = state.live.assignmentGrade;
+  const ana = state.live.assignmentAnalysis;
+
+  const modelStatusLabel = {
+    not_requested: "尚未生成",
+    disabled: "未配置模型",
+    no_evidence: "暂无证据",
+    available: "已生成",
+    failed: "调用失败",
+  };
+  const modelStatus = ana?.model?.status || "not_requested";
+  const csvUrl = activeItem && activeItem.kind === "single"
+    ? API.getAssignmentReportCsvUrl(cls.class_id, activeItem.id)
+    : null;
+
+  const learners = rep?.learners || [];
+  const submittedCount = learners.filter((r) => r.has_submission || r.on_time || r.late).length;
+  const lateOnlyCount = learners.filter((r) => !r.on_time && Boolean(r.late)).length;
+  const faultCount = learners.filter((r) => r.has_system_error || r.has_pending).length;
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title">
+        <h1>${viewer.isTeacher ? "班级作业" : "我的作业"}</h1>
+        <p class="page-head__sub">${escapeHtml(cls.academic_year)} ${escapeHtml(cls.grade)}年级 ${escapeHtml(cls.label)}${(cls.teachers || []).length ? ` · ${escapeHtml(cls.teachers.join("、"))}` : ""}</p>
+      </div>
+      <div class="page-head__actions">
+        ${csvUrl && viewer.isTeacher ? `<a class="btn" href="${safeHref(csvUrl)}" download>导出 CSV</a>` : ""}
+        ${
+          viewer.isTeacher && activeItem && activeItem.kind === "homework" && !activeItem.published
+            ? `<button class="btn" type="button" data-action="publish-homework" data-class-id="${escapeHtml(cls.class_id)}" data-homework-id="${escapeHtml(activeItem.homeworkId)}">发布作业</button>`
+            : ""
+        }
+        ${viewer.isTeacher ? `<button class="btn btn--primary" type="button" data-nav="create-assignment">${ICONS.plus}<span>新建作业</span></button>` : ""}
+        ${
+          !viewer.isTeacher && activeItem && activeItem.kind === "single"
+            ? `<button class="btn btn--primary" type="button" data-open-live-assignment="${escapeHtml(activeItem.id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(activeItem.problemId)}">进入作业</button>`
+            : ""
+        }
+      </div>
+    </header>
+
+    ${renderApiBanner(state.live.classroomError)}
+
+    <div class="scope-bar" role="region" aria-label="班级与作业选择">
+      <div class="scope-field">
+        <label for="scope-class">学年与班级</label>
+        <select id="scope-class" class="field-select">
+          ${classes
+            .map(
+              (c) =>
+                `<option value="${escapeHtml(c.class_id)}" ${c.class_id === cls.class_id ? "selected" : ""}>${escapeHtml(c.academic_year)} ${escapeHtml(c.grade)}年级 ${escapeHtml(c.label)}</option>`
+            )
+            .join("")}
+        </select>
+      </div>
+      <div class="scope-field">
+        <label for="scope-assignment">当前作业</label>
+        <select id="scope-assignment" class="field-select">
+          ${
+            items.length === 0
+              ? `<option value="">暂无作业</option>`
+              : items
+                  .map(
+                    (a) =>
+                      `<option value="${escapeHtml(a.id)}" ${activeItem && a.id === activeItem.id ? "selected" : ""}>${escapeHtml(a.title)}${a.kind === "homework" && !a.published ? "（草稿）" : ""}</option>`
+                  )
+                  .join("")
+          }
+        </select>
+      </div>
+      ${
+        activeItem
+          ? `
+        <div class="scope-field" style="margin-left: auto;">
+          <label>截止时间</label>
+          <div class="scope-value"><span class="cell-code">${escapeHtml(activeItem.deadline)}</span></div>
+        </div>
+      `
+          : ""
+      }
+    </div>
+
+    ${
+      viewer.isTeacher
+        ? `
+      <div class="tablist" role="tablist" aria-label="教师报告子视图">
+        <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "grading"}" data-class-tab="grading">按人核分</button>
+        <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "analytics"}" data-class-tab="analytics">标签分析</button>
+        <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "roster"}" data-class-tab="roster">名册管理</button>
+      </div>
+    `
+        : ""
+    }
+
+    ${
+      viewer.isTeacher && state.classroomTab === "roster"
+        ? renderSchoolRosterPanelHtml(state)
+        : !activeItem
+        ? renderStatePanel({ title: "当前班级暂无作业", description: viewer.isTeacher ? "点击右上角「新建作业」布置题目。" : "等待任课教师发布作业。" })
+        : viewer.isTeacher && state.classroomTab === "analytics"
+        ? `
+      <div class="analytics-grid">
+        <div>
+          <h2 style="margin-bottom: var(--space-sm);">标签通过统计</h2>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>证据</th>
+                  <th>算法标签</th>
+                  <th class="num">题数</th>
+                  <th class="num">尝试</th>
+                  <th class="num">有判定人数</th>
+                  <th class="num">通过 / 尝试</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  (ana?.aggregate?.tags || []).length === 0
+                    ? `<tr><td colspan="6">暂无聚合标签统计。</td></tr>`
+                    : (ana.aggregate.tags || [])
+                        .map(
+                          (t) => `
+                      <tr class="${state.highlightedEvidenceId === t.evidence_id ? "is-highlighted" : ""}">
+                        <td class="cell-code">${escapeHtml(t.evidence_id)}</td>
+                        <td>${escapeHtml(t.tag)}</td>
+                        <td class="num">${t.problem_count}</td>
+                        <td class="num">${t.attempt_count}</td>
+                        <td class="num">${t.learner_count}</td>
+                        <td class="num">${t.passed_learner_problem_count} / ${t.learner_problem_count}</td>
+                      </tr>
+                    `
+                        )
+                        .join("")
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <aside class="insight-panel" aria-label="教学建议">
+          <div class="tray__head">
+            <h2 class="tray__title">教学建议</h2>
+            <div class="ai-action-row__controls">
+              <span class="ai-status">${escapeHtml(modelStatusLabel[modelStatus] || modelStatus)}</span>
+              <button class="btn btn--sm" type="button" data-action="request-ai-analysis" ${state.live.analysisBusy ? "disabled" : ""}>${state.live.analysisBusy ? "生成中…" : "生成建议"}</button>
+            </div>
+          </div>
+          <div class="insight-panel__inner">
+            ${
+              modelStatus === "available" && Array.isArray(ana?.model?.insights)
+                ? `
+              <ul class="insight-list">
+                ${ana.model.insights
+                  .map(
+                    (ins) => `
+                  <li class="insight-item">
+                    <strong>${escapeHtml(ins.observation)}</strong>
+                    <p>${escapeHtml(ins.teaching_action)}</p>
+                    <div style="display: flex; flex-wrap: wrap; gap: 4px;">
+                      ${(ins.evidence_ids || [])
+                        .map((eid) => `<button class="evidence-btn" type="button" data-evidence="${escapeHtml(eid)}">证据 <code>${escapeHtml(eid)}</code></button>`)
+                        .join("")}
+                    </div>
+                  </li>
+                `
+                  )
+                  .join("")}
+              </ul>
+            `
+                : `<p class="page-head__sub">${modelStatus === "failed" ? `模型调用失败（${escapeHtml(JSON.stringify(ana?.model?.error || ""))}）。` : "点击「生成建议」获取基于聚合统计的教学参考。"}</p>`
+            }
+          </div>
+        </aside>
+      </div>
+    `
+        : viewer.isTeacher
+        ? `
+      ${
+        learners.length > 0
+          ? `
+        <div class="stat-strip" aria-label="作业提交汇总">
+          <div class="stat-cell">
+            <span class="stat-cell__label">班级名册</span>
+            <span class="stat-cell__value">${learners.length}</span>
+          </div>
+          <div class="stat-cell">
+            <span class="stat-cell__label">已提交</span>
+            <span class="stat-cell__value">${submittedCount}</span>
+          </div>
+          <div class="stat-cell">
+            <span class="stat-cell__label">仅截止后补交</span>
+            <span class="stat-cell__value">${lateOnlyCount}</span>
+          </div>
+          <div class="stat-cell">
+            <span class="stat-cell__label">待判 / 异常</span>
+            <span class="stat-cell__value">${faultCount}</span>
+          </div>
+        </div>
+      `
+          : ""
+      }
+      ${
+        activeItem.kind === "homework" && (activeItem.questions || []).length > 0
+          ? `
+        <div class="table-wrap" style="margin-bottom: var(--space-md);">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>题序</th>
+                <th>题号</th>
+                <th>子作业 ID</th>
+                <th class="num">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${(activeItem.questions || [])
+                .map((q, idx) => {
+                  const qProb = activeItem.problems?.[idx];
+                  return `
+                  <tr>
+                    <td class="cell-code">#${q.position ?? idx + 1}</td>
+                    <td class="cell-code">${escapeHtml(qProb?.problem_id || q.assignment_id)}</td>
+                    <td><code class="inline-code-pill">${escapeHtml(q.assignment_id)}</code></td>
+                    <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(qProb?.problem_id || q.assignment_id)}" data-live-homework="1">查看题面</button></td>
+                  </tr>
+                `;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+          : ""
+      }
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>学生</th>
+              <th>状态</th>
+              <th class="num">按时成绩</th>
+              <th class="num">迟交 / 补交</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              learners.length === 0
+                ? `<tr><td colspan="4">暂无学生核分数据。</td></tr>`
+                : learners
+                    .map((row) => {
+                      const onTimeScore = activeItem.kind === "homework"
+                        ? API.formatBasisPoints(row.totals?.on_time_basis_points)
+                        : API.formatBasisPoints(row.on_time?.score_basis_points);
+                      const lateScore = activeItem.kind === "homework"
+                        ? API.formatBasisPoints(row.totals?.late_basis_points)
+                        : API.formatBasisPoints(row.late?.score_basis_points);
+                      const subId = row.on_time?.submission_id || row.late?.submission_id || null;
+                      const isLateOnly = !row.on_time && Boolean(row.late);
+                      let statusText = "未交";
+                      let statusCls = "verdict--none";
+                      if (row.has_system_error) {
+                        statusText = "系统异常";
+                        statusCls = "verdict--sys";
+                      } else if (row.has_pending) {
+                        statusText = "评测中";
+                        statusCls = "verdict--partial";
+                      } else if (isLateOnly) {
+                        statusText = "截止后补交";
+                        statusCls = "verdict--upsolve";
+                      } else if (onTimeScore === 100) {
+                        statusText = "按时通过";
+                        statusCls = "verdict--ac";
+                      } else if (row.has_submission || onTimeScore !== null) {
+                        statusText = "已提交";
+                        statusCls = "verdict--partial";
+                      }
+                      return `
+                      <tr>
+                        <td class="cell-code">${escapeHtml(row.learner_id)}</td>
+                        <td><span class="rule-badge ${statusCls}">${escapeHtml(statusText)}</span></td>
+                        <td class="num">
+                          ${
+                            subId && activeItem.kind === "single"
+                              ? `<button class="score-btn" type="button" data-inspect-live-sub="${escapeHtml(subId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(activeItem.id)}" data-live-learner="${escapeHtml(row.learner_id)}">${onTimeScore !== null ? onTimeScore : "—"}</button>`
+                              : `<span class="cell-code">${onTimeScore !== null ? onTimeScore : "—"}</span>`
+                          }
+                        </td>
+                        <td class="num cell-code">${lateScore !== null ? lateScore : "—"}</td>
+                      </tr>
+                    `;
+                    })
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+    `
+        : `
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>题目</th>
+              <th class="num">按时成绩</th>
+              <th class="num">迟交成绩</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              activeItem.kind === "homework"
+                ? (activeItem.questions || [])
+                    .map((q, idx) => {
+                      const qProb = activeItem.problems?.[idx];
+                      const qGrade = grade?.questions?.[idx];
+                      return `
+                      <tr>
+                        <td class="cell-code">${escapeHtml(qProb?.problem_id || q.assignment_id)}</td>
+                        <td class="num cell-code">${API.formatBasisPoints(qGrade?.on_time?.score_basis_points) ?? "—"}</td>
+                        <td class="num cell-code">${API.formatBasisPoints(qGrade?.late?.score_basis_points) ?? "—"}</td>
+                        <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(qProb?.problem_id || q.assignment_id)}" data-live-homework="1">作答</button></td>
+                      </tr>
+                    `;
+                    })
+                    .join("")
+                : `
+                <tr>
+                  <td class="cell-code">${escapeHtml(activeItem.problemId)}</td>
+                  <td class="num cell-code">${API.formatBasisPoints(grade?.on_time?.score_basis_points) ?? "—"}</td>
+                  <td class="num cell-code">${API.formatBasisPoints(grade?.late?.score_basis_points) ?? "—"}</td>
+                  <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-open-live-assignment="${escapeHtml(activeItem.id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(activeItem.problemId)}">作答</button></td>
+                </tr>
+              `
+            }
+          </tbody>
+        </table>
+      </div>
+    `
+    }
+  `;
+}
+
+// ─── View 12: Judge Ops Console ──────────────────────────────────────────
+export function renderOpsView(state, ctx) {
+  const viewer = ctx.getViewer();
+  if (!viewer.isTeacher) {
+    return `
+      <header class="page-head"><div class="page-head__title"><h1>判题运维</h1></div></header>
+      ${renderStatePanel({
+        title: "无运维访问权限",
+        description: "请使用授权教师或运维账号登录。",
+        actionsHtml: `<button class="btn btn--primary" type="button" data-nav="auth">前往登录</button>`,
+      })}
+    `;
+  }
+
+  const ops = state.ops;
+  const sub = ops.sub;
+  const healthBadge = ops.health
+    ? ops.health.ok
+      ? `<span class="rule-badge verdict--ac">服务正常</span>`
+      : `<span class="rule-badge verdict--sys">异常不可用</span>`
+    : `<span class="rule-badge verdict--none">未检测</span>`;
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title"><h1>判题运维</h1></div>
+      <div class="page-head__actions">
+        ${healthBadge}
+        <button class="btn" type="button" data-action="ops-check-health">检查健康</button>
+      </div>
+    </header>
+
+    ${renderApiBanner(ops.healthError)}
+
+    <div class="ops-grid">
+      <form id="form-ops-lookup" class="ops-lookup-bar" novalidate>
+        <div class="form-field" style="flex: 2; min-width: 200px;">
+          <label for="ops-sub-id">提交编号</label>
+          <input id="ops-sub-id" class="field-input" type="text" value="${escapeHtml(ops.lookupId)}" placeholder="输入 submission_id">
+        </div>
+        <div class="form-field" style="flex: 1; min-width: 160px;">
+          <label for="ops-school-id">学校 ID（校管选填）</label>
+          <input id="ops-school-id" class="field-input" type="text" value="${escapeHtml(ops.schoolId)}" placeholder="留空按站点运维查询">
+        </div>
+        <button class="btn btn--primary" type="submit" ${ops.lookupBusy ? "disabled" : ""}>${ops.lookupBusy ? "查询中…" : "查询提交"}</button>
+      </form>
+
+      ${renderApiBanner(ops.lookupError)}
+
+      ${
+        sub
+          ? `
+        <section class="ops-diag-card" aria-label="提交诊断">
+          <div class="ops-diag-card__inner">
+            <div class="ops-diag-head">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+                <h2>提交诊断</h2>
+                <code class="inline-code-pill">${escapeHtml(sub.submission_id)}</code>
+                ${renderVerdictBadge(API.mapBackendVerdict(sub.result, sub.score_basis_points))}
+              </div>
+              <button class="btn btn--sm" type="button" data-action="ops-rejudge" ${ops.rejudgeBusy ? "disabled" : ""}>${ops.rejudgeBusy ? "重判中…" : "重判"}</button>
+            </div>
+
+            <dl class="kv-list">
+              <div><dt>题号</dt><dd><code class="inline-code-pill">${escapeHtml(sub.problem_id || "—")}</code></dd></div>
+              <div><dt>锁定版本</dt><dd><code class="inline-code-pill">${escapeHtml(sub.revision || "—")}</code></dd></div>
+              <div><dt>判题版本</dt><dd><code class="inline-code-pill">${escapeHtml(sub.judge_revision || sub.revision || "—")}</code></dd></div>
+              <div><dt>状态 / 尝试</dt><dd><span class="cell-code">${escapeHtml(sub.state || "—")} / ${sub.attempts ?? 0}</span></dd></div>
+              <div><dt>重判 / 故障</dt><dd><span class="cell-code">${sub.rejudge_count ?? 0} / ${sub.fault_count ?? 0}</span></dd></div>
+              <div><dt>基点得分</dt><dd><span class="cell-code">${sub.score_basis_points ?? "—"}</span></dd></div>
+            </dl>
+
+            ${
+              sub.last_fault
+                ? `
+              <div>
+                <h3 style="margin-bottom: 6px;">最近故障记录</h3>
+                <pre class="diag-block">attempt=${escapeHtml(sub.last_fault.attempt ?? "")}\nreason=${escapeHtml(sub.last_fault.reason ?? "")}\nrecorded_at=${escapeHtml(API.formatUnixTime(sub.last_fault.recorded_at, { includeSeconds: true }))}</pre>
+              </div>
+            `
+                : ""
+            }
+          </div>
+        </section>
+      `
+          : ""
+      }
+
+      <div class="ops-forms-grid">
+        <form id="form-ops-rejudge" class="form-section" novalidate>
+          <div class="tray__head"><h2 class="tray__title">单条重判</h2></div>
+          <div class="form-section__card">
+            ${renderApiBanner(ops.rejudgeError)}
+            ${ops.rejudgeRes ? renderApiBanner(`重判状态：${ops.rejudgeRes.outcome || "requeued"}`, "ok") : ""}
+            <div class="form-field">
+              <label for="ops-rejudge-req">幂等请求键（留空自动生成）</label>
+              <input id="ops-rejudge-req" class="field-input" type="text" value="${escapeHtml(ops.rejudgeReqId)}" placeholder="自动生成">
+            </div>
+            <div class="form-actions">
+              <button class="btn btn--primary" type="submit" ${ops.rejudgeBusy ? "disabled" : ""}>${ops.rejudgeBusy ? "提交中…" : "执行重判"}</button>
+            </div>
+          </div>
+        </form>
+
+        <form id="form-ops-correction" class="form-section" novalidate>
+          <div class="tray__head"><h2 class="tray__title">批量判题版本校正</h2></div>
+          <div class="form-section__card">
+            ${renderApiBanner(ops.corrError)}
+            ${ops.corrRes ? renderApiBanner(`校正状态：${ops.corrRes.outcome || "requeued"}，受影响 ${ops.corrRes.submissions ?? 0} 条`, "ok") : ""}
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="ops-corr-kind">作用范围</label>
+                <select id="ops-corr-kind" class="field-select">
+                  <option value="practice" ${ops.corrKind === "practice" ? "selected" : ""}>公开练习</option>
+                  <option value="assignment" ${ops.corrKind === "assignment" ? "selected" : ""}>班级作业</option>
+                  <option value="contest" ${ops.corrKind === "contest" ? "selected" : ""}>竞赛</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="ops-corr-pid">题号</label>
+                <input id="ops-corr-pid" class="field-input" type="text" value="${escapeHtml(ops.corrProblemId)}" placeholder="输入题号">
+              </div>
+              ${
+                ops.corrKind === "assignment"
+                  ? `
+                <div class="form-field">
+                  <label for="ops-corr-class">班级 ID</label>
+                  <input id="ops-corr-class" class="field-input" type="text" value="${escapeHtml(ops.corrClassId)}">
+                </div>
+                <div class="form-field">
+                  <label for="ops-corr-assign">作业 ID</label>
+                  <input id="ops-corr-assign" class="field-input" type="text" value="${escapeHtml(ops.corrAssignId)}">
+                </div>
+              `
+                  : ops.corrKind === "contest"
+                  ? `
+                <div class="form-field form-field--full">
+                  <label for="ops-corr-contest">比赛 ID</label>
+                  <input id="ops-corr-contest" class="field-input" type="text" value="${escapeHtml(ops.corrContestId)}">
+                </div>
+              `
+                  : ""
+              }
+              <div class="form-field">
+                <label for="ops-corr-orig">原始版本</label>
+                <input id="ops-corr-orig" class="field-input" type="text" value="${escapeHtml(ops.corrOrigRev)}" placeholder="v1">
+              </div>
+              <div class="form-field">
+                <label for="ops-corr-exp">当前判题版本</label>
+                <input id="ops-corr-exp" class="field-input" type="text" value="${escapeHtml(ops.corrExpectedRev)}" placeholder="v1">
+              </div>
+              <div class="form-field">
+                <label for="ops-corr-target">目标判题版本</label>
+                <input id="ops-corr-target" class="field-input" type="text" value="${escapeHtml(ops.corrTargetRev)}" placeholder="v2">
+              </div>
+              <div class="form-field">
+                <label for="ops-corr-req">幂等键（选填）</label>
+                <input id="ops-corr-req" class="field-input" type="text" value="${escapeHtml(ops.corrReqId)}" placeholder="自动生成">
+              </div>
+              <div class="form-field form-field--full">
+                <label for="ops-corr-school">校管学校 ID（选填）</label>
+                <input id="ops-corr-school" class="field-input" type="text" value="${escapeHtml(ops.corrSchoolId)}" placeholder="仅校管校正本校作业时填写">
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn--primary" type="submit" ${ops.corrBusy ? "disabled" : ""}>${ops.corrBusy ? "校正中…" : "提交校正"}</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+}
+
+// ─── Right Floating Concentric Inspector Drawer ──────────────────────────
+export function renderInspectorDrawer(state) {
+  if (!state.inspectedCell) return "";
+  const { studentName, handle, problemId, problemTitle, deadline, cell, liveClassId, liveAssignmentId } = state.inspectedCell;
+  const learnerHistory = state.live.inspectorLearnerSubs || [];
+
+  return `
+    <div class="drawer-scrim" data-action="close-inspector" role="presentation">
+      <section class="drawer-panel" role="dialog" aria-modal="true" aria-label="提交核对详情">
+        <div class="drawer-panel__surface">
+          <header class="drawer-panel__head">
+            <div style="min-width: 0;">
+              <h2>${escapeHtml(studentName)} · ${escapeHtml(problemId)}</h2>
+              <p class="page-head__sub"><code class="inline-code-pill">${escapeHtml(cell.submissionId)}</code> ${escapeHtml(problemTitle)}</p>
+            </div>
+            <button class="btn btn--quiet btn--icon" type="button" data-action="close-inspector" aria-label="关闭">
+              ${ICONS.close}
+            </button>
+          </header>
+          <div class="drawer-panel__body">
+            <dl class="kv-list">
+              <div><dt>判定</dt><dd>${renderVerdictBadge(cell.verdict)}</dd></div>
+              <div><dt>得分</dt><dd><span class="cell-code">${cell.cutoffScore}</span> ${cell.upsolved ? "（补交）" : "（按时）"}</dd></div>
+              <div><dt>接收时间</dt><dd class="cell-code">${escapeHtml(cell.receivedAt)}</dd></div>
+              <div><dt>截止时间</dt><dd class="cell-code">${escapeHtml(deadline)}</dd></div>
+              <div><dt>提交语言</dt><dd>${escapeHtml(cell.language)}</dd></div>
+              <div><dt>提交次数</dt><dd><span class="cell-code">${cell.attemptsBeforeCutoff}</span></dd></div>
+            </dl>
+
+            ${
+              learnerHistory.length > 0
+                ? `
+              <div>
+                <h3 style="margin-bottom: 8px;">该生作业提交历史 (${learnerHistory.length})</h3>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>提交 ID</th>
+                        <th>判定</th>
+                        <th class="num">接收时间</th>
+                        <th class="num">源码</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${learnerHistory
+                        .map((entry) => {
+                          const sid = entry.submission_id || entry.id;
+                          const vCode = API.mapBackendVerdict(entry.result, entry.score_basis_points);
+                          const ts = entry.received_at ? API.formatUnixTime(entry.received_at, { includeSeconds: true }) : "—";
+                          return `
+                          <tr class="${sid === cell.submissionId ? "is-highlighted" : ""}">
+                            <td class="cell-code">${escapeHtml(sid)}</td>
+                            <td>${renderVerdictBadge(vCode)}</td>
+                            <td class="num cell-code">${escapeHtml(ts)}</td>
+                            <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-inspect-live-sub="${escapeHtml(sid)}" data-live-class="${escapeHtml(liveClassId || "")}" data-live-assignment="${escapeHtml(liveAssignmentId || "")}" data-live-learner="${escapeHtml(handle)}">查看</button></td>
+                          </tr>
+                        `;
+                        })
+                        .join("")}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            `
+                : ""
+            }
+
+            <div>
+              <h3 style="margin-bottom: 8px;">提交源码</h3>
+              <pre class="code-block">${escapeHtml(cell.source)}</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  `;
+}
