@@ -11,6 +11,7 @@ import {
   escapeHtml,
   safeHref,
   formatLangLabel,
+  shortId,
   renderApiBanner,
   renderDifficultyBadge,
   renderVerdictBadge,
@@ -203,8 +204,8 @@ export function renderHomeView(state, ctx) {
                 .map(
                   (c) => `
                 <button class="home-quick-btn" type="button" data-open-class-id="${escapeHtml(c.class_id)}">
-                  <span>${escapeHtml(`${c.academic_year} ${c.grade}年级 ${c.label}`)}</span>
-                  <span class="cell-code">${escapeHtml(c.class_id)}</span>
+                  <span>${escapeHtml(`${c.academic_year} ${c.grade}年级 ${c.label}班`)}</span>
+                  <span class="cell-code">${escapeHtml(c.school_id || "")}</span>
                 </button>
               `
                 )
@@ -639,7 +640,7 @@ export function renderIdeLeftPaneInner(state, vm) {
                         (s) => `
                   <tr class="${s.id === activeJudge?.id ? "is-highlighted" : ""}">
                     <td class="cell-code">
-                      <button class="score-btn" type="button" data-select-judge="${escapeHtml(s.id)}">${escapeHtml(s.id)}</button>
+                      <button class="score-btn" type="button" data-select-judge="${escapeHtml(s.id)}" title="${escapeHtml(s.id)}">${escapeHtml(shortId(s.id))}</button>
                     </td>
                     <td>${renderVerdictBadge(s.verdict)}</td>
                     <td>${escapeHtml(s.context)}</td>
@@ -790,7 +791,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
     <div class="judge-drawer__bar">
       <div class="judge-drawer__title">
         <span>评测结果</span>
-        ${activeJudge?.id ? `<span class="cell-code">${escapeHtml(activeJudge.id)}</span>` : ""}
+        ${activeJudge?.id ? `<button class="copy-id-btn" type="button" data-copy-text="${escapeHtml(activeJudge.id)}" title="点击复制完整编号：${escapeHtml(activeJudge.id)}">${escapeHtml(shortId(activeJudge.id))}</button>` : ""}
         ${activeJudge?.verdict && activeJudge.verdict !== "NONE" ? renderVerdictBadge(activeJudge.verdict) : ""}
         ${activeJudge?.score !== null && activeJudge?.score !== undefined ? `<span class="cell-code">${activeJudge.score} / 100</span>` : ""}
       </div>
@@ -1519,8 +1520,12 @@ export function renderProfileView(state, ctx) {
                   .map(
                     (s) => `
                   <tr>
-                    <td class="cell-code">${escapeHtml(s.id)}</td>
-                    <td><a class="problem-link cell-code" href="${safeHref(`#view=ide&problem=${encodeURIComponent(s.problemId)}`)}" data-open-problem="${escapeHtml(s.problemId)}" data-context="public">${escapeHtml(s.problemId)}</a></td>
+                    <td class="cell-code" title="${escapeHtml(s.id)}">${escapeHtml(shortId(s.id))}</td>
+                    <td>
+                      <a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(s.problemId)}`)}" data-open-problem="${escapeHtml(s.problemId)}" data-context="public">
+                        <span class="cell-code">${escapeHtml(s.problemId)}</span>${ctx.getProblemTitle(s.problemId) ? `<span class="problem-title-sub">${escapeHtml(ctx.getProblemTitle(s.problemId))}</span>` : ""}
+                      </a>
+                    </td>
                     <td>${renderVerdictBadge(s.verdict)}</td>
                     <td class="hide-sm">${escapeHtml(s.language)}</td>
                     <td class="num cell-code hide-sm">${escapeHtml(s.receivedAt)}</td>

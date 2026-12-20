@@ -48,6 +48,8 @@ export const VERDICTS = {
   TLE: { code: "TLE", label: "运行超时", cls: "verdict--tle" },
   CE: { code: "CE", label: "编译错误", cls: "verdict--ce" },
   PARTIAL: { code: "PARTIAL", label: "部分通过", cls: "verdict--partial" },
+  QUEUED: { code: "QUEUED", label: "排队中", cls: "verdict--queued" },
+  RUNNING: { code: "RUNNING", label: "评测中", cls: "verdict--running" },
   SYS: { code: "SYS", label: "系统异常", cls: "verdict--sys" },
   NONE: { code: "NONE", label: "未尝试", cls: "verdict--none" },
 };
@@ -100,6 +102,12 @@ export function formatBytesSize(bytes) {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+export function shortId(id, head = 12, tail = 6) {
+  const s = String(id || "");
+  if (s.length <= head + tail + 3) return s;
+  return `${s.slice(0, head)}…${s.slice(-tail)}`;
 }
 
 export function renderApiBanner(errOrMsg, kind = "error", extraHtml = "") {

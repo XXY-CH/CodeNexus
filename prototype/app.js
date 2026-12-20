@@ -73,6 +73,7 @@ let liveProblemsController = null;
 let liveSearchTimer = null;
 let lbSearchTimer = null;
 let importUidCounter = 1;
+let assignmentLoadSeq = 0;
 
 function abortActivePoll() {
   if (activePollController) {
@@ -181,6 +182,7 @@ const state = {
   },
 
   // View UI state (clean empty defaults — no fake demo prefills)
+  analysisQuestionIdx: 0,
   profileTab: "overview",
   activeListKey: null,
   newListKey: "",
@@ -239,6 +241,7 @@ const state = {
     sub: null,
     lookupError: null,
     lookupBusy: false,
+    rejudgeSubId: "",
     rejudgeReqId: "",
     rejudgeBusy: false,
     rejudgeRes: null,
@@ -488,7 +491,11 @@ function normalizeLiveProblemSummary(p) {
 }
 
 function normalizeLiveSubmission(s) {
-  const verdict = s.state === "finished"
+  const verdict = s.state === "queued"
+    ? "QUEUED"
+    : s.state === "running"
+    ? "RUNNING"
+    : s.state === "finished"
     ? API.mapBackendVerdict(s.result, s.score_basis_points)
     : "NONE";
   const ctxMap = { public: "公开练习", assignment: "班级作业", contest: "竞赛" };
@@ -661,6 +668,17 @@ function getIdeViewModel() {
   return { viewer, problem, detailKey, problemSubs, activeJudge, isAssignment, isContest, activeContest };
 }
 
+function getProblemTitle(pid) {
+  if (!pid) return "";
+  const detail = state.live.problemDetails[`public:${pid}`];
+  if (detail && detail.title && detail.title !== pid) return detail.title;
+  const listed = state.live.problems.find((p) => p.id === pid);
+  if (listed && listed.title && listed.title !== pid) return listed.title;
+  const fav = state.live.favorites.find((f) => f.id === pid);
+  if (fav && fav.title && fav.title !== pid) return fav.title;
+  return "";
+}
+
 const viewCtx = {
   getViewer,
   getContest,
@@ -668,6 +686,7 @@ const viewCtx = {
   getCatalogDiffCounts,
   getCatalogTotal,
   getKnownTags,
+  getProblemTitle,
   toApiLang,
 };
 
@@ -738,10 +757,12 @@ function clearLiveUserCaches() {
   state.authPassword = "";
   state.ops.sub = null;
   state.ops.lookupError = null;
+  state.ops.rejudgeSubId = "";
   state.ops.rejudgeRes = null;
   state.ops.rejudgeError = null;
   state.ops.corrRes = null;
   state.ops.corrError = null;
+  state.analysisQuestionIdx = 0;
   state.rosterForm.snapshot = null;
   state.rosterForm.notice = "";
   state.rosterForm.error = null;
@@ -807,8 +828,14 @@ async function hydrateLiveInitialData() {
         API.listMyClasses()
           .then((res) => {
             state.live.classes = res?.classes || [];
+            if (!state.rosterForm.schoolId && state.live.classes[0]?.school_id) {
+              state.rosterForm.schoolId = state.live.classes[0].school_id;
+            }
             if (state.live.classes.length > 0 && !state.live.classes.some((c) => c.class_id === state.classroomId)) {
               state.classroomId = state.live.classes[0].class_id;
+            }
+            if (state.live.viewer?.role !== "teacher" && state.classroomId) {
+              return loadLiveClassItems(state.classroomId);
             }
           })
           .catch(() => {})
@@ -1043,6 +1070,9 @@ async function loadLiveClassesAndAssignments() {
       render();
       return;
     }
+    if (!state.rosterForm.schoolId && state.live.classes[0]?.school_id) {
+      state.rosterForm.schoolId = state.live.classes[0].school_id;
+    }
     if (!state.live.classes.some((c) => c.class_id === state.classroomId)) {
       state.classroomId = state.live.classes[0].class_id;
     }
@@ -1092,6 +1122,7 @@ async function loadLiveClassItems(classId) {
 }
 
 async function loadLiveSelectedAssignmentData(classId, itemId) {
+  const seq = ++assignmentLoadSeq;
   const list = state.live.assignmentsByClass[classId] || [];
   const item = list.find((x) => x.id === itemId) || list[0];
   state.live.assignmentReport = null;
@@ -1103,23 +1134,36 @@ async function loadLiveSelectedAssignmentData(classId, itemId) {
   try {
     if (item.kind === "homework") {
       const hwDetail = await API.getHomework(classId, item.homeworkId).catch(() => null);
+      if (seq !== assignmentLoadSeq) return;
       if (hwDetail) {
         item.published = Boolean(hwDetail.published);
         item.questions = hwDetail.questions || item.questions;
         item.problems = hwDetail.definition?.problems || item.problems;
         if (hwDetail.definition?.title) item.title = hwDetail.definition.title;
+        if (hwDetail.definition?.deadline) {
+          item.deadline = API.formatUnixTime(hwDetail.definition.deadline, { includeSeconds: true });
+        }
       }
       if (isTeacher) {
-        state.live.assignmentReport = await API.getHomeworkReport(classId, item.homeworkId).catch(() => null);
-        const firstAid = item.questions?.[0]?.assignment_id;
-        if (firstAid) {
-          state.live.assignmentAnalysis = await API.getHomeworkAnalysis(classId, firstAid).catch(() => null);
-        }
+        const qList = item.questions || [];
+        const qIdx = Math.min(state.analysisQuestionIdx || 0, Math.max(0, qList.length - 1));
+        state.analysisQuestionIdx = qIdx;
+        const targetAid = qList[qIdx]?.assignment_id || null;
+        const [rep, ana] = await Promise.all([
+          API.getHomeworkReport(classId, item.homeworkId).catch(() => null),
+          targetAid ? API.getHomeworkAnalysis(classId, targetAid).catch(() => null) : Promise.resolve(null),
+        ]);
+        if (seq !== assignmentLoadSeq) return;
+        state.live.assignmentReport = rep;
+        state.live.assignmentAnalysis = ana;
       } else {
-        state.live.assignmentGrade = await API.getHomeworkGrade(classId, item.homeworkId).catch(() => null);
+        const g = await API.getHomeworkGrade(classId, item.homeworkId).catch(() => null);
+        if (seq !== assignmentLoadSeq) return;
+        state.live.assignmentGrade = g;
       }
     } else {
       const asgnDetail = await API.getClassAssignment(classId, item.id).catch(() => null);
+      if (seq !== assignmentLoadSeq) return;
       if (asgnDetail) {
         item.problemId = asgnDetail.problem_id || item.problemId;
         item.revision = asgnDetail.revision || item.revision;
@@ -1130,13 +1174,17 @@ async function loadLiveSelectedAssignmentData(classId, itemId) {
           API.getAssignmentReport(classId, item.id).catch(() => null),
           API.getAssignmentAnalysis(classId, item.id).catch(() => null),
         ]);
+        if (seq !== assignmentLoadSeq) return;
         state.live.assignmentReport = rep;
         state.live.assignmentAnalysis = ana;
       } else {
-        state.live.assignmentGrade = await API.getAssignmentGrade(classId, item.id).catch(() => null);
+        const g = await API.getAssignmentGrade(classId, item.id).catch(() => null);
+        if (seq !== assignmentLoadSeq) return;
+        state.live.assignmentGrade = g;
       }
     }
   } catch (err) {
+    if (seq !== assignmentLoadSeq) return;
     state.live.classroomError = formatApiErr(err);
   }
 }
@@ -2299,7 +2347,10 @@ function render() {
   const lvl = resolveUserLevel(viewer.publicSolved);
   const probCount = getCatalogTotal();
   const contestCount = state.live.contests.length;
-  const classCount = state.live.classes.length;
+  const loadedAssignCounts = Object.values(state.live.assignmentsByClass || {}).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0);
+  const classCount = viewer.isTeacher
+    ? state.live.classes.length
+    : loadedAssignCounts;
 
   syncShellChrome();
 
@@ -2946,6 +2997,128 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const copyTextBtn = e.target.closest("[data-copy-text]");
+  if (copyTextBtn) {
+    const raw = copyTextBtn.dataset.copyText || "";
+    const orig = copyTextBtn.textContent;
+    copyTextSafe(raw).then((ok) => {
+      if (!ok) return;
+      copyTextBtn.textContent = "已复制";
+      setTimeout(() => {
+        if (copyTextBtn.isConnected) copyTextBtn.textContent = orig;
+      }, 1400);
+    });
+    return;
+  }
+
+  const analysisQBtn = e.target.closest("[data-analysis-q-idx]");
+  if (analysisQBtn) {
+    const idx = Number(analysisQBtn.dataset.analysisQIdx) || 0;
+    state.analysisQuestionIdx = idx;
+    state.highlightedEvidenceId = null;
+    const clsId = state.classroomId;
+    const items = state.live.assignmentsByClass[clsId] || [];
+    const activeItem = items.find((x) => x.id === state.assignmentId) || items[0];
+    const targetAid = activeItem?.kind === "homework" ? activeItem.questions?.[idx]?.assignment_id : activeItem?.id;
+    render();
+    if (clsId && targetAid) {
+      API.getHomeworkAnalysis(clsId, targetAid)
+        .then((ana) => {
+          state.live.assignmentAnalysis = ana;
+          render();
+        })
+        .catch(() => {});
+    }
+    return;
+  }
+
+  const inspectLearnerEl = e.target.closest("[data-inspect-learner]");
+  if (inspectLearnerEl && !e.target.closest("[data-inspect-live-sub]")) {
+    const learnerId = inspectLearnerEl.dataset.inspectLearner || "";
+    const clsId = inspectLearnerEl.dataset.liveClass || state.classroomId;
+    const asgnId = inspectLearnerEl.dataset.liveAssignment || "";
+    const subId = inspectLearnerEl.dataset.inspectSub || "";
+    const items = state.live.assignmentsByClass[clsId] || [];
+    const activeItem = items.find((x) => x.id === state.assignmentId) || items[0];
+    const rep = state.live.assignmentReport;
+
+    const questionRows = activeItem?.kind === "homework"
+      ? (rep?.questions || []).map((q, idx) => {
+          const entry = (q.learners || []).find((l) => l.learner_id === learnerId);
+          const pid = q.problem_id || activeItem.problems?.[idx]?.problem_id || q.assignment_id;
+          return {
+            assignmentId: q.assignment_id,
+            problemId: pid,
+            title: getProblemTitle(pid),
+            onTimeScore: entry?.on_time ? API.formatBasisPoints(entry.on_time.score_basis_points) : null,
+            lateScore: entry?.late ? API.formatBasisPoints(entry.late.score_basis_points) : null,
+            subId: entry?.on_time?.submission_id || entry?.late?.submission_id || null,
+          };
+        })
+      : [];
+
+    if (!subId) {
+      state.live.inspectorLearnerSubs = [];
+      state.inspectedCell = {
+        studentName: learnerId || "学生",
+        handle: learnerId || "learner",
+        problemId: activeItem?.kind === "homework" ? activeItem.title : (activeItem?.problemId || asgnId),
+        problemTitle: activeItem?.kind === "homework" ? "多题作业" : getProblemTitle(activeItem?.problemId),
+        deadline: activeItem?.deadline || "—",
+        liveClassId: clsId,
+        liveAssignmentId: asgnId,
+        questionRows,
+        cell: null,
+        emptyMessage: "该学生尚未提交此作业。",
+      };
+      render();
+      return;
+    }
+
+    Promise.all([
+      API.getAssignmentSubmissionSource(clsId, asgnId, subId),
+      learnerId
+        ? API.getAssignmentLearnerSubmissions(clsId, asgnId, learnerId, { limit: 15 }).catch(() => ({ entries: [] }))
+        : Promise.resolve({ entries: [] }),
+    ])
+      .then(([srcRes, histRes]) => {
+        const singleRow = activeItem?.kind === "homework"
+          ? (rep?.questions || [])
+              .find((q) => q.assignment_id === asgnId)
+              ?.learners?.find((l) => l.learner_id === learnerId)
+          : (rep?.learners || []).find((r) => r.learner_id === learnerId);
+        const scoreBp = singleRow?.on_time?.score_basis_points ?? singleRow?.late?.score_basis_points ?? null;
+        const isLate = !singleRow?.on_time?.submission_id && Boolean(singleRow?.late?.submission_id);
+        state.live.inspectorLearnerSubs = histRes?.entries || [];
+        state.inspectedCell = {
+          studentName: learnerId || "学生",
+          handle: learnerId || "learner",
+          problemId: activeItem?.kind === "homework" ? activeItem.title : (activeItem?.problemId || asgnId),
+          problemTitle: activeItem?.kind === "homework" ? "多题作业" : getProblemTitle(activeItem?.problemId),
+          deadline: activeItem?.deadline || "—",
+          liveClassId: clsId,
+          liveAssignmentId: asgnId,
+          questionRows,
+          cell: {
+            submissionId: subId,
+            verdict: API.mapBackendVerdict(singleRow?.on_time?.result || singleRow?.late?.result, scoreBp),
+            cutoffScore: API.formatBasisPoints(scoreBp) ?? 0,
+            upsolved: isLate,
+            receivedAt: API.formatUnixTime(singleRow?.on_time?.received_at || singleRow?.late?.received_at, { includeSeconds: true }),
+            language: formatLangLabel(srcRes?.language || "python3"),
+            attemptsBeforeCutoff: singleRow?.on_time_attempts ?? state.live.inspectorLearnerSubs.length ?? 1,
+            source: srcRes?.source || "",
+          },
+        };
+        render();
+      })
+      .catch((err) => {
+        state.live.classroomError = formatApiErr(err);
+        render();
+      });
+    return;
+  }
+
   const inspectLiveBtn = e.target.closest("[data-inspect-live-sub]");
   if (inspectLiveBtn) {
     const subId = inspectLiveBtn.dataset.inspectLiveSub;
@@ -3118,7 +3291,9 @@ document.addEventListener("click", (e) => {
     const items = state.live.assignmentsByClass[clsId] || [];
     const activeItem = items.find((x) => x.id === state.assignmentId) || items[0];
     if (!clsId || !activeItem) return;
-    const targetAid = activeItem.kind === "homework" ? activeItem.questions?.[0]?.assignment_id : activeItem.id;
+    const targetAid = activeItem.kind === "homework"
+      ? activeItem.questions?.[state.analysisQuestionIdx || 0]?.assignment_id
+      : activeItem.id;
     if (!targetAid) return;
     state.live.analysisBusy = true;
     render();
@@ -3311,6 +3486,7 @@ document.addEventListener("click", (e) => {
       .then((snap) => {
         rf.snapshot = snap;
         rf.notice = `名册操作成功，共 ${(snap?.classes || []).length} 个班级。`;
+        return loadLiveClassesAndAssignments();
       })
       .catch((err) => { rf.error = formatApiErr(err); })
       .finally(() => {
@@ -3497,6 +3673,7 @@ document.addEventListener("input", (e) => {
     if (state.rosterForm.rows[idx]) state.rosterForm.rows[idx].teachers = e.target.value;
   } else if (id === "ops-sub-id") state.ops.lookupId = e.target.value;
   else if (id === "ops-school-id") state.ops.schoolId = e.target.value;
+  else if (id === "ops-rejudge-sub-id") state.ops.rejudgeSubId = e.target.value;
   else if (id === "ops-rejudge-req") state.ops.rejudgeReqId = e.target.value;
   else if (id === "ops-corr-pid") state.ops.corrProblemId = e.target.value;
   else if (id === "ops-corr-class") state.ops.corrClassId = e.target.value;
@@ -3540,6 +3717,7 @@ document.addEventListener("change", (e) => {
   }
   if (id === "scope-class") {
     state.classroomId = e.target.value;
+    state.analysisQuestionIdx = 0;
     state.highlightedEvidenceId = null;
     state.inspectedCell = null;
     render();
@@ -3548,7 +3726,9 @@ document.addEventListener("change", (e) => {
   }
   if (id === "scope-assignment") {
     state.assignmentId = e.target.value;
+    state.analysisQuestionIdx = 0;
     state.highlightedEvidenceId = null;
+    state.inspectedCell = null;
     render();
     loadLiveSelectedAssignmentData(state.classroomId, state.assignmentId).then(() => render());
     return;
@@ -3929,7 +4109,7 @@ document.addEventListener("submit", async (e) => {
   if (e.target.id === "form-ops-rejudge") {
     e.preventDefault();
     const ops = state.ops;
-    const sid = (ops.sub?.submission_id || ops.lookupId || "").trim();
+    const sid = (ops.rejudgeSubId || ops.sub?.submission_id || ops.lookupId || "").trim();
     if (!sid) {
       ops.rejudgeError = { message: "请先填写目标提交编号。", requestId: null };
       render();
