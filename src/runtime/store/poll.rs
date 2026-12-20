@@ -99,9 +99,9 @@ impl Store {
     pub fn connect_for_reads(url: &str) -> Result<Self> {
         let mut client = connect_client(url, Duration::from_secs(5))?;
         client.batch_execute(
-            "SET statement_timeout = '5s' 
-             SET idle_in_transaction_session_timeout = '30s' 
-             SET lock_timeout = '10s'"
+            "SET statement_timeout = '5s';
+             SET idle_in_transaction_session_timeout = '30s';
+             SET lock_timeout = '10s';"
         )?;
         Ok(Self::from_client(client))
     }
