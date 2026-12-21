@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-mod openai;
+pub(crate) mod openai;
 pub use openai::OpenAiProvider;
 
 #[derive(Debug, Clone, Deserialize)]

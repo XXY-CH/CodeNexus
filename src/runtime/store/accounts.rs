@@ -1,6 +1,7 @@
 use std::{fmt, sync::OnceLock};
 
 use super::{Result, Store};
+use crate::api_keys::API_KEY_PREFIX;
 use crate::identity::{
     dummy_verify, hash_password, login, zeroize_bytes, AccountRecord, LoginError, Principal, Role,
     MAX_PASSWORD_BYTES,
@@ -10,6 +11,7 @@ use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 
 const SESSION_DOMAIN: &[u8] = b"codenexus-v2-session\0";
+const API_KEY_DOMAIN: &[u8] = b"codenexus-v2-api-key\0";
 const PEPPER_DOMAIN: &[u8] = b"codenexus-v2-session-pepper\0";
 
 static SESSION_PEPPER: OnceLock<Option<[u8; 32]>> = OnceLock::new();
@@ -126,6 +128,39 @@ fn digest_pair(token: &str) -> Option<([u8; 32], Option<[u8; 32]>)> {
     Some((primary, legacy))
 }
 
+pub(super) fn digest_raw_api_key(raw: &[u8; 32]) -> [u8; 32] {
+    match session_pepper() {
+        Some(key) => {
+            let mut input = [0u8; API_KEY_DOMAIN.len() + 32];
+            input[..API_KEY_DOMAIN.len()].copy_from_slice(API_KEY_DOMAIN);
+            input[API_KEY_DOMAIN.len()..].copy_from_slice(raw);
+            let mac = hmac_sha256(key, &input);
+            zeroize_bytes(&mut input);
+            mac
+        }
+        None => {
+            let mut hasher = Sha256::new();
+            hasher.update(API_KEY_DOMAIN);
+            hasher.update(raw);
+            hasher.finalize().into()
+        }
+    }
+}
+
+pub(super) fn digest_api_key_pair(token: &str) -> Option<([u8; 32], Option<[u8; 32]>)> {
+    let encoded = token.strip_prefix(API_KEY_PREFIX)?;
+    let mut raw = decode_token_bytes(encoded)?;
+    let primary = digest_raw_api_key(&raw);
+    let legacy = session_pepper().map(|_| {
+        let mut hasher = Sha256::new();
+        hasher.update(API_KEY_DOMAIN);
+        hasher.update(raw);
+        hasher.finalize().into()
+    });
+    zeroize_bytes(&mut raw);
+    Some((primary, legacy))
+}
+
 pub(super) fn session_pepper_enabled() -> bool {
     session_pepper().is_some()
 }
@@ -144,7 +179,11 @@ impl BatchSessionDigests {
     }
 
     pub(super) fn push(&mut self, token: &str) {
-        let pair = digest_pair(token);
+        let pair = if token.starts_with(API_KEY_PREFIX) {
+            digest_api_key_pair(token)
+        } else {
+            digest_pair(token)
+        };
         self.primary.push(pair.map(|(primary, _)| primary.to_vec()));
         if let Some(legacy) = &mut self.legacy {
             legacy.push(pair.and_then(|(_, digest)| digest.map(|digest| digest.to_vec())));
@@ -237,6 +276,9 @@ impl Store {
     }
 
     pub fn session_principal(&mut self, token: &str) -> Result<Option<Principal>> {
+        if token.starts_with(API_KEY_PREFIX) {
+            return self.authenticate_api_key(token);
+        }
         let Some((primary, legacy)) = digest_pair(token) else {
             return Ok(None);
         };

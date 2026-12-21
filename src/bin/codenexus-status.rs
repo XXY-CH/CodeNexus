@@ -69,11 +69,7 @@ const B64URL_LAST_CHAR: [bool; 256] = {
 
 #[inline]
 fn valid_token(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    if bytes.len() != 43 || !B64URL_LAST_CHAR[bytes[42] as usize] {
-        return false;
-    }
-    bytes[..42].iter().all(|&b| B64URL_CHAR[b as usize])
+    codenexus_core::api_keys::is_valid_bearer_token(token)
 }
 
 #[derive(Debug, Eq, PartialEq)]

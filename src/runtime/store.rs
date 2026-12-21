@@ -12,6 +12,8 @@ use crate::identity::Principal;
 use crate::judging::SubmissionContext;
 
 mod accounts;
+mod api_keys;
+pub use api_keys::{ApiKeyAuditEntry, ApiKeyError, ApiKeySummary, CreatedApiKey};
 mod assignment_receipt;
 pub use assignment_receipt::AssignmentReceipt;
 pub mod catalog;
@@ -491,6 +493,7 @@ impl Store {
         transaction.batch_execute(include_str!("store/practice_evidence.sql"))?;
         transaction.batch_execute(include_str!("store/practice_rankings.sql"))?;
         transaction.batch_execute(include_str!("store/contest_ratings.sql"))?;
+        transaction.batch_execute(include_str!("store/api_keys.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();

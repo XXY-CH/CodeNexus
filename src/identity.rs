@@ -1,10 +1,12 @@
-use std::{fmt, sync::atomic};
+use std::{collections::BTreeSet, fmt, sync::atomic};
 
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Algorithm, Argon2, Params, Version,
 };
 use rand_core::{OsRng, RngCore};
+
+use crate::api_keys::ApiScope;
 
 pub(crate) const MAX_PASSWORD_BYTES: usize = 1024;
 const MAX_HASH_BYTES: usize = 256;
@@ -97,11 +99,32 @@ impl fmt::Debug for AccountRecord<'_> {
 pub struct Principal {
     id: String,
     role: Role,
+    api_key_id: Option<String>,
+    scopes: Option<BTreeSet<ApiScope>>,
 }
 
 impl Principal {
     pub(crate) fn from_active_session(id: String, role: Role) -> Self {
-        Self { id, role }
+        Self {
+            id,
+            role,
+            api_key_id: None,
+            scopes: None,
+        }
+    }
+
+    pub(crate) fn from_api_key(
+        id: String,
+        role: Role,
+        key_id: String,
+        scopes: BTreeSet<ApiScope>,
+    ) -> Self {
+        Self {
+            id,
+            role,
+            api_key_id: Some(key_id),
+            scopes: Some(scopes),
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -110,6 +133,25 @@ impl Principal {
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    pub fn api_key_id(&self) -> Option<&str> {
+        self.api_key_id.as_deref()
+    }
+
+    pub fn is_api_key(&self) -> bool {
+        self.api_key_id.is_some()
+    }
+
+    pub fn scopes(&self) -> Option<&BTreeSet<ApiScope>> {
+        self.scopes.as_ref()
+    }
+
+    pub fn allows(&self, scope: ApiScope) -> bool {
+        match &self.scopes {
+            None => true,
+            Some(allowed) => allowed.contains(&scope),
+        }
     }
 }
 
@@ -200,6 +242,8 @@ pub fn login(account: &AccountRecord<'_>, password: &str) -> Result<Principal, L
     Ok(Principal {
         id: account.id.to_owned(),
         role,
+        api_key_id: None,
+        scopes: None,
     })
 }
 

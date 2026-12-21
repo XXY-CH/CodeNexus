@@ -43,17 +43,39 @@ macro_rules! practice_batch {
 const PRACTICE_BATCH: &str = practice_batch!(
     "unnest($1::bytea[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bytea[])
      WITH ORDINALITY AS r(token, key, problem, revision, lang, source, ord)",
-    "LEFT JOIN public.codenexus_v2_sessions s ON s.token_digest=r.token AND s.expires_at>statement_timestamp()
-     LEFT JOIN public.codenexus_v2_accounts a ON a.id=s.account_id AND a.enabled"
+    "LEFT JOIN LATERAL (
+         SELECT id FROM (
+             SELECT a.id FROM public.codenexus_v2_sessions s
+             JOIN public.codenexus_v2_accounts a ON a.id=s.account_id AND a.enabled
+             WHERE s.token_digest=r.token AND s.expires_at>statement_timestamp()
+             UNION ALL
+             SELECT a.id FROM public.codenexus_v2_api_keys k
+             JOIN public.codenexus_v2_accounts a ON a.id=k.account_id AND a.enabled
+             WHERE k.token_digest=r.token
+               AND k.revoked_at IS NULL
+               AND (k.expires_at IS NULL OR k.expires_at>statement_timestamp())
+               AND 'practice:write' = ANY(k.scopes)
+         ) matched
+         LIMIT 1
+     ) a ON true"
 );
 
 const PEPPERED_PRACTICE_BATCH: &str = practice_batch!(
     "unnest($1::bytea[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bytea[], $7::bytea[])
      WITH ORDINALITY AS r(token, key, problem, revision, lang, source, legacy_digest, ord)",
     "LEFT JOIN LATERAL (
-         SELECT a.id FROM public.codenexus_v2_sessions s
-         JOIN public.codenexus_v2_accounts a ON a.id=s.account_id AND a.enabled
-         WHERE s.token_digest IN (r.token, r.legacy_digest) AND s.expires_at>statement_timestamp()
+         SELECT id FROM (
+             SELECT a.id FROM public.codenexus_v2_sessions s
+             JOIN public.codenexus_v2_accounts a ON a.id=s.account_id AND a.enabled
+             WHERE s.token_digest IN (r.token, r.legacy_digest) AND s.expires_at>statement_timestamp()
+             UNION ALL
+             SELECT a.id FROM public.codenexus_v2_api_keys k
+             JOIN public.codenexus_v2_accounts a ON a.id=k.account_id AND a.enabled
+             WHERE k.token_digest IN (r.token, r.legacy_digest)
+               AND k.revoked_at IS NULL
+               AND (k.expires_at IS NULL OR k.expires_at>statement_timestamp())
+               AND 'practice:write' = ANY(k.scopes)
+         ) matched
          LIMIT 1
      ) a ON true"
 );

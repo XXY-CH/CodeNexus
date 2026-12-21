@@ -617,6 +617,63 @@ export function removeProblemFromList(key, problemId, opts = {}) {
 }
 
 // ============================================================================
+// Scoped AI API Keys & Audit Log + Built-in AI Endpoints
+// ============================================================================
+
+export function listApiKeys(opts = {}) {
+  return api("/v2/me/api-keys", { signal: opts.signal });
+}
+
+export function createApiKey({ name, scopes, expires_in_days }, opts = {}) {
+  const payload = { name, scopes };
+  if (expires_in_days !== null && expires_in_days !== undefined && expires_in_days !== "") {
+    payload.expires_in_days = Number(expires_in_days);
+  }
+  return api("/v2/me/api-keys", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function revokeApiKey(keyId, opts = {}) {
+  return api(`/v2/me/api-keys/${seg(keyId)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+export function listApiKeyAudit(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/me/api-keys/audit", {
+      key_id: params.key_id,
+      limit: params.limit,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+export function getAiStatus(opts = {}) {
+  return api("/v2/ai/status", { signal: opts.signal });
+}
+
+export function generateAiProblemDraft(payload, opts = {}) {
+  return api("/v2/teacher/ai/problem-draft", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function requestAiHint(payload, opts = {}) {
+  return api("/v2/ai/hint", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+// ============================================================================
 // IDE Sample Runs & Formal Practice Submissions
 // ============================================================================
 

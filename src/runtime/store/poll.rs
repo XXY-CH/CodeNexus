@@ -12,7 +12,7 @@ use crate::runtime::poll::{PollOutcome, MAX_BATCH_SIZE};
 // Keep lookups proportional to the batch. The lateral LIMITs leave the
 // primary-key probes parameterized even when PostgreSQL selects a generic plan.
 macro_rules! status_query {
-    ($input:literal, $match_digest:literal) => {
+    ($input:literal, $match_session:literal, $match_key:literal) => {
         concat!("
     SELECT active.account_id IS NOT NULL, owned.id, owned.problem_id, owned.revision,
            CASE WHEN task.result IS NOT NULL THEN 'finished'
@@ -20,11 +20,22 @@ macro_rules! status_query {
                 ELSE 'queued' END, task.result, task.submission_id, task.partial_score
     FROM ", $input, "
     LEFT JOIN LATERAL (
-        SELECT s.account_id
-        FROM public.codenexus_v2_sessions AS s
-        JOIN public.codenexus_v2_accounts AS a ON a.id = s.account_id
-        WHERE ", $match_digest, "
-          AND s.expires_at > statement_timestamp() AND a.enabled
+        SELECT account_id FROM (
+            SELECT s.account_id
+            FROM public.codenexus_v2_sessions AS s
+            JOIN public.codenexus_v2_accounts AS a ON a.id = s.account_id
+            WHERE ", $match_session, "
+              AND s.expires_at > statement_timestamp() AND a.enabled
+            UNION ALL
+            SELECT k.account_id
+            FROM public.codenexus_v2_api_keys AS k
+            JOIN public.codenexus_v2_accounts AS a ON a.id = k.account_id
+            WHERE ", $match_key, "
+              AND k.revoked_at IS NULL
+              AND (k.expires_at IS NULL OR k.expires_at > statement_timestamp())
+              AND 'read' = ANY(k.scopes)
+              AND a.enabled
+        ) AS matched
         LIMIT 1
     ) AS active ON true
     LEFT JOIN LATERAL (
@@ -47,11 +58,13 @@ macro_rules! status_query {
 
 const STATUS_QUERY: &str = status_query!(
     "unnest($1::bytea[], $2::text[]) WITH ORDINALITY AS request(token_digest, id, ordinal)",
-    "s.token_digest = request.token_digest"
+    "s.token_digest = request.token_digest",
+    "k.token_digest = request.token_digest"
 );
 const PEPPERED_STATUS_QUERY: &str = status_query!(
     "unnest($1::bytea[], $2::text[], $3::bytea[]) WITH ORDINALITY AS request(token_digest, id, legacy_digest, ordinal)",
-    "s.token_digest IN (request.token_digest, request.legacy_digest)"
+    "s.token_digest IN (request.token_digest, request.legacy_digest)",
+    "k.token_digest IN (request.token_digest, request.legacy_digest)"
 );
 
 impl Store {

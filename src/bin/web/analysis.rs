@@ -36,14 +36,20 @@ pub(super) struct ModelConfig {
 
 impl Model {
     pub(super) fn from_env() -> Self {
-        let endpoint = env::var("CODENEXUS_WEB_ANALYSIS_ENDPOINT");
-        let model = env::var("CODENEXUS_WEB_ANALYSIS_MODEL");
-        let api_key = env::var("CODENEXUS_WEB_ANALYSIS_API_KEY");
-        let api_key = match api_key {
+        let endpoint = env::var("CODENEXUS_WEB_ANALYSIS_ENDPOINT")
+            .or_else(|_| env::var("CODENEXUS_AI_ENDPOINT"));
+        let model = env::var("CODENEXUS_WEB_ANALYSIS_MODEL")
+            .or_else(|_| env::var("CODENEXUS_AI_MODEL"));
+        let api_key = match env::var("CODENEXUS_WEB_ANALYSIS_API_KEY") {
             Ok(value) => Some(value),
-            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotPresent) => match env::var("CODENEXUS_AI_API_KEY") {
+                Ok(value) => Some(value),
+                Err(env::VarError::NotPresent) => None,
+                Err(env::VarError::NotUnicode(_)) => return Self::Invalid,
+            },
             Err(env::VarError::NotUnicode(_)) => return Self::Invalid,
         };
+        let api_key = api_key.filter(|k| !k.is_empty());
         match (endpoint, model) {
             (Ok(endpoint), Ok(model)) => Self::Configured(Arc::new(ModelConfig {
                 endpoint,

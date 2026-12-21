@@ -555,12 +555,23 @@ export function renderIdeLeftPaneInner(state, vm) {
 
   const isFav = state.live.favoriteIds.has(problem.id);
   const samples = Array.isArray(problem.samples) ? problem.samples : [];
+  const allowAiHint = viewer.canSubmit && !isContest;
+  const activeTab = !allowAiHint && state.ideLeftTab === "ai-hint" ? "statement" : state.ideLeftTab;
+  const aiHint = state.aiHint;
+  const aiStatus = state.live.aiStatus;
+  const aiReady = Boolean(aiStatus?.configured);
+  const latestDiag = activeJudge?.diagnostic?.text || state.live.sampleRunResult?.diagnostic?.text || "";
 
   return `
     <div class="ide-left__tabs">
       <div class="tablist" role="tablist" aria-label="题面与提交切换">
-        <button class="tab" type="button" role="tab" aria-selected="${state.ideLeftTab === "statement"}" data-ide-tab="statement">题面</button>
-        <button class="tab" type="button" role="tab" aria-selected="${state.ideLeftTab === "submissions"}" data-ide-tab="submissions">提交 <span class="tab__count">${problemSubs.length}</span></button>
+        <button class="tab" type="button" role="tab" aria-selected="${activeTab === "statement"}" data-ide-tab="statement">题面</button>
+        <button class="tab" type="button" role="tab" aria-selected="${activeTab === "submissions"}" data-ide-tab="submissions">提交 <span class="tab__count">${problemSubs.length}</span></button>
+        ${
+          allowAiHint
+            ? `<button class="tab" type="button" role="tab" aria-selected="${activeTab === "ai-hint"}" data-ide-tab="ai-hint">AI 引导</button>`
+            : ""
+        }
       </div>
       <span class="cell-code">${escapeHtml(problem.version)}</span>
     </div>
@@ -570,7 +581,7 @@ export function renderIdeLeftPaneInner(state, vm) {
       ${
         state.live.problemLoading && !state.live.problemDetails[vm.detailKey]
           ? `<div class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div></div>`
-          : state.ideLeftTab === "statement"
+          : activeTab === "statement"
           ? `
         <div class="statement-head">
           <h1>${isContest ? `${escapeHtml(state.ideContestLetter)}. ` : `${escapeHtml(problem.id)} `}${escapeHtml(problem.title)}</h1>
@@ -627,6 +638,70 @@ export function renderIdeLeftPaneInner(state, vm) {
             `
                   )
                   .join("")
+          }
+        </div>
+      `
+          : activeTab === "ai-hint" && allowAiHint
+          ? `
+        <div class="ai-hint-panel" aria-label="受控 AI 引导提示">
+          <div class="ai-assist-tray">
+            <div class="tray__head" style="padding: 2px 6px;">
+              <h2 class="tray__title">苏格拉底式 AI 引导</h2>
+              <span class="ai-status-pill ${aiReady ? "is-ready" : ""}">
+                ${aiReady ? `模型就绪 · ${escapeHtml(aiStatus.model || "AI")}` : "未配置模型"}
+              </span>
+            </div>
+            <div class="ai-assist-card">
+              <div class="seg-control" role="group" aria-label="提示层级">
+                <button class="seg-control__btn" type="button" data-ai-hint-level="1" aria-pressed="${aiHint.level === 1}">L1 思路启发</button>
+                <button class="seg-control__btn" type="button" data-ai-hint-level="2" aria-pressed="${aiHint.level === 2}">L2 算法复杂度</button>
+                <button class="seg-control__btn" type="button" data-ai-hint-level="3" aria-pressed="${aiHint.level === 3}">L3 边界与排查</button>
+              </div>
+              <div class="form-field">
+                <label for="ai-hint-question">卡壳点或想问的问题（可选）</label>
+                <input id="ai-hint-question" class="field-input" type="text" value="${escapeHtml(aiHint.question)}" placeholder="例如：为什么大样例超时？边界条件怎么处理？">
+              </div>
+              <label style="display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--color-ink-2); cursor: pointer;">
+                <input id="ai-hint-attach-code" type="checkbox" ${aiHint.attachCode ? "checked" : ""}>
+                <span>附带当前编辑器代码片段${latestDiag ? "与最新报错诊断" : ""}（不返回直接 AC 源码）</span>
+              </label>
+              ${aiHint.error ? renderApiBanner(aiHint.error, "error") : ""}
+              <div class="form-actions" style="margin-top: 0;">
+                <button class="btn btn--primary" type="button" id="btn-request-ai-hint" data-action="request-ai-hint" ${aiHint.busy ? 'aria-busy="true" disabled' : ""}>
+                  ${aiHint.busy ? "生成引导中…" : "获取本级引导"}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          ${
+            aiHint.result
+              ? `
+            <div class="ai-hint-result" role="status" aria-live="polite">
+              <p class="ai-hint-result__summary">L${aiHint.result.level} 核心点拨：${escapeHtml(aiHint.result.summary)}</p>
+              <div>
+                <div class="stat-cell__label" style="margin-bottom: 4px;">分步启发</div>
+                <ol class="ai-hint-list">
+                  ${(aiHint.result.hints || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("")}
+                </ol>
+              </div>
+              ${
+                (aiHint.result.pitfalls || []).length > 0
+                  ? `
+                <div>
+                  <div class="stat-cell__label" style="margin-bottom: 4px;">常见易错点</div>
+                  <ul class="ai-hint-list">
+                    ${aiHint.result.pitfalls.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}
+                  </ul>
+                </div>
+              `
+                  : ""
+              }
+              <div class="ai-hint-next"><strong>建议下一步：</strong>${escapeHtml(aiHint.result.next_step || "")}</div>
+              <p class="ai-hint-disclaimer">${escapeHtml(aiHint.disclaimer || "AI 引导仅提供思路启发与排查建议，不提供直接通过源码；正式比赛已禁用。")}</p>
+            </div>
+          `
+              : `<p class="page-head__sub">选择提示层级后点击「获取本级引导」。正式比赛期间 AI 引导默认禁用。</p>`
           }
         </div>
       `
@@ -709,6 +784,11 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
           : !problem
           ? ""
           : `
+        ${
+          !vm.isContest
+            ? `<button class="btn btn--quiet" type="button" id="btn-ide-ai-hint" data-action="open-ai-hint" aria-pressed="${state.ideLeftTab === "ai-hint"}">AI 引导</button>`
+            : ""
+        }
         ${
           samples.length > 0 && state.live.viewer?.role === "student"
             ? `
@@ -1524,6 +1604,7 @@ export function renderProfileView(state, ctx) {
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "overview"}" data-profile-tab="overview">概览与收藏</button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "lists"}" data-profile-tab="lists">我的题单 <span class="tab__count">${lists.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "legacy"}" data-profile-tab="legacy">历史提交 (UOJ)</button>
+      <button class="tab" type="button" role="tab" aria-selected="${pTab === "api-keys"}" data-profile-tab="api-keys">AI 接入与密钥 <span class="tab__count">${(state.live.apiKeys || []).filter((k) => k.active).length}</span></button>
     </div>
 
     ${
@@ -1709,6 +1790,208 @@ export function renderProfileView(state, ctx) {
           : ""
       }
     `
+        : pTab === "api-keys"
+        ? (() => {
+            const keys = state.live.apiKeys || [];
+            const scopes = state.live.apiKeyScopes || [];
+            const audit = state.live.apiKeyAudit || [];
+            const akForm = state.apiKeyForm;
+            const created = state.live.apiKeyCreated;
+            const mcpSnippet = created
+              ? JSON.stringify(
+                  {
+                    mcpServers: {
+                      codenexus: {
+                        command: "node",
+                        args: ["mcp/codenexus-mcp/server.mjs"],
+                        env: {
+                          CODENEXUS_BASE_URL: window.location.origin,
+                          CODENEXUS_API_KEY: created.token,
+                        },
+                      },
+                    },
+                  },
+                  null,
+                  2
+                )
+              : "";
+            return `
+      ${renderApiBanner(state.live.apiKeysError)}
+      ${state.live.apiKeysNotice ? renderApiBanner(state.live.apiKeysNotice, "ok") : ""}
+
+      ${
+        created
+          ? `
+        <section class="ak-reveal-box" style="margin-bottom: var(--space-lg);" role="status" aria-live="polite">
+          <div class="ak-reveal-box__head">
+            <strong>新密钥「${escapeHtml(created.key.name)}」已生成 — 请立即复制，关闭后将不再显示明文</strong>
+            <div style="display: inline-flex; gap: 6px;">
+              <button class="btn btn--primary btn--sm" type="button" data-copy-text="${escapeHtml(created.token)}">复制密钥</button>
+              <button class="btn btn--sm" type="button" data-copy-text="${escapeHtml(mcpSnippet)}">复制 MCP 配置</button>
+              <button class="btn btn--quiet btn--sm" type="button" data-action="dismiss-api-key-reveal">我已保存</button>
+            </div>
+          </div>
+          <div class="ak-reveal-box__token" id="ak-created-token">${escapeHtml(created.token)}</div>
+          <pre class="ak-code-pre">${escapeHtml(mcpSnippet)}</pre>
+        </section>
+      `
+          : ""
+      }
+
+      <section class="tray" style="margin-bottom: var(--space-lg);" aria-label="创建受限 AI API 密钥">
+        <div class="tray__head">
+          <h2 class="tray__title">创建受限 API 密钥（用于 MCP / AI Agent 自动化接入）</h2>
+        </div>
+        <div class="tray__card">
+          <form id="form-create-api-key" class="form-stack" novalidate>
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="ak-name">密钥名称</label>
+                <input id="ak-name" class="field-input" type="text" value="${escapeHtml(akForm.name)}" placeholder="例如：Antigravity 出题助手 / CI 查重机器人">
+              </div>
+              <div class="form-field">
+                <label for="ak-ttl">有效期</label>
+                <select id="ak-ttl" class="field-select">
+                  <option value="7" ${String(akForm.expiresInDays) === "7" ? "selected" : ""}>7 天</option>
+                  <option value="30" ${String(akForm.expiresInDays) === "30" ? "selected" : ""}>30 天</option>
+                  <option value="90" ${String(akForm.expiresInDays) === "90" ? "selected" : ""}>90 天</option>
+                  <option value="365" ${String(akForm.expiresInDays) === "365" ? "selected" : ""}>365 天</option>
+                  <option value="" ${String(akForm.expiresInDays) === "" ? "selected" : ""}>不过期</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label>授权作用域（遵循最小权限原则，密钥无法创建或吊销其他密钥）</label>
+              <div class="ak-scope-grid">
+                ${
+                  scopes.length === 0
+                    ? `<p class="page-head__sub">正在加载可用权限范围…</p>`
+                    : scopes
+                        .map(
+                          (item) => `
+                  <label class="ak-scope-item">
+                    <input type="checkbox" data-ak-scope="${escapeHtml(item.scope)}" ${akForm.scopes.includes(item.scope) ? "checked" : ""}>
+                    <span>
+                      <span class="ak-scope-item__code">${escapeHtml(item.scope)}</span>
+                      <span>${escapeHtml(item.label)}</span>
+                    </span>
+                  </label>
+                `
+                        )
+                        .join("")
+                }
+              </div>
+            </div>
+
+            ${akForm.error ? renderApiBanner(akForm.error, "error") : ""}
+            <div class="form-actions" style="margin-top: 0;">
+              <button class="btn btn--primary" type="submit" id="btn-create-api-key" ${akForm.busy ? 'aria-busy="true" disabled' : ""}>
+                ${akForm.busy ? "创建中…" : "生成受限 API 密钥"}
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <section style="margin-bottom: var(--space-lg);" aria-label="已有 API 密钥列表">
+        <div class="tray__head" style="margin-bottom: 6px;">
+          <h2 class="tray__title">我的 API 密钥 (${keys.length})</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table ak-table">
+            <thead>
+              <tr>
+                <th>名称 / 前缀</th>
+                <th>权限范围</th>
+                <th class="hide-sm">最近使用</th>
+                <th class="hide-sm">到期</th>
+                <th>状态</th>
+                <th class="num">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                keys.length === 0
+                  ? `<tr><td colspan="6">尚未创建 API 密钥。</td></tr>`
+                  : keys
+                      .map(
+                        (k) => `
+                <tr>
+                  <td class="ak-key-cell">
+                    <div class="ak-key-cell__name">${escapeHtml(k.name)}</div>
+                    <div class="cell-code" style="color: var(--color-muted);">${escapeHtml(k.key_prefix)}</div>
+                  </td>
+                  <td>
+                    <div class="ak-scope-pills">
+                      ${(k.scopes || []).map((s) => `<span class="ak-scope-pill">${escapeHtml(s)}</span>`).join("")}
+                    </div>
+                  </td>
+                  <td class="cell-code hide-sm">${k.last_used_at ? escapeHtml(API.formatUnixTime(k.last_used_at, { includeYear: false })) : "尚未使用"}</td>
+                  <td class="cell-code hide-sm">${k.expires_at ? escapeHtml(API.formatUnixTime(k.expires_at, { includeYear: false })) : "长期"}</td>
+                  <td>
+                    <span class="rule-badge ${k.active ? "verdict--ac" : "verdict--none"}">
+                      ${k.revoked_at ? "已吊销" : k.active ? "有效" : "已过期"}
+                    </span>
+                  </td>
+                  <td class="num">
+                    ${
+                      k.active
+                        ? `<button class="btn btn--quiet btn--sm" type="button" data-revoke-api-key="${escapeHtml(k.key_id)}">吊销</button>`
+                        : `<span class="cell-code" style="color: var(--color-muted);">—</span>`
+                    }
+                  </td>
+                </tr>
+              `
+                      )
+                      .join("")
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-label="API 密钥调用审计日志">
+        <div class="tray__head" style="margin-bottom: 6px;">
+          <h2 class="tray__title">API 调用审计日志（最近 ${audit.length} 条）</h2>
+          <button class="btn btn--quiet btn--sm" type="button" data-action="refresh-api-audit" ${state.live.apiKeyAuditLoading ? "disabled" : ""}>刷新日志</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table ak-audit-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>密钥</th>
+                <th>请求接口</th>
+                <th class="hide-sm">作用域</th>
+                <th class="num">状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                audit.length === 0
+                  ? `<tr><td colspan="5">暂无 API 密钥调用记录。使用 <code class="inline-code-pill">Authorization: Bearer cn_ak_...</code> 调用接口或接入 MCP Server 后将自动记录在此。</td></tr>`
+                  : audit
+                      .map((entry) => {
+                        const ok = entry.status_code >= 200 && entry.status_code < 300;
+                        return `
+                  <tr>
+                    <td class="cell-code">${escapeHtml(API.formatUnixTime(entry.created_at, { includeYear: false, includeSeconds: true }))}</td>
+                    <td class="ak-audit-key">${escapeHtml(entry.key_name || entry.key_id)}</td>
+                    <td class="cell-code ak-audit-path">${escapeHtml(entry.method)} ${escapeHtml(entry.path)}</td>
+                    <td class="hide-sm"><span class="ak-scope-pill">${escapeHtml(entry.scope)}</span></td>
+                    <td class="num"><span class="rule-badge ${ok ? "verdict--ac" : "verdict--wa"}">${entry.status_code}</span></td>
+                  </tr>
+                `;
+                      })
+                      .join("")
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+    `;
+          })()
         : `
       <section class="profile-band">
         <div class="tray">

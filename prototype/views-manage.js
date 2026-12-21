@@ -770,6 +770,7 @@ export function renderCreateProblemView(state, ctx) {
     <header class="page-head">
       <div class="page-head__title"><h1>出题与版本管理</h1></div>
       <div class="page-head__actions">
+        <button class="btn" type="button" data-open-api-keys="1">AI 密钥与 MCP</button>
         <button class="btn" type="button" data-nav="problems">公开题库</button>
       </div>
     </header>
@@ -1133,9 +1134,60 @@ function renderSimilarityTab(state, sim, simSt, best) {
 }
 
 function renderProblemDraftTab(state, f, teacherProbs) {
+  const aiForm = state.aiDraftForm;
+  const aiStatus = state.live.aiStatus;
+  const aiReady = Boolean(aiStatus?.configured);
   return `
     <div class="form-layout">
       <form id="form-create-problem" class="form-stack" novalidate>
+        <section class="ai-assist-tray" aria-label="AI 辅助生成题目草稿">
+          <div class="tray__head" style="padding: 2px 6px;">
+            <h2 class="tray__title">AI 辅助出题</h2>
+            <span class="ai-status-pill ${aiReady ? "is-ready" : ""}">
+              ${aiReady ? `已就绪 · ${escapeHtml(aiStatus.model || "OpenAI Compatible")}` : "未配置模型（CODENEXUS_AI_ENDPOINT）"}
+            </span>
+          </div>
+          <div class="ai-assist-card">
+            <div class="form-grid">
+              <div class="form-field form-field--full">
+                <label for="ai-draft-topic">知识点 / 题目构想</label>
+                <input id="ai-draft-topic" class="field-input" type="text" value="${escapeHtml(aiForm.topic)}" placeholder="例如：区间前缀和与二分查找结合的入门练习题">
+              </div>
+              <div class="form-field">
+                <label for="ai-draft-diff">目标难度</label>
+                <select id="ai-draft-diff" class="field-select">
+                  ${Object.values(DIFFICULTIES)
+                    .map((d) => `<option value="${d.key}" ${aiForm.difficulty === d.key ? "selected" : ""}>${d.label}</option>`)
+                    .join("")}
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="ai-draft-cases">样例 / 隐藏测试点数</label>
+                <div style="display: flex; gap: 6px;">
+                  <input id="ai-draft-samples" class="field-input" type="number" min="1" max="5" value="${aiForm.sampleCount}" aria-label="样例数量">
+                  <input id="ai-draft-hidden" class="field-input" type="number" min="1" max="10" value="${aiForm.hiddenCount}" aria-label="隐藏测试点数量">
+                </div>
+              </div>
+              <div class="form-field form-field--full">
+                <label for="ai-draft-extra">补充要求（可选）</label>
+                <input id="ai-draft-extra" class="field-input" type="text" value="${escapeHtml(aiForm.extra)}" placeholder="例如：数据范围 1e5，附 Python3 参考解">
+              </div>
+            </div>
+            ${aiForm.error ? renderApiBanner(aiForm.error, "error") : ""}
+            ${aiForm.notice ? renderApiBanner(aiForm.notice, "ok") : ""}
+            <div class="form-actions" style="margin-top: 0;">
+              <button class="btn btn--primary" type="button" id="btn-ai-generate-draft" data-action="ai-generate-draft" ${aiForm.busy ? 'aria-busy="true" disabled' : ""}>
+                ${aiForm.busy ? "AI 生成中…" : "AI 生成题目草稿并回填"}
+              </button>
+              ${
+                aiForm.refSolution
+                  ? `<button class="btn btn--quiet btn--sm" type="button" data-copy-text="${escapeHtml(aiForm.refSolution)}">复制生成参考解 (${escapeHtml(aiForm.refLang || "code")})</button>`
+                  : ""
+              }
+            </div>
+          </div>
+        </section>
+
         <section class="form-section">
           <div class="tray__head"><h2 class="tray__title">基本信息与限制</h2></div>
           <div class="form-section__card">

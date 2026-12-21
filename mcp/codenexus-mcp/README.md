@@ -1,0 +1,33 @@
+# CodeNexus Official MCP Server (`codenexus-mcp`)
+
+零外部依赖（Node.js 18+ 原生 ESM）的 CodeNexus V2 官方 MCP Server，让 Antigravity、Claude Desktop、Cursor、Codex 等 AI Agent 通过标准 MCP 协议直接安全地操作 CodeNexus OJ（命题造数据、查重、建赛/解榜、作业与学籍管理、受控运维重判、内置 AI 调用与审计查询）。
+
+## 快速接入（推荐：使用受限作用域 API 密钥）
+
+1. 在 CodeNexus 网页端进入 **个人主页 → AI 接入与密钥**，创建最小权限的 `cn_ak_...` 密钥（例如仅勾选 `read`、`problems:draft`、`ai:invoke`）。
+2. 在你的 MCP 客户端配置中添加：
+
+```json
+{
+  "mcpServers": {
+    "codenexus": {
+      "command": "node",
+      "args": ["/path/to/CodeNexus/mcp/codenexus-mcp/server.mjs"],
+      "env": {
+        "CODENEXUS_BASE_URL": "http://127.0.0.1:18090",
+        "CODENEXUS_API_KEY": "cn_ak_your_scoped_key_here"
+      }
+    }
+  }
+}
+```
+
+### 备选认证（账号密码会话）
+若暂未生成 API 密钥，也可改传 `CODENEXUS_USERNAME` 与 `CODENEXUS_PASSWORD`（自动调用 `POST /v2/sessions` 并在 401 时刷新令牌）。建议生产环境优先使用受限 API 密钥，所有调用将自动写入 `codenexus_v2_api_key_audit`。
+
+## 核心工具与安全护栏
+- **只读查询 (`read`)**：`oj_health`、`oj_list_problems`、`oj_get_problem`、`oj_list_rankings`、`oj_my_profile`、`oj_list_teacher_problems`、`oj_get_problem_draft`、`oj_list_contests`、`oj_get_contest_scoreboard`、`oj_list_classes`、`oj_list_assignments`、`oj_list_api_keys_and_audit`
+- **命题与查重 (`problems:draft` / `problems:publish`)**：`oj_save_problem_draft`、`oj_set_draft_judge_mode`、`oj_publish_problem`、`oj_set_problem_publication`、`oj_replace_reference_solutions`、`oj_check_problem_similarity`
+- **竞赛与教学 (`contests:manage` / `teaching:manage`)**：`oj_create_contest`、`oj_unfreeze_contest`（须 `confirm: true`）、`oj_publish_assignment`、`oj_get_assignment_report`、`oj_manage_roster`（`regroup`/`promote` 须 `confirm: true`）
+- **内置 AI (`ai:invoke`)**：`oj_ai_generate_problem_draft`、`oj_ai_student_hint`（竞赛场景服务端硬禁止）
+- **练习与高危运维 (`practice:write` / `ops:manage`)**：`oj_submit_practice`、`oj_ops_submission`（`rejudge`/`correction` 须 `confirm: true` 且仍需数据库运维授权）

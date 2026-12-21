@@ -1,0 +1,12 @@
+{
+  "name": "codenexus-mcp",
+  "version": "2.0.0",
+  "description": "Official zero-dependency MCP server for CodeNexus OJ advanced operations",
+  "type": "module",
+  "bin": {
+    "codenexus-mcp": "./server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -111,11 +111,12 @@ const B64URL_LAST_CHAR: [bool; 256] = {
 
 #[inline]
 pub(super) fn valid_token(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    if bytes.len() != 43 || !B64URL_LAST_CHAR[bytes[42] as usize] {
-        return false;
-    }
-    bytes[..42].iter().all(|&b| B64URL_CHAR[b as usize])
+    codenexus_core::api_keys::is_valid_bearer_token(token)
+}
+
+#[inline]
+fn valid_cookie_token(token: &str) -> bool {
+    codenexus_core::api_keys::is_valid_session_token(token)
 }
 
 fn session_cookie_with_mode(headers: &HeaderMap, mode: CookieMode) -> SessionCookie<'_> {
@@ -130,7 +131,7 @@ fn session_cookie_with_mode(headers: &HeaderMap, mode: CookieMode) -> SessionCoo
         let pair = pair.trim();
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         if name.trim() == cookie_name {
-            if !matches!(result, SessionCookie::Missing) || !valid_token(value) {
+            if !matches!(result, SessionCookie::Missing) || !valid_cookie_token(value) {
                 return SessionCookie::Invalid;
             }
             result = SessionCookie::Token(value);
@@ -269,6 +270,13 @@ impl SessionCache {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
     }
+
+    fn clear_all(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
 }
 
 type Job = Box<dyn FnOnce(&mut Option<Store>, &str) + Send>;
@@ -340,6 +348,12 @@ impl BrowserService {
         match timeout(Duration::from_secs(30), result).await {
             Ok(Ok(Ok(principal))) => Ok(principal),
             _ => Err(unavailable),
+        }
+    }
+
+    pub(super) fn invalidate_cached_sessions(&self) {
+        if let Some(cache) = &self.session_cache {
+            cache.clear_all();
         }
     }
 

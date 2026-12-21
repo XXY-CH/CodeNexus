@@ -1,5 +1,7 @@
 #![doc = include_str!("../docs/core-overview.md")]
 pub mod administration;
+pub mod ai;
+pub mod api_keys;
 pub mod assignment;
 pub mod classroom;
 pub mod contest_rating;

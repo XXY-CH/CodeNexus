@@ -1,0 +1,959 @@
+#!/usr/bin/env node
+/**
+ * Official CodeNexus OJ MCP Server (Zero-dependency Node.js 18+ ESM)
+ *
+ * Exposes strongly-typed MCP tools & resources over stdio JSON-RPC 2.0
+ * (auto-detects newline-delimited JSON and Content-Length framed transport).
+ *
+ * Authentication (in priority order):
+ *   1. CODENEXUS_API_KEY="cn_ak_..."  (recommended: scoped, auditable PAT)
+ *   2. CODENEXUS_USERNAME + CODENEXUS_PASSWORD (auto POST /v2/sessions + 401 refresh)
+ *   3. Anonymous (public catalog & rankings read-only)
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+
+const BASE_URL = (process.env.CODENEXUS_BASE_URL || "http://127.0.0.1:8080").replace(/\/+$/, "");
+const API_KEY = (process.env.CODENEXUS_API_KEY || "").trim();
+const USERNAME = (process.env.CODENEXUS_USERNAME || "").trim();
+const PASSWORD = process.env.CODENEXUS_PASSWORD || "";
+const REQUEST_TIMEOUT_MS = Math.max(2000, Number(process.env.CODENEXUS_TIMEOUT_MS) || 35000);
+
+let cachedSessionToken = "";
+
+function enc(segment) {
+  return encodeURIComponent(String(segment));
+}
+
+function buildQuery(params = {}) {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== "") {
+      qs.set(k, String(v));
+    }
+  }
+  const s = qs.toString();
+  return s ? `?${s}` : "";
+}
+
+async function getBearerToken({ forceRefresh = false } = {}) {
+  if (API_KEY) return API_KEY;
+  if (cachedSessionToken && !forceRefresh) return cachedSessionToken;
+  if (!USERNAME || !PASSWORD) return "";
+
+  const res = await fetch(`${BASE_URL}/v2/sessions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ id: USERNAME, password: PASSWORD }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`CodeNexus login failed (${res.status}): ${text || res.statusText}`);
+  }
+  const data = await res.json();
+  if (!data?.token) {
+    throw new Error("CodeNexus login response did not include a token");
+  }
+  cachedSessionToken = data.token;
+  return cachedSessionToken;
+}
+
+async function ojRequest(method, apiPath, { body, headers = {}, auth = true, retryAuth = true } = {}) {
+  const reqHeaders = { Accept: "application/json", ...headers };
+  if (auth) {
+    const token = await getBearerToken();
+    if (token) reqHeaders.Authorization = `Bearer ${token}`;
+  }
+  let payload;
+  if (body !== undefined) {
+    payload = JSON.stringify(body);
+    reqHeaders["Content-Type"] = "application/json";
+  }
+  const res = await fetch(`${BASE_URL}${apiPath}`, {
+    method,
+    headers: reqHeaders,
+    body: payload,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+
+  if (res.status === 401 && auth && retryAuth && !API_KEY && USERNAME && PASSWORD) {
+    await getBearerToken({ forceRefresh: true });
+    return ojRequest(method, apiPath, { body, headers, auth, retryAuth: false });
+  }
+
+  const text = await res.text();
+  let parsed = null;
+  if (text.trim()) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+  if (!res.ok) {
+    const detail = typeof parsed === "object" && parsed !== null ? JSON.stringify(parsed) : String(parsed || res.statusText);
+    const err = new Error(`HTTP ${res.status} on ${method} ${apiPath}: ${detail}`);
+    err.status = res.status;
+    err.body = parsed;
+    throw err;
+  }
+  return { status: res.status, data: parsed };
+}
+
+function requireConfirm(args, actionName) {
+  if (args?.confirm !== true) {
+    throw new Error(
+      `Safety gate: '${actionName}' is a high-impact operation. Review parameters carefully and re-invoke with confirm: true.`
+    );
+  }
+}
+
+// ─── Tool Registry ──────────────────────────────────────────────────────────
+const TOOLS = [
+  {
+    name: "oj_health",
+    description: "Check CodeNexus gateway health (/healthz) and built-in AI model readiness (/v2/ai/status).",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    handler: async () => {
+      const health = await ojRequest("GET", "/healthz", { auth: false });
+      let aiStatus = null;
+      try {
+        aiStatus = (await ojRequest("GET", "/v2/ai/status")).data;
+      } catch (e) {
+        aiStatus = { error: e.message };
+      }
+      return {
+        base_url: BASE_URL,
+        auth_mode: API_KEY ? "scoped_api_key" : USERNAME ? "session_credentials" : "anonymous",
+        healthz: health.status === 200 ? "ok" : health.status,
+        ai: aiStatus,
+      };
+    },
+  },
+  {
+    name: "oj_list_problems",
+    description: "Browse or search the public problem catalog with optional difficulty, tag, title, id, or personal progress filters.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        difficulty: { type: "string", enum: ["unrated", "introductory", "basic", "intermediate", "advanced", "challenge", "elite", "extreme"] },
+        tag: { type: "string" },
+        title: { type: "string" },
+        id: { type: "string" },
+        solved: { type: "boolean" },
+        progress: { type: "string", enum: ["unattempted", "attempted", "solved"] },
+        after: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => (await ojRequest("GET", `/v2/problems${buildQuery(args)}`)).data,
+  },
+  {
+    name: "oj_get_problem",
+    description: "Read a public problem's full statement, public samples, tags, difficulty, and execution limits.",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id"],
+      properties: { problem_id: { type: "string" } },
+      additionalProperties: false,
+    },
+    handler: async ({ problem_id }) => (await ojRequest("GET", `/v2/problems/${enc(problem_id)}`)).data,
+  },
+  {
+    name: "oj_list_rankings",
+    description: "Read either the difficulty-weighted public practice leaderboard ('practice') or the independent Elo contest leaderboard ('contests').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        board: { type: "string", enum: ["practice", "contests"], default: "practice" },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ board = "practice", offset, limit }) => {
+      const endpoint = board === "contests" ? "/v2/rankings/contests" : "/v2/rankings/practice";
+      return (await ojRequest("GET", `${endpoint}${buildQuery({ offset, limit })}`, { auth: false })).data;
+    },
+  },
+  {
+    name: "oj_my_profile",
+    description: "Read the authenticated account's practice score, difficulty breakdown, level, and independent contest Elo rating history.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    handler: async () => {
+      const [profile, contestRating] = await Promise.all([
+        ojRequest("GET", "/v2/me/profile"),
+        ojRequest("GET", "/v2/me/contest-ratings"),
+      ]);
+      return { profile: profile.data, contest_ratings: contestRating.data };
+    },
+  },
+  {
+    name: "oj_list_teacher_problems",
+    description: "List problem IDs owned by the teacher account, or list revisions of a specific problem.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        problem_id: { type: "string", description: "If set, lists all revisions of this problem instead of all problem IDs." },
+        after: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ problem_id, after, limit }) => {
+      if (problem_id) {
+        return (await ojRequest("GET", `/v2/teacher/problems/${enc(problem_id)}/revisions${buildQuery({ after, limit })}`)).data;
+      }
+      return (await ojRequest("GET", `/v2/teacher/problems${buildQuery({ after, limit })}`)).data;
+    },
+  },
+  {
+    name: "oj_get_problem_draft",
+    description: "Read an owned unpublished teacher problem draft (statement, samples, hidden test cases, subtasks, limits).",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id"],
+      properties: {
+        problem_id: { type: "string" },
+        revision: { type: "string", default: "v1" },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ problem_id, revision = "v1" }) =>
+      (await ojRequest("GET", `/v2/teacher/problems/${enc(problem_id)}/draft${buildQuery({ revision })}`)).data,
+  },
+  {
+    name: "oj_save_problem_draft",
+    description: "Create or update a teacher problem draft including statement, difficulty, tags, samples, hidden_cases, subtasks, and limits (requires problems:draft scope).",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id", "title", "statement", "difficulty"],
+      properties: {
+        problem_id: { type: "string" },
+        revision: { type: "string", default: "v1" },
+        title: { type: "string" },
+        statement: { type: "string" },
+        difficulty: { type: "string", enum: ["unrated", "introductory", "basic", "intermediate", "advanced", "challenge", "elite", "extreme"] },
+        tags: { type: "array", items: { type: "string" } },
+        limits: {
+          type: "object",
+          properties: { time_ms: { type: "integer" }, memory_mib: { type: "integer" } },
+        },
+        samples: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["id", "input", "expected"],
+            properties: { id: { type: "string" }, input: { type: "string" }, expected: { type: "string" } },
+          },
+        },
+        hidden_cases: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["id", "input", "expected"],
+            properties: { id: { type: "string" }, input: { type: "string" }, expected: { type: "string" } },
+          },
+        },
+        subtasks: { type: "array", items: { type: "object" } },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ problem_id, revision = "v1", ...draft }) => {
+      const res = await ojRequest(
+        "PUT",
+        `/v2/teacher/problems/${enc(problem_id)}/draft${buildQuery({ revision })}`,
+        { body: draft }
+      );
+      return { saved: true, problem_id, revision, result: res.data };
+    },
+  },
+  {
+    name: "oj_set_draft_judge_mode",
+    description: "Configure custom judge mode ('text', 'checker', or 'interactive') on an owned draft (requires problems:draft scope).",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id", "mode"],
+      properties: {
+        problem_id: { type: "string" },
+        revision: { type: "string", default: "v1" },
+        mode: { type: "string", enum: ["text", "checker", "interactive"] },
+        source: { type: "string", description: "Required Python judge source when mode is 'checker' or 'interactive'." },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ problem_id, revision = "v1", mode, source }) => {
+      const body = mode === "text" ? { mode } : { mode, source };
+      await ojRequest("PUT", `/v2/teacher/problems/${enc(problem_id)}/draft/judge${buildQuery({ revision })}`, { body });
+      return { updated: true, problem_id, revision, mode };
+    },
+  },
+  {
+    name: "oj_publish_problem",
+    description: "Publish an owned problem draft revision to 'public_now', 'scoped' (private), or 'public_at' (scheduled) (requires problems:publish scope).",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id", "visibility"],
+      properties: {
+        problem_id: { type: "string" },
+        revision: { type: "string", default: "v1" },
+        visibility: { type: "string", enum: ["public_now", "scoped", "public_at"] },
+        public_at: { type: "integer", description: "Unix epoch seconds when visibility='public_at'." },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ problem_id, revision = "v1", visibility, public_at }) => {
+      const body = visibility === "public_at" ? { visibility, public_at } : { visibility };
+      const res = await ojRequest("POST", `/v2/teacher/problems/${enc(problem_id)}/publish${buildQuery({ revision })}`, { body });
+      return { published: true, problem_id, revision, visibility, result: res.data };
+    },
+  },
+  {
+    name: "oj_set_problem_publication",
+    description: "Update visibility of an already-published problem revision ('public_now', 'scoped', 'public_at') (requires problems:publish scope).",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id", "visibility"],
+      properties: {
+        problem_id: { type: "string" },
+        revision: { type: "string", default: "v1" },
+        visibility: { type: "string", enum: ["public_now", "scoped", "public_at"] },
+        public_at: { type: "integer" },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ problem_id, revision = "v1", visibility, public_at }) => {
+      const body = visibility === "public_at" ? { visibility, public_at } : { visibility };
+      await ojRequest("PUT", `/v2/teacher/problems/${enc(problem_id)}/publication${buildQuery({ revision })}`, { body });
+      return { updated: true, problem_id, revision, visibility };
+    },
+  },
+  {
+    name: "oj_replace_reference_solutions",
+    description: "Replace saved reference solutions on a problem revision for similarity checking (requires problems:draft scope).",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id", "revision", "references"],
+      properties: {
+        problem_id: { type: "string" },
+        revision: { type: "string" },
+        references: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["language", "source"],
+            properties: {
+              language: { type: "string", enum: ["python3", "cpp"] },
+              source: { type: "string" },
+            },
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ problem_id, revision, references }) => {
+      await ojRequest(
+        "PUT",
+        `/v2/teacher/problems/${enc(problem_id)}/revisions/${enc(revision)}/reference-solutions`,
+        { body: { references } }
+      );
+      return { updated: true, problem_id, revision, count: references.length };
+    },
+  },
+  {
+    name: "oj_check_problem_similarity",
+    description: "Compare structural algorithmic similarity between two problem revisions (optionally supplying ad-hoc reference solutions).",
+    inputSchema: {
+      type: "object",
+      required: ["left", "right"],
+      properties: {
+        left: {
+          type: "object",
+          required: ["problem_id", "revision"],
+          properties: { problem_id: { type: "string" }, revision: { type: "string" } },
+        },
+        right: {
+          type: "object",
+          required: ["problem_id", "revision"],
+          properties: { problem_id: { type: "string" }, revision: { type: "string" } },
+        },
+        left_references: { type: "array", items: { type: "object" } },
+        right_references: { type: "array", items: { type: "object" } },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => (await ojRequest("POST", "/v2/teacher/problems/similarity", { body: args })).data,
+  },
+  {
+    name: "oj_ai_generate_problem_draft",
+    description: "Invoke CodeNexus built-in AI to generate a complete structured problem draft with samples, hidden testcases, and reference solution (requires teacher role + ai:invoke scope).",
+    inputSchema: {
+      type: "object",
+      required: ["topic"],
+      properties: {
+        topic: { type: "string" },
+        difficulty: { type: "string", enum: ["unrated", "introductory", "basic", "intermediate", "advanced", "challenge", "elite", "extreme"] },
+        sample_count: { type: "integer", minimum: 1, maximum: 5 },
+        hidden_case_count: { type: "integer", minimum: 1, maximum: 10 },
+        extra_requirements: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => (await ojRequest("POST", "/v2/teacher/ai/problem-draft", { body: args })).data,
+  },
+  {
+    name: "oj_ai_student_hint",
+    description: "Request a progressive Socratic hint (level 1-3) for a public or classroom assignment problem (disabled in contests; requires ai:invoke scope).",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id"],
+      properties: {
+        problem_id: { type: "string" },
+        context: { type: "string", enum: ["public", "assignment"], default: "public" },
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        level: { type: "integer", minimum: 1, maximum: 3, default: 1 },
+        language: { type: "string", enum: ["python3", "cpp"] },
+        code_excerpt: { type: "string" },
+        diagnostic: { type: "string" },
+        question: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => (await ojRequest("POST", "/v2/ai/hint", { body: args })).data,
+  },
+  {
+    name: "oj_list_contests",
+    description: "List contests visible to the authenticated user.",
+    inputSchema: {
+      type: "object",
+      properties: { after: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 100 } },
+      additionalProperties: false,
+    },
+    handler: async (args) => (await ojRequest("GET", `/v2/contests${buildQuery(args)}`)).data,
+  },
+  {
+    name: "oj_create_contest",
+    description: "Create a new ACM or IOI contest (requires teacher role + contests:manage scope).",
+    inputSchema: {
+      type: "object",
+      required: ["contest_id", "format", "starts_at", "ends_at", "problems"],
+      properties: {
+        contest_id: { type: "string" },
+        title: { type: "string" },
+        format: { type: "string", enum: ["ACM", "IOI"] },
+        starts_at: { type: "integer", description: "Unix epoch seconds" },
+        ends_at: { type: "integer", description: "Unix epoch seconds" },
+        freeze_at: { type: "integer", description: "Optional scoreboard freeze Unix epoch seconds" },
+        spectator_scoreboard: { type: "boolean" },
+        eligibility: { type: "object", description: "e.g. { kind: 'open' } or { kind: 'invited', learners: [...] }" },
+        problems: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["problem_id", "revision"],
+            properties: { problem_id: { type: "string" }, revision: { type: "string" } },
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => (await ojRequest("POST", "/v2/contests", { body: args })).data,
+  },
+  {
+    name: "oj_get_contest_scoreboard",
+    description: "Read a contest's metadata and live/final scoreboard.",
+    inputSchema: {
+      type: "object",
+      required: ["contest_id"],
+      properties: { contest_id: { type: "string" } },
+      additionalProperties: false,
+    },
+    handler: async ({ contest_id }) => {
+      const [info, scoreboard] = await Promise.all([
+        ojRequest("GET", `/v2/contests/${enc(contest_id)}`),
+        ojRequest("GET", `/v2/contests/${enc(contest_id)}/scoreboard`),
+      ]);
+      return { contest: info.data, scoreboard: scoreboard.data };
+    },
+  },
+  {
+    name: "oj_unfreeze_contest",
+    description: "Unfreeze a contest scoreboard and trigger independent Elo Rating settlement (high-impact: requires confirm: true + contests:manage scope).",
+    inputSchema: {
+      type: "object",
+      required: ["contest_id", "confirm"],
+      properties: {
+        contest_id: { type: "string" },
+        confirm: { type: "boolean", description: "Must be true to execute unfreeze." },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      requireConfirm(args, "oj_unfreeze_contest");
+      await ojRequest("POST", `/v2/contests/${enc(args.contest_id)}/unfreeze`);
+      return { unfrozen: true, contest_id: args.contest_id };
+    },
+  },
+  {
+    name: "oj_list_classes",
+    description: "List classes owned by or enrolling the authenticated user.",
+    inputSchema: {
+      type: "object",
+      properties: { academic_year: { type: "integer" } },
+      additionalProperties: false,
+    },
+    handler: async (args) => (await ojRequest("GET", `/v2/me/classes${buildQuery(args)}`)).data,
+  },
+  {
+    name: "oj_list_assignments",
+    description: "List single-problem assignments and multi-problem homeworks in a class.",
+    inputSchema: {
+      type: "object",
+      required: ["class_id"],
+      properties: {
+        class_id: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ class_id, limit }) => {
+      const [assignments, homework] = await Promise.all([
+        ojRequest("GET", `/v2/classes/${enc(class_id)}/assignments${buildQuery({ limit })}`),
+        ojRequest("GET", `/v2/classes/${enc(class_id)}/homework`),
+      ]);
+      return { assignments: assignments.data, homework: homework.data };
+    },
+  },
+  {
+    name: "oj_publish_assignment",
+    description: "Publish a single-problem assignment to a roster class (requires teacher role + teaching:manage scope).",
+    inputSchema: {
+      type: "object",
+      required: ["class_id", "assignment_id", "problem_id", "revision", "deadline"],
+      properties: {
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        problem_id: { type: "string" },
+        revision: { type: "string" },
+        deadline: { type: "integer", description: "Unix epoch seconds" },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ class_id, ...body }) =>
+      (await ojRequest("POST", `/v2/classes/${enc(class_id)}/assignments`, { body })).data,
+  },
+  {
+    name: "oj_get_assignment_report",
+    description: "Read a class assignment report and optionally run built-in classroom AI teaching analysis (requires ai:invoke when run_ai_analysis=true).",
+    inputSchema: {
+      type: "object",
+      required: ["class_id", "assignment_id"],
+      properties: {
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        run_ai_analysis: { type: "boolean", default: false },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ class_id, assignment_id, run_ai_analysis = false }) => {
+      const base = `/v2/classes/${enc(class_id)}/assignments/${enc(assignment_id)}`;
+      const report = (await ojRequest("GET", `${base}/report`)).data;
+      const analysis = (
+        await ojRequest(run_ai_analysis ? "POST" : "GET", `${base}/analysis`)
+      ).data;
+      return { report, analysis };
+    },
+  },
+  {
+    name: "oj_manage_roster",
+    description: "Read, initialize, regroup, or promote a school grade roster. 'regroup' and 'promote' require confirm: true + teaching:manage scope.",
+    inputSchema: {
+      type: "object",
+      required: ["action", "school_id", "academic_year", "grade"],
+      properties: {
+        action: { type: "string", enum: ["read", "initialize", "regroup", "promote"] },
+        school_id: { type: "string" },
+        academic_year: { type: "integer" },
+        grade: { type: "integer" },
+        classes: { type: "array", items: { type: "object" } },
+        teachers: { type: "array", items: { type: "object" } },
+        confirm: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const base = `/v2/schools/${enc(args.school_id)}/rosters/${enc(args.academic_year)}/${enc(args.grade)}`;
+      if (args.action === "read") return (await ojRequest("GET", base)).data;
+      if (args.action === "initialize") {
+        return (await ojRequest("POST", base, { body: { classes: args.classes || [] } })).data;
+      }
+      requireConfirm(args, `oj_manage_roster:${args.action}`);
+      if (args.action === "regroup") {
+        return (await ojRequest("POST", `${base}/regroup`, { body: { classes: args.classes || [] } })).data;
+      }
+      return (await ojRequest("POST", `${base}/promote`, { body: { teachers: args.teachers || [] } })).data;
+    },
+  },
+  {
+    name: "oj_submit_practice",
+    description: "Submit source code to public practice (requires practice:write scope) or poll an existing submission's status/details/diagnostic.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["submit", "status"], default: "submit" },
+        problem_id: { type: "string" },
+        revision: { type: "string" },
+        language: { type: "string", enum: ["python3", "cpp"] },
+        source: { type: "string" },
+        request_id: { type: "string" },
+        submission_id: { type: "string", description: "Required when action='status'." },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      if (args.action === "status") {
+        if (!args.submission_id) throw new Error("submission_id is required for action='status'");
+        const status = (await ojRequest("GET", `/v2/submissions/${enc(args.submission_id)}/status`)).data;
+        let details = null;
+        try {
+          details = (await ojRequest("GET", `/v2/submissions/${enc(args.submission_id)}/details`)).data;
+        } catch {
+          // Details only available once finished
+        }
+        return { status, details };
+      }
+      const reqId = args.request_id || `mcp-${crypto.randomBytes(8).toString("hex")}`;
+      return (
+        await ojRequest("POST", "/v2/practice/submissions", {
+          body: {
+            problem_id: args.problem_id,
+            revision: args.revision,
+            request_id: reqId,
+            language: args.language,
+            source: args.source,
+          },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_ops_submission",
+    description: "High-privilege operations: inspect a submission, rejudge a single submission, or trigger bulk judge-revision correction rejudge (requires ops:manage scope + DB operator grant; writes require confirm: true).",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["inspect", "rejudge", "correction"] },
+        school_id: { type: "string", description: "Optional school scope; omit for site operator scope." },
+        submission_id: { type: "string" },
+        request_id: { type: "string" },
+        context: { type: "object" },
+        problem_id: { type: "string" },
+        original_revision: { type: "string" },
+        expected_judge_revision: { type: "string" },
+        judge_revision: { type: "string" },
+        confirm: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const qs = buildQuery({ school_id: args.school_id });
+      if (args.action === "inspect") {
+        if (!args.submission_id) throw new Error("submission_id is required");
+        return (await ojRequest("GET", `/v2/ops/submissions/${enc(args.submission_id)}${qs}`)).data;
+      }
+      requireConfirm(args, `oj_ops_submission:${args.action}`);
+      const reqId = args.request_id || `mcp-ops-${crypto.randomBytes(6).toString("hex")}`;
+      if (args.action === "rejudge") {
+        if (!args.submission_id) throw new Error("submission_id is required");
+        return (
+          await ojRequest("POST", `/v2/ops/submissions/${enc(args.submission_id)}/rejudge${qs}`, {
+            body: { request_id: reqId },
+          })
+        ).data;
+      }
+      return (
+        await ojRequest("POST", `/v2/ops/corrections${qs}`, {
+          body: {
+            context: args.context,
+            problem_id: args.problem_id,
+            original_revision: args.original_revision,
+            expected_judge_revision: args.expected_judge_revision,
+            judge_revision: args.judge_revision,
+            request_id: reqId,
+          },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_list_api_keys_and_audit",
+    description: "Inspect caller's scoped API keys (metadata only) and recent API key audit trail (requires read scope).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key_id: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 25 },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ key_id, limit = 25 }) => {
+      const [keys, audit] = await Promise.all([
+        ojRequest("GET", "/v2/me/api-keys"),
+        ojRequest("GET", `/v2/me/api-keys/audit${buildQuery({ key_id, limit })}`),
+      ]);
+      return { ...keys.data, audit: audit.data.entries };
+    },
+  },
+];
+
+const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+
+const RESOURCES = [
+  {
+    uri: "codenexus://openapi",
+    name: "CodeNexus OpenAPI 3.1 Specification",
+    description: "Complete HTTP API schema for CodeNexus V2.",
+    mimeType: "application/yaml",
+    filePath: path.join(REPO_ROOT, "docs/openapi.yaml"),
+  },
+  {
+    uri: "codenexus://ai-integration-guide",
+    name: "CodeNexus AI & MCP Integration Guide",
+    description: "Scoped API keys, built-in AI config, and MCP workflow documentation.",
+    mimeType: "text/markdown",
+    filePath: path.join(REPO_ROOT, "docs/ai-integration.md"),
+  },
+];
+
+// ─── JSON-RPC 2.0 Stdio Framing (NDJSON + Content-Length auto-detect) ───────
+let useContentLengthFraming = false;
+
+function sendMessage(msg) {
+  const json = JSON.stringify(msg);
+  if (useContentLengthFraming) {
+    const bytes = Buffer.byteLength(json, "utf8");
+    process.stdout.write(`Content-Length: ${bytes}\r\n\r\n${json}`);
+  } else {
+    process.stdout.write(`${json}\n`);
+  }
+}
+
+async function handleRequest(msg) {
+  const { id, method, params = {} } = msg;
+  const hasId = id !== undefined && id !== null;
+
+  if (method === "notifications/initialized" || method === "notifications/cancelled") {
+    return;
+  }
+
+  try {
+    if (method === "initialize") {
+      const clientVersion = params?.protocolVersion || "2024-11-05";
+      if (hasId) {
+        sendMessage({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: clientVersion,
+            capabilities: { tools: {}, resources: {} },
+            serverInfo: { name: "codenexus-mcp", version: "2.0.0" },
+          },
+        });
+      }
+      return;
+    }
+
+    if (method === "ping") {
+      if (hasId) sendMessage({ jsonrpc: "2.0", id, result: {} });
+      return;
+    }
+
+    if (method === "tools/list") {
+      if (hasId) {
+        sendMessage({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            tools: TOOLS.map(({ name, description, inputSchema }) => ({
+              name,
+              description,
+              inputSchema,
+            })),
+          },
+        });
+      }
+      return;
+    }
+
+    if (method === "tools/call") {
+      const tool = TOOL_MAP.get(params?.name);
+      if (!tool) {
+        if (hasId) {
+          sendMessage({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown tool: ${params?.name}` },
+          });
+        }
+        return;
+      }
+      try {
+        const result = await tool.handler(params?.arguments || {});
+        if (hasId) {
+          sendMessage({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+              isError: false,
+            },
+          });
+        }
+      } catch (err) {
+        if (hasId) {
+          sendMessage({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: String(err?.message || err) }],
+              isError: true,
+            },
+          });
+        }
+      }
+      return;
+    }
+
+    if (method === "resources/list") {
+      if (hasId) {
+        sendMessage({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            resources: RESOURCES.map(({ uri, name, description, mimeType }) => ({
+              uri,
+              name,
+              description,
+              mimeType,
+            })),
+          },
+        });
+      }
+      return;
+    }
+
+    if (method === "resources/read") {
+      const res = RESOURCES.find((r) => r.uri === params?.uri);
+      if (!res) {
+        if (hasId) {
+          sendMessage({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown resource URI: ${params?.uri}` },
+          });
+        }
+        return;
+      }
+      const text = fs.existsSync(res.filePath) ? fs.readFileSync(res.filePath, "utf8") : "";
+      if (hasId) {
+        sendMessage({
+          jsonrpc: "2.0",
+          id,
+          result: { contents: [{ uri: res.uri, mimeType: res.mimeType, text }] },
+        });
+      }
+      return;
+    }
+
+    if (hasId) {
+      sendMessage({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      });
+    }
+  } catch (err) {
+    if (hasId) {
+      sendMessage({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32603, message: String(err?.message || err) },
+      });
+    }
+  }
+}
+
+let buffer = Buffer.alloc(0);
+
+function drainBuffer() {
+  while (buffer.length > 0) {
+    // Strip leading whitespace/newlines
+    let start = 0;
+    while (start < buffer.length && (buffer[start] === 0x20 || buffer[start] === 0x09 || buffer[start] === 0x0d || buffer[start] === 0x0a)) {
+      start++;
+    }
+    if (start > 0) buffer = buffer.subarray(start);
+    if (buffer.length === 0) break;
+
+    // Detect Content-Length header vs newline-delimited JSON
+    if (buffer[0] !== 0x7b /* '{' */) {
+      const headerEnd = buffer.indexOf("\r\n\r\n");
+      if (headerEnd === -1) break;
+      const headerText = buffer.subarray(0, headerEnd).toString("ascii");
+      const match = /Content-Length:\s*(\d+)/i.exec(headerText);
+      if (!match) {
+        buffer = buffer.subarray(headerEnd + 4);
+        continue;
+      }
+      const len = Number(match[1]);
+      const bodyStart = headerEnd + 4;
+      if (buffer.length < bodyStart + len) break;
+      useContentLengthFraming = true;
+      const raw = buffer.subarray(bodyStart, bodyStart + len).toString("utf8");
+      buffer = buffer.subarray(bodyStart + len);
+      try {
+        handleRequest(JSON.parse(raw));
+      } catch (err) {
+        sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: String(err.message) } });
+      }
+    } else {
+      const nl = buffer.indexOf(0x0a);
+      if (nl === -1) break;
+      const raw = buffer.subarray(0, nl).toString("utf8").trim();
+      buffer = buffer.subarray(nl + 1);
+      if (!raw) continue;
+      try {
+        handleRequest(JSON.parse(raw));
+      } catch (err) {
+        sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: String(err.message) } });
+      }
+    }
+  }
+}
+
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  drainBuffer();
+});
+
+process.stdin.on("end", () => {
+  // Flush trailing JSON line without final newline if any
+  const tail = buffer.toString("utf8").trim();
+  if (tail.startsWith("{")) {
+    try {
+      handleRequest(JSON.parse(tail));
+    } catch {
+      // ignore
+    }
+  }
+});

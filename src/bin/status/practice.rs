@@ -8,6 +8,7 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use bytes::Bytes;
 use codenexus_core::{
+    api_keys::ApiScope,
     identity::{zeroize_string, LoginError},
     runtime::store::{PracticeInput, PracticeReceipt, Registration, MAX_PRACTICE_BATCH},
 };
@@ -156,6 +157,9 @@ impl Action {
             let Some(viewer) = store.session_principal(token)? else {
                 return Ok((StatusCode::UNAUTHORIZED, Bytes::new()));
             };
+            if !viewer.allows(ApiScope::Read) {
+                return Ok((StatusCode::FORBIDDEN, Bytes::new()));
+            }
             Some(viewer)
         };
         let value = match self {

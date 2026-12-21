@@ -1,0 +1,403 @@
+//! Scoped AI / Automation API Keys (Personal Access Tokens) and route scope policy.
+//!
+//! API keys carry an explicit `cn_ak_` prefix followed by 43 URL-safe base64 characters
+//! (256 bits of OS entropy). They never elevate beyond the owning account's `Role` or
+//! database operator grants, and they cannot create or revoke other API keys.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::identity::Role;
+
+pub const API_KEY_PREFIX: &str = "cn_ak_";
+pub const SESSION_TOKEN_LEN: usize = 43;
+pub const API_KEY_TOTAL_LEN: usize = API_KEY_PREFIX.len() + SESSION_TOKEN_LEN;
+
+const B64URL_CHAR: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = b'A';
+    while b <= b'Z' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'z' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    let mut b = b'0';
+    while b <= b'9' {
+        table[b as usize] = true;
+        b += 1;
+    }
+    table[b'-' as usize] = true;
+    table[b'_' as usize] = true;
+    table
+};
+
+const B64URL_LAST_CHAR: [bool; 256] = {
+    let mut table = [false; 256];
+    let valid = b"AEIMQUYcgkosw048";
+    let mut i = 0;
+    while i < valid.len() {
+        table[valid[i] as usize] = true;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+pub fn is_valid_session_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != SESSION_TOKEN_LEN || !B64URL_LAST_CHAR[bytes[42] as usize] {
+        return false;
+    }
+    bytes[..42].iter().all(|&b| B64URL_CHAR[b as usize])
+}
+
+#[inline]
+pub fn is_valid_api_key(token: &str) -> bool {
+    token
+        .strip_prefix(API_KEY_PREFIX)
+        .is_some_and(is_valid_session_token)
+}
+
+#[inline]
+pub fn is_valid_bearer_token(token: &str) -> bool {
+    is_valid_session_token(token) || is_valid_api_key(token)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum ApiScope {
+    #[serde(rename = "read")]
+    Read,
+    #[serde(rename = "practice:write")]
+    PracticeWrite,
+    #[serde(rename = "problems:draft")]
+    ProblemsDraft,
+    #[serde(rename = "problems:publish")]
+    ProblemsPublish,
+    #[serde(rename = "contests:manage")]
+    ContestsManage,
+    #[serde(rename = "teaching:manage")]
+    TeachingManage,
+    #[serde(rename = "ai:invoke")]
+    AiInvoke,
+    #[serde(rename = "ops:manage")]
+    OpsManage,
+}
+
+impl ApiScope {
+    pub const ALL: &'static [ApiScope] = &[
+        Self::Read,
+        Self::PracticeWrite,
+        Self::ProblemsDraft,
+        Self::ProblemsPublish,
+        Self::ContestsManage,
+        Self::TeachingManage,
+        Self::AiInvoke,
+        Self::OpsManage,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::PracticeWrite => "practice:write",
+            Self::ProblemsDraft => "problems:draft",
+            Self::ProblemsPublish => "problems:publish",
+            Self::ContestsManage => "contests:manage",
+            Self::TeachingManage => "teaching:manage",
+            Self::AiInvoke => "ai:invoke",
+            Self::OpsManage => "ops:manage",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Read => "只读查询（题库、榜单、班级、比赛、提交记录）",
+            Self::PracticeWrite => "练习与个人操作（提交代码、试跑、收藏、题单、昵称）",
+            Self::ProblemsDraft => "题目草稿与查重（创建/编辑草稿、测试点、参考解、相似度）",
+            Self::ProblemsPublish => "题目发布与上下架（发布版本、切换公开/私有状态）",
+            Self::ContestsManage => "竞赛管理（创建比赛、解榜触发 Elo 结算）",
+            Self::TeachingManage => "教学与学籍管理（发布作业、Homework、分班与升学）",
+            Self::AiInvoke => "调用内置 AI（课堂教学分析、AI 出题、学生引导提示）",
+            Self::OpsManage => "高危运维重判与勘误（仍须账号已获站级/校级运维授权）",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "read" => Some(Self::Read),
+            "practice:write" => Some(Self::PracticeWrite),
+            "problems:draft" => Some(Self::ProblemsDraft),
+            "problems:publish" => Some(Self::ProblemsPublish),
+            "contests:manage" => Some(Self::ContestsManage),
+            "teaching:manage" => Some(Self::TeachingManage),
+            "ai:invoke" => Some(Self::AiInvoke),
+            "ops:manage" => Some(Self::OpsManage),
+            _ => None,
+        }
+    }
+
+    pub const fn allowed_for(self, role: Role) -> bool {
+        match role {
+            Role::Teacher => true,
+            Role::Student => matches!(self, Self::Read | Self::PracticeWrite | Self::AiInvoke),
+        }
+    }
+}
+
+impl fmt::Display for ApiScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ScopeDescriptor {
+    pub scope: ApiScope,
+    pub label: &'static str,
+}
+
+pub fn available_scopes_for_role(role: Role) -> Vec<ScopeDescriptor> {
+    ApiScope::ALL
+        .iter()
+        .copied()
+        .filter(|s| s.allowed_for(role))
+        .map(|scope| ScopeDescriptor {
+            scope,
+            label: scope.label_zh(),
+        })
+        .collect()
+}
+
+pub fn normalize_scopes(role: Role, requested: &[ApiScope]) -> Result<BTreeSet<ApiScope>, String> {
+    if requested.is_empty() {
+        return Err("at least one scope is required".into());
+    }
+    let mut set = BTreeSet::new();
+    for &scope in requested {
+        if !scope.allowed_for(role) {
+            return Err(format!("scope '{}' is not permitted for this role", scope.as_str()));
+        }
+        set.insert(scope);
+    }
+    Ok(set)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApiRoutePolicy {
+    /// Route does not require an authenticated scope (e.g., `/healthz`, static assets, login).
+    Public,
+    /// Route strictly requires an interactive login session (API keys are rejected to prevent escalation).
+    SessionOnly,
+    /// Route requires the specified scope when authenticated via an API key.
+    Require(ApiScope),
+}
+
+/// Deterministic mapping from HTTP `(method, path)` to the required `ApiScope`.
+///
+/// Any unknown `/v2/*` write method defaults conservatively to `SessionOnly` so newly
+/// added endpoints can never accidentally bypass scope checks.
+pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
+    if !path.starts_with("/v2/") {
+        return ApiRoutePolicy::Public;
+    }
+
+    // Credential / browser session routes are never operated with an API key.
+    if matches!(
+        path,
+        "/v2/sessions" | "/v2/students" | "/v2/browser/session" | "/v2/browser/students"
+    ) {
+        return ApiRoutePolicy::SessionOnly;
+    }
+    if path == "/v2/browser/bootstrap" {
+        return ApiRoutePolicy::Require(ApiScope::Read);
+    }
+
+    // API key management: reading keys/audit uses `read`; creating/revoking requires an interactive session.
+    if path == "/v2/me/api-keys" || path.starts_with("/v2/me/api-keys/") {
+        return if method == "GET" {
+            ApiRoutePolicy::Require(ApiScope::Read)
+        } else {
+            ApiRoutePolicy::SessionOnly
+        };
+    }
+
+    // Built-in AI routes
+    if path == "/v2/ai/status" && method == "GET" {
+        return ApiRoutePolicy::Require(ApiScope::Read);
+    }
+    if matches!(path, "/v2/ai/hint" | "/v2/teacher/ai/problem-draft") && method == "POST" {
+        return ApiRoutePolicy::Require(ApiScope::AiInvoke);
+    }
+    if path.starts_with("/v2/classes/") && path.ends_with("/analysis") {
+        return if method == "POST" {
+            ApiRoutePolicy::Require(ApiScope::AiInvoke)
+        } else {
+            ApiRoutePolicy::Require(ApiScope::Read)
+        };
+    }
+
+    // High-privilege ops routes
+    if path.starts_with("/v2/ops/") {
+        return ApiRoutePolicy::Require(ApiScope::OpsManage);
+    }
+
+    // Teacher problem authoring & similarity
+    if path.starts_with("/v2/teacher/problems") {
+        if method == "GET" {
+            return ApiRoutePolicy::Require(ApiScope::Read);
+        }
+        if path == "/v2/teacher/problems/similarity"
+            || path.ends_with("/draft")
+            || path.ends_with("/draft/judge")
+            || path.ends_with("/reference-solutions")
+        {
+            return ApiRoutePolicy::Require(ApiScope::ProblemsDraft);
+        }
+        if path.ends_with("/publish") || path.ends_with("/publication") {
+            return ApiRoutePolicy::Require(ApiScope::ProblemsPublish);
+        }
+        return ApiRoutePolicy::SessionOnly;
+    }
+
+    // School rosters
+    if path.starts_with("/v2/schools/") {
+        return if method == "GET" {
+            ApiRoutePolicy::Require(ApiScope::Read)
+        } else {
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        };
+    }
+
+    // Contests
+    if path == "/v2/contests" || path.starts_with("/v2/contests/") {
+        if method == "GET" {
+            return ApiRoutePolicy::Require(ApiScope::Read);
+        }
+        if path == "/v2/contests" || path.ends_with("/unfreeze") {
+            return ApiRoutePolicy::Require(ApiScope::ContestsManage);
+        }
+        if path.ends_with("/register")
+            || path.ends_with("/confirm")
+            || path.ends_with("/submissions")
+        {
+            return ApiRoutePolicy::Require(ApiScope::PracticeWrite);
+        }
+        return ApiRoutePolicy::SessionOnly;
+    }
+
+    // Classroom assignments & homework
+    if path.starts_with("/v2/classes/") {
+        if method == "GET" {
+            return ApiRoutePolicy::Require(ApiScope::Read);
+        }
+        if path.ends_with("/submissions") {
+            return ApiRoutePolicy::Require(ApiScope::PracticeWrite);
+        }
+        return ApiRoutePolicy::Require(ApiScope::TeachingManage);
+    }
+
+    // Personal practice, sample runs, favorites, lists, ranking preferences
+    if matches!(path, "/v2/practice/submissions" | "/v2/sample-runs" | "/v2/me/ranking-preferences")
+        || path.starts_with("/v2/me/favorites")
+        || path.starts_with("/v2/me/problem-lists")
+    {
+        return if method == "GET" {
+            ApiRoutePolicy::Require(ApiScope::Read)
+        } else {
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        };
+    }
+
+    // Remaining read endpoints (`/v2/problems`, `/v2/rankings/*`, `/v2/me/*`, `/v2/submissions/*`, `/v2/judge/languages`, `/v2/sample-runs/{id}`)
+    if method == "GET" || method == "HEAD" {
+        return ApiRoutePolicy::Require(ApiScope::Read);
+    }
+
+    ApiRoutePolicy::SessionOnly
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_session_and_api_key_formats() {
+        let valid_43 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA0";
+        assert!(is_valid_session_token(valid_43));
+        assert!(!is_valid_api_key(valid_43));
+
+        let valid_ak = format!("{API_KEY_PREFIX}{valid_43}");
+        assert!(is_valid_api_key(&valid_ak));
+        assert!(is_valid_bearer_token(&valid_ak));
+        assert!(is_valid_bearer_token(valid_43));
+
+        assert!(!is_valid_api_key("cn_ak_short"));
+        assert!(!is_valid_api_key(&format!("{API_KEY_PREFIX}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!")));
+    }
+
+    #[test]
+    fn student_cannot_request_teacher_or_ops_scopes() {
+        assert!(normalize_scopes(Role::Student, &[ApiScope::Read, ApiScope::AiInvoke]).is_ok());
+        assert!(normalize_scopes(Role::Student, &[ApiScope::ProblemsDraft]).is_err());
+        assert!(normalize_scopes(Role::Student, &[ApiScope::OpsManage]).is_err());
+        assert!(normalize_scopes(Role::Teacher, &[ApiScope::ProblemsDraft, ApiScope::OpsManage]).is_ok());
+        assert!(normalize_scopes(Role::Teacher, &[]).is_err());
+    }
+
+    #[test]
+    fn route_policy_enforces_least_privilege_and_blocks_key_escalation() {
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/me/api-keys"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/me/api-keys"),
+            ApiRoutePolicy::SessionOnly
+        );
+        assert_eq!(
+            required_scope_for_route("DELETE", "/v2/me/api-keys/ak-123"),
+            ApiRoutePolicy::SessionOnly
+        );
+        assert_eq!(
+            required_scope_for_route("PUT", "/v2/teacher/problems/a-plus-b/draft"),
+            ApiRoutePolicy::Require(ApiScope::ProblemsDraft)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/teacher/problems/a-plus-b/publish"),
+            ApiRoutePolicy::Require(ApiScope::ProblemsPublish)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/unfreeze"),
+            ApiRoutePolicy::Require(ApiScope::ContestsManage)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/ops/submissions/s1/rejudge"),
+            ApiRoutePolicy::Require(ApiScope::OpsManage)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/teacher/ai/problem-draft"),
+            ApiRoutePolicy::Require(ApiScope::AiInvoke)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/ai/hint"),
+            ApiRoutePolicy::Require(ApiScope::AiInvoke)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/classes/c1/assignments/a1/analysis"),
+            ApiRoutePolicy::Require(ApiScope::AiInvoke)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/practice/submissions"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/rankings/contests"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+    }
+}

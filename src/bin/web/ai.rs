@@ -1,0 +1,437 @@
+use std::{env, sync::Arc, time::Duration};
+
+use axum::{
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use codenexus_core::{
+    ai::{
+        generate_problem_draft, generate_student_hint, AiChatClient, ProblemDraftRequest,
+        StudentHintPromptInput,
+    },
+    classroom::ProviderError,
+    identity::Role,
+    judging::SubmissionContext,
+};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::{sync::Semaphore, time::timeout};
+
+use super::{browser, WebState};
+
+const DRAFT_TIMEOUT: Duration = Duration::from_secs(30);
+const HINT_TIMEOUT: Duration = Duration::from_secs(20);
+const BODY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BODY_BYTES: usize = 16 * 1024;
+
+static DRAFT_JOBS: Semaphore = Semaphore::const_new(2);
+static HINT_JOBS: Semaphore = Semaphore::const_new(4);
+
+#[derive(Clone)]
+pub(super) enum AiProviderConfig {
+    Disabled,
+    Invalid,
+    Configured(Arc<AiEndpointConfig>),
+}
+
+pub(super) struct AiEndpointConfig {
+    pub(super) endpoint: String,
+    pub(super) model: String,
+    pub(super) api_key: Option<String>,
+}
+
+fn env_first(primary: &str, fallback: &str) -> Result<Option<String>, ()> {
+    match env::var(primary) {
+        Ok(val) => Ok(Some(val)),
+        Err(env::VarError::NotUnicode(_)) => Err(()),
+        Err(env::VarError::NotPresent) => match env::var(fallback) {
+            Ok(val) => Ok(Some(val)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(env::VarError::NotUnicode(_)) => Err(()),
+        },
+    }
+}
+
+impl AiProviderConfig {
+    pub(super) fn from_env() -> Self {
+        let Ok(endpoint) = env_first("CODENEXUS_AI_ENDPOINT", "CODENEXUS_WEB_ANALYSIS_ENDPOINT")
+        else {
+            return Self::Invalid;
+        };
+        let Ok(model) = env_first("CODENEXUS_AI_MODEL", "CODENEXUS_WEB_ANALYSIS_MODEL") else {
+            return Self::Invalid;
+        };
+        let Ok(api_key) = env_first("CODENEXUS_AI_API_KEY", "CODENEXUS_WEB_ANALYSIS_API_KEY")
+        else {
+            return Self::Invalid;
+        };
+        match (endpoint, model) {
+            (Some(endpoint), Some(model)) => Self::Configured(Arc::new(AiEndpointConfig {
+                endpoint,
+                model,
+                api_key: api_key.filter(|k| !k.is_empty()),
+            })),
+            (None, None) if api_key.is_none() => Self::Disabled,
+            _ => Self::Invalid,
+        }
+    }
+
+    pub(super) fn status_json(&self) -> serde_json::Value {
+        match self {
+            Self::Configured(cfg) => json!({
+                "configured": true,
+                "status": "ready",
+                "model": cfg.model,
+                "features": ["classroom_analysis", "problem_draft", "student_hint"],
+            }),
+            Self::Disabled => json!({
+                "configured": false,
+                "status": "disabled",
+                "model": null,
+                "features": ["classroom_analysis", "problem_draft", "student_hint"],
+            }),
+            Self::Invalid => json!({
+                "configured": false,
+                "status": "invalid_configuration",
+                "model": null,
+                "features": ["classroom_analysis", "problem_draft", "student_hint"],
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HintRequest {
+    problem_id: String,
+    #[serde(default = "default_context")]
+    context: String,
+    #[serde(default)]
+    class_id: Option<String>,
+    #[serde(default)]
+    assignment_id: Option<String>,
+    #[serde(default = "default_level")]
+    level: u8,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    code_excerpt: Option<String>,
+    #[serde(default)]
+    diagnostic: Option<String>,
+    #[serde(default)]
+    question: Option<String>,
+}
+
+fn default_context() -> String {
+    "public".to_owned()
+}
+
+fn default_level() -> u8 {
+    1
+}
+
+pub(super) fn router() -> Router<WebState> {
+    Router::new()
+        .route("/v2/ai/status", get(ai_status))
+        .route("/v2/teacher/ai/problem-draft", post(teacher_problem_draft))
+        .route("/v2/ai/hint", post(student_hint))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route_layer(middleware::from_fn(browser::no_store))
+}
+
+async fn ai_status(State(state): State<WebState>, request: Request) -> Result<Response, StatusCode> {
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let token =
+        browser::authenticated_token(request.headers(), &state.origin, request.method())?
+            .to_owned();
+    let status = state.ai.status_json();
+    state
+        .browser
+        .dispatch_authenticated(&token, move |_, _| Ok(Json(status).into_response()))
+        .await
+}
+
+fn provider_error_label(err: ProviderError) -> &'static str {
+    match err {
+        ProviderError::InvalidConfiguration => "invalid_configuration",
+        ProviderError::Transport => "transport",
+        ProviderError::Timeout => "timeout",
+        ProviderError::HttpStatus(_) => "upstream_http_error",
+        ProviderError::InvalidResponse => "invalid_response",
+    }
+}
+
+async fn teacher_problem_draft(
+    State(state): State<WebState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let token =
+        browser::authenticated_token(request.headers(), &state.origin, request.method())?
+            .to_owned();
+    let Json(input) =
+        timeout(BODY_TIMEOUT, Json::<ProblemDraftRequest>::from_request(request, &state))
+            .await
+            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+            .map_err(|err| match err.status() {
+                StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+                status => status,
+            })?;
+    if input.topic.trim().is_empty()
+        || input.topic.chars().count() > 300
+        || input.topic.contains('\0')
+        || input
+            .extra_requirements
+            .as_deref()
+            .is_some_and(|s| s.chars().count() > 600 || s.contains('\0'))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    // Verify teacher role before acquiring AI concurrency slot.
+    let role_check = state
+        .browser
+        .dispatch_authenticated(&token, |_, actor| {
+            Ok(if actor.role() == Role::Teacher {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            })
+        })
+        .await?;
+    if role_check != StatusCode::OK {
+        return Err(role_check);
+    }
+
+    let config = match &state.ai {
+        AiProviderConfig::Disabled => {
+            return Ok(Json(json!({
+                "status": "disabled",
+                "message": "服务端尚未配置内置 AI 模型（请设置 CODENEXUS_AI_ENDPOINT 与 CODENEXUS_AI_MODEL）",
+            }))
+            .into_response());
+        }
+        AiProviderConfig::Invalid => {
+            return Ok(Json(json!({
+                "status": "failed",
+                "error": "invalid_configuration",
+                "message": "AI 模型环境变量配置无效",
+            }))
+            .into_response());
+        }
+        AiProviderConfig::Configured(cfg) => cfg.clone(),
+    };
+
+    let Ok(permit) = DRAFT_JOBS.try_acquire() else {
+        return Ok(Json(json!({
+            "status": "failed",
+            "error": "busy",
+            "message": "当前 AI 出题队列繁忙，请稍后再试",
+        }))
+        .into_response());
+    };
+
+    let model_name = config.model.clone();
+    let mut job = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let client = AiChatClient::new(
+            &config.endpoint,
+            &config.model,
+            config.api_key.as_deref(),
+            DRAFT_TIMEOUT,
+        )?;
+        generate_problem_draft(&client, &input)
+    });
+
+    let body = match timeout(DRAFT_TIMEOUT, &mut job).await {
+        Ok(Ok(Ok(draft))) => json!({
+            "status": "ok",
+            "model": model_name,
+            "draft": draft,
+        }),
+        Ok(Ok(Err(err))) => json!({
+            "status": "failed",
+            "error": provider_error_label(err),
+            "message": "AI 模型生成题目草稿失败，请检查模型服务或重试",
+        }),
+        Ok(Err(_)) => json!({
+            "status": "failed",
+            "error": "transport",
+            "message": "AI 任务执行中断",
+        }),
+        Err(_) => {
+            job.abort();
+            json!({
+                "status": "failed",
+                "error": "timeout",
+                "message": "AI 生成超时（>30s），请精简要求或检查模型响应速度",
+            })
+        }
+    };
+    Ok(Json(body).into_response())
+}
+
+async fn student_hint(
+    State(state): State<WebState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let token =
+        browser::authenticated_token(request.headers(), &state.origin, request.method())?
+            .to_owned();
+    let Json(input) = timeout(BODY_TIMEOUT, Json::<HintRequest>::from_request(request, &state))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|err| match err.status() {
+            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+            status => status,
+        })?;
+
+    // HARD ANTI-CHEAT GATE: AI hints are strictly forbidden in contests.
+    if input.context.eq_ignore_ascii_case("contest") {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "contest_ai_disabled",
+                "message": "竞赛场景禁止使用 AI 引导提示，请独立完成作答",
+            })),
+        )
+            .into_response());
+    }
+    if !matches!(input.context.as_str(), "public" | "assignment")
+        || input.problem_id.trim().is_empty()
+        || input.problem_id.len() > 256
+        || input.problem_id.contains('\0')
+        || !(1..=3).contains(&input.level)
+        || input
+            .code_excerpt
+            .as_deref()
+            .is_some_and(|s| s.len() > 4096 || s.contains('\0'))
+        || input
+            .diagnostic
+            .as_deref()
+            .is_some_and(|s| s.len() > 2048 || s.contains('\0'))
+        || input
+            .question
+            .as_deref()
+            .is_some_and(|s| s.chars().count() > 500 || s.contains('\0'))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let ctx_kind = input.context.clone();
+    let pid = input.problem_id.clone();
+    let cid = input.class_id.clone();
+    let aid = input.assignment_id.clone();
+
+    let problem = state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let detail = if ctx_kind == "assignment" {
+                let (Some(class_id), Some(assignment_id)) = (cid, aid) else {
+                    return Ok(Err(StatusCode::BAD_REQUEST));
+                };
+                let Some(assign) = store.assignment_detail(actor, &class_id, &assignment_id)? else {
+                    return Ok(Err(StatusCode::NOT_FOUND));
+                };
+                let ctx = SubmissionContext::ClassAssignment {
+                    class_id,
+                    assignment_id,
+                };
+                store.scoped_problem(actor, &ctx, &assign.problem_id)?
+            } else {
+                store.public_problem(&pid)?
+            };
+            Ok(detail.ok_or(StatusCode::NOT_FOUND))
+        })
+        .await??;
+
+    let config = match &state.ai {
+        AiProviderConfig::Disabled => {
+            return Ok(Json(json!({
+                "status": "disabled",
+                "message": "服务端尚未配置内置 AI 模型（请设置 CODENEXUS_AI_ENDPOINT 与 CODENEXUS_AI_MODEL）",
+            }))
+            .into_response());
+        }
+        AiProviderConfig::Invalid => {
+            return Ok(Json(json!({
+                "status": "failed",
+                "error": "invalid_configuration",
+                "message": "AI 模型环境变量配置无效",
+            }))
+            .into_response());
+        }
+        AiProviderConfig::Configured(cfg) => cfg.clone(),
+    };
+
+    let Ok(permit) = HINT_JOBS.try_acquire() else {
+        return Ok(Json(json!({
+            "status": "failed",
+            "error": "busy",
+            "message": "当前 AI 引导请求较多，请稍后再试",
+        }))
+        .into_response());
+    };
+
+    let prompt_input = StudentHintPromptInput {
+        problem_id: problem.entry.problem_id,
+        problem_title: problem.entry.title,
+        problem_statement: problem.statement,
+        difficulty: problem.entry.difficulty.label().0.to_owned(),
+        level: input.level,
+        language: input.language,
+        code_excerpt: input.code_excerpt,
+        diagnostic: input.diagnostic,
+        question: input.question,
+    };
+    let model_name = config.model.clone();
+    let mut job = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let client = AiChatClient::new(
+            &config.endpoint,
+            &config.model,
+            config.api_key.as_deref(),
+            HINT_TIMEOUT,
+        )?;
+        generate_student_hint(&client, &prompt_input)
+    });
+
+    let body = match timeout(HINT_TIMEOUT, &mut job).await {
+        Ok(Ok(Ok(hint))) => json!({
+            "status": "ok",
+            "model": model_name,
+            "hint": hint,
+            "disclaimer": "AI 引导仅提供思路启发与排查建议，不提供直接通过源码。",
+        }),
+        Ok(Ok(Err(err))) => json!({
+            "status": "failed",
+            "error": provider_error_label(err),
+            "message": "AI 引导生成失败，请稍后重试",
+        }),
+        Ok(Err(_)) => json!({
+            "status": "failed",
+            "error": "transport",
+            "message": "AI 任务执行中断",
+        }),
+        Err(_) => {
+            job.abort();
+            json!({
+                "status": "failed",
+                "error": "timeout",
+                "message": "AI 引导响应超时，请稍后再试",
+            })
+        }
+    };
+    Ok(Json(body).into_response())
+}

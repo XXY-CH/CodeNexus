@@ -25,10 +25,14 @@ use url::{Host, Url};
 
 #[path = "shared/admission.rs"]
 mod admission;
+#[path = "web/ai.rs"]
+mod ai;
 #[path = "web/analysis.rs"]
 mod analysis;
 #[path = "web/api_errors.rs"]
 mod api_errors;
+#[path = "web/api_keys.rs"]
+mod api_keys;
 #[path = "web/authoring.rs"]
 mod authoring;
 #[path = "web/browser.rs"]
@@ -84,6 +88,7 @@ struct GatewayState {
 struct WebState {
     browser: BrowserService,
     analysis: analysis::Model,
+    ai: ai::AiProviderConfig,
     origin: HeaderValue,
     gateway: Arc<GatewayState>,
 }
@@ -544,6 +549,8 @@ async fn main() -> Result<()> {
     let samples = sample_proxy()?;
     let mut router = personal::router()
         .merge(rankings::router())
+        .merge(api_keys::router())
+        .merge(ai::router())
         .merge(homework::router())
         .merge(problem_similarity::router())
         .merge(authoring::router())
@@ -561,21 +568,27 @@ async fn main() -> Result<()> {
                 .route_layer(middleware::from_fn(browser::no_store)),
         );
     }
+    let web_state = WebState {
+        browser,
+        analysis: analysis::Model::from_env(),
+        ai: ai::AiProviderConfig::from_env(),
+        origin,
+        gateway: Arc::new(GatewayState {
+            proxy,
+            samples,
+            static_files: files,
+        }),
+    };
     let router = router
         .layer(middleware::from_fn(api_errors::format_response))
         .merge(browser::router())
         .fallback(legacy_or_static)
+        .layer(middleware::from_fn_with_state(
+            web_state.clone(),
+            api_keys::enforce_api_key_scope,
+        ))
         .layer(middleware::from_fn_with_state(limits, admit))
-        .with_state(WebState {
-            browser,
-            analysis: analysis::Model::from_env(),
-            origin,
-            gateway: Arc::new(GatewayState {
-                proxy,
-                samples,
-                static_files: files,
-            }),
-        });
+        .with_state(web_state);
     let listener = NoDelayListener(TcpListener::bind(bind).await?);
     axum::serve(
         listener,

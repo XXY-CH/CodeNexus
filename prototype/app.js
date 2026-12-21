@@ -190,6 +190,15 @@ const state = {
     authorNotice: "",
     authorError: null,
     authorBusy: false,
+    aiStatus: null,
+    apiKeys: [],
+    apiKeyScopes: [],
+    apiKeysLoading: false,
+    apiKeysError: null,
+    apiKeysNotice: "",
+    apiKeyCreated: null,
+    apiKeyAudit: [],
+    apiKeyAuditLoading: false,
     authBusy: false,
     authRequestId: null,
     globalError: null,
@@ -198,6 +207,34 @@ const state = {
   // View UI state (clean empty defaults — no fake demo prefills)
   analysisQuestionIdx: 0,
   profileTab: "overview",
+  apiKeyForm: {
+    name: "",
+    expiresInDays: "30",
+    scopes: ["read"],
+    busy: false,
+    error: "",
+  },
+  aiDraftForm: {
+    topic: "",
+    difficulty: "basic",
+    sampleCount: 2,
+    hiddenCount: 4,
+    extra: "",
+    busy: false,
+    error: "",
+    notice: "",
+    refSolution: "",
+    refLang: "",
+  },
+  aiHint: {
+    level: 1,
+    question: "",
+    attachCode: true,
+    busy: false,
+    error: "",
+    result: null,
+    disclaimer: "",
+  },
   activeListKey: null,
   newListKey: "",
   newListTitle: "",
@@ -1303,6 +1340,51 @@ async function loadLiveProblemRevisions(problemId, { silent = false } = {}) {
   if (!silent) render();
 }
 
+async function loadLiveAiStatus({ silent = true } = {}) {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    state.live.aiStatus = await API.getAiStatus();
+  } catch {
+    state.live.aiStatus = null;
+  }
+  if (!silent) render();
+}
+
+async function loadLiveApiKeys({ silent = false } = {}) {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  state.live.apiKeysLoading = true;
+  state.live.apiKeysError = null;
+  if (!silent) render();
+  try {
+    const res = await API.listApiKeys();
+    state.live.apiKeys = res?.keys || [];
+    state.live.apiKeyScopes = res?.available_scopes || [];
+    const allowed = new Set(state.live.apiKeyScopes.map((s) => s.scope));
+    state.apiKeyForm.scopes = state.apiKeyForm.scopes.filter((s) => allowed.has(s));
+    if (state.apiKeyForm.scopes.length === 0 && allowed.has("read")) {
+      state.apiKeyForm.scopes = ["read"];
+    }
+  } catch (err) {
+    state.live.apiKeysError = formatApiErr(err);
+  }
+  state.live.apiKeysLoading = false;
+  if (!silent) render();
+}
+
+async function loadLiveApiKeyAudit({ silent = false } = {}) {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  state.live.apiKeyAuditLoading = true;
+  if (!silent) render();
+  try {
+    const res = await API.listApiKeyAudit({ limit: 50 });
+    state.live.apiKeyAudit = res?.entries || [];
+  } catch (err) {
+    state.live.apiKeysError = formatApiErr(err);
+  }
+  state.live.apiKeyAuditLoading = false;
+  if (!silent) render();
+}
+
 async function loadLiveProblemLists({ silent = false } = {}) {
   if (!state.live.backendOnline || !state.live.viewer) return;
   state.live.listsLoading = true;
@@ -1419,7 +1501,11 @@ async function loadLiveDataForCurrentView() {
     if (!state.problemId && state.live.problems.length > 0) {
       state.problemId = state.live.problems[0].id;
     }
-    if (state.problemId) await loadLiveProblemDetail(state.problemId);
+    await Promise.all([
+      state.problemId ? loadLiveProblemDetail(state.problemId) : Promise.resolve(),
+      loadLiveAiStatus({ silent: true }),
+    ]);
+    render();
   } else if (state.view === "leaderboard") {
     await Promise.all([
       loadLiveRankings({ append: false }),
@@ -1436,7 +1522,8 @@ async function loadLiveDataForCurrentView() {
   } else if (state.view === "classroom" || state.view === "create-assignment" || state.view === "create-contest") {
     await loadLiveClassesAndAssignments();
   } else if (state.view === "create-problem") {
-    await loadLiveTeacherProblems();
+    await Promise.all([loadLiveTeacherProblems(), loadLiveAiStatus({ silent: true })]);
+    render();
   } else if (state.view === "ops") {
     await loadLiveOpsHealth();
   } else if (state.view === "profile" && state.live.viewer) {
@@ -1461,7 +1548,11 @@ async function loadLiveDataForCurrentView() {
       state.live.rankingDisplayName = pref.display_name ?? null;
       state.live.rankingPrefInput = state.live.rankingDisplayName || state.live.viewer.id;
     }
-    await loadLiveProblemLists({ silent: true });
+    await Promise.all([
+      loadLiveProblemLists({ silent: true }),
+      loadLiveApiKeys({ silent: true }),
+      state.profileTab === "api-keys" ? loadLiveApiKeyAudit({ silent: true }) : Promise.resolve(),
+    ]);
     render();
   } else if (state.view === "home") {
     await hydrateLiveInitialData();
@@ -1527,7 +1618,14 @@ async function runLiveSample() {
       source,
     });
   } catch (err) {
-    state.live.sampleRunError = formatApiErr(err);
+    if (err && err.status === 404) {
+      state.live.sampleRunError = {
+        message: "公开样例试跑服务（codenexus-samples）未启用，当前环境未运行 Docker 沙箱。",
+        requestId: err.requestId || null,
+      };
+    } else {
+      state.live.sampleRunError = formatApiErr(err);
+    }
   } finally {
     state.live.sampleRunBusy = false;
     render();
@@ -2303,6 +2401,10 @@ function resetIdeLiveTransient() {
   state.live.activeSubmission = null;
   state.live.pendingSubmit = null;
   state.live.selectedSampleId = null;
+  state.aiHint.error = "";
+  state.aiHint.result = null;
+  state.aiHint.disclaimer = "";
+  state.aiHint.busy = false;
 }
 
 // ─── Command Palette (⌘K) ────────────────────────────────────────────────
@@ -2901,15 +3003,59 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const openApiKeysBtn = e.target.closest("[data-open-api-keys]");
+  if (openApiKeysBtn) {
+    state.view = "profile";
+    state.profileTab = "api-keys";
+    state.live.apiKeysNotice = "";
+    state.mobileMenuOpen = false;
+    syncSidebarForView();
+    render();
+    loadLiveApiKeys();
+    loadLiveApiKeyAudit();
+    return;
+  }
+
   const profileTabBtn = e.target.closest("[data-profile-tab]");
   if (profileTabBtn) {
     state.profileTab = profileTabBtn.dataset.profileTab;
     state.live.listsNotice = "";
+    state.live.apiKeysNotice = "";
     render();
     if (state.profileTab === "lists") loadLiveProblemLists();
+    if (state.profileTab === "api-keys") {
+      loadLiveApiKeys();
+      loadLiveApiKeyAudit();
+    }
     if (state.profileTab === "legacy" && state.legacyInstance.trim()) {
       loadLiveLegacySubmissions({ append: false });
     }
+    return;
+  }
+
+  const revokeKeyBtn = e.target.closest("[data-revoke-api-key]");
+  if (revokeKeyBtn) {
+    const keyId = revokeKeyBtn.dataset.revokeApiKey;
+    if (!keyId) return;
+    state.live.apiKeysError = null;
+    state.live.apiKeysNotice = "";
+    API.revokeApiKey(keyId)
+      .then(() => {
+        state.live.apiKeysNotice = `已吊销 API 密钥 ${keyId}。`;
+        return loadLiveApiKeys();
+      })
+      .catch((err) => {
+        state.live.apiKeysError = formatApiErr(err);
+        render();
+      });
+    return;
+  }
+
+  const aiHintLevelBtn = e.target.closest("[data-ai-hint-level]");
+  if (aiHintLevelBtn) {
+    state.aiHint.level = Number(aiHintLevelBtn.dataset.aiHintLevel) || 1;
+    state.aiHint.error = "";
+    render();
     return;
   }
 
@@ -3458,6 +3604,119 @@ document.addEventListener("click", (e) => {
     render();
   } else if (act === "run-sample") {
     runLiveSample();
+  } else if (act === "refresh-api-audit") {
+    loadLiveApiKeyAudit();
+  } else if (act === "dismiss-api-key-reveal") {
+    state.live.apiKeyCreated = null;
+    render();
+  } else if (act === "ai-generate-draft") {
+    const af = state.aiDraftForm;
+    if (!af.topic.trim()) {
+      af.error = "请先填写知识点或题目构想。";
+      render();
+      return;
+    }
+    af.busy = true;
+    af.error = "";
+    af.notice = "";
+    render();
+    API.generateAiProblemDraft({
+      topic: af.topic.trim(),
+      difficulty: af.difficulty,
+      sample_count: Number(af.sampleCount) || 2,
+      hidden_case_count: Number(af.hiddenCount) || 4,
+      extra_requirements: af.extra.trim() || undefined,
+    })
+      .then((res) => {
+        af.busy = false;
+        if (res?.status === "ok" && res.draft) {
+          const d = res.draft;
+          const pf = state.problemForm;
+          pf.id = d.suggested_id || pf.id;
+          pf.title = d.title || "";
+          pf.difficulty = d.difficulty || af.difficulty;
+          pf.tags = Array.isArray(d.tags) ? d.tags.join(", ") : "";
+          pf.timeLimitMs = d.limits?.time_ms || 1000;
+          pf.memoryLimitMb = d.limits?.memory_mib || 256;
+          pf.statement = d.statement || "";
+          const firstSample = Array.isArray(d.samples) && d.samples[0] ? d.samples[0] : null;
+          pf.sampleIn = firstSample?.input ?? "";
+          pf.sampleOut = firstSample?.expected ?? "";
+          pf.hiddenCases =
+            Array.isArray(d.hidden_cases) && d.hidden_cases.length > 0
+              ? d.hidden_cases.map((c) => ({ input: c.input ?? "", expected: c.expected ?? "" }))
+              : [{ input: "", expected: "" }];
+          af.refSolution = d.reference_solution || "";
+          af.refLang = d.solution_language || "";
+          af.notice = `已由 ${res.model || "AI"} 生成题目草稿「${d.title}」（含 ${pf.hiddenCases.length} 组隐藏测试点）并自动回填表单，校对后可保存或发布。`;
+        } else {
+          af.error = res?.message || `AI 生成失败（${res?.error || res?.status || "unknown"}）。`;
+        }
+        render();
+      })
+      .catch((err) => {
+        af.busy = false;
+        af.error = formatApiErr(err).message;
+        render();
+      });
+  } else if (act === "open-ai-hint") {
+    if (state.ideContext !== "contest") {
+      state.ideLeftTab = state.ideLeftTab === "ai-hint" ? "statement" : "ai-hint";
+      render();
+    }
+  } else if (act === "request-ai-hint") {
+    const h = state.aiHint;
+    if (!state.problemId || state.ideContext === "contest") {
+      h.error = "竞赛场景禁用 AI 引导。";
+      render();
+      return;
+    }
+    h.busy = true;
+    h.error = "";
+    render();
+    try {
+      const vm = getIdeViewModel();
+      const rawCode = h.attachCode
+        ? (ideEditor ? ideEditor.getValue() : getCodeFor(vm.problem, state.language))
+        : "";
+      const draftCode = String(rawCode || "").slice(0, 4000);
+      const diagText = String(
+        vm.activeJudge?.diagnostic?.text || state.live.sampleRunResult?.diagnostic?.text || ""
+      ).slice(0, 1800);
+      const payload = {
+        problem_id: state.problemId,
+        context: state.ideContext === "assignment" ? "assignment" : "public",
+        level: h.level,
+        language: toApiLang(state.language),
+      };
+      if (state.ideContext === "assignment") {
+        payload.class_id = state.live.ideClassId || state.classroomId;
+        payload.assignment_id = state.live.ideAssignmentId || state.assignmentId;
+      }
+      if (draftCode.trim()) payload.code_excerpt = draftCode;
+      if (diagText.trim()) payload.diagnostic = diagText;
+      if (h.question.trim()) payload.question = h.question.trim();
+      API.requestAiHint(payload)
+        .then((res) => {
+          h.busy = false;
+          if (res?.status === "ok" && res.hint) {
+            h.result = res.hint;
+            h.disclaimer = res.disclaimer || "";
+          } else {
+            h.error = res?.message || `AI 引导暂不可用（${res?.error || res?.status || "unknown"}）。`;
+          }
+          render();
+        })
+        .catch((err) => {
+          h.busy = false;
+          h.error = formatApiErr(err).message;
+          render();
+        });
+    } catch (err) {
+      h.busy = false;
+      h.error = err?.message || "构建 AI 引导请求失败，请刷新重试。";
+      render();
+    }
   } else if (act === "load-more-problems") {
     loadLiveProblems({ append: true });
   } else if (act === "load-more-rankings") {
@@ -3886,6 +4145,12 @@ document.addEventListener("input", (e) => {
   else if (id === "cp-statement") state.problemForm.statement = e.target.value;
   else if (id === "cp-in") state.problemForm.sampleIn = e.target.value;
   else if (id === "cp-out") state.problemForm.sampleOut = e.target.value;
+  else if (id === "ai-draft-topic") state.aiDraftForm.topic = e.target.value;
+  else if (id === "ai-draft-samples") state.aiDraftForm.sampleCount = Number(e.target.value) || 2;
+  else if (id === "ai-draft-hidden") state.aiDraftForm.hiddenCount = Number(e.target.value) || 4;
+  else if (id === "ai-draft-extra") state.aiDraftForm.extra = e.target.value;
+  else if (id === "ai-hint-question") state.aiHint.question = e.target.value;
+  else if (id === "ak-name") state.apiKeyForm.name = e.target.value;
   else if (id === "auth-handle") state.authHandle = e.target.value;
   else if (id === "auth-pass") state.authPassword = e.target.value;
   else if (id === "new-list-key") state.newListKey = e.target.value;
@@ -3987,6 +4252,17 @@ document.addEventListener("change", (e) => {
   if (id === "ca-upsolve") { state.assignmentForm.allowUpsolving = e.target.checked; return; }
   if (id === "cp-vis") { state.problemForm.visibility = e.target.value; return; }
   if (id === "cp-diff") { state.problemForm.difficulty = e.target.value; return; }
+  if (id === "ai-draft-diff") { state.aiDraftForm.difficulty = e.target.value; return; }
+  if (id === "ai-hint-attach-code") { state.aiHint.attachCode = e.target.checked; return; }
+  if (id === "ak-ttl") { state.apiKeyForm.expiresInDays = e.target.value; return; }
+  if (e.target.dataset.akScope) {
+    const scope = e.target.dataset.akScope;
+    const list = state.apiKeyForm.scopes;
+    if (e.target.checked && !list.includes(scope)) list.push(scope);
+    if (!e.target.checked) state.apiKeyForm.scopes = list.filter((s) => s !== scope);
+    state.apiKeyForm.error = "";
+    return;
+  }
   if (id === "cp-judge-mode") { state.problemForm.judgeMode = e.target.value; render(); return; }
   if (id === "author-pub-vis") { state.authorPubVisibility = e.target.value; render(); return; }
   if (id === "sim-lang") { state.authorSim.lang = e.target.value; return; }
@@ -4042,6 +4318,42 @@ document.addEventListener("change", (e) => {
 });
 
 document.addEventListener("submit", async (e) => {
+  if (e.target.id === "form-create-api-key") {
+    e.preventDefault();
+    const f = state.apiKeyForm;
+    if (!f.name.trim()) {
+      f.error = "请填写 API 密钥名称。";
+      render();
+      return;
+    }
+    if (!f.scopes.length) {
+      f.error = "请至少选择 1 个权限范围。";
+      render();
+      return;
+    }
+    f.busy = true;
+    f.error = "";
+    state.live.apiKeysError = null;
+    state.live.apiKeysNotice = "";
+    render();
+    try {
+      const created = await API.createApiKey({
+        name: f.name.trim(),
+        scopes: f.scopes,
+        expires_in_days: f.expiresInDays === "" ? null : Number(f.expiresInDays),
+      });
+      state.live.apiKeyCreated = created;
+      f.name = "";
+      state.live.apiKeysNotice = `已生成密钥「${created.key.name}」，请及时妥善保存。`;
+      await loadLiveApiKeys({ silent: true });
+    } catch (err) {
+      f.error = formatApiErr(err).message;
+    }
+    f.busy = false;
+    render();
+    return;
+  }
+
   if (e.target.id === "form-create-contest") {
     e.preventDefault();
     const f = state.contestForm;
