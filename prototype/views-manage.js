@@ -7,6 +7,7 @@ import {
   safeHref,
   formatBytesSize,
   shortId,
+  formatTimeRange,
   renderApiBanner,
   renderDifficultyBadge,
   renderVerdictBadge,
@@ -145,7 +146,7 @@ export function renderContestsView(state, ctx) {
                 </td>
                 <td class="hide-sm">${renderContestStatusBadge(c.status, c.statusLabel)}</td>
                 <td class="hide-sm"><span class="cell-code">${escapeHtml(c.format)}</span> · ${escapeHtml(c.visibility)}</td>
-                <td class="hide-sm"><span class="cell-code">${escapeHtml(String(c.startTime).slice(5, 16))} ~ ${escapeHtml(String(c.endTime).slice(11, 16))}</span></td>
+                <td class="hide-sm"><span class="cell-code">${escapeHtml(formatTimeRange(c.startTime, c.endTime))}</span></td>
                 <td class="num">
                   ${
                     c.registrationOpen && c.registrationEligible && !c.isRegistered
@@ -224,7 +225,7 @@ export function renderContestRoomView(state, ctx) {
       </div>
       <div class="scope-field">
         <label>比赛时间</label>
-        <div class="scope-value"><span class="cell-code">${escapeHtml(contest.startTime)} ~ ${escapeHtml(String(contest.endTime).slice(11))}</span></div>
+        <div class="scope-value"><span class="cell-code">${escapeHtml(formatTimeRange(contest.startTime, contest.endTime, { includeYear: true }))}</span></div>
       </div>
       <div class="scope-field">
         <label>赛制</label>
@@ -451,7 +452,7 @@ export function renderCreateContestView(state, ctx) {
                 <div class="form-field">
                   <label for="cc-roster-class">限定班级（选填）</label>
                   <select id="cc-roster-class" class="field-select">
-                    <option value="">不限班级（仅按邀请名单）</option>
+                    <option value="">不限班级（仅邀请名单）</option>
                     ${classes
                       .map(
                         (c) =>
@@ -511,7 +512,7 @@ export function renderCreateContestView(state, ctx) {
                             <input type="checkbox" data-pick-contest-problem="${escapeHtml(p.id)}" ${checked ? "checked" : ""}>
                             ${checked ? `<span class="picker-letter">${letter}</span>` : ""}
                             <span class="cell-code">${escapeHtml(p.id)}</span>
-                            <span>${escapeHtml(p.title)}</span>
+                            <span class="picker-title">${escapeHtml(p.title)}</span>
                           </label>
                         </div>
                         <div class="picker-item__right">
@@ -630,11 +631,8 @@ export function renderCreateAssignmentView(state, ctx) {
               </div>
 
               <div class="form-field">
-                <label for="ca-publish">发布状态</label>
-                <select id="ca-publish" class="field-select">
-                  <option value="published" ${f.publishMode === "published" ? "selected" : ""}>立即发布</option>
-                  <option value="draft" ${f.publishMode === "draft" ? "selected" : ""}>保存草稿</option>
-                </select>
+                <label for="ca-deadline">截止时间</label>
+                <input id="ca-deadline" class="field-input" type="text" value="${escapeHtml(f.deadline)}" placeholder="YYYY-MM-DD HH:MM">
               </div>
 
               <div class="form-field form-field--full">
@@ -642,12 +640,7 @@ export function renderCreateAssignmentView(state, ctx) {
                 <input id="ca-title" class="field-input" type="text" required value="${escapeHtml(f.title)}" placeholder="输入作业标题">
               </div>
 
-              <div class="form-field">
-                <label for="ca-deadline">截止时间</label>
-                <input id="ca-deadline" class="field-input" type="text" value="${escapeHtml(f.deadline)}" placeholder="YYYY-MM-DD HH:MM">
-              </div>
-
-              <div class="form-field">
+              <div class="form-field form-field--full">
                 <label>补交规则</label>
                 <label class="check-row">
                   <input id="ca-upsolve" type="checkbox" ${f.allowUpsolving ? "checked" : ""}>
@@ -675,7 +668,7 @@ export function renderCreateAssignmentView(state, ctx) {
                           <label class="check-row">
                             <input type="checkbox" data-pick-assignment-problem="${escapeHtml(p.id)}" ${checked ? "checked" : ""}>
                             <span class="cell-code">${escapeHtml(p.id)}</span>
-                            <span>${escapeHtml(p.title)}</span>
+                            <span class="picker-title">${escapeHtml(p.title)}</span>
                           </label>
                         </div>
                         <div class="picker-item__right">
@@ -696,7 +689,7 @@ export function renderCreateAssignmentView(state, ctx) {
         ${f.createdId ? renderApiBanner(`已创建作业 ${f.createdId}。`, "ok") : ""}
 
         <div class="form-actions">
-          <button class="btn btn--primary" type="submit">创建作业</button>
+          <button class="btn btn--primary" type="submit">发布作业</button>
           <button class="btn" type="button" data-action="save-hw-draft">保存草稿</button>
           ${
             f.createdId
@@ -843,8 +836,7 @@ export function renderCreateProblemView(state, ctx) {
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>版本</th>
-                  <th>标题</th>
+                  <th>版本与标题</th>
                   <th>状态</th>
                   <th class="hide-sm">公开时间</th>
                   <th class="num">操作</th>
@@ -853,17 +845,19 @@ export function renderCreateProblemView(state, ctx) {
               <tbody>
                 ${
                   revisions.length === 0
-                    ? `<tr><td colspan="5">暂无版本记录。</td></tr>`
+                    ? `<tr><td colspan="4">暂无版本记录。</td></tr>`
                     : revisions
                         .map(
                           (r) => `
                       <tr>
-                        <td class="cell-code">${escapeHtml(r.revision)}</td>
-                        <td>${escapeHtml(r.title || selectedPid)}</td>
+                        <td>
+                          <span class="cell-code">${escapeHtml(r.revision)}</span>
+                          <span class="problem-title-sub">${escapeHtml(r.title || selectedPid)}</span>
+                        </td>
                         <td><span class="rule-badge ${r.published ? "verdict--ac" : "verdict--partial"}">${r.published ? "已发布" : "草稿"}</span></td>
                         <td class="cell-code hide-sm">${r.public_at ? API.formatUnixTime(r.public_at) : "—"}</td>
                         <td class="num">
-                          <span style="display: inline-flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end;">
+                          <span class="action-group-nowrap">
                             <button class="btn btn--quiet btn--sm" type="button" data-load-author-rev="${escapeHtml(r.revision)}" data-author-pid="${escapeHtml(selectedPid)}" data-is-published="${r.published ? "1" : "0"}">载入</button>
                             <button class="btn btn--quiet btn--sm" type="button" data-export-author-rev="${escapeHtml(r.revision)}" data-author-pid="${escapeHtml(selectedPid)}" data-is-published="${r.published ? "1" : "0"}">导出</button>
                             ${r.published ? `<button class="btn btn--sm" type="button" data-update-pub="${escapeHtml(r.revision)}" data-author-pid="${escapeHtml(selectedPid)}">更新可见性</button>` : ""}
@@ -1706,7 +1700,7 @@ export function renderClassroomView(state, ctx) {
             <h2 class="tray__title">教学建议</h2>
             <div class="ai-action-row__controls">
               <span class="ai-status">${escapeHtml(modelStatusLabel[modelStatus] || modelStatus)}</span>
-              <button class="btn btn--sm" type="button" data-action="request-ai-analysis" ${state.live.analysisBusy ? "disabled" : ""}>${state.live.analysisBusy ? "生成中…" : "生成建议"}</button>
+              <button class="btn btn--sm" type="button" data-action="request-ai-analysis" ${state.live.analysisBusy || modelStatus === "disabled" ? "disabled" : ""}>${state.live.analysisBusy ? "生成中…" : "生成建议"}</button>
             </div>
           </div>
           <div class="insight-panel__inner">
@@ -1731,12 +1725,24 @@ export function renderClassroomView(state, ctx) {
                   .join("")}
               </ul>
             `
-                : `<p class="page-head__sub">${modelStatus === "failed" ? `模型调用失败（${escapeHtml(JSON.stringify(ana?.model?.error || ""))}）。` : "点击「生成建议」获取基于聚合统计的教学参考。"}</p>`
+                : `<p class="page-head__sub">${
+                    modelStatus === "disabled"
+                      ? "当前后端未启用 AI 分析模型，仅展示上方聚合标签统计。"
+                      : modelStatus === "failed"
+                      ? `模型调用失败（${escapeHtml(JSON.stringify(ana?.model?.error || ""))}）。`
+                      : "点击「生成建议」获取基于聚合统计的教学参考。"
+                  }</p>`
             }
           </div>
         </aside>
       </div>
     `
+        : viewer.isTeacher && activeItem.kind === "homework" && !activeItem.published
+        ? renderStatePanel({
+            title: "该作业处于草稿状态",
+            description: "尚未向班级学生发布。发布后学生可见题面，并在此统计按人核分与标签分析。",
+            actionsHtml: `<button class="btn btn--primary" type="button" data-action="publish-homework" data-class-id="${escapeHtml(cls.class_id)}" data-homework-id="${escapeHtml(activeItem.homeworkId)}">立即发布作业</button>`,
+          })
         : viewer.isTeacher
         ? `
       ${

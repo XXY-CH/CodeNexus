@@ -2,14 +2,14 @@
 import * as API from "./api.js";
 
 export const DIFFICULTIES = {
-  unrated: { key: "unrated", label: "待评定", cls: "diff--unrated" },
-  introductory: { key: "introductory", label: "入门", cls: "diff--introductory" },
-  basic: { key: "basic", label: "基础", cls: "diff--basic" },
-  intermediate: { key: "intermediate", label: "进阶", cls: "diff--intermediate" },
-  advanced: { key: "advanced", label: "提高", cls: "diff--advanced" },
-  challenge: { key: "challenge", label: "挑战", cls: "diff--challenge" },
-  elite: { key: "elite", label: "竞赛精英", cls: "diff--elite" },
-  extreme: { key: "extreme", label: "极难", cls: "diff--extreme" },
+  unrated: { key: "unrated", label: "待评定", cls: "diff--unrated", points: 0 },
+  introductory: { key: "introductory", label: "入门", cls: "diff--introductory", points: 1 },
+  basic: { key: "basic", label: "基础", cls: "diff--basic", points: 2 },
+  intermediate: { key: "intermediate", label: "进阶", cls: "diff--intermediate", points: 5 },
+  advanced: { key: "advanced", label: "提高", cls: "diff--advanced", points: 10 },
+  challenge: { key: "challenge", label: "挑战", cls: "diff--challenge", points: 20 },
+  elite: { key: "elite", label: "竞赛精英", cls: "diff--elite", points: 35 },
+  extreme: { key: "extreme", label: "极难", cls: "diff--extreme", points: 50 },
 };
 
 export const DIFF_ORDER = [
@@ -24,22 +24,49 @@ export const DIFF_ORDER = [
 ];
 
 export const USER_LEVELS = [
-  { tier: 5, name: "资深", cls: "lvl--5", min: 300, range: "300+" },
-  { tier: 4, name: "高手", cls: "lvl--4", min: 150, range: "150+" },
-  { tier: 3, name: "能手", cls: "lvl--3", min: 75, range: "75+" },
-  { tier: 2, name: "熟练", cls: "lvl--2", min: 30, range: "30+" },
-  { tier: 1, name: "勤练", cls: "lvl--1", min: 10, range: "10+" },
+  { tier: 5, name: "资深", cls: "lvl--5", min: 2000, range: "2000+" },
+  { tier: 4, name: "高手", cls: "lvl--4", min: 800, range: "800+" },
+  { tier: 3, name: "能手", cls: "lvl--3", min: 300, range: "300+" },
+  { tier: 2, name: "熟练", cls: "lvl--2", min: 100, range: "100+" },
+  { tier: 1, name: "勤练", cls: "lvl--1", min: 20, range: "20+" },
   { tier: 0, name: "起步", cls: "lvl--0", min: 0, range: "0+" },
 ];
 
-export function resolveUserLevel(publicSolved) {
-  const n = Number(publicSolved) || 0;
-  if (n < 10) return { tier: 0, name: "起步", cls: "lvl--0", next: 10, remaining: 10 - n };
-  if (n < 30) return { tier: 1, name: "勤练", cls: "lvl--1", next: 30, remaining: 30 - n };
-  if (n < 75) return { tier: 2, name: "熟练", cls: "lvl--2", next: 75, remaining: 75 - n };
-  if (n < 150) return { tier: 3, name: "能手", cls: "lvl--3", next: 150, remaining: 150 - n };
-  if (n < 300) return { tier: 4, name: "高手", cls: "lvl--4", next: 300, remaining: 300 - n };
+export function resolveUserLevel(practiceScore) {
+  const n = Number(practiceScore) || 0;
+  if (n < 20) return { tier: 0, name: "起步", cls: "lvl--0", next: 20, remaining: 20 - n };
+  if (n < 100) return { tier: 1, name: "勤练", cls: "lvl--1", next: 100, remaining: 100 - n };
+  if (n < 300) return { tier: 2, name: "熟练", cls: "lvl--2", next: 300, remaining: 300 - n };
+  if (n < 800) return { tier: 3, name: "能手", cls: "lvl--3", next: 800, remaining: 800 - n };
+  if (n < 2000) return { tier: 4, name: "高手", cls: "lvl--4", next: 2000, remaining: 2000 - n };
   return { tier: 5, name: "资深", cls: "lvl--5", next: null, remaining: 0 };
+}
+
+export const CONTEST_TIERS = [
+  { tier: 6, name: "特级大师", cls: "ctier--6", min: 2400, range: "2400+" },
+  { tier: 5, name: "大师", cls: "ctier--5", min: 2100, range: "2100+" },
+  { tier: 4, name: "候选大师", cls: "ctier--4", min: 1900, range: "1900+" },
+  { tier: 3, name: "专家", cls: "ctier--3", min: 1600, range: "1600+" },
+  { tier: 2, name: "专精", cls: "ctier--2", min: 1400, range: "1400+" },
+  { tier: 1, name: "见习", cls: "ctier--1", min: 1200, range: "1200+" },
+  { tier: 0, name: "新手", cls: "ctier--0", min: 0, range: "<1200" },
+];
+
+export function resolveContestTier(rating) {
+  const r = Number(rating);
+  if (!Number.isFinite(r)) return CONTEST_TIERS[CONTEST_TIERS.length - 1];
+  for (const t of CONTEST_TIERS) {
+    if (r >= t.min) return t;
+  }
+  return CONTEST_TIERS[CONTEST_TIERS.length - 1];
+}
+
+export function formatRatingDelta(delta) {
+  if (delta === null || delta === undefined) return `<span class="cell-code rating-delta--zero">—</span>`;
+  const n = Number(delta);
+  if (!Number.isFinite(n) || n === 0) return `<span class="cell-code rating-delta--zero">0</span>`;
+  if (n > 0) return `<span class="cell-code rating-delta--pos">+${n}</span>`;
+  return `<span class="cell-code rating-delta--neg">${n}</span>`;
 }
 
 export const VERDICTS = {
@@ -110,6 +137,18 @@ export function shortId(id, head = 12, tail = 6) {
   return `${s.slice(0, head)}…${s.slice(-tail)}`;
 }
 
+export function formatTimeRange(startStr, endStr, { includeYear = false } = {}) {
+  const a = String(startStr || "");
+  const b = String(endStr || "");
+  if (!a || a === "—") return "—";
+  if (!b || b === "—") return includeYear ? a : a.slice(5, 16);
+  const sameDay = a.slice(0, 10) === b.slice(0, 10);
+  if (includeYear) {
+    return sameDay ? `${a} ~ ${b.slice(11)}` : `${a} ~ ${b}`;
+  }
+  return sameDay ? `${a.slice(5, 16)} ~ ${b.slice(11, 16)}` : `${a.slice(5, 16)} ~ ${b.slice(5, 16)}`;
+}
+
 export function renderApiBanner(errOrMsg, kind = "error", extraHtml = "") {
   if (!errOrMsg) return "";
   const msg = typeof errOrMsg === "string" ? errOrMsg : errOrMsg.message;
@@ -148,9 +187,14 @@ export function renderContestStatusBadge(status, label) {
   return `<span class="rule-badge ${cls}">${escapeHtml(label)}</span>`;
 }
 
-export function renderUserLevel(name, publicSolved) {
-  const lvl = resolveUserLevel(publicSolved);
+export function renderUserLevel(name, practiceScore) {
+  const lvl = resolveUserLevel(practiceScore);
   return `<span class="user-level ${lvl.cls}"><span class="user-level__name">${escapeHtml(name)}</span><span class="user-level__tier">${escapeHtml(lvl.name)}</span></span>`;
+}
+
+export function renderContestTier(name, rating) {
+  const tier = resolveContestTier(rating);
+  return `<span class="user-level ${tier.cls}"><span class="user-level__name">${escapeHtml(name)}</span><span class="user-level__tier">${escapeHtml(tier.name)}</span></span>`;
 }
 
 export function renderStatePanel({ title, description, actionsHtml = "", error = false }) {

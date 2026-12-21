@@ -2,6 +2,7 @@
 pub mod administration;
 pub mod assignment;
 pub mod classroom;
+pub mod contest_rating;
 pub mod feedback;
 pub mod ide;
 pub mod identity;

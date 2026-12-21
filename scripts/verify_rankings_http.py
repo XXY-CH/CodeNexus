@@ -91,8 +91,8 @@ def verify(address, origin, sql):
     assert api("GET", PREFERENCES, cookie=cookies[1]) == {"display_name": None}
     assert opt(1, "Shared") == {"display_name": "Shared"}
     assert opt(2, "Third") == {"display_name": "Third"}
-    shared = {"rank": 1, "display_name": "Shared", "solved": 2}
-    third = {"rank": 3, "display_name": "Third", "solved": 1}
+    shared = {"rank": 1, "display_name": "Shared", "score": 4, "solved": 2}
+    third = {"rank": 3, "display_name": "Third", "score": 2, "solved": 1}
     assert api("GET", BOARD + "?limit=1") == {"entries": [shared], "next_offset": 1}
     assert api("GET", BOARD + "?offset=1&limit=2") == {
         "entries": [shared, third], "next_offset": None}
@@ -100,14 +100,14 @@ def verify(address, origin, sql):
 
     # Simulate the committed current task result after correction.
     sql("""UPDATE codenexus_v2_tasks SET result='"wrong_answer"' WHERE submission_id='a3'""")
-    expected = [shared, {"rank": 2, "display_name": "Shared", "solved": 1},
-                {"rank": 2, "display_name": "Third", "solved": 1}]
+    expected = [shared, {"rank": 2, "display_name": "Shared", "score": 2, "solved": 1},
+                {"rank": 2, "display_name": "Third", "score": 2, "solved": 1}]
     assert api("GET", BOARD)["entries"] == expected
 
     sql("DELETE FROM codenexus_v2_public_catalog WHERE problem_id='p1'")
     assert api("GET", BOARD)["entries"] == [
-        {"rank": 1, "display_name": "Shared", "solved": 1},
-        {"rank": 1, "display_name": "Third", "solved": 1},
+        {"rank": 1, "display_name": "Shared", "score": 2, "solved": 1},
+        {"rank": 1, "display_name": "Third", "score": 2, "solved": 1},
     ]
     assert opt(1, None) == {"display_name": None}
     sql("UPDATE codenexus_v2_accounts SET enabled=false WHERE id='school-private-c'")

@@ -41,7 +41,10 @@ cargo run --locked --bin codenexus-web
 | `GET /v2/submissions/{id}/status` | `{submission_id,problem_id,revision,state,result,score_basis_points}`。`state` 取 `queued`、`running`、`finished`。终态前分数和判定可能为 `null`，满分为 10000 基点。 |
 | `GET /v2/submissions/{id}/details` | `{attempt,revision,verdict,score_basis_points,groups,cases}`。详情包含当前评测版本、组得分及逐点状态、判定、可用的毫秒耗时和字节内存。详情缺失、当前不可见或无权访问都返回 `404`。 |
 | `GET /v2/me/submissions` | `{entries,next}`。每项在状态字段之外含 `received_at`（Unix 秒）、`language` 和 `context`（`public`、`assignment`、`contest`）。按接收时间倒序，同秒按提交 ID 倒序。 |
-| `GET /v2/me/profile` | `{user_id,public_solved,level,color,remaining_to_next,solved_by_difficulty}`。统计当前公开题的去重通过题数，省略的难度按零处理。达到最高等级时 `remaining_to_next` 为 `null`。 |
+| `GET /v2/me/profile` | `{user_id,public_solved,practice_score,level,color,remaining_to_next,solved_by_difficulty,contest_rating,contest_max_rating,contests_rated,contest_last_delta,contest_tier}`。按公开题难度加分计算 `practice_score` 与 6 档练习等级，同时附带独立结算的比赛 Rating 摘要。 |
+| `GET /v2/rankings/practice` | `{entries:[{rank,display_name,score,solved}],next_offset}`。公开练习榜，按题目难度分级加分（`0/1/2/5/10/20/35/50`）累加 `score` 降序排名。 |
+| `GET /v2/rankings/contests` | `{entries:[{rank,display_name,rating,max_rating,contests_rated,last_delta}],next_offset}`。独立全站比赛 Ranking 总榜（Elo Rating），与练习分隔离。 |
+| `GET /v2/me/contest-ratings` | `{rating,max_rating,contests_rated,last_delta,tier,history}`。登录账号的个人比赛 Rating 详情与逐场赛后变动历史。 |
 
 目录、历史的 `limit` 均为 1–100，默认 25。`next: null` 表示到末页。目录维持原筛选，把上一页的 `next` URL 编码后填入 `after`。历史把原样的游标放进 `before`，由 URL 查询工具统一编码。所有题目 ID 与提交 ID 都作为单个路径段编码。
 

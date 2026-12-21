@@ -159,6 +159,7 @@
   --lvl-3: #6844a3;
   --lvl-4: #9e4708;
   --lvl-5: #b4282d;
+  --ctier-cyan: #0b6f80;
 
   /* Judge Verdicts */
   --verdict-ac: #0d6e3f;
@@ -242,6 +243,7 @@
   --lvl-3: #ba9df0;
   --lvl-4: #f09a66;
   --lvl-5: #f27c7a;
+  --ctier-cyan: #54c4d4;
 
   --verdict-ac: #5ec288;
   --verdict-ac-wash: #11241a;
@@ -320,6 +322,7 @@
     --lvl-3: #ba9df0;
     --lvl-4: #f09a66;
     --lvl-5: #f27c7a;
+    --ctier-cyan: #54c4d4;
 
     --verdict-ac: #5ec288;
     --verdict-ac-wash: #11241a;

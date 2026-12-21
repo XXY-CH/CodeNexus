@@ -1067,7 +1067,7 @@ function extractSamplesFromMarkdown(mdText) {
 
   // Strategy A: Fenced code blocks after 样例输入 / Sample Input and 样例输出 / Sample Output headings
   const headingFenceRe =
-    /(?:^|\n)#{1,6}\s*(?:样例输入|输入样例|Sample\s*Input)\s*(\d*)\s*\n+```[^\n]*\n([\s\S]*?)```\s*\n+#{1,6}\s*(?:样例输出|输出样例|Sample\s*Output)\s*\1?\s*\n+```[^\n]*\n([\s\S]*?)```/gi;
+    /(?:^|\n)#{1,6}[ \t]*(?:样例输入|输入样例|Sample[ \t]*Input)[ \t]*(\d*)[ \t]*\n+```[^\n]*\n([\s\S]*?)```[ \t]*\n+#{1,6}[ \t]*(?:样例输出|输出样例|Sample[ \t]*Output)[ \t]*\1?[ \t]*\n+```[^\n]*\n([\s\S]*?)```/gi;
   let m;
   while ((m = headingFenceRe.exec(text)) !== null) {
     samples.push({
@@ -1099,7 +1099,7 @@ function extractSamplesFromMarkdown(mdText) {
 
   // Strategy C: Plain label lines ("样例输入：" ... "样例输出：" ...)
   const plainRe =
-    /(?:^|\n)(?:\*\*|#{1,6}\s*)?(?:样例输入|输入样例|Sample\s*Input)\s*(\d*)[：:]?\*?\*?\s*\n+([\s\S]*?)\n+(?:\*\*|#{1,6}\s*)?(?:样例输出|输出样例|Sample\s*Output)\s*\1?[：:]?\*?\*?\s*\n+([\s\S]*?)(?=\n+(?:\*\*|#{1,6}\s*)?(?:样例输入|输入样例|Sample\s*Input|数据范围|提示|说明|Hint|$))/gi;
+    /(?:^|\n)(?:\*\*|#{1,6}[ \t]*)?(?:样例输入|输入样例|Sample[ \t]*Input)[ \t]*(\d*)[：:]?\*?\*?[ \t]*\n+([\s\S]*?)\n+(?:\*\*|#{1,6}[ \t]*)?(?:样例输出|输出样例|Sample[ \t]*Output)[ \t]*\1?[：:]?\*?\*?[ \t]*\n+([\s\S]*?)(?=\n+(?:\*\*|#{1,6}[ \t]*)?(?:样例输入|输入样例|Sample[ \t]*Input|数据范围|提示|说明|Hint)|$)/gi;
   while ((m = plainRe.exec(text)) !== null) {
     const inp = m[2].replace(/^```[^\n]*\n?|```$/g, "").trim();
     const out = m[3].replace(/^```[^\n]*\n?|```$/g, "").trim();

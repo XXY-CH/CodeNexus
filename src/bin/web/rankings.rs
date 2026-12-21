@@ -17,6 +17,8 @@ type HttpResult<T> = Result<T, StatusCode>;
 pub(super) fn router() -> Router<WebState> {
     Router::new()
         .route("/v2/rankings/practice", get(practice_rankings))
+        .route("/v2/rankings/contests", get(contest_rankings))
+        .route("/v2/me/contest-ratings", get(personal_contest_rating))
         .route(
             "/v2/me/ranking-preferences",
             get(preferences).put(preferences),
@@ -54,6 +56,48 @@ async fn practice_rankings(
         .dispatch(move |store| store.practice_rankings(offset, limit))
         .await
         .map(Json)
+}
+
+async fn contest_rankings(
+    State(state): State<WebState>,
+    request: Request,
+) -> HttpResult<impl IntoResponse> {
+    let uri = request.uri();
+    if uri
+        .query()
+        .is_some_and(|raw| !teaching::valid_escapes(raw))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Query(page) = Query::<Page>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let offset = page.offset.unwrap_or(0);
+    let limit = page.limit.unwrap_or(20);
+    if !(0..=i64::MAX - 100).contains(&offset) || !(1..=100).contains(&limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state
+        .browser
+        .dispatch(move |store| store.contest_rankings(offset, limit))
+        .await
+        .map(Json)
+}
+
+async fn personal_contest_rating(
+    State(state): State<WebState>,
+    request: Request,
+) -> HttpResult<Response> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state
+        .browser
+        .dispatch_authenticated(&token, |store, viewer| {
+            store.personal_contest_rating(viewer)
+        })
+        .await
+        .map(|rating| Json(rating).into_response())
 }
 
 #[derive(Deserialize)]

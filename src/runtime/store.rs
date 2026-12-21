@@ -19,6 +19,10 @@ pub use catalog::{CatalogEntry, CatalogPage, ProblemDetail, PublicProblem};
 mod collections;
 pub use collections::{PersonalList, PersonalListsPage, ProblemShelf};
 mod contest;
+mod contest_ratings;
+pub use contest_ratings::{
+    ContestRankingEntry, ContestRankingPage, ContestRatingHistoryItem, PersonalContestRating,
+};
 mod contest_submission;
 pub use contest_submission::ContestSubmissionReceipt;
 mod discovery;
@@ -128,10 +132,13 @@ pub(super) enum StmtKey {
     AssignmentDetailTeacher,
     AssignmentSubmissionHistory,
     RegisterContest,
+    ContestRankings,
+    PersonalContestRating,
+    PersonalContestRatingHistory,
 }
 
 impl StmtKey {
-    const COUNT: usize = 38;
+    const COUNT: usize = 41;
 }
 
 pub struct Store {
@@ -483,6 +490,7 @@ impl Store {
         transaction.batch_execute(include_str!("store/collections.sql"))?;
         transaction.batch_execute(include_str!("store/practice_evidence.sql"))?;
         transaction.batch_execute(include_str!("store/practice_rankings.sql"))?;
+        transaction.batch_execute(include_str!("store/contest_ratings.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();
@@ -1044,8 +1052,8 @@ mod tests {
 
     #[test]
     fn statement_cache_keys_fit_within_slot_table() {
-        assert!((StmtKey::RegisterContest as usize) < StmtKey::COUNT);
-        assert_eq!(StmtKey::RegisterContest as usize + 1, StmtKey::COUNT);
+        assert!((StmtKey::PersonalContestRatingHistory as usize) < StmtKey::COUNT);
+        assert_eq!(StmtKey::PersonalContestRatingHistory as usize + 1, StmtKey::COUNT);
     }
 
     #[test]

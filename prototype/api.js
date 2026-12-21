@@ -794,7 +794,7 @@ export async function pollSubmission(
 
 /**
  * GET /v2/rankings/practice
- * Response: { entries: [{ rank, display_name, solved }], next_offset: number | null }
+ * Response: { entries: [{ rank, display_name, score, solved }], next_offset: number | null }
  * @param {{ offset?: number, limit?: number }} [params]
  */
 export function listPracticeRankings(params = {}, opts = {}) {
@@ -805,6 +805,29 @@ export function listPracticeRankings(params = {}, opts = {}) {
     }),
     { signal: opts.signal },
   );
+}
+
+/**
+ * GET /v2/rankings/contests
+ * Response: { entries: [{ rank, display_name, rating, max_rating, contests_rated, last_delta }], next_offset: number | null }
+ * @param {{ offset?: number, limit?: number }} [params]
+ */
+export function listContestRankings(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/rankings/contests", {
+      offset: params.offset,
+      limit: params.limit,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+/**
+ * GET /v2/me/contest-ratings
+ * Response: { rating, max_rating, contests_rated, last_delta, tier, history: [...] }
+ */
+export function getMyContestRating(opts = {}) {
+  return api("/v2/me/contest-ratings", { signal: opts.signal });
 }
 
 /**

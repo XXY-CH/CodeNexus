@@ -218,6 +218,22 @@ impl Store {
     }
 }
 
+pub(super) fn calculate_final_for_rating(
+    transaction: &mut postgres::Transaction<'_>,
+    contest_id: &str,
+    starts_at: i64,
+    ioi: bool,
+    revision: i64,
+) -> Result<ContestScoreboard> {
+    let version = Version {
+        starts_at_us: starts_at * MICROS_PER_SECOND,
+        ioi,
+        revision,
+        cutoff_us: None,
+    };
+    calculate(transaction, contest_id, &version)
+}
+
 fn calculate(
     transaction: &mut postgres::Transaction<'_>,
     contest_id: &str,

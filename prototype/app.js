@@ -6,6 +6,7 @@ import {
   DIFF_ORDER,
   ICONS,
   resolveUserLevel,
+  resolveContestTier,
   escapeHtml,
   formatLangLabel,
 } from "./data.js";
@@ -49,6 +50,13 @@ try {
 } catch {}
 
 const SIDEBAR_STORAGE_KEY = "codenexus-v2-sidebar";
+const IDE_SPLIT_STORAGE_KEY = "codenexus-v2-ide-split";
+const IDE_LEFT_DEFAULT = 46;
+const IDE_LEFT_MIN = 25;
+const IDE_LEFT_MAX = 68;
+const IDE_DRAWER_DEFAULT = 210;
+const IDE_DRAWER_MIN = 96;
+const IDE_EDITOR_MIN = 160;
 const VALID_VIEWS = [
   "home",
   "problems",
@@ -74,6 +82,7 @@ let liveSearchTimer = null;
 let lbSearchTimer = null;
 let importUidCounter = 1;
 let assignmentLoadSeq = 0;
+let forceDraftOnlySubmit = false;
 
 function abortActivePoll() {
   if (activePollController) {
@@ -146,6 +155,11 @@ const state = {
     rankingsNextOffset: null,
     rankingsLoading: false,
     rankingsError: null,
+    contestRankings: [],
+    contestRankingsNextOffset: null,
+    contestRankingsLoading: false,
+    contestRankingsError: null,
+    myContestRating: null,
     rankingDisplayName: null,
     rankingPrefInput: "",
     rankingPrefBusy: false,
@@ -267,9 +281,12 @@ const state = {
   statusFilter: "all",
   tagFilter: "all",
 
+  lbTab: "practice",
   lbSearch: "",
   lbTier: "all",
+  lbContestTier: "all",
   lbSelectedHandle: null,
+  lbSelectedContestHandle: null,
 
   contestFilter: "all",
   activeContestId: "",
@@ -280,6 +297,8 @@ const state = {
   ideContext: "public",
   ideContestLetter: "A",
   ideLeftTab: "statement",
+  ideLeftPct: IDE_LEFT_DEFAULT,
+  ideDrawerHeight: IDE_DRAWER_DEFAULT,
   language: "python",
   drawerCollapsed: false,
   isJudging: false,
@@ -542,8 +561,14 @@ function normalizeLiveContest(c) {
   return {
     id: c.contest_id || c.id,
     title: c.title || c.contest_id,
-    format: c.format || "ACM",
-    visibility: c.eligibility?.kind === "restricted" ? "受限报名" : "公开报名",
+    format: c.rules?.format || c.format || "ACM",
+    visibility: c.eligibility?.kind === "restricted"
+      ? "受限报名"
+      : c.eligibility?.kind === "open"
+      ? "公开报名"
+      : c.spectator_scoreboard
+      ? "允许旁观"
+      : "赛内可见",
     status,
     statusLabel,
     startsAt,
@@ -571,6 +596,11 @@ function getViewer() {
       initials: "访",
       classLabel: "",
       publicSolved: 0,
+      practiceScore: 0,
+      contestRating: null,
+      contestMaxRating: null,
+      contestsRated: 0,
+      contestLastDelta: null,
       canSubmit: false,
       hasClassroom: false,
       isTeacher: false,
@@ -579,6 +609,12 @@ function getViewer() {
   const isTeacher = v.role === "teacher";
   const hasClassroom = state.live.entries.includes("classroom");
   const solved = state.live.profile?.public_solved ?? 0;
+  const practiceScore = state.live.profile?.practice_score ?? 0;
+  const myContest = state.live.myContestRating;
+  const contestRating = myContest?.rating ?? state.live.profile?.contest_rating ?? null;
+  const contestMaxRating = myContest?.max_rating ?? state.live.profile?.contest_max_rating ?? null;
+  const contestsRated = myContest?.contests_rated ?? state.live.profile?.contests_rated ?? 0;
+  const contestLastDelta = myContest?.last_delta ?? state.live.profile?.contest_last_delta ?? null;
   const firstCls = state.live.classes[0];
   return {
     id: isTeacher ? "teacher" : "student",
@@ -587,6 +623,11 @@ function getViewer() {
     initials: String(v.id || "U").slice(0, 1).toUpperCase(),
     classLabel: firstCls ? `${firstCls.academic_year} ${firstCls.grade}年级 ${firstCls.label}` : "",
     publicSolved: solved,
+    practiceScore,
+    contestRating,
+    contestMaxRating,
+    contestsRated,
+    contestLastDelta,
     canSubmit: true,
     hasClassroom,
     isTeacher,
@@ -621,9 +662,24 @@ function getSortedLearners() {
     id: `rank-${idx + 1}`,
     name: entry.display_name || `用户 #${entry.rank ?? idx + 1}`,
     handle: entry.display_name || `rank-${entry.rank ?? idx + 1}`,
+    score: entry.score ?? 0,
     publicSolved: entry.solved ?? 0,
     rank: entry.rank ?? idx + 1,
-    level: resolveUserLevel(entry.solved ?? 0),
+    level: resolveUserLevel(entry.score ?? 0),
+  }));
+}
+
+function getSortedContestPlayers() {
+  return (state.live.contestRankings || []).map((entry, idx) => ({
+    id: `crank-${idx + 1}`,
+    name: entry.display_name || `选手 #${entry.rank ?? idx + 1}`,
+    handle: entry.display_name || `crank-${entry.rank ?? idx + 1}`,
+    rank: entry.rank ?? idx + 1,
+    rating: entry.rating ?? 1500,
+    maxRating: entry.max_rating ?? entry.rating ?? 1500,
+    contestsRated: entry.contests_rated ?? 0,
+    lastDelta: entry.last_delta ?? 0,
+    tier: resolveContestTier(entry.rating ?? 1500),
   }));
 }
 
@@ -683,6 +739,7 @@ const viewCtx = {
   getViewer,
   getContest,
   getSortedLearners,
+  getSortedContestPlayers,
   getCatalogDiffCounts,
   getCatalogTotal,
   getKnownTags,
@@ -727,6 +784,7 @@ function clearLiveUserCaches() {
   state.live.rankingDisplayName = null;
   state.live.rankingPrefInput = "";
   state.live.rankingPrefNotice = "";
+  state.live.myContestRating = null;
   state.live.classes = [];
   state.live.assignmentsByClass = {};
   state.live.assignmentReport = null;
@@ -796,12 +854,16 @@ async function hydrateLiveInitialData() {
       .catch(() => {}),
     loadLiveProblems({ append: false, silent: true }),
     loadLiveRankings({ append: false, silent: true, skipPref: true }),
+    loadLiveContestRankings({ append: false, silent: true }),
   ];
 
   if (state.live.viewer) {
     tasks.push(
       API.getMyProfile()
         .then((p) => { state.live.profile = p; })
+        .catch(() => {}),
+      API.getMyContestRating()
+        .then((r) => { state.live.myContestRating = r; })
         .catch(() => {}),
       API.listMySubmissions({ limit: 25 })
         .then((res) => {
@@ -990,6 +1052,26 @@ async function loadLiveRankings({ append = false, silent = false, skipPref = fal
   }
 }
 
+async function loadLiveContestRankings({ append = false, silent = false } = {}) {
+  if (!state.live.backendOnline) return;
+  state.live.contestRankingsLoading = true;
+  state.live.contestRankingsError = null;
+  if (!silent) render();
+
+  try {
+    const offset = append && state.live.contestRankingsNextOffset !== null ? state.live.contestRankingsNextOffset : 0;
+    const res = await API.listContestRankings({ offset, limit: 50 });
+    const entries = res?.entries || [];
+    state.live.contestRankings = append ? [...state.live.contestRankings, ...entries] : entries;
+    state.live.contestRankingsNextOffset = res?.next_offset ?? null;
+  } catch (err) {
+    state.live.contestRankingsError = formatApiErr(err);
+  } finally {
+    state.live.contestRankingsLoading = false;
+    if (!silent) render();
+  }
+}
+
 async function loadLiveContests({ append = false, silent = false } = {}) {
   if (!state.live.backendOnline || !state.live.viewer) return;
   state.live.contestsLoading = true;
@@ -1145,21 +1227,25 @@ async function loadLiveSelectedAssignmentData(classId, itemId) {
         }
       }
       if (isTeacher) {
-        const qList = item.questions || [];
-        const qIdx = Math.min(state.analysisQuestionIdx || 0, Math.max(0, qList.length - 1));
-        state.analysisQuestionIdx = qIdx;
-        const targetAid = qList[qIdx]?.assignment_id || null;
-        const [rep, ana] = await Promise.all([
-          API.getHomeworkReport(classId, item.homeworkId).catch(() => null),
-          targetAid ? API.getHomeworkAnalysis(classId, targetAid).catch(() => null) : Promise.resolve(null),
-        ]);
-        if (seq !== assignmentLoadSeq) return;
-        state.live.assignmentReport = rep;
-        state.live.assignmentAnalysis = ana;
+        if (item.published) {
+          const qList = item.questions || [];
+          const qIdx = Math.min(state.analysisQuestionIdx || 0, Math.max(0, qList.length - 1));
+          state.analysisQuestionIdx = qIdx;
+          const targetAid = qList[qIdx]?.assignment_id || null;
+          const [rep, ana] = await Promise.all([
+            API.getHomeworkReport(classId, item.homeworkId).catch(() => null),
+            targetAid ? API.getHomeworkAnalysis(classId, targetAid).catch(() => null) : Promise.resolve(null),
+          ]);
+          if (seq !== assignmentLoadSeq) return;
+          state.live.assignmentReport = rep;
+          state.live.assignmentAnalysis = ana;
+        }
       } else {
-        const g = await API.getHomeworkGrade(classId, item.homeworkId).catch(() => null);
-        if (seq !== assignmentLoadSeq) return;
-        state.live.assignmentGrade = g;
+        if (item.published) {
+          const g = await API.getHomeworkGrade(classId, item.homeworkId).catch(() => null);
+          if (seq !== assignmentLoadSeq) return;
+          state.live.assignmentGrade = g;
+        }
       }
     } else {
       const asgnDetail = await API.getClassAssignment(classId, item.id).catch(() => null);
@@ -1335,7 +1421,14 @@ async function loadLiveDataForCurrentView() {
     }
     if (state.problemId) await loadLiveProblemDetail(state.problemId);
   } else if (state.view === "leaderboard") {
-    await loadLiveRankings({ append: false });
+    await Promise.all([
+      loadLiveRankings({ append: false }),
+      loadLiveContestRankings({ append: false }),
+      state.live.viewer
+        ? API.getMyContestRating().then((r) => { state.live.myContestRating = r; }).catch(() => {})
+        : Promise.resolve(),
+    ]);
+    render();
   } else if (state.view === "contests") {
     await loadLiveContests({ append: false });
   } else if (state.view === "contest-room") {
@@ -1347,13 +1440,15 @@ async function loadLiveDataForCurrentView() {
   } else if (state.view === "ops") {
     await loadLiveOpsHealth();
   } else if (state.view === "profile" && state.live.viewer) {
-    const [prof, subs, favs, pref] = await Promise.all([
+    const [prof, subs, favs, pref, myContest] = await Promise.all([
       API.getMyProfile().catch(() => null),
       API.listMySubmissions({ limit: 25 }).catch(() => null),
       API.listFavorites({ limit: 100 }).catch(() => null),
       API.getRankingPreferences().catch(() => null),
+      API.getMyContestRating().catch(() => null),
     ]);
     if (prof) state.live.profile = prof;
+    if (myContest) state.live.myContestRating = myContest;
     if (subs) {
       state.live.submissions = (subs.entries || []).map(normalizeLiveSubmission);
       state.live.submissionsNext = subs.next ?? null;
@@ -1509,14 +1604,15 @@ async function runLiveSubmission() {
     state.live.pendingSubmit = null;
     const subId = receipt.submission_id;
     state.latestJudgeId = subId;
-    state.live.activeSubmission = {
+    const newSubEntry = {
       id: subId,
       problemId: problem.id,
       version: problem.version,
       language: formatLangLabel(apiLang),
+      rawLanguage: apiLang,
       context: state.ideContext === "assignment" ? "班级作业" : state.ideContext === "contest" ? `竞赛 ${state.activeContestId}` : "公开练习",
       state: "queued",
-      verdict: "NONE",
+      verdict: "QUEUED",
       score: null,
       scoreBasisPoints: null,
       receivedAt: API.formatUnixTime(Math.floor(Date.now() / 1000), { includeSeconds: true }),
@@ -1526,6 +1622,11 @@ async function runLiveSubmission() {
       source,
       error: null,
     };
+    state.live.activeSubmission = newSubEntry;
+    state.live.submissions = [
+      newSubEntry,
+      ...state.live.submissions.filter((s) => s.id !== subId),
+    ];
     render();
 
     abortActivePoll();
@@ -1534,8 +1635,13 @@ async function runLiveSubmission() {
       signal: activePollController?.signal,
       onTick: (st) => {
         if (!state.live.activeSubmission || state.live.activeSubmission.id !== subId) return;
+        const nextVerdict = st.state === "running" ? "RUNNING" : "QUEUED";
         state.live.activeSubmission.state = st.state;
+        state.live.activeSubmission.verdict = nextVerdict;
         state.live.activeSubmission.note = st.state === "running" ? "沙箱评测运行中…" : "排队中…";
+        state.live.submissions = state.live.submissions.map((s) =>
+          s.id === subId ? { ...s, state: st.state, verdict: nextVerdict, note: state.live.activeSubmission.note } : s
+        );
         render();
       },
     });
@@ -1982,6 +2088,68 @@ function mountOrSyncIdeEditor() {
   }
 }
 
+function clampNumber(val, min, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return min;
+  return Math.min(max, Math.max(min, n));
+}
+
+function loadIdeSplitPreference() {
+  try {
+    const raw = localStorage.getItem(IDE_SPLIT_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.leftPct === "number") {
+      state.ideLeftPct = clampNumber(parsed.leftPct, IDE_LEFT_MIN, IDE_LEFT_MAX);
+    }
+    if (parsed && typeof parsed.drawerHeight === "number") {
+      state.ideDrawerHeight = clampNumber(parsed.drawerHeight, IDE_DRAWER_MIN, 560);
+    }
+  } catch {}
+}
+
+function saveIdeSplitPreference() {
+  try {
+    localStorage.setItem(
+      IDE_SPLIT_STORAGE_KEY,
+      JSON.stringify({
+        leftPct: Math.round(state.ideLeftPct * 10) / 10,
+        drawerHeight: Math.round(state.ideDrawerHeight),
+      })
+    );
+  } catch {}
+}
+
+function getMaxIdeDrawerHeight() {
+  const rightPane = document.getElementById("ide-right-pane");
+  if (!rightPane) return 560;
+  const h = rightPane.getBoundingClientRect().height;
+  if (!h) return 560;
+  return Math.max(IDE_DRAWER_MIN, Math.floor(h - IDE_EDITOR_MIN - 10));
+}
+
+function applyIdeSplitLayout() {
+  const splitEl = document.getElementById("ide-split");
+  const resX = document.getElementById("ide-resizer-x");
+  const resY = document.getElementById("ide-resizer-y");
+  const drawerEl = document.getElementById("ide-judge-drawer");
+  const pct = clampNumber(state.ideLeftPct, IDE_LEFT_MIN, IDE_LEFT_MAX);
+  state.ideLeftPct = pct;
+  if (splitEl) splitEl.style.setProperty("--ide-left-pct", `${pct}%`);
+  if (resX) resX.setAttribute("aria-valuenow", String(Math.round(pct)));
+
+  const maxH = getMaxIdeDrawerHeight();
+  const h = clampNumber(state.ideDrawerHeight, IDE_DRAWER_MIN, maxH);
+  if (resY) {
+    resY.setAttribute("aria-valuemax", String(maxH));
+    resY.setAttribute("aria-valuenow", String(Math.round(h)));
+  }
+  if (drawerEl) {
+    drawerEl.classList.toggle("is-collapsed", state.drawerCollapsed);
+    drawerEl.style.height = state.drawerCollapsed ? "" : `${Math.round(h)}px`;
+  }
+}
+
 function updateIdeInPlace() {
   const vm = getIdeViewModel();
   const ctxSlot = document.getElementById("ide-context-slot");
@@ -1992,9 +2160,9 @@ function updateIdeInPlace() {
   if (leftPane) leftPane.innerHTML = renderIdeLeftPaneInner(state, vm);
   if (editorBar) editorBar.innerHTML = renderIdeEditorBarInner(state, vm, viewCtx);
   if (judgeDrawer) {
-    judgeDrawer.classList.toggle("is-collapsed", state.drawerCollapsed);
     judgeDrawer.innerHTML = renderIdeJudgeDrawerInner(state, vm);
   }
+  applyIdeSplitLayout();
   mountOrSyncIdeEditor();
 }
 
@@ -2114,6 +2282,9 @@ async function handleLiveLogout() {
     state.live.entries = ["practice"];
   }
   clearLiveUserCaches();
+  state.authTab = "login";
+  state.authError = "";
+  state.authNotice = "";
   state.personaPopoverOpen = false;
   state.inspectedCell = null;
   if (["classroom", "create-assignment", "create-contest", "create-problem", "ops", "profile"].includes(state.view)) {
@@ -2344,7 +2515,7 @@ function copySampleText(btn, which) {
 // ─── Master Shell Render ─────────────────────────────────────────────────
 function render() {
   const viewer = getViewer();
-  const lvl = resolveUserLevel(viewer.publicSolved);
+  const lvl = resolveUserLevel(viewer.practiceScore);
   const probCount = getCatalogTotal();
   const contestCount = state.live.contests.length;
   const loadedAssignCounts = Object.values(state.live.assignmentsByClass || {}).reduce((acc, arr) => acc + (Array.isArray(arr) ? arr.length : 0), 0);
@@ -2441,7 +2612,7 @@ function render() {
     ? "登录 / 注册"
     : viewer.isTeacher
     ? "任课教师"
-    : `${lvl.name} · AC ${viewer.publicSolved}`;
+    : `${lvl.name} · ${viewer.practiceScore} 分`;
   footEl.innerHTML = `
     <button
       class="user-chip-btn"
@@ -2481,6 +2652,14 @@ function render() {
   };
   document.getElementById("topbar-crumb").textContent = crumbs[state.view] || "CodeNexus";
 
+  const prevActiveEl = document.activeElement;
+  const preserveInputId =
+    prevActiveEl && (prevActiveEl.id === "problem-search" || prevActiveEl.id === "lb-search")
+      ? prevActiveEl.id
+      : null;
+  const prevSelStart = preserveInputId ? prevActiveEl.selectionStart : null;
+  const prevSelEnd = preserveInputId ? prevActiveEl.selectionEnd : null;
+
   const mainEl = document.getElementById("app-main");
   mainEl.classList.toggle("is-ide", state.view === "ide");
 
@@ -2491,6 +2670,7 @@ function render() {
     } else {
       destroyIdeEditor();
       mainEl.innerHTML = renderIdeView(state, vm, viewCtx);
+      applyIdeSplitLayout();
       mountOrSyncIdeEditor();
     }
   } else {
@@ -2507,6 +2687,18 @@ function render() {
     else if (state.view === "create-problem") mainEl.innerHTML = renderCreateProblemView(state, viewCtx);
     else if (state.view === "ops") mainEl.innerHTML = renderOpsView(state, viewCtx);
     else if (state.view === "auth") mainEl.innerHTML = renderAuthView(state);
+  }
+
+  if (preserveInputId) {
+    const restored = document.getElementById(preserveInputId);
+    if (restored) {
+      restored.focus();
+      try {
+        if (prevSelStart !== null && prevSelEnd !== null) {
+          restored.setSelectionRange(prevSelStart, prevSelEnd);
+        }
+      } catch {}
+    }
   }
 
   document.getElementById("drawer-root").innerHTML = renderInspectorDrawer(state);
@@ -2626,6 +2818,30 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const lbTabBtn = e.target.closest("[data-lb-tab]");
+  if (lbTabBtn) {
+    state.lbTab = lbTabBtn.dataset.lbTab === "contests" ? "contests" : "practice";
+    state.live.rankingPrefNotice = "";
+    render();
+    if (state.lbTab === "contests") {
+      loadLiveContestRankings({ append: false });
+    } else {
+      loadLiveRankings({ append: false });
+    }
+    return;
+  }
+
+  const openContestRankBtn = e.target.closest("[data-open-contest-ranking]");
+  if (openContestRankBtn) {
+    state.lbTab = "contests";
+    state.view = "leaderboard";
+    state.mobileMenuOpen = false;
+    syncSidebarForView();
+    render();
+    loadLiveDataForCurrentView();
+    return;
+  }
+
   const lbTierBtn = e.target.closest("[data-lb-tier]");
   if (lbTierBtn) {
     state.lbTier = lbTierBtn.dataset.lbTier;
@@ -2637,6 +2853,28 @@ document.addEventListener("click", (e) => {
   if (lbTierToggle) {
     const nextTier = lbTierToggle.dataset.lbTierToggle;
     state.lbTier = state.lbTier === nextTier ? "all" : nextTier;
+    render();
+    return;
+  }
+
+  const lbContestTierBtn = e.target.closest("[data-lb-contest-tier]");
+  if (lbContestTierBtn) {
+    state.lbContestTier = lbContestTierBtn.dataset.lbContestTier;
+    render();
+    return;
+  }
+
+  const lbContestTierToggle = e.target.closest("[data-lb-contest-tier-toggle]");
+  if (lbContestTierToggle) {
+    const nextTier = lbContestTierToggle.dataset.lbContestTierToggle;
+    state.lbContestTier = state.lbContestTier === nextTier ? "all" : nextTier;
+    render();
+    return;
+  }
+
+  const selectContestRow = e.target.closest("[data-select-contest-player]");
+  if (selectContestRow) {
+    state.lbSelectedContestHandle = selectContestRow.dataset.selectContestPlayer;
     render();
     return;
   }
@@ -3210,6 +3448,10 @@ document.addEventListener("click", (e) => {
     state.lbSearch = "";
     state.lbTier = "all";
     render();
+  } else if (act === "reset-contest-lb") {
+    state.lbSearch = "";
+    state.lbContestTier = "all";
+    render();
   } else if (act === "close-inspector") {
     if (actionEl.classList.contains("drawer-scrim") && e.target !== actionEl) return;
     state.inspectedCell = null;
@@ -3220,6 +3462,8 @@ document.addEventListener("click", (e) => {
     loadLiveProblems({ append: true });
   } else if (act === "load-more-rankings") {
     loadLiveRankings({ append: true });
+  } else if (act === "load-more-contest-rankings") {
+    loadLiveContestRankings({ append: true });
   } else if (act === "load-more-contests") {
     loadLiveContests({ append: true });
   } else if (act === "load-more-submissions") {
@@ -3258,7 +3502,10 @@ document.addEventListener("click", (e) => {
         state.live.rankingDisplayName = res?.display_name ?? null;
         state.live.rankingPrefInput = state.live.rankingDisplayName || state.live.viewer.id;
         state.live.rankingPrefNotice = state.live.rankingDisplayName ? "已更新展示昵称" : "已隐藏排名";
-        return loadLiveRankings({ append: false, silent: true });
+        return Promise.all([
+          loadLiveRankings({ append: false, silent: true }),
+          loadLiveContestRankings({ append: false, silent: true }),
+        ]);
       })
       .catch((err) => { state.live.rankingPrefNotice = formatApiErr(err).message; })
       .finally(() => {
@@ -3357,10 +3604,8 @@ document.addEventListener("click", (e) => {
         render();
       });
   } else if (act === "save-problem-draft") {
-    const prevVis = state.problemForm.visibility;
-    state.problemForm.visibility = "draft";
+    forceDraftOnlySubmit = true;
     submitFormSafe(document.getElementById("form-create-problem"));
-    setTimeout(() => { state.problemForm.visibility = prevVis; }, 0);
   } else if (act === "load-refs") {
     const pid = state.authorRefPid.trim();
     const rev = state.authorRefRev.trim() || "v1";
@@ -3889,7 +4134,7 @@ document.addEventListener("submit", async (e) => {
     });
     try {
       f.error = "";
-      if (chosen.length === 1 && f.publishMode === "published") {
+      if (chosen.length === 1) {
         await API.createClassAssignment(f.classroomId, {
           assignment_id: slug,
           problem_id: chosen[0].problem_id,
@@ -3904,9 +4149,7 @@ document.addEventListener("submit", async (e) => {
           allow_late: Boolean(f.allowUpsolving),
           problems: chosen,
         });
-        if (f.publishMode === "published") {
-          await API.publishHomework(f.classroomId, slug);
-        }
+        await API.publishHomework(f.classroomId, slug);
         f.createdId = `hw:${slug}`;
       }
       await loadLiveClassItems(f.classroomId);
@@ -3919,7 +4162,10 @@ document.addEventListener("submit", async (e) => {
 
   if (e.target.id === "form-create-problem") {
     e.preventDefault();
+    const draftOnly = forceDraftOnlySubmit;
+    forceDraftOnlySubmit = false;
     const f = state.problemForm;
+    const targetVisibility = draftOnly ? "draft" : f.visibility;
     if (!f.title.trim()) {
       f.error = "请填写题目标题。";
       render();
@@ -3953,11 +4199,14 @@ document.addEventListener("submit", async (e) => {
       if (f.judgeMode !== "text" && f.judgeSource.trim()) {
         await API.setTeacherProblemDraftJudge(pid, rev, { mode: f.judgeMode, source: f.judgeSource });
       }
-      if (f.visibility !== "draft") {
-        const vis = f.visibility === "public" ? "public_now" : "scoped";
+      if (targetVisibility !== "draft") {
+        const vis = targetVisibility === "public" ? "public_now" : "scoped";
         await API.publishTeacherProblemDraft(pid, rev, { visibility: vis });
       }
       f.createdId = pid;
+      state.live.authorNotice = targetVisibility === "draft"
+        ? `已保存草稿 ${pid} (${rev})（未公开发布）。`
+        : `已发布题目 ${pid} (${rev})。`;
       await Promise.all([loadLiveTeacherProblems(), loadLiveProblems({ append: false, silent: true })]);
     } catch (err) {
       f.error = formatApiErr(err).message;
@@ -4009,7 +4258,9 @@ document.addEventListener("submit", async (e) => {
       syncSidebarForView();
     } catch (err) {
       const info = formatApiErr(err);
-      state.authError = info.message;
+      state.authError = state.authTab === "login" && err?.status === 401
+        ? "账号或密码错误，请检查后重试。"
+        : info.message;
       state.live.authRequestId = info.requestId;
     } finally {
       clearPasswordInputs();
@@ -4221,6 +4472,147 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+// ─── IDE Split Resizer (Horizontal Left/Right & Vertical Top/Bottom) ─────
+let activeSplitDrag = null;
+
+function stopSplitDrag() {
+  if (!activeSplitDrag) return;
+  const { handle, axis } = activeSplitDrag;
+  handle.classList.remove("is-dragging");
+  document.body.classList.remove(axis === "x" ? "is-resizing-x" : "is-resizing-y");
+  activeSplitDrag = null;
+  saveIdeSplitPreference();
+}
+
+document.addEventListener("pointerdown", (e) => {
+  if (e.button !== undefined && e.button !== 0) return;
+  const handle = e.target.closest("#ide-resizer-x, #ide-resizer-y");
+  if (!handle) return;
+  const axis = handle.id === "ide-resizer-x" ? "x" : "y";
+  const container = document.getElementById(axis === "x" ? "ide-split" : "ide-right-pane");
+  if (!container) return;
+  e.preventDefault();
+  const rect = container.getBoundingClientRect();
+  activeSplitDrag = {
+    axis,
+    handle,
+    pointerId: e.pointerId,
+    rect,
+    startClientX: e.clientX,
+    startClientY: e.clientY,
+  };
+  handle.classList.add("is-dragging");
+  document.body.classList.add(axis === "x" ? "is-resizing-x" : "is-resizing-y");
+  try {
+    if (typeof handle.setPointerCapture === "function") {
+      handle.setPointerCapture(e.pointerId);
+    }
+  } catch {}
+});
+
+window.addEventListener("pointermove", (e) => {
+  if (!activeSplitDrag) return;
+  const { axis, rect } = activeSplitDrag;
+  if (axis === "x") {
+    const totalW = rect.width;
+    if (totalW <= 0) return;
+    const rawLeft = e.clientX - rect.left - 5;
+    const minPct = Math.max(IDE_LEFT_MIN, (260 / totalW) * 100);
+    const maxPct = Math.min(IDE_LEFT_MAX, ((totalW - 310) / totalW) * 100);
+    const nextPct = clampNumber((rawLeft / totalW) * 100, minPct, Math.max(minPct, maxPct));
+    state.ideLeftPct = Math.round(nextPct * 10) / 10;
+    applyIdeSplitLayout();
+  } else {
+    const totalH = rect.height;
+    if (totalH <= 0) return;
+    const rawDrawerH = rect.bottom - e.clientY - 5;
+    const maxH = Math.max(IDE_DRAWER_MIN, Math.floor(totalH - IDE_EDITOR_MIN - 10));
+    if (state.drawerCollapsed && rawDrawerH >= IDE_DRAWER_MIN) {
+      state.drawerCollapsed = false;
+      const drawerBtn = document.querySelector('#ide-judge-drawer [data-action="toggle-drawer"]');
+      if (drawerBtn) {
+        drawerBtn.setAttribute("aria-expanded", "true");
+        const span = drawerBtn.querySelector("span");
+        if (span) span.textContent = "收起";
+      }
+    }
+    if (!state.drawerCollapsed) {
+      state.ideDrawerHeight = Math.round(clampNumber(rawDrawerH, IDE_DRAWER_MIN, maxH));
+      applyIdeSplitLayout();
+    }
+  }
+});
+
+window.addEventListener("pointerup", stopSplitDrag);
+window.addEventListener("pointercancel", stopSplitDrag);
+window.addEventListener("blur", stopSplitDrag);
+
+document.addEventListener("dblclick", (e) => {
+  const handle = e.target.closest("#ide-resizer-x, #ide-resizer-y");
+  if (!handle) return;
+  e.preventDefault();
+  if (handle.id === "ide-resizer-x") {
+    state.ideLeftPct = IDE_LEFT_DEFAULT;
+  } else {
+    state.drawerCollapsed = false;
+    state.ideDrawerHeight = IDE_DRAWER_DEFAULT;
+    updateIdeInPlace();
+    saveIdeSplitPreference();
+    return;
+  }
+  applyIdeSplitLayout();
+  saveIdeSplitPreference();
+});
+
+document.addEventListener("keydown", (e) => {
+  const handle = e.target.closest("#ide-resizer-x, #ide-resizer-y");
+  if (!handle) return;
+  if (handle.id === "ide-resizer-x") {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      state.ideLeftPct = clampNumber(state.ideLeftPct - 2, IDE_LEFT_MIN, IDE_LEFT_MAX);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      state.ideLeftPct = clampNumber(state.ideLeftPct + 2, IDE_LEFT_MIN, IDE_LEFT_MAX);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      state.ideLeftPct = IDE_LEFT_DEFAULT;
+    } else {
+      return;
+    }
+    applyIdeSplitLayout();
+    saveIdeSplitPreference();
+  } else {
+    const maxH = getMaxIdeDrawerHeight();
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.drawerCollapsed = false;
+      state.ideDrawerHeight = clampNumber(state.ideDrawerHeight + 24, IDE_DRAWER_MIN, maxH);
+      updateIdeInPlace();
+      saveIdeSplitPreference();
+      return;
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.ideDrawerHeight = clampNumber(state.ideDrawerHeight - 24, IDE_DRAWER_MIN, maxH);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      state.drawerCollapsed = false;
+      state.ideDrawerHeight = IDE_DRAWER_DEFAULT;
+      updateIdeInPlace();
+      saveIdeSplitPreference();
+      return;
+    } else {
+      return;
+    }
+    applyIdeSplitLayout();
+    saveIdeSplitPreference();
+  }
+});
+
+window.addEventListener("resize", () => {
+  if (state.view === "ide") applyIdeSplitLayout();
+});
+
 window.addEventListener("hashchange", () => {
   readUrlState();
   syncSidebarForView();
@@ -4254,6 +4646,7 @@ document.addEventListener("drop", (e) => {
 // ─── Boot (Real Backend Only — Zero Mock Fallback) ───────────────────────
 async function boot() {
   loadSidebarPreference();
+  loadIdeSplitPreference();
   readUrlState();
   syncSidebarForView();
 

@@ -8,17 +8,25 @@ const PRACTICE_RANKINGS_SQL: &str = r#"WITH distinct_solves AS (
     JOIN public.codenexus_v2_accounts a ON a.id=n.account_id AND a.enabled
     JOIN public.codenexus_v2_practice_evidence e ON e.owner=n.account_id AND e.solved
 ), scores AS (
-    SELECT d.account_id, d.display_name, count(*) AS solved
+    SELECT d.account_id, d.display_name,
+           count(*) AS solved,
+           COALESCE(SUM(CASE c.difficulty
+               WHEN 'introductory' THEN 1
+               WHEN 'basic' THEN 2
+               WHEN 'intermediate' THEN 5
+               WHEN 'advanced' THEN 10
+               WHEN 'challenge' THEN 20
+               WHEN 'elite' THEN 35
+               WHEN 'extreme' THEN 50
+               ELSE 0
+           END), 0)::bigint AS score
     FROM distinct_solves d
-    WHERE EXISTS (
-        SELECT 1 FROM public.codenexus_v2_visible_catalog c
-        WHERE c.problem_id=d.problem_id
-    )
+    JOIN public.codenexus_v2_visible_catalog c ON c.problem_id=d.problem_id
     GROUP BY d.account_id, d.display_name
 )
-SELECT rank() OVER (ORDER BY solved DESC) AS rank, display_name, solved
+SELECT rank() OVER (ORDER BY score DESC, solved DESC) AS rank, display_name, score, solved
 FROM scores
-ORDER BY solved DESC, display_name COLLATE "C", account_id COLLATE "C"
+ORDER BY score DESC, solved DESC, display_name COLLATE "C", account_id COLLATE "C"
 LIMIT $2 OFFSET $1"#;
 
 const RANKING_PREFERENCES_SQL: &str =
@@ -28,6 +36,7 @@ const RANKING_PREFERENCES_SQL: &str =
 pub struct PracticeRankingEntry {
     pub rank: i64,
     pub display_name: String,
+    pub score: i64,
     pub solved: i64,
 }
 
@@ -58,6 +67,7 @@ impl Store {
             .map(|row| PracticeRankingEntry {
                 rank: row.get("rank"),
                 display_name: row.get("display_name"),
+                score: row.get("score"),
                 solved: row.get("solved"),
             })
             .collect();

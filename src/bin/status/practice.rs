@@ -12,7 +12,7 @@ use codenexus_core::{
     runtime::store::{PracticeInput, PracticeReceipt, Registration, MAX_PRACTICE_BATCH},
 };
 use codenexus_core::{
-    progression::user_level,
+    progression::{practice_score_from_difficulty_keys, user_level},
     runtime::{
         store::{CatalogFilter, HistoryCursor, Store},
         Result,
@@ -191,9 +191,23 @@ impl Action {
                 };
                 let by_difficulty = store.public_solved_by_difficulty(&viewer)?;
                 let solved = usize::try_from(by_difficulty.values().sum::<i64>())?;
-                let level = user_level(solved);
-                json!({"user_id": viewer.id(), "public_solved": solved, "level": level.name,
-                    "color": level.color, "remaining_to_next": level.remaining_to_next, "solved_by_difficulty": by_difficulty})
+                let practice_score = practice_score_from_difficulty_keys(&by_difficulty);
+                let level = user_level(usize::try_from(practice_score).unwrap_or(usize::MAX));
+                let contest = store.personal_contest_rating(&viewer).ok();
+                json!({
+                    "user_id": viewer.id(),
+                    "public_solved": solved,
+                    "practice_score": practice_score,
+                    "level": level.name,
+                    "color": level.color,
+                    "remaining_to_next": level.remaining_to_next,
+                    "solved_by_difficulty": by_difficulty,
+                    "contest_rating": contest.as_ref().and_then(|c| c.rating),
+                    "contest_max_rating": contest.as_ref().and_then(|c| c.max_rating),
+                    "contests_rated": contest.as_ref().map(|c| c.contests_rated).unwrap_or(0),
+                    "contest_last_delta": contest.as_ref().and_then(|c| c.last_delta),
+                    "contest_tier": contest.as_ref().and_then(|c| c.tier),
+                })
             }
             Self::History { limit, before } => {
                 let Some(viewer) = principal else {

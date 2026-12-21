@@ -4,9 +4,12 @@ import {
   DIFFICULTIES,
   DIFF_ORDER,
   USER_LEVELS,
+  CONTEST_TIERS,
   VERDICTS,
   ICONS,
   resolveUserLevel,
+  resolveContestTier,
+  formatRatingDelta,
   renderBrandLogo,
   escapeHtml,
   safeHref,
@@ -17,6 +20,7 @@ import {
   renderVerdictBadge,
   renderContestStatusBadge,
   renderUserLevel,
+  renderContestTier,
   renderStatePanel,
 } from "./data.js";
 
@@ -32,7 +36,7 @@ function renderOfflineBanner(state) {
 // ─── View 0: Home ────────────────────────────────────────────────────────
 export function renderHomeView(state, ctx) {
   const viewer = ctx.getViewer();
-  const lvl = resolveUserLevel(viewer.publicSolved);
+  const lvl = resolveUserLevel(viewer.practiceScore);
   const learners = ctx.getSortedLearners();
   const topFive = learners.slice(0, 5);
   const problems = state.live.problems;
@@ -217,8 +221,9 @@ export function renderHomeView(state, ctx) {
       </section>
     `;
   } else if (viewer.canSubmit) {
-    const promoPct = lvl.next ? Math.min(100, Math.round((viewer.publicSolved / lvl.next) * 100)) : 100;
+    const promoPct = lvl.next ? Math.min(100, Math.round((viewer.practiceScore / lvl.next) * 100)) : 100;
     const nextTier = lvl.next ? USER_LEVELS.find((u) => u.tier === lvl.tier + 1) : null;
+    const cTier = viewer.contestRating !== null ? resolveContestTier(viewer.contestRating) : null;
     const myRankIdx = learners.findIndex((e) => e.handle === viewer.handle || e.name === state.live.rankingDisplayName);
     railPanel1Html = `
       <section class="home-panel" aria-label="个人成长">
@@ -229,16 +234,17 @@ export function renderHomeView(state, ctx) {
         <div class="home-panel__body">
           <div class="lb-inspector__stats lb-inspector__stats--three">
             <div class="lb-stat">
-              <span class="lb-stat__label">公开排名</span>
+              <span class="lb-stat__label">练习排名</span>
               <span class="lb-stat__value">${myRankIdx >= 0 ? `#${learners[myRankIdx].rank}` : "—"}</span>
             </div>
             <div class="lb-stat">
-              <span class="lb-stat__label">公开 AC</span>
-              <span class="lb-stat__value">${viewer.publicSolved}</span>
+              <span class="lb-stat__label">练习积分</span>
+              <span class="lb-stat__value">${viewer.practiceScore}</span>
             </div>
             <div class="lb-stat">
-              <span class="lb-stat__label">距下一档</span>
-              <span class="lb-stat__value">${lvl.next ? lvl.remaining : "MAX"}</span>
+              <span class="lb-stat__label">比赛 Rating</span>
+              <span class="lb-stat__value">${viewer.contestRating !== null ? viewer.contestRating : "—"}</span>
+              ${cTier ? `<span class="lb-stat__sub ctier--${cTier.tier}">${escapeHtml(cTier.name)}</span>` : ""}
             </div>
           </div>
           ${
@@ -246,8 +252,8 @@ export function renderHomeView(state, ctx) {
               ? `
             <div class="lb-inspector__promo">
               <div class="lb-inspector__promo-row">
-                <span>晋级 ${escapeHtml(nextTier.name)}</span>
-                <span class="cell-code">${viewer.publicSolved} / ${lvl.next}</span>
+                <span>晋级 ${escapeHtml(nextTier.name)} · 差 ${Math.max(0, lvl.next - viewer.practiceScore)} 分</span>
+                <span class="cell-code">${viewer.practiceScore} / ${lvl.next} 分</span>
               </div>
               <div class="meter-track" role="progressbar" aria-valuenow="${promoPct}" aria-valuemin="0" aria-valuemax="100" aria-label="等级晋级进度">
                 <div class="meter-fill" style="width: ${promoPct}%;"></div>
@@ -278,8 +284,8 @@ export function renderHomeView(state, ctx) {
                 (entry) => `
               <button class="home-top-row" type="button" data-open-learner="${escapeHtml(entry.handle)}">
                 <span class="rank-num ${entry.rank <= 3 ? "is-top" : ""}">#${entry.rank}</span>
-                ${renderUserLevel(entry.name, entry.publicSolved)}
-                <span class="home-top-row__ac">${entry.publicSolved}</span>
+                ${renderUserLevel(entry.name, entry.score)}
+                <span class="home-top-row__ac" title="通过 ${entry.publicSolved} 题">${entry.score} 分</span>
               </button>
             `
               )
@@ -402,6 +408,11 @@ export function renderProblemsView(state, ctx) {
             <option value="AC" ${state.statusFilter === "AC" ? "selected" : ""}>已通过</option>
           </select>
         `
+            : ""
+        }
+        ${
+          state.difficulty !== "all" || state.tagFilter !== "all" || state.statusFilter !== "all" || state.search.trim()
+            ? `<button class="btn btn--quiet btn--sm" type="button" data-action="reset-filters">重置筛选</button>`
             : ""
         }
       </div>
@@ -626,26 +637,24 @@ export function renderIdeLeftPaneInner(state, vm) {
               <tr>
                 <th>提交编号</th>
                 <th>判定</th>
-                <th>来源</th>
                 <th class="num">得分</th>
-                <th class="num">接收时间</th>
+                <th class="num">时间</th>
               </tr>
             </thead>
             <tbody>
               ${
                 problemSubs.length === 0
-                  ? `<tr><td colspan="5">暂无提交记录。</td></tr>`
+                  ? `<tr><td colspan="4">暂无提交记录。</td></tr>`
                   : problemSubs
                       .map(
                         (s) => `
                   <tr class="${s.id === activeJudge?.id ? "is-highlighted" : ""}">
                     <td class="cell-code">
-                      <button class="score-btn" type="button" data-select-judge="${escapeHtml(s.id)}" title="${escapeHtml(s.id)}">${escapeHtml(shortId(s.id))}</button>
+                      <button class="score-btn" type="button" data-select-judge="${escapeHtml(s.id)}" title="${escapeHtml(`${s.id} · ${s.context}`)}">${escapeHtml(shortId(s.id, 10, 5))}</button>
                     </td>
                     <td>${renderVerdictBadge(s.verdict)}</td>
-                    <td>${escapeHtml(s.context)}</td>
                     <td class="num cell-code">${s.score !== null && s.score !== undefined ? `${s.score}` : "—"}</td>
-                    <td class="num cell-code">${escapeHtml(String(s.receivedAt).slice(5))}</td>
+                    <td class="num cell-code">${escapeHtml(String(s.receivedAt).slice(5, 16))}</td>
                   </tr>
                 `
                       )
@@ -814,9 +823,20 @@ export function renderIdeJudgeDrawerInner(state, vm) {
       ${
         state.isJudging
           ? `
-        <div class="skeleton-stack" role="status" aria-live="polite">
+        <div role="status" aria-live="polite">
           <p class="page-head__sub">${escapeHtml(activeJudge?.note || "评测运行中…")}</p>
-          <div class="skeleton-row"></div>
+          ${
+            activeJudge?.id
+              ? `
+            <dl class="kv-list" style="margin-top: var(--space-sm);">
+              <div><dt>题目版本</dt><dd class="cell-code">${escapeHtml(activeJudge.version || "v1")}</dd></div>
+              <div><dt>语言 / 来源</dt><dd>${escapeHtml(activeJudge.language || "—")} · ${escapeHtml(activeJudge.context || "公开练习")}</dd></div>
+              <div><dt>接收时间</dt><dd class="cell-code">${escapeHtml(activeJudge.receivedAt || "—")}</dd></div>
+              <div><dt>当前状态</dt><dd>${renderVerdictBadge(activeJudge.verdict || "QUEUED")}</dd></div>
+            </dl>
+          `
+              : ""
+          }
         </div>
       `
           : activeJudge && !activeJudge.error
@@ -876,15 +896,30 @@ export function renderIdeJudgeDrawerInner(state, vm) {
 }
 
 export function renderIdeView(state, vm, ctx) {
+  const leftPct = Math.round((Number(state.ideLeftPct) || 46) * 10) / 10;
+  const drawerH = Math.round(Number(state.ideDrawerHeight) || 210);
   return `
     <div id="ide-context-slot">${renderIdeContextBannerHtml(state, vm)}</div>
 
-    <div class="ide-split">
+    <div class="ide-split" id="ide-split" style="--ide-left-pct: ${leftPct}%;">
       <section class="ide-left" id="ide-left-pane" aria-label="题面与提交记录">
         ${renderIdeLeftPaneInner(state, vm)}
       </section>
 
-      <section class="ide-right" aria-label="代码编辑器与评测面板">
+      <div
+        class="ide-resizer ide-resizer--x"
+        id="ide-resizer-x"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="左右拖动调整题面与代码区宽度，双击复位"
+        aria-valuemin="25"
+        aria-valuemax="68"
+        aria-valuenow="${Math.round(leftPct)}"
+        tabindex="0"
+        title="拖动调整左右宽度，双击复位"
+      ></div>
+
+      <section class="ide-right" id="ide-right-pane" aria-label="代码编辑器与评测面板">
         <div class="ide-editor-card">
           <div class="editor-bar" id="ide-editor-bar">
             ${renderIdeEditorBarInner(state, vm, ctx)}
@@ -892,7 +927,25 @@ export function renderIdeView(state, vm, ctx) {
           <div class="ide-editor-mount" id="ide-editor-mount"></div>
         </div>
 
-        <section class="judge-drawer ${state.drawerCollapsed ? "is-collapsed" : ""}" id="ide-judge-drawer" aria-label="评测详情">
+        <div
+          class="ide-resizer ide-resizer--y"
+          id="ide-resizer-y"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="上下拖动调整代码区与评测区高度，双击复位"
+          aria-valuemin="96"
+          aria-valuemax="560"
+          aria-valuenow="${drawerH}"
+          tabindex="0"
+          title="拖动调整上下高度，双击复位"
+        ></div>
+
+        <section
+          class="judge-drawer ${state.drawerCollapsed ? "is-collapsed" : ""}"
+          id="ide-judge-drawer"
+          aria-label="评测详情"
+          style="${state.drawerCollapsed ? "" : `height: ${drawerH}px;`}"
+        >
           ${renderIdeJudgeDrawerInner(state, vm)}
         </section>
       </section>
@@ -900,9 +953,234 @@ export function renderIdeView(state, vm, ctx) {
   `;
 }
 
-// ─── View 3: Leaderboard ─────────────────────────────────────────────────
+// ─── View 3: Leaderboard (Dual Tab: Weighted Practice Score + Independent Contest Elo Ranking) ─
 export function renderLeaderboardView(state, ctx) {
   const viewer = ctx.getViewer();
+  const lbTab = state.lbTab === "contests" ? "contests" : "practice";
+  const myMatchName = state.live.rankingDisplayName || viewer.handle;
+
+  const prefControlsHtml = `
+    <div style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+      <label class="visually-hidden" for="lb-pref-input">榜单展示昵称</label>
+      <input id="lb-pref-input" class="field-input" type="text" style="width: 156px; min-height: 32px;" value="${escapeHtml(state.live.rankingPrefInput || state.live.rankingDisplayName || viewer.handle)}" placeholder="展示昵称">
+      <button class="btn btn--sm" type="button" data-action="save-ranking-pref" ${state.live.rankingPrefBusy ? "disabled" : ""}>保存昵称</button>
+      ${state.live.rankingDisplayName ? `<button class="btn btn--quiet btn--sm" type="button" data-action="hide-ranking-pref" ${state.live.rankingPrefBusy ? "disabled" : ""}>隐藏</button>` : ""}
+    </div>
+  `;
+
+  const tabSwitcherHtml = `
+    <div class="tablist" role="tablist" aria-label="排行榜切换">
+      <button class="tab" type="button" role="tab" aria-selected="${lbTab === "practice"}" data-lb-tab="practice">公开练习榜</button>
+      <button class="tab" type="button" role="tab" aria-selected="${lbTab === "contests"}" data-lb-tab="contests">比赛 Ranking</button>
+    </div>
+  `;
+
+  if (lbTab === "contests") {
+    const players = ctx.getSortedContestPlayers();
+    const tierCounts = Object.fromEntries(CONTEST_TIERS.map((t) => [String(t.tier), 0]));
+    for (const p of players) {
+      tierCounts[String(p.tier.tier)] = (tierCounts[String(p.tier.tier)] || 0) + 1;
+    }
+
+    const q = state.lbSearch.trim().toLowerCase();
+    const filtered = players.filter((entry) => {
+      if (q && !entry.name.toLowerCase().includes(q)) return false;
+      if (state.lbContestTier !== "all" && String(entry.tier.tier) !== state.lbContestTier) return false;
+      return true;
+    });
+
+    const myRow = viewer.canSubmit ? players.findIndex((e) => e.name === myMatchName) : -1;
+    const defaultHandle = myRow >= 0 ? players[myRow].handle : players[0]?.handle || null;
+    const selected =
+      filtered.find((e) => e.handle === state.lbSelectedContestHandle) ||
+      (!state.lbSelectedContestHandle && defaultHandle ? filtered.find((e) => e.handle === defaultHandle) : null) ||
+      filtered[0] ||
+      null;
+    const maxTierCount = Math.max(...Object.values(tierCounts), 1);
+
+    const contestRankBarHtml =
+      viewer.canSubmit && !viewer.isTeacher
+        ? `
+        <div class="rank-bar" aria-label="我的比赛 Ranking 设置">
+          <div class="rank-bar__self">
+            <span class="rank-bar__pos">${myRow >= 0 ? `我的名次 #${players[myRow].rank}` : viewer.contestsRated > 0 ? "已定级（未公开）" : "未定级"}</span>
+            ${
+              viewer.contestRating !== null
+                ? `${renderContestTier(myMatchName, viewer.contestRating)} <span class="rank-bar__meta">Rating ${viewer.contestRating} · ${viewer.contestsRated} 场</span>`
+                : `<span class="rank-bar__meta">参加至少 2 人的正式比赛并结算后生成 Rating</span>`
+            }
+            ${state.live.rankingPrefNotice ? `<span class="rank-bar__rule">${escapeHtml(state.live.rankingPrefNotice)}</span>` : ""}
+          </div>
+          ${prefControlsHtml}
+        </div>
+      `
+        : "";
+
+    return `
+      <header class="page-head">
+        <div class="page-head__title">
+          <h1>排名</h1>
+          <p class="page-head__sub">比赛 Ranking 按已结束且解榜的正式比赛独立结算（Elo Rating），与公开练习积分相互隔离</p>
+        </div>
+        <div class="page-head__actions">
+          <button class="btn btn--primary" type="button" data-nav="contests">进入竞赛</button>
+        </div>
+      </header>
+
+      ${renderOfflineBanner(state) || renderApiBanner(state.live.contestRankingsError)}
+      ${tabSwitcherHtml}
+
+      <div class="diff-strip" role="group" aria-label="按赛场段位筛选">
+        <button class="diff-chip" type="button" data-lb-contest-tier="all" aria-pressed="${state.lbContestTier === "all"}">
+          <span class="diff-chip__bar" aria-hidden="true"></span>
+          <span class="diff-chip__label">全部</span>
+          <span class="diff-chip__count">${players.length}</span>
+        </button>
+        ${CONTEST_TIERS.map(
+          (t) => `
+          <button class="diff-chip ${t.cls}" type="button" data-lb-contest-tier="${t.tier}" aria-pressed="${state.lbContestTier === String(t.tier)}">
+            <span class="diff-chip__bar" aria-hidden="true"></span>
+            <span class="diff-chip__label">${escapeHtml(t.name)}</span>
+            <span class="diff-chip__count">${tierCounts[String(t.tier)] || 0}</span>
+          </button>
+        `
+        ).join("")}
+      </div>
+
+      <div class="toolbar" role="search" aria-label="比赛 Ranking 搜索">
+        <label class="visually-hidden" for="lb-search">搜索选手昵称</label>
+        <input id="lb-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.lbSearch)}" placeholder="搜索展示昵称">
+        ${state.lbSearch.trim() || state.lbContestTier !== "all" ? `<button class="btn btn--quiet btn--sm" type="button" data-action="reset-contest-lb">重置筛选</button>` : ""}
+        <span class="toolbar__meta">${filtered.length} / ${players.length}</span>
+      </div>
+
+      ${contestRankBarHtml}
+
+      ${
+        state.live.contestRankingsLoading && players.length === 0
+          ? `<section class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div></section>`
+          : `
+        <div class="lb-layout">
+          <div class="lb-main">
+            ${
+              filtered.length === 0
+                ? renderStatePanel({
+                    title: players.length === 0 ? "暂无比赛 Ranking 记录" : "无匹配选手",
+                    description: players.length === 0 ? "已结束且解榜的正式比赛（至少 2 人参赛）将自动结算 Elo Rating。" : "请调整搜索词或段位筛选。",
+                    actionsHtml: players.length > 0 ? `<button class="btn" type="button" data-action="reset-contest-lb">清空筛选</button>` : "",
+                  })
+                : `
+              <div class="table-wrap">
+                <table class="data-table lb-table">
+                  <thead>
+                    <tr>
+                      <th>排名</th>
+                      <th>选手</th>
+                      <th class="num">Rating</th>
+                      <th class="num hide-sm">峰值</th>
+                      <th class="num hide-sm">最近变动</th>
+                      <th class="num">场次</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${filtered
+                      .map((entry) => {
+                        const isSelected = selected && entry.handle === selected.handle;
+                        const isSelf = viewer.canSubmit && entry.name === myMatchName;
+                        const rowCls = isSelected ? "is-selected" : isSelf ? "is-highlighted" : "";
+                        return `
+                        <tr class="${rowCls}" data-select-contest-player="${escapeHtml(entry.handle)}">
+                          <td><span class="rank-num ${entry.rank <= 3 ? "is-top" : ""}">#${entry.rank}</span></td>
+                          <td>${renderContestTier(entry.name, entry.rating)}</td>
+                          <td class="num rank-num">${entry.rating}</td>
+                          <td class="num cell-code hide-sm">${entry.maxRating}</td>
+                          <td class="num hide-sm">${formatRatingDelta(entry.lastDelta)}</td>
+                          <td class="num cell-code">${entry.contestsRated}</td>
+                        </tr>
+                      `;
+                      })
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+              ${
+                state.live.contestRankingsNextOffset !== null
+                  ? `
+                <div class="pager-bar">
+                  <span class="pager-bar__meta">已加载 ${players.length} 人</span>
+                  <button class="btn btn--sm" type="button" data-action="load-more-contest-rankings" ${state.live.contestRankingsLoading ? "disabled" : ""}>${state.live.contestRankingsLoading ? "加载中…" : "加载更多"}</button>
+                </div>
+              `
+                  : ""
+              }
+            `
+            }
+          </div>
+
+          <aside class="lb-rail" aria-label="赛场选手速览与段位分布">
+            ${
+              selected
+                ? `
+              <section class="lb-inspector" aria-label="赛场选手速览">
+                <div class="lb-inspector__card">
+                  <div class="lb-inspector__head">
+                    <div class="lb-inspector__top">
+                      <span class="lb-inspector__rank">#${selected.rank}</span>
+                      <span class="lb-inspector__tier">${escapeHtml(selected.tier.name)}</span>
+                    </div>
+                    <h2 class="lb-inspector__name ${selected.tier.cls}">${escapeHtml(selected.name)}</h2>
+                  </div>
+
+                  <div class="lb-inspector__stats">
+                    <div class="lb-stat">
+                      <span class="lb-stat__label">当前 Rating</span>
+                      <span class="lb-stat__value">${selected.rating}</span>
+                    </div>
+                    <div class="lb-stat">
+                      <span class="lb-stat__label">历史峰值</span>
+                      <span class="lb-stat__value">${selected.maxRating}</span>
+                    </div>
+                    <div class="lb-stat">
+                      <span class="lb-stat__label">最近变动</span>
+                      <span class="lb-stat__value">${formatRatingDelta(selected.lastDelta)}</span>
+                    </div>
+                    <div class="lb-stat">
+                      <span class="lb-stat__label">已结算场次</span>
+                      <span class="lb-stat__value">${selected.contestsRated}</span>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            `
+                : ""
+            }
+
+            <section class="lb-ladder" aria-label="全站赛场段位分布">
+              <div class="lb-section-title">全站赛场段位分布</div>
+              <div class="lb-ladder__list">
+                ${CONTEST_TIERS.map((t) => {
+                  const count = tierCounts[String(t.tier)] || 0;
+                  const pct = Math.round((count / maxTierCount) * 100);
+                  const pressed = state.lbContestTier === String(t.tier);
+                  return `
+                    <button class="lb-ladder__row ${t.cls}" type="button" data-lb-contest-tier-toggle="${t.tier}" aria-pressed="${pressed}">
+                      <span class="lb-ladder__bar" aria-hidden="true"></span>
+                      <span class="lb-ladder__name">${escapeHtml(t.name)}</span>
+                      <span class="lb-ladder__req">${escapeHtml(t.range)}</span>
+                      <span class="lb-ladder__track" aria-hidden="true"><span class="lb-ladder__fill" style="width: ${pct}%;"></span></span>
+                      <span class="lb-ladder__count">${count}</span>
+                    </button>
+                  `;
+                }).join("")}
+              </div>
+            </section>
+          </aside>
+        </div>
+      `
+      }
+    `;
+  }
+
   const learners = ctx.getSortedLearners();
   const tierCounts = Object.fromEntries(USER_LEVELS.map((u) => [String(u.tier), 0]));
   for (const e of learners) {
@@ -916,7 +1194,6 @@ export function renderLeaderboardView(state, ctx) {
     return true;
   });
 
-  const myMatchName = state.live.rankingDisplayName || viewer.handle;
   const myRow = viewer.canSubmit ? learners.findIndex((e) => e.name === myMatchName) : -1;
   const defaultHandle = myRow >= 0 ? learners[myRow].handle : learners[0]?.handle || null;
   const selected =
@@ -929,7 +1206,7 @@ export function renderLeaderboardView(state, ctx) {
     ? USER_LEVELS.find((u) => u.tier === selected.level.tier + 1)
     : null;
   const promoPct = selected && selected.level.next
-    ? Math.min(100, Math.round((selected.publicSolved / selected.level.next) * 100))
+    ? Math.min(100, Math.round((selected.score / selected.level.next) * 100))
     : 100;
   const maxTierCount = Math.max(...Object.values(tierCounts), 1);
 
@@ -939,16 +1216,11 @@ export function renderLeaderboardView(state, ctx) {
       <div class="rank-bar" aria-label="我的公开排名设置">
         <div class="rank-bar__self">
           <span class="rank-bar__pos">${myRow >= 0 ? `我的排名 #${learners[myRow].rank}` : "暂未上榜"}</span>
-          ${renderUserLevel(viewer.username, viewer.publicSolved)}
-          <span class="rank-bar__meta">AC ${viewer.publicSolved}</span>
+          ${renderUserLevel(viewer.username, viewer.practiceScore)}
+          <span class="rank-bar__meta">${viewer.practiceScore} 分 · AC ${viewer.publicSolved}</span>
           ${state.live.rankingPrefNotice ? `<span class="rank-bar__rule">${escapeHtml(state.live.rankingPrefNotice)}</span>` : ""}
         </div>
-        <div style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;">
-          <label class="visually-hidden" for="lb-pref-input">榜单展示昵称</label>
-          <input id="lb-pref-input" class="field-input" type="text" style="width: 156px; min-height: 32px;" value="${escapeHtml(state.live.rankingPrefInput || state.live.rankingDisplayName || viewer.handle)}" placeholder="展示昵称">
-          <button class="btn btn--sm" type="button" data-action="save-ranking-pref" ${state.live.rankingPrefBusy ? "disabled" : ""}>保存昵称</button>
-          ${state.live.rankingDisplayName ? `<button class="btn btn--quiet btn--sm" type="button" data-action="hide-ranking-pref" ${state.live.rankingPrefBusy ? "disabled" : ""}>隐藏</button>` : ""}
-        </div>
+        ${prefControlsHtml}
       </div>
     `
       : "";
@@ -957,6 +1229,7 @@ export function renderLeaderboardView(state, ctx) {
     <header class="page-head">
       <div class="page-head__title">
         <h1>排名</h1>
+        <p class="page-head__sub">公开练习榜按各难度加分累加积分排名，比赛 Ranking 独立结算</p>
       </div>
       <div class="page-head__actions">
         <button class="btn btn--primary" type="button" data-nav="problems">去刷题</button>
@@ -964,8 +1237,19 @@ export function renderLeaderboardView(state, ctx) {
     </header>
 
     ${renderOfflineBanner(state) || renderApiBanner(state.live.rankingsError)}
+    ${tabSwitcherHtml}
 
-    <div class="diff-strip" role="group" aria-label="按等级筛选">
+    <div class="scoring-strip" aria-label="公开题目难度加分规则">
+      <span class="scoring-strip__label">难度分值</span>
+      ${DIFF_ORDER.filter((k) => DIFFICULTIES[k].points > 0)
+        .map((k) => {
+          const d = DIFFICULTIES[k];
+          return `<span class="scoring-pill ${d.cls}"><span class="scoring-pill__bar" aria-hidden="true"></span><span>${escapeHtml(d.label)}</span><span class="scoring-pill__pts">+${d.points}</span></span>`;
+        })
+        .join("")}
+    </div>
+
+    <div class="diff-strip" role="group" aria-label="按积分等级筛选">
       <button class="diff-chip" type="button" data-lb-tier="all" aria-pressed="${state.lbTier === "all"}">
         <span class="diff-chip__bar" aria-hidden="true"></span>
         <span class="diff-chip__label">全部</span>
@@ -985,6 +1269,7 @@ export function renderLeaderboardView(state, ctx) {
     <div class="toolbar" role="search" aria-label="排名筛选">
       <label class="visually-hidden" for="lb-search">搜索展示昵称</label>
       <input id="lb-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.lbSearch)}" placeholder="搜索展示昵称">
+      ${state.lbSearch.trim() || state.lbTier !== "all" ? `<button class="btn btn--quiet btn--sm" type="button" data-action="reset-lb">重置筛选</button>` : ""}
       <span class="toolbar__meta">${filtered.length} / ${learners.length}</span>
     </div>
 
@@ -1000,7 +1285,7 @@ export function renderLeaderboardView(state, ctx) {
             filtered.length === 0
               ? renderStatePanel({
                   title: learners.length === 0 ? "暂无上榜学习者" : "无匹配选手",
-                  description: learners.length === 0 ? "通过公开题并设置展示昵称后即可上榜。" : "请调整搜索词或等级筛选。",
+                  description: learners.length === 0 ? "通过公开题并设置展示昵称后即可按难度积分上榜。" : "请调整搜索词或等级筛选。",
                   actionsHtml: learners.length > 0 ? `<button class="btn" type="button" data-action="reset-lb">清空筛选</button>` : "",
                 })
               : `
@@ -1010,6 +1295,7 @@ export function renderLeaderboardView(state, ctx) {
                   <tr>
                     <th>排名</th>
                     <th>选手</th>
+                    <th class="num">练习积分</th>
                     <th class="num">公开 AC</th>
                   </tr>
                 </thead>
@@ -1022,8 +1308,9 @@ export function renderLeaderboardView(state, ctx) {
                       return `
                       <tr class="${rowCls}" data-select-learner="${escapeHtml(entry.handle)}">
                         <td><span class="rank-num ${entry.rank <= 3 ? "is-top" : ""}">#${entry.rank}</span></td>
-                        <td>${renderUserLevel(entry.name, entry.publicSolved)}</td>
-                        <td class="num rank-num">${entry.publicSolved}</td>
+                        <td>${renderUserLevel(entry.name, entry.score)}</td>
+                        <td class="num rank-num">${entry.score}</td>
+                        <td class="num cell-code">${entry.publicSolved}</td>
                       </tr>
                     `;
                     })
@@ -1059,7 +1346,11 @@ export function renderLeaderboardView(state, ctx) {
                   <h2 class="lb-inspector__name ${selected.level.cls}">${escapeHtml(selected.name)}</h2>
                 </div>
 
-                <div class="lb-inspector__stats">
+                <div class="lb-inspector__stats lb-inspector__stats--three">
+                  <div class="lb-stat">
+                    <span class="lb-stat__label">练习积分</span>
+                    <span class="lb-stat__value">${selected.score}</span>
+                  </div>
                   <div class="lb-stat">
                     <span class="lb-stat__label">公开 AC</span>
                     <span class="lb-stat__value">${selected.publicSolved}</span>
@@ -1076,7 +1367,7 @@ export function renderLeaderboardView(state, ctx) {
                   <div class="lb-inspector__promo">
                     <div class="lb-inspector__promo-row">
                       <span>晋级 ${escapeHtml(nextLevel.name)}</span>
-                      <span class="cell-code">${selected.publicSolved} / ${selected.level.next}</span>
+                      <span class="cell-code">${selected.score} / ${selected.level.next} 分</span>
                     </div>
                     <div class="meter-track" role="progressbar" aria-valuenow="${promoPct}" aria-valuemin="0" aria-valuemax="100" aria-label="晋级进度">
                       <div class="meter-fill" style="width: ${promoPct}%;"></div>
@@ -1091,8 +1382,8 @@ export function renderLeaderboardView(state, ctx) {
               : ""
           }
 
-          <section class="lb-ladder" aria-label="全站等级分布">
-            <div class="lb-section-title">全站等级分布</div>
+          <section class="lb-ladder" aria-label="全站积分等级分布">
+            <div class="lb-section-title">全站积分等级分布</div>
             <div class="lb-ladder__list">
               ${USER_LEVELS.map((u) => {
                 const count = tierCounts[String(u.tier)] || 0;
@@ -1186,11 +1477,20 @@ export function renderProfileView(state, ctx) {
 
   const profile = state.live.profile;
   const publicSolved = profile?.public_solved ?? 0;
-  const lvl = resolveUserLevel(publicSolved);
+  const practiceScore = profile?.practice_score ?? 0;
+  const lvl = resolveUserLevel(practiceScore);
+  const nextTier = lvl.next ? USER_LEVELS.find((u) => u.tier === lvl.tier + 1) : null;
   const remaining = profile && profile.remaining_to_next !== undefined
     ? profile.remaining_to_next
     : (lvl.next ? lvl.remaining : null);
-  const progressPct = lvl.next ? Math.min(100, Math.round((publicSolved / lvl.next) * 100)) : 100;
+  const progressPct = lvl.next ? Math.min(100, Math.round((practiceScore / lvl.next) * 100)) : 100;
+  const myContest = state.live.myContestRating;
+  const contestRating = myContest?.rating ?? profile?.contest_rating ?? null;
+  const contestTierInfo = contestRating !== null ? resolveContestTier(contestRating) : null;
+  const contestMaxRating = myContest?.max_rating ?? profile?.contest_max_rating ?? null;
+  const contestsRated = myContest?.contests_rated ?? profile?.contests_rated ?? 0;
+  const contestLastDelta = myContest?.last_delta ?? profile?.contest_last_delta ?? null;
+  const contestHistory = Array.isArray(myContest?.history) ? myContest.history : [];
 
   const breakdown = DIFF_ORDER.map((key) => ({ key, count: profile?.solved_by_difficulty?.[key] ?? 0 }));
   const maxBar = Math.max(...breakdown.map((b) => b.count), 1);
@@ -1210,7 +1510,7 @@ export function renderProfileView(state, ctx) {
   return `
     <header class="page-head">
       <div class="page-head__title">
-        <h1>${renderUserLevel(viewer.username, publicSolved)}</h1>
+        <h1>${renderUserLevel(viewer.username, practiceScore)}</h1>
         <p class="page-head__sub">@${escapeHtml(viewer.handle)}${viewer.classLabel ? ` · ${escapeHtml(viewer.classLabel)}` : ""}</p>
       </div>
       <div class="page-head__actions">
@@ -1283,7 +1583,7 @@ export function renderProfileView(state, ctx) {
                 <button class="btn btn--sm" type="button" data-action="delete-list" data-list-key="${escapeHtml(activeList.key)}">删除题单</button>
               </div>
               <div class="tray__card">
-                <div class="form-grid">
+                <div class="list-controls-stack">
                   <form id="form-rename-list" class="form-field" novalidate>
                     <label for="rename-list-title">重命名题单</label>
                     <div style="display: flex; gap: 6px;">
@@ -1310,8 +1610,7 @@ export function renderProfileView(state, ctx) {
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>题号</th>
-                    <th>题目名称</th>
+                    <th>题目</th>
                     <th class="hide-sm">难度</th>
                     <th class="num">操作</th>
                   </tr>
@@ -1319,16 +1618,20 @@ export function renderProfileView(state, ctx) {
                 <tbody>
                   ${
                     activeListProblems.length === 0
-                      ? `<tr><td colspan="4">当前题单尚未收录题目。</td></tr>`
+                      ? `<tr><td colspan="3">当前题单尚未收录题目。</td></tr>`
                       : activeListProblems
                           .map(
                             (p) => `
                         <tr>
-                          <td class="cell-code">${escapeHtml(p.id)}</td>
-                          <td><a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(p.id)}`)}" data-open-problem="${escapeHtml(p.id)}" data-context="public">${escapeHtml(p.title)}</a></td>
+                          <td>
+                            <a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(p.id)}`)}" data-open-problem="${escapeHtml(p.id)}" data-context="public">
+                              <span class="cell-code">${escapeHtml(p.id)}</span>
+                              <span class="problem-title-sub">${escapeHtml(p.title)}</span>
+                            </a>
+                          </td>
                           <td class="hide-sm">${renderDifficultyBadge(p.difficulty)}</td>
                           <td class="num">
-                            <span style="display: inline-flex; gap: 4px;">
+                            <span class="action-group-nowrap">
                               <button class="btn btn--quiet btn--sm" type="button" data-open-problem="${escapeHtml(p.id)}" data-context="public">做题</button>
                               <button class="btn btn--quiet btn--sm" type="button" data-remove-list-problem="${escapeHtml(p.id)}" data-list-key="${escapeHtml(activeList.key)}">移出</button>
                             </span>
@@ -1409,12 +1712,12 @@ export function renderProfileView(state, ctx) {
         : `
       <section class="profile-band">
         <div class="tray">
-          <div class="tray__head"><h2 class="tray__title">公开练习等级</h2></div>
+          <div class="tray__head"><h2 class="tray__title">公开练习积分与等级</h2></div>
           <div class="tray__card">
             <div class="stat-strip stat-strip--three">
               <div class="stat-cell">
-                <span class="stat-cell__label">当前等级</span>
-                <span class="stat-cell__value">${escapeHtml(lvl.name)}</span>
+                <span class="stat-cell__label">练习积分</span>
+                <span class="stat-cell__value" id="profile-practice-score">${practiceScore}</span>
               </div>
               <div class="stat-cell">
                 <span class="stat-cell__label">公开 AC</span>
@@ -1422,37 +1725,118 @@ export function renderProfileView(state, ctx) {
               </div>
               <div class="stat-cell">
                 <span class="stat-cell__label">距下一档</span>
-                <span class="stat-cell__value">${remaining !== null ? `${remaining}` : "MAX"}</span>
+                <span class="stat-cell__value">${remaining !== null ? `${remaining} 分` : "MAX"}</span>
               </div>
             </div>
             <div class="level-meter">
+              <div class="lb-inspector__promo-row">
+                <span>${nextTier ? `晋级 ${escapeHtml(nextTier.name)}${remaining !== null ? ` · 差 ${remaining} 分` : ""}` : `已达最高等级「${escapeHtml(lvl.name)}」`}</span>
+                <span class="cell-code">${lvl.next ? `${practiceScore} / ${lvl.next} 分` : `${practiceScore} 分`}</span>
+              </div>
               <div class="meter-track" role="progressbar" aria-valuenow="${progressPct}" aria-valuemin="0" aria-valuemax="100" aria-label="等级进度">
                 <div class="meter-fill" style="width: ${progressPct}%;"></div>
               </div>
             </div>
+            <div class="profile-ladder" aria-label="练习积分等级梯度">
+              ${USER_LEVELS.map(
+                (tier) => `
+                  <div class="profile-ladder__item lvl--${tier.tier} ${tier.tier === lvl.tier ? "is-current" : ""}">
+                    <span class="profile-ladder__name"><span class="profile-ladder__dot" aria-hidden="true"></span>${escapeHtml(tier.name)}</span>
+                    <span class="cell-code">${tier.min}+</span>
+                  </div>
+                `
+              ).join("")}
+            </div>
+            <p class="profile-ladder__note">仅公开题库首次 AC 按难度计入练习积分；课堂作业与比赛提交独立结算，不混入练习积分。</p>
           </div>
         </div>
 
         <div class="tray">
-          <div class="tray__head"><h2 class="tray__title">难度通过分布</h2></div>
+          <div class="tray__head"><h2 class="tray__title">难度通过与积分分布</h2></div>
           <div class="tray__card">
             <div class="diff-bars">
               ${breakdown
                 .map((b) => {
                   const d = DIFFICULTIES[b.key];
                   const pct = Math.round((b.count / maxBar) * 100);
+                  const pts = b.count * d.points;
                   return `
                     <div class="diff-bar-row ${d.cls}">
                       ${renderDifficultyBadge(b.key)}
                       <div class="diff-bar-row__track">
                         <div class="diff-bar-row__fill" style="width: ${pct}%;"></div>
                       </div>
-                      <span class="num cell-code">${b.count}</span>
+                      <span class="num cell-code diff-bar-row__val">${b.count} 题${pts > 0 ? ` · +${pts}` : ""}</span>
                     </div>
                   `;
                 })
                 .join("")}
             </div>
+          </div>
+        </div>
+      </section>
+
+      <section aria-label="比赛 Ranking" style="margin-bottom: var(--space-lg);">
+        <div class="tray">
+          <div class="tray__head">
+            <h2 class="tray__title">比赛 Ranking（独立 Elo 结算）${contestTierInfo ? ` <span class="user-level ctier--${contestTierInfo.tier}"><span class="user-level__name">${escapeHtml(contestTierInfo.name)}</span></span>` : ""}</h2>
+            <button class="btn btn--quiet btn--sm" type="button" data-open-contest-ranking="1">查看比赛总榜</button>
+          </div>
+          <div class="tray__card">
+            <div class="stat-strip">
+              <div class="stat-cell">
+                <span class="stat-cell__label">当前 Rating</span>
+                <span class="stat-cell__value">${contestRating !== null ? contestRating : "未定级"}</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-cell__label">历史峰值</span>
+                <span class="stat-cell__value">${contestMaxRating !== null ? contestMaxRating : "—"}</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-cell__label">最近变动</span>
+                <span class="stat-cell__value">${formatRatingDelta(contestLastDelta)}</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-cell__label">已结算场次</span>
+                <span class="stat-cell__value">${contestsRated}</span>
+              </div>
+            </div>
+            ${
+              contestHistory.length > 0
+                ? `
+              <div class="table-wrap" style="margin-top: var(--space-md);">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>比赛</th>
+                      <th class="hide-sm">赛制</th>
+                      <th class="num">名次</th>
+                      <th class="num">Rating 变化</th>
+                      <th class="num">涨跌</th>
+                      <th class="num hide-sm">表现分</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${contestHistory
+                      .map(
+                        (h) => `
+                      <tr>
+                        <td><a class="problem-link" href="${safeHref(`#view=contest-room&contest=${encodeURIComponent(h.contest_id)}`)}" data-open-contest="${escapeHtml(h.contest_id)}">${escapeHtml(h.title || h.contest_id)}</a></td>
+                        <td class="cell-code hide-sm">${escapeHtml(h.format || "ACM")}</td>
+                        <td class="num rank-num">#${h.rank}</td>
+                        <td class="num cell-code">${h.rating_before} → ${h.rating_after}</td>
+                        <td class="num">${formatRatingDelta(h.delta)}</td>
+                        <td class="num cell-code hide-sm">${h.performance}</td>
+                      </tr>
+                    `
+                      )
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+            `
+                : ""
+            }
           </div>
         </div>
       </section>
