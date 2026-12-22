@@ -21,7 +21,7 @@ use codenexus_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{browser, WebState};
+use super::{api_errors::ErrorCode, browser, WebState};
 
 const MAX_JSON: usize = 2 * 1024 * 1024;
 type HttpResult<T> = std::result::Result<T, StatusCode>;
@@ -257,21 +257,54 @@ impl Action {
                 let Some(error_kind) = error.downcast_ref::<SchoolRosterError>() else {
                     return Err(error);
                 };
-                let status = match error_kind {
-                    SchoolRosterError::AccessDenied => StatusCode::FORBIDDEN,
-                    SchoolRosterError::Publication(RosterError::MissingSource) => {
-                        StatusCode::NOT_FOUND
-                    }
-                    SchoolRosterError::Publication(
-                        RosterError::PublishedConflict
-                        | RosterError::TransitionRequired
-                        | RosterError::StudentInAnotherGrade(_),
-                    ) => StatusCode::CONFLICT,
-                    SchoolRosterError::InvalidMembers | SchoolRosterError::Publication(_) => {
-                        StatusCode::BAD_REQUEST
-                    }
+                let (status, code) = match error_kind {
+                    SchoolRosterError::AccessDenied => (StatusCode::FORBIDDEN, None),
+                    SchoolRosterError::Publication(RosterError::MissingSource) => (
+                        StatusCode::NOT_FOUND,
+                        Some(ErrorCode("roster_source_missing")),
+                    ),
+                    SchoolRosterError::Publication(RosterError::PublishedConflict) => (
+                        StatusCode::CONFLICT,
+                        Some(ErrorCode("roster_already_published")),
+                    ),
+                    SchoolRosterError::Publication(RosterError::TransitionRequired) => (
+                        StatusCode::CONFLICT,
+                        Some(ErrorCode("roster_transition_required")),
+                    ),
+                    SchoolRosterError::Publication(RosterError::StudentInAnotherGrade(_)) => (
+                        StatusCode::CONFLICT,
+                        Some(ErrorCode("roster_student_in_other_grade")),
+                    ),
+                    SchoolRosterError::Publication(RosterError::InvalidClassLabel(_)) => (
+                        StatusCode::BAD_REQUEST,
+                        Some(ErrorCode("roster_invalid_class_label")),
+                    ),
+                    SchoolRosterError::Publication(RosterError::InvalidTransition) => (
+                        StatusCode::BAD_REQUEST,
+                        Some(ErrorCode("roster_invalid_transition")),
+                    ),
+                    SchoolRosterError::Publication(RosterError::DuplicateStudent(_)) => (
+                        StatusCode::BAD_REQUEST,
+                        Some(ErrorCode("roster_duplicate_student")),
+                    ),
+                    SchoolRosterError::Publication(RosterError::DuplicateClass(_)) => (
+                        StatusCode::BAD_REQUEST,
+                        Some(ErrorCode("roster_duplicate_class")),
+                    ),
+                    SchoolRosterError::InvalidMembers => (
+                        StatusCode::BAD_REQUEST,
+                        Some(ErrorCode("roster_invalid_members")),
+                    ),
+                    SchoolRosterError::Publication(_) => (
+                        StatusCode::BAD_REQUEST,
+                        Some(ErrorCode("roster_validation_failed")),
+                    ),
                 };
-                status.into_response()
+                let mut resp = status.into_response();
+                if let Some(c) = code {
+                    resp.extensions_mut().insert(c);
+                }
+                resp
             }
         })
     }

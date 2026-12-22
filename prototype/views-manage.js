@@ -5,6 +5,7 @@ import {
   ICONS,
   escapeHtml,
   safeHref,
+  formatLangLabel,
   formatBytesSize,
   shortId,
   formatTimeRange,
@@ -193,7 +194,11 @@ export function renderContestRoomView(state, ctx) {
   const sb = state.live.contestScoreboard;
   const rows = sb?.rows || [];
   const isIoi = contest.format === "IOI";
-  const mySubs = state.live.submissions.filter((s) => s.context === "竞赛");
+  const mySubs = state.live.submissions.filter(
+    (s) => s.rawContext === "contest" && (!s.contestId || s.contestId === contest.id)
+  );
+  const clarList = state.live.contestClarifications || [];
+  const clarForm = state.clarForm || { problemId: "", question: "", isAnnouncement: false, busy: false, error: null };
 
   return `
     <header class="page-head">
@@ -204,8 +209,10 @@ export function renderContestRoomView(state, ctx) {
       <div class="page-head__actions">
         <button class="btn" type="button" data-nav="contests">竞赛列表</button>
         ${
-          contest.isOrganizer && contest.frozen
-            ? `<button class="btn" type="button" data-action="unfreeze-contest" data-contest-id="${escapeHtml(contest.id)}">解除封榜</button>`
+          contest.isOrganizer && contest.canUnfreeze
+            ? `<button class="btn btn--primary" type="button" data-action="unfreeze-contest" data-contest-id="${escapeHtml(contest.id)}">解除封榜</button>`
+            : contest.isOrganizer && contest.frozen
+            ? `<button class="btn" type="button" disabled title="比赛结束后方可解除封榜">封榜中（赛后可解封）</button>`
             : ""
         }
         ${
@@ -217,11 +224,19 @@ export function renderContestRoomView(state, ctx) {
     </header>
 
     ${renderApiBanner(state.live.contestRoomError)}
+    ${state.live.contestRoomNotice ? renderApiBanner(state.live.contestRoomNotice, "ok") : ""}
 
     <div class="scope-bar" role="region" aria-label="赛事信息">
       <div class="scope-field">
         <label>状态</label>
-        <div class="scope-value">${renderContestStatusBadge(contest.status, contest.statusLabel)}</div>
+        <div class="scope-value">
+          ${renderContestStatusBadge(contest.status, contest.statusLabel)}
+          ${
+            contest.status === "running" || contest.status === "frozen" || contest.status === "upcoming"
+              ? `<span class="contest-countdown" data-countdown-starts="${contest.startsAt || 0}" data-countdown-ends="${contest.endsAt || 0}" data-countdown-freeze="${contest.freezeAt || 0}">计算中…</span>`
+              : ""
+          }
+        </div>
       </div>
       <div class="scope-field">
         <label>比赛时间</label>
@@ -236,6 +251,7 @@ export function renderContestRoomView(state, ctx) {
     <div class="tablist" role="tablist" aria-label="比赛内视图">
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "problems"}" data-ctab="problems">赛题 <span class="tab__count">${probs.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "scoreboard"}" data-ctab="scoreboard">${sb?.frozen ? "榜单（封榜中）" : "榜单"} <span class="tab__count">${rows.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "clarifications"}" data-ctab="clarifications">公告与答疑 <span class="tab__count">${clarList.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "submissions"}" data-ctab="submissions">我的提交 <span class="tab__count">${mySubs.length}</span></button>
       ${
         contest.isOrganizer
@@ -277,6 +293,88 @@ export function renderContestRoomView(state, ctx) {
         </table>
       </div>
     `
+        : state.contestTab === "clarifications"
+        ? `
+      <div class="clar-stack" aria-label="赛中公告与答疑">
+        ${
+          contest.isOrganizer || contest.isRegistered
+            ? `
+          <form id="form-contest-clar" class="form-section" novalidate>
+            <div class="form-section__card">
+              <div class="form-grid">
+                <div class="form-field">
+                  <label for="clar-problem">关联题目（可选）</label>
+                  <select id="clar-problem" class="field-select">
+                    <option value="">全局赛事</option>
+                    ${probs.map((p) => `<option value="${escapeHtml(p.problemId)}" ${clarForm.problemId === p.problemId ? "selected" : ""}>${escapeHtml(p.letter)}. ${escapeHtml(p.problemId)}</option>`).join("")}
+                  </select>
+                </div>
+                ${
+                  contest.isOrganizer
+                    ? `
+                  <div class="form-field">
+                    <label for="clar-type">发布方式</label>
+                    <select id="clar-type" class="field-select">
+                      <option value="announcement" ${clarForm.isAnnouncement !== false ? "selected" : ""}>全员赛事公告</option>
+                      <option value="question" ${clarForm.isAnnouncement === false ? "selected" : ""}>普通答疑记录</option>
+                    </select>
+                  </div>
+                `
+                    : ""
+                }
+                <div class="form-field form-field--full">
+                  <label for="clar-question">${contest.isOrganizer ? "公告或说明内容" : "向出题人提问"}</label>
+                  <textarea id="clar-question" class="field-textarea" rows="3" placeholder="${contest.isOrganizer ? "输入赛中澄清或数据说明，发布后所有参赛者立即可见…" : "请清晰描述题面歧义或样例疑问…"}">${escapeHtml(clarForm.question || "")}</textarea>
+                </div>
+              </div>
+              ${clarForm.error ? renderApiBanner(clarForm.error, "error") : ""}
+              <div class="form-actions" style="margin-top: 0;">
+                <button class="btn btn--primary btn--sm" type="submit" ${clarForm.busy ? "disabled" : ""}>${clarForm.busy ? "提交中…" : contest.isOrganizer ? "发布公告" : "提交提问"}</button>
+              </div>
+            </div>
+          </form>
+        `
+            : ""
+        }
+
+        ${
+          clarList.length === 0
+            ? renderStatePanel({ title: "暂无公告与答疑", description: "开赛后赛事公告及公开答疑将显示在此处。" })
+            : clarList
+                .map(
+                  (c) => `
+              <article class="clar-card ${c.is_announcement ? "clar-card--ann" : ""}">
+                <div class="clar-card__head">
+                  <div style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+                    <span class="rule-badge ${c.is_announcement ? "verdict--ac" : c.answer ? "verdict--partial" : "verdict--none"}">${c.is_announcement ? "官方公告" : c.answer ? "已回复" : "待回复"}</span>
+                    ${c.problem_id ? `<code class="inline-code-pill">${escapeHtml(c.problem_id)}</code>` : ""}
+                    <span>${escapeHtml(c.author_id)}</span>
+                  </div>
+                  <span class="cell-code">${escapeHtml(API.formatUnixTime(c.created_at, { includeYear: false, includeSeconds: true }))}</span>
+                </div>
+                <div style="font-size: var(--text-sm); color: var(--color-ink); white-space: pre-wrap;">${escapeHtml(c.question)}</div>
+                ${
+                  c.answer
+                    ? `<div class="clar-card__answer"><strong>回复（${escapeHtml(c.answered_by || "组织者")} · ${c.is_public ? "公开" : "仅提问者可见"}）：</strong>${escapeHtml(c.answer)}</div>`
+                    : contest.isOrganizer && !c.is_announcement
+                    ? `
+                  <form class="clar-reply-form" data-reply-clar="${c.id}" data-contest-id="${escapeHtml(contest.id)}" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+                    <input class="field-input" type="text" name="answer" style="flex: 1; min-width: 180px;" placeholder="输入回复内容…">
+                    <label style="display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-xs); color: var(--color-ink-2);">
+                      <input type="checkbox" name="is_public" checked> 公开答复
+                    </label>
+                    <button class="btn btn--sm btn--primary" type="submit">回复</button>
+                  </form>
+                `
+                    : ""
+                }
+              </article>
+            `
+                )
+                .join("")
+        }
+      </div>
+    `
         : state.contestTab === "scoreboard"
         ? rows.length === 0
           ? renderStatePanel({ title: "暂无榜单记录", description: "开赛并产生有效提交后自动更新。" })
@@ -289,7 +387,7 @@ export function renderContestRoomView(state, ctx) {
                 <th>选手</th>
                 <th class="num">${isIoi ? "总分" : "过题"}</th>
                 <th class="num">${isIoi ? "基点" : "罚时"}</th>
-                ${isIoi ? probs.map((p) => `<th class="num hide-sm">${escapeHtml(p.letter)}</th>`).join("") : ""}
+                ${probs.map((p) => `<th class="sb-cell" title="${escapeHtml(p.problemId)}">${escapeHtml(p.letter)}</th>`).join("")}
               </tr>
             </thead>
             <tbody>
@@ -297,13 +395,33 @@ export function renderContestRoomView(state, ctx) {
                 .map((r, i) => {
                   const totalScore = isIoi ? API.formatBasisPoints(r.total_basis_points) : r.solved;
                   const pScores = r.problem_basis_points || {};
+                  const pResults = r.problem_results || {};
+                  const cellsHtml = probs
+                    .map((p) => {
+                      if (isIoi) {
+                        const bp = pScores[p.problemId];
+                        if (bp == null) return `<td class="sb-cell">—</td>`;
+                        const pts = API.formatBasisPoints(bp);
+                        const cls = bp >= 10000 ? "sb-cell__badge--ac" : bp > 0 ? "sb-cell__badge--partial" : "sb-cell__badge--wa";
+                        return `<td class="sb-cell"><span class="sb-cell__badge ${cls}">${pts}</span></td>`;
+                      }
+                      const res = pResults[p.problemId];
+                      if (!res) return `<td class="sb-cell">—</td>`;
+                      if (res.solved) {
+                        const tries = res.wrong_attempts > 0 ? `+${res.wrong_attempts}` : "+";
+                        const mins = res.solve_minutes != null ? `${Math.max(0, res.solve_minutes)}m` : "";
+                        return `<td class="sb-cell"><span class="sb-cell__badge sb-cell__badge--ac"><span>${tries}</span>${mins ? `<span class="sb-cell__sub">${mins}</span>` : ""}</span></td>`;
+                      }
+                      return `<td class="sb-cell"><span class="sb-cell__badge sb-cell__badge--wa">-${res.wrong_attempts || 1}</span></td>`;
+                    })
+                    .join("");
                   return `
                   <tr>
                     <td class="rank-num">#${r.rank ?? i + 1}</td>
                     <td>${escapeHtml(r.learner_id)}</td>
                     <td class="num rank-num">${totalScore ?? 0}</td>
                     <td class="num cell-code">${isIoi ? (r.total_basis_points ?? 0) : (r.penalty_minutes ?? 0)}</td>
-                    ${isIoi ? probs.map((p) => `<td class="num cell-code hide-sm">${API.formatBasisPoints(pScores[p.problemId]) ?? "—"}</td>`).join("") : ""}
+                    ${cellsHtml}
                   </tr>
                 `;
                 })
@@ -770,7 +888,7 @@ export function renderCreateProblemView(state, ctx) {
     <header class="page-head">
       <div class="page-head__title"><h1>出题与版本管理</h1></div>
       <div class="page-head__actions">
-        <button class="btn" type="button" data-open-api-keys="1">AI 密钥与 MCP</button>
+        <button class="btn" type="button" data-open-api-keys="1">API 密钥</button>
         <button class="btn" type="button" data-nav="problems">公开题库</button>
       </div>
     </header>
@@ -1148,18 +1266,19 @@ function renderProblemDraftTab(state, f, teacherProbs) {
   return `
     <div class="form-layout">
       <form id="form-create-problem" class="form-stack" novalidate>
-        <section class="ai-assist-tray" aria-label="AI 辅助生成题目草稿">
-          <div class="tray__head" style="padding: 2px 6px;">
-            <h2 class="tray__title">AI 辅助出题</h2>
-            <span class="ai-status-pill ${aiReady ? "is-ready" : ""}">
-              ${aiReady ? `已就绪 · ${escapeHtml(aiStatus.model || "OpenAI Compatible")}` : "未配置模型（CODENEXUS_AI_ENDPOINT）"}
-            </span>
-          </div>
-          <div class="ai-assist-card">
+        ${
+          aiReady
+            ? `
+        <details class="subtle-helper" ${aiForm.expanded || aiForm.busy || aiForm.notice || aiForm.error ? "open" : ""}>
+          <summary class="subtle-helper__summary" data-action="toggle-draft-helper">
+            <span>辅助起草（按知识点预填题面与样例结构，默认折叠）</span>
+            <span class="cell-code">${aiForm.busy ? "处理中…" : "展开 / 收起"}</span>
+          </summary>
+          <div class="subtle-helper__body">
             <div class="form-grid">
               <div class="form-field form-field--full">
                 <label for="ai-draft-topic">知识点 / 题目构想</label>
-                <input id="ai-draft-topic" class="field-input" type="text" value="${escapeHtml(aiForm.topic)}" placeholder="例如：区间前缀和与二分查找结合的入门练习题">
+                <input id="ai-draft-topic" class="field-input" type="text" value="${escapeHtml(aiForm.topic)}" placeholder="例如：区间前缀和与二分查找结合的练习题">
               </div>
               <div class="form-field">
                 <label for="ai-draft-diff">目标难度</label>
@@ -1177,24 +1296,27 @@ function renderProblemDraftTab(state, f, teacherProbs) {
                 </div>
               </div>
               <div class="form-field form-field--full">
-                <label for="ai-draft-extra">补充要求（可选）</label>
+                <label for="ai-draft-extra">补充约束（可选）</label>
                 <input id="ai-draft-extra" class="field-input" type="text" value="${escapeHtml(aiForm.extra)}" placeholder="例如：数据范围 1e5，附 Python3 参考解">
               </div>
             </div>
             ${aiForm.error ? renderApiBanner(aiForm.error, "error") : ""}
             ${aiForm.notice ? renderApiBanner(aiForm.notice, "ok") : ""}
             <div class="form-actions" style="margin-top: 0;">
-              <button class="btn btn--primary" type="button" id="btn-ai-generate-draft" data-action="ai-generate-draft" ${aiForm.busy ? 'aria-busy="true" disabled' : ""}>
-                ${aiForm.busy ? "AI 生成中…" : "AI 生成题目草稿并回填"}
+              <button class="btn" type="button" id="btn-ai-generate-draft" data-action="ai-generate-draft" ${aiForm.busy ? 'aria-busy="true" disabled' : ""}>
+                ${aiForm.busy ? "生成中…" : "生成初稿并回填"}
               </button>
               ${
                 aiForm.refSolution
-                  ? `<button class="btn btn--quiet btn--sm" type="button" data-copy-text="${escapeHtml(aiForm.refSolution)}">复制生成参考解 (${escapeHtml(aiForm.refLang || "code")})</button>`
+                  ? `<button class="btn btn--quiet btn--sm" type="button" data-copy-text="${escapeHtml(aiForm.refSolution)}">复制参考解 (${escapeHtml(aiForm.refLang || "code")})</button>`
                   : ""
               }
             </div>
           </div>
-        </section>
+        </details>
+        `
+            : ""
+        }
 
         <section class="form-section">
           <div class="tray__head"><h2 class="tray__title">基本信息与限制</h2></div>
@@ -1400,16 +1522,28 @@ export function renderSchoolRosterPanelHtml(state) {
   const rf = state.rosterForm;
   const snap = rf.snapshot;
   const isPromote = rf.mode === "promote";
+  const isRegroup = rf.mode === "regroup";
+  const srcYear = Number(rf.academicYear) || 2026;
+  const srcGrade = Number(rf.grade) || 10;
+  const modeGuide = isRegroup
+    ? `分班重组将基于「${srcYear} 学年 高一(10)」生成「${srcYear + 1} 学年 高二(11)」，班号须使用 A/B 字母+数字（如 A1、B1），并涵盖原年级全部学生。`
+    : isPromote
+    ? `升年级指派将基于「${srcYear} 学年 高二(11)」生成「${srcYear + 1} 学年 高三(12)」，沿用原班号并指派新学年任课教师。`
+    : `初始化高一(10)名册，班号请使用数字（如 1、2）。`;
 
   return `
     <section class="form-section" aria-label="校级学年名册管理">
       <div class="tray__head">
         <h2 class="tray__title">校级学年名册管理</h2>
-        <button class="btn btn--sm" type="button" data-action="load-roster" ${rf.busy ? "disabled" : ""}>查询名册</button>
+        <div style="display: inline-flex; gap: 6px;">
+          ${snap ? `<button class="btn btn--quiet btn--sm" type="button" data-action="prefill-roster-rows">按当前名册填充编辑行</button>` : ""}
+          <button class="btn btn--sm" type="button" data-action="load-roster" ${rf.busy ? "disabled" : ""}>查询名册</button>
+        </div>
       </div>
       <div class="form-section__card">
         ${renderApiBanner(rf.error)}
         ${rf.notice ? renderApiBanner(rf.notice, "ok") : ""}
+        <p class="page-head__sub" style="margin-bottom: 4px;">${escapeHtml(modeGuide)}</p>
 
         <div class="form-grid">
           <div class="form-field">
@@ -1417,23 +1551,23 @@ export function renderSchoolRosterPanelHtml(state) {
             <input id="roster-school" class="field-input" type="text" value="${escapeHtml(rf.schoolId)}" placeholder="输入学校 ID">
           </div>
           <div class="form-field">
-            <label for="roster-year">学年</label>
+            <label for="roster-year">${isRegroup || isPromote ? "源学年" : "学年"}</label>
             <input id="roster-year" class="field-input" type="number" min="2020" max="2040" value="${rf.academicYear}">
           </div>
           <div class="form-field">
-            <label for="roster-grade">年级</label>
+            <label for="roster-grade">${isRegroup || isPromote ? "源年级" : "年级"}</label>
             <select id="roster-grade" class="field-select">
-              <option value="10" ${Number(rf.grade) === 10 ? "selected" : ""}>高一 (10)</option>
-              <option value="11" ${Number(rf.grade) === 11 ? "selected" : ""}>高二 (11)</option>
-              <option value="12" ${Number(rf.grade) === 12 ? "selected" : ""}>高三 (12)</option>
+              <option value="10" ${srcGrade === 10 ? "selected" : ""}>高一 (10)</option>
+              <option value="11" ${srcGrade === 11 ? "selected" : ""}>高二 (11)</option>
+              <option value="12" ${srcGrade === 12 ? "selected" : ""}>高三 (12)</option>
             </select>
           </div>
           <div class="form-field">
             <label for="roster-mode">操作类型</label>
             <select id="roster-mode" class="field-select">
-              <option value="initialize" ${rf.mode === "initialize" ? "selected" : ""}>初始化高一数字班</option>
-              <option value="regroup" ${rf.mode === "regroup" ? "selected" : ""}>分班重组 (A/B 班)</option>
-              <option value="promote" ${rf.mode === "promote" ? "selected" : ""}>升年级指派教师</option>
+              <option value="initialize" ${rf.mode === "initialize" ? "selected" : ""}>初始化高一数字班 (10)</option>
+              <option value="regroup" ${isRegroup ? "selected" : ""}>分班重组 (高一 10 → 高二 11 A/B 班)</option>
+              <option value="promote" ${isPromote ? "selected" : ""}>升年级指派教师 (高二 11 → 高三 12)</option>
             </select>
           </div>
         </div>
@@ -1448,13 +1582,14 @@ export function renderSchoolRosterPanelHtml(state) {
                   <th>班级 ID</th>
                   <th>班号</th>
                   <th>任课教师</th>
-                  <th class="num">学生人数</th>
+                  <th>学生名单</th>
+                  <th class="num">人数</th>
                 </tr>
               </thead>
               <tbody>
                 ${
                   (snap.classes || []).length === 0
-                    ? `<tr><td colspan="4">该学年年级尚无已登记班级。</td></tr>`
+                    ? `<tr><td colspan="5">该学年年级尚无已登记班级。</td></tr>`
                     : (snap.classes || [])
                         .map(
                           (c) => `
@@ -1462,6 +1597,7 @@ export function renderSchoolRosterPanelHtml(state) {
                         <td class="cell-code">${escapeHtml(c.class_id || "—")}</td>
                         <td class="cell-code">${escapeHtml(c.label)}</td>
                         <td class="cell-code">${escapeHtml((c.teachers || []).join(", ") || "—")}</td>
+                        <td class="roster-students-list">${escapeHtml((c.students || []).join(", ") || "—")}</td>
                         <td class="num cell-code">${(c.students || []).length}</td>
                       </tr>
                     `
@@ -1476,7 +1612,7 @@ export function renderSchoolRosterPanelHtml(state) {
         }
 
         <div class="ai-action-row">
-          <h3>${isPromote ? "目标班号与任课教师" : "班级名册（逗号分隔账号）"}</h3>
+          <h3>${isPromote ? "高三目标班号与任课教师" : isRegroup ? "高二 A/B 分班配置（逗号分隔账号）" : "班级名册（逗号分隔账号）"}</h3>
           <button class="btn btn--sm" type="button" data-action="add-roster-row">+ 添加班级行</button>
         </div>
 
@@ -1487,7 +1623,7 @@ export function renderSchoolRosterPanelHtml(state) {
             <div class="roster-row">
               <div class="form-field">
                 <label for="rr-label-${idx}">班号</label>
-                <input id="rr-label-${idx}" class="field-input" type="text" data-roster-label="${idx}" value="${escapeHtml(row.label)}" placeholder="${Number(rf.grade) === 10 ? "如 1" : "如 A1"}">
+                <input id="rr-label-${idx}" class="field-input" type="text" data-roster-label="${idx}" value="${escapeHtml(row.label)}" placeholder="${isRegroup || isPromote ? "如 A1、B1" : "如 1、2"}">
               </div>
               ${
                 !isPromote
@@ -1561,14 +1697,18 @@ export function renderClassroomView(state, ctx) {
 
   const modelStatusLabel = {
     not_requested: "尚未生成",
-    disabled: "未配置模型",
+    disabled: "暂未启用",
     no_evidence: "暂无证据",
     available: "已生成",
     failed: "调用失败",
   };
   const modelStatus = ana?.model?.status || "not_requested";
-  const csvUrl = activeItem && activeItem.kind === "single"
-    ? API.getAssignmentReportCsvUrl(cls.class_id, activeItem.id)
+  const csvUrl = activeItem
+    ? activeItem.kind === "single"
+      ? API.getAssignmentReportCsvUrl(cls.class_id, activeItem.id)
+      : activeItem.published
+      ? API.getHomeworkReportCsvUrl(cls.class_id, activeItem.homeworkId)
+      : null
     : null;
 
   const learners = rep?.learners || [];
@@ -1798,10 +1938,12 @@ export function renderClassroomView(state, ctx) {
             `
                 : `<p class="page-head__sub">${
                     modelStatus === "disabled"
-                      ? "当前后端未启用 AI 分析模型，仅展示上方聚合标签统计。"
+                      ? "当前未开启学情参考服务，仅展示上方聚合标签统计。"
+                      : modelStatus === "no_evidence"
+                      ? "当前班级的有效作答与重试样本尚不足，待更多学生提交后即可生成针对性教学参考。"
                       : modelStatus === "failed"
-                      ? `模型调用失败（${escapeHtml(JSON.stringify(ana?.model?.error || ""))}）。`
-                      : "点击「生成建议」获取基于聚合统计的教学参考。"
+                      ? `参考生成失败（${escapeHtml(JSON.stringify(ana?.model?.error || ""))}）。`
+                      : "点击「生成建议」结合上方标签统计生成教学参考。"
                   }</p>`
             }
           </div>
@@ -1999,17 +2141,56 @@ export function renderOpsView(state, ctx) {
       ? `<span class="rule-badge verdict--ac">服务正常</span>`
       : `<span class="rule-badge verdict--sys">异常不可用</span>`
     : `<span class="rule-badge verdict--none">未检测</span>`;
+  const qs = ops.queueStatus;
+  const outcomeLabel = (o) => ({
+    requeued: "已入队重判",
+    already_requested: "该幂等请求已受理",
+    revision_changed: "当前判题版本已变更",
+  }[o] || o || "已入队");
 
   return `
     <header class="page-head">
       <div class="page-head__title"><h1>判题运维</h1></div>
       <div class="page-head__actions">
         ${healthBadge}
-        <button class="btn" type="button" data-action="ops-check-health">检查健康</button>
+        <button class="btn" type="button" data-action="ops-check-health">刷新状态</button>
       </div>
     </header>
 
     ${renderApiBanner(ops.healthError)}
+
+    ${
+      qs
+        ? `
+      <div class="ops-health-strip" aria-label="评测队列与服务概览">
+        <div class="stat-cell">
+          <span class="stat-cell__label">Python 排队 / 运行</span>
+          <span class="stat-cell__value">${qs.queued_python ?? 0} / ${qs.running_python ?? 0}</span>
+        </div>
+        <div class="stat-cell">
+          <span class="stat-cell__label">C++ 排队 / 运行</span>
+          <span class="stat-cell__value">${qs.queued_cpp ?? 0} / ${qs.running_cpp ?? 0}</span>
+        </div>
+        <div class="stat-cell">
+          <span class="stat-cell__label">近 1 小时完成</span>
+          <span class="stat-cell__value">${qs.finished_last_hour ?? 0}</span>
+        </div>
+        <div class="stat-cell">
+          <span class="stat-cell__label">近 1 小时系统异常</span>
+          <span class="stat-cell__value">${qs.system_errors_last_hour ?? 0}</span>
+        </div>
+        <div class="stat-cell">
+          <span class="stat-cell__label">启用语言</span>
+          <span class="stat-cell__value" style="font-size: var(--text-sm);">${escapeHtml((qs.enabled_languages || []).join(", ") || "—")}</span>
+        </div>
+        <div class="stat-cell">
+          <span class="stat-cell__label">样例自测服务</span>
+          <span class="stat-cell__value" style="font-size: var(--text-sm);">${qs.samples_enabled ? "已启用" : "未连接"}</span>
+        </div>
+      </div>
+    `
+        : ""
+    }
 
     <div class="ops-forms-grid">
       <div class="ops-col-stack">
@@ -2049,12 +2230,42 @@ export function renderOpsView(state, ctx) {
 
               <dl class="kv-list">
                 <div><dt>题号</dt><dd><code class="inline-code-pill">${escapeHtml(sub.problem_id || "—")}</code></dd></div>
+                <div><dt>语言</dt><dd><code class="inline-code-pill">${escapeHtml(formatLangLabel(sub.language))}</code></dd></div>
                 <div><dt>锁定版本</dt><dd><code class="inline-code-pill">${escapeHtml(sub.revision || "—")}</code></dd></div>
                 <div><dt>判题版本</dt><dd><code class="inline-code-pill">${escapeHtml(sub.judge_revision || sub.revision || "—")}</code></dd></div>
                 <div><dt>状态 / 尝试</dt><dd><span class="cell-code">${escapeHtml(sub.state || "—")} / ${sub.attempts ?? 0}</span></dd></div>
                 <div><dt>重判 / 故障</dt><dd><span class="cell-code">${sub.rejudge_count ?? 0} / ${sub.fault_count ?? 0}</span></dd></div>
                 <div><dt>基点得分</dt><dd><span class="cell-code">${sub.score_basis_points ?? "—"}</span></dd></div>
+                <div><dt>接收时间</dt><dd><span class="cell-code">${sub.received_at ? escapeHtml(API.formatUnixTime(sub.received_at, { includeSeconds: true })) : "—"}</span></dd></div>
               </dl>
+
+              ${
+                Array.isArray(sub.cases) && sub.cases.length > 0
+                  ? `
+                <div>
+                  <h3 style="margin-bottom: 6px;">逐点评测记录 (${sub.cases.length})</h3>
+                  <div class="testcase-grid">
+                    ${sub.cases
+                      .map((tc, idx) => {
+                        const vc = tc.state === "skipped" ? "SKIPPED" : API.mapBackendVerdict(tc.verdict);
+                        const ms = tc.elapsed_ms != null ? `${tc.elapsed_ms}&nbsp;ms` : "—";
+                        const kb = tc.peak_memory_bytes != null ? ` · ${Math.round(tc.peak_memory_bytes / 1024)}&nbsp;KiB` : "";
+                        return `
+                          <div class="tc-cell">
+                            <div class="tc-cell__top">
+                              <span class="cell-code">#${tc.case_index ?? idx}</span>
+                              ${renderVerdictBadge(vc)}
+                            </div>
+                            <span class="tc-cell__metrics">${ms}${kb}</span>
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                  </div>
+                </div>
+              `
+                  : ""
+              }
 
               ${
                 sub.last_fault
@@ -2076,11 +2287,15 @@ export function renderOpsView(state, ctx) {
           <div class="tray__head"><h2 class="tray__title">单条重判</h2></div>
           <div class="form-section__card">
             ${renderApiBanner(ops.rejudgeError)}
-            ${ops.rejudgeRes ? renderApiBanner(`重判状态：${ops.rejudgeRes.outcome || "requeued"}`, "ok") : ""}
+            ${ops.rejudgeRes ? renderApiBanner(`重判状态：${outcomeLabel(ops.rejudgeRes.outcome)}`, "ok") : ""}
             <div class="form-grid">
               <div class="form-field form-field--full">
                 <label for="ops-rejudge-sub-id">目标提交编号</label>
                 <input id="ops-rejudge-sub-id" class="field-input" type="text" value="${escapeHtml(ops.rejudgeSubId || ops.sub?.submission_id || ops.lookupId)}" placeholder="输入或沿用上方查询的 submission_id">
+              </div>
+              <div class="form-field form-field--full">
+                <label for="ops-rejudge-reason">重判原因（选填）</label>
+                <input id="ops-rejudge-reason" class="field-input" type="text" value="${escapeHtml(ops.rejudgeReason || "")}" placeholder="如：沙箱偶发异常 / 复核评测">
               </div>
               <div class="form-field form-field--full">
                 <label for="ops-rejudge-req">幂等请求键（选填）</label>
@@ -2098,7 +2313,7 @@ export function renderOpsView(state, ctx) {
           <div class="tray__head"><h2 class="tray__title">批量判题版本校正</h2></div>
           <div class="form-section__card">
             ${renderApiBanner(ops.corrError)}
-            ${ops.corrRes ? renderApiBanner(`校正状态：${ops.corrRes.outcome || "requeued"}，受影响 ${ops.corrRes.submissions ?? 0} 条`, "ok") : ""}
+            ${ops.corrRes ? renderApiBanner(`校正状态：${outcomeLabel(ops.corrRes.outcome)}，受影响 ${ops.corrRes.submissions ?? 0} 条`, "ok") : ""}
             <div class="form-grid">
               <div class="form-field">
                 <label for="ops-corr-kind">作用范围</label>
@@ -2148,6 +2363,10 @@ export function renderOpsView(state, ctx) {
               <div class="form-field">
                 <label for="ops-corr-req">幂等键（选填）</label>
                 <input id="ops-corr-req" class="field-input" type="text" value="${escapeHtml(ops.corrReqId)}" placeholder="自动生成">
+              </div>
+              <div class="form-field form-field--full">
+                <label for="ops-corr-reason">校正原因（选填）</label>
+                <input id="ops-corr-reason" class="field-input" type="text" value="${escapeHtml(ops.corrReason || "")}" placeholder="如：修正隐藏数据边界用例">
               </div>
               <div class="form-field form-field--full">
                 <label for="ops-corr-school">校管学校 ID（选填）</label>

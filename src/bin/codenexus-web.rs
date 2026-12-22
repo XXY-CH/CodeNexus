@@ -37,6 +37,8 @@ mod api_keys;
 mod authoring;
 #[path = "web/browser.rs"]
 mod browser;
+#[path = "web/community.rs"]
+mod community;
 #[path = "web/contests.rs"]
 mod contests;
 #[path = "web/homework.rs"]
@@ -280,6 +282,11 @@ async fn legacy_or_static(State(state): State<WebState>, mut request: Request) -
                     .any(|item| item.trim().split(';').next() == Some("text/html"))
             })
         });
+    let is_immutable_asset = path.ends_with(".js")
+        || path.ends_with(".css")
+        || path.ends_with(".svg")
+        || path.ends_with(".woff2")
+        || path.ends_with(".png");
     let mut static_files = state.gateway.static_files.clone();
     let Ok(response) = static_files.try_call(request).await else {
         return empty(StatusCode::INTERNAL_SERVER_ERROR);
@@ -290,7 +297,18 @@ async fn legacy_or_static(State(state): State<WebState>, mut request: Request) -
         };
         return response.map(Body::new);
     }
-    response.map(Body::new)
+    let mut response = response.map(Body::new);
+    if response.status() == StatusCode::OK {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(if is_immutable_asset {
+                "public, max-age=300, stale-while-revalidate=60"
+            } else {
+                "no-cache"
+            }),
+        );
+    }
+    response
 }
 
 struct Limits {
@@ -551,6 +569,7 @@ async fn main() -> Result<()> {
         .merge(rankings::router())
         .merge(api_keys::router())
         .merge(ai::router())
+        .merge(community::router())
         .merge(homework::router())
         .merge(problem_similarity::router())
         .merge(authoring::router())

@@ -39,6 +39,9 @@ pub struct ContestInfo {
     pub starts_at: i64,
     pub ends_at: i64,
     pub freeze_at: Option<i64>,
+    pub unfrozen: bool,
+    pub frozen: bool,
+    pub can_unfreeze: bool,
     pub registration_opens_at: i64,
     pub registration_closes_at: i64,
     pub registration_open: bool,
@@ -81,6 +84,9 @@ fn contest_info(row: &Row) -> ContestInfo {
         starts_at: row.get("starts_at"),
         ends_at: row.get("ends_at"),
         freeze_at: row.get("freeze_at"),
+        unfrozen: row.get("unfrozen"),
+        frozen: row.get("frozen"),
+        can_unfreeze: row.get("can_unfreeze"),
         registration_opens_at: row.get("registration_opens_at"),
         registration_closes_at: row.get("registration_closes_at"),
         registration_open: row.get("registration_open"),
@@ -118,7 +124,10 @@ macro_rules! contest_info_sql {
     ($tail:literal) => {
         concat!(
             "SELECT c.contest_id, coalesce(c.title, c.contest_id) AS title,
-                c.starts_at, c.ends_at, c.freeze_at, c.registration_opens_at, c.format = 'IOI' AS is_ioi,
+                c.starts_at, c.ends_at, c.freeze_at, c.unfrozen,
+                (c.freeze_at IS NOT NULL AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.freeze_at) AS frozen,
+                ($2 AND c.organizer_id=$1 AND c.freeze_at IS NOT NULL AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.ends_at) AS can_unfreeze,
+                c.registration_opens_at, c.format = 'IOI' AS is_ioi,
                 coalesce(c.registration_closes_at, c.ends_at) AS registration_closes_at,
                 extract(epoch FROM statement_timestamp()) >= c.registration_opens_at AND
                     extract(epoch FROM statement_timestamp()) < coalesce(c.registration_closes_at, c.ends_at) AS registration_open,

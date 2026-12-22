@@ -18,12 +18,12 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use codenexus_core::{
-    ide::{IdeError, JobReceipt, Language, MAX_SOURCE_BYTES},
+    ide::{IdeError, JobReceipt, Language, MAX_PUBLIC_SAMPLE_BYTES, MAX_SOURCE_BYTES},
     identity::{Principal, Role},
     judging::SubmissionContext,
     runtime::{
         runner::{validate_cpp_image, validate_docker_image, SampleExecution},
-        store::{SampleRequest, Store},
+        store::{CustomSampleRequest, SampleRequest, Store},
         Result,
     },
 };
@@ -78,7 +78,12 @@ fn ct_eq_32(actual: &[u8; 32], expected: &[u8; 32]) -> bool {
 struct RunInput {
     problem_id: String,
     revision: String,
-    sample_id: String,
+    #[serde(default)]
+    sample_id: Option<String>,
+    #[serde(default)]
+    custom_input: Option<String>,
+    #[serde(default)]
+    custom_expected: Option<String>,
     language: RunLanguage,
     source: String,
     scope: Scope,
@@ -262,12 +267,12 @@ fn backend_error(error: impl std::fmt::Display) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 
-fn student(store: &mut Store, token: &str) -> HttpResult<Principal> {
+fn authenticated(store: &mut Store, token: &str) -> HttpResult<Principal> {
     let principal = store
         .session_principal(token)
         .map_err(backend_error)?
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    if principal.role() != Role::Student {
+    if !matches!(principal.role(), Role::Student | Role::Teacher) {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(principal)
@@ -276,6 +281,7 @@ fn student(store: &mut Store, token: &str) -> HttpResult<Principal> {
 fn preparation_error(error: codenexus_core::runtime::RuntimeError) -> StatusCode {
     match error.downcast_ref::<IdeError>() {
         Some(IdeError::UnknownSample) => StatusCode::NOT_FOUND,
+        Some(IdeError::InvalidSample) => StatusCode::BAD_REQUEST,
         Some(IdeError::LanguageDisabled) => StatusCode::UNPROCESSABLE_ENTITY,
         Some(IdeError::EmptySource) => StatusCode::BAD_REQUEST,
         Some(IdeError::SourceTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -320,10 +326,23 @@ async fn run(
             }
         })?;
     let input: RunInput = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !identifier(&input.problem_id)
-        || !identifier(&input.revision)
-        || !identifier(&input.sample_id)
-    {
+    if !identifier(&input.problem_id) || !identifier(&input.revision) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let is_custom = input.custom_input.is_some();
+    if is_custom {
+        if input
+            .custom_input
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_PUBLIC_SAMPLE_BYTES)
+            || input
+                .custom_expected
+                .as_deref()
+                .is_some_and(|s| s.len() > MAX_PUBLIC_SAMPLE_BYTES)
+        {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    } else if !input.sample_id.as_deref().is_some_and(identifier) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let scope = input.scope.context()?;
@@ -335,7 +354,7 @@ async fn run(
     let result = timeout(REQUEST_TIMEOUT, async {
         let (prepared, image, python_image, admission) = service
             .database(false, move |store| {
-                let principal = student(store, &token)?;
+                let principal = authenticated(store, &token)?;
                 let image = prepare_service
                     .image(input.language)
                     .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
@@ -345,22 +364,42 @@ async fn run(
                 }
                 let language = input.language.core();
                 let admission = prepare_service.reserve_execution(&principal)?;
-                let prepared = store
-                    .prepare_scoped_sample(
-                        &principal,
-                        &scope,
-                        &[language],
-                        SampleRequest {
-                            problem_id: &input.problem_id,
-                            revision: &input.revision,
-                            sample_id: &input.sample_id,
-                            language,
-                            source: input.source,
-                            receipt,
-                        },
-                    )
-                    .map_err(preparation_error)?
-                    .ok_or(StatusCode::NOT_FOUND)?;
+                let prepared = if let Some(custom_input) = input.custom_input {
+                    store
+                        .prepare_custom_sample(
+                            &principal,
+                            &scope,
+                            &[language],
+                            CustomSampleRequest {
+                                problem_id: &input.problem_id,
+                                revision: &input.revision,
+                                custom_input,
+                                custom_expected: input.custom_expected.filter(|s| !s.is_empty()),
+                                language,
+                                source: input.source,
+                                receipt,
+                            },
+                        )
+                        .map_err(preparation_error)?
+                        .ok_or(StatusCode::NOT_FOUND)?
+                } else {
+                    store
+                        .prepare_scoped_sample(
+                            &principal,
+                            &scope,
+                            &[language],
+                            SampleRequest {
+                                problem_id: &input.problem_id,
+                                revision: &input.revision,
+                                sample_id: input.sample_id.as_deref().unwrap_or_default(),
+                                language,
+                                source: input.source,
+                                receipt,
+                            },
+                        )
+                        .map_err(preparation_error)?
+                        .ok_or(StatusCode::NOT_FOUND)?
+                };
                 let python_image = prepare_service.python.clone();
                 if prepared.requires_python_judge() && python_image.is_none() {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -409,7 +448,7 @@ async fn result(
     timeout(
         REQUEST_TIMEOUT,
         service.database(false, move |store| {
-            let principal = student(store, &token)?;
+            let principal = authenticated(store, &token)?;
             if job_id.len() != 32 || URL_SAFE_NO_PAD.decode(&job_id).is_err() {
                 return Err(StatusCode::NOT_FOUND);
             }

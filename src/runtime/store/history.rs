@@ -7,7 +7,7 @@ macro_rules! const_concat_history {
         concat!(
             "SELECT s.id, s.received_at, s.problem_id, s.revision, s.language,
              CASE WHEN s.contest_id IS NOT NULL THEN 'contest' WHEN s.class_id IS NOT NULL THEN 'assignment' ELSE 'public' END,
-             CASE WHEN t.result IS NOT NULL THEN 'finished' WHEN t.lease_until > statement_timestamp() THEN 'running' ELSE 'queued' END, t.result, t.partial_score
+             CASE WHEN t.result IS NOT NULL THEN 'finished' WHEN t.lease_until > statement_timestamp() THEN 'running' ELSE 'queued' END, t.result, t.partial_score, s.contest_id
              FROM (SELECT id, received_at, problem_id, revision, language, contest_id, class_id
                    FROM public.codenexus_v2_submissions s WHERE learner_id = $1",
             $filter,
@@ -42,6 +42,8 @@ pub struct HistoryEntry {
     pub revision: String,
     pub language: String,
     pub context: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contest_id: Option<String>,
     pub state: String,
     pub result: Option<RunResult>,
     pub score_basis_points: Option<u16>,
@@ -147,6 +149,7 @@ pub(super) fn decode_history_rows(rows: Vec<postgres::Row>, limit: u16) -> Resul
             revision: row.get(3),
             language: row.get(4),
             context: row.get(5),
+            contest_id: row.try_get::<_, Option<String>>(9)?,
             state: row.get(6),
             result,
             score_basis_points: row

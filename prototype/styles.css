@@ -4157,3 +4157,298 @@ body.is-resizing-y * {
     transform: none;
   }
 }
+
+
+/* ─── Markdown & LaTeX Math Typography ──────────────────────────────── */
+.statement-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: var(--text-sm);
+  line-height: 1.72;
+  color: var(--color-ink);
+  word-break: break-word;
+}
+.statement-body p {
+  margin: 0;
+}
+.md-h {
+  margin: 8px 0 2px;
+  font-weight: 600;
+  color: var(--color-ink);
+  line-height: 1.35;
+}
+.md-h--1 { font-size: 1.12rem; }
+.md-h--2 { font-size: 1.02rem; }
+.md-h--3 { font-size: 0.94rem; }
+.md-h--4 { font-size: 0.88rem; color: var(--color-ink-2); }
+.md-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.md-code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper-2);
+  font-family: var(--font-outlier);
+  font-size: 0.88em;
+}
+.md-pre {
+  margin: 4px 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-inner);
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper-2);
+  font-family: var(--font-outlier);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  overflow-x: auto;
+}
+.md-quote {
+  margin: 2px 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--color-rule-2);
+  border-radius: 0 var(--radius-inner) var(--radius-inner) 0;
+  background: var(--color-paper-2);
+  color: var(--color-ink-2);
+}
+.md-hr {
+  border: 0;
+  border-top: var(--rule-hair) solid var(--color-rule);
+  margin: 6px 0;
+}
+.md-link {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-table-wrap {
+  margin: 4px 0;
+}
+.cn-math {
+  font-family: "STIX Two Math", "Cambria Math", Georgia, "Times New Roman", serif;
+  font-style: italic;
+  font-size: 1.02em;
+  letter-spacing: 0.01em;
+}
+.cn-math-rm {
+  font-style: normal;
+  font-family: var(--font-ui);
+  font-size: 0.94em;
+}
+.cn-math sub,
+.cn-math sup {
+  font-size: 0.72em;
+  line-height: 0;
+}
+.cn-math-block {
+  margin: 6px 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-inner);
+  background: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule);
+  text-align: center;
+  overflow-x: auto;
+  font-family: "STIX Two Math", "Cambria Math", Georgia, "Times New Roman", serif;
+  font-style: italic;
+  font-size: 1.06em;
+}
+.cn-frac {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  vertical-align: middle;
+  margin: 0 2px;
+  font-size: 0.88em;
+  line-height: 1.15;
+}
+.cn-frac__num {
+  padding: 0 3px 1px;
+  border-bottom: 1px solid currentColor;
+}
+.cn-frac__den {
+  padding: 1px 3px 0;
+}
+.cn-sqrt {
+  display: inline-flex;
+  align-items: baseline;
+}
+.cn-sqrt__body {
+  border-top: 1px solid currentColor;
+  padding: 0 2px;
+}
+
+/* ─── IDE Custom Stdin Self-Test Panel ──────────────────────────────── */
+.custom-io-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.custom-io-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.custom-io-box textarea {
+  width: 100%;
+  min-height: 68px;
+  resize: vertical;
+  padding: 7px 9px;
+  border-radius: var(--radius-input);
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-outlier);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+@media (max-width: 48rem) {
+  .custom-io-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ─── Contest Matrix Cells, Live Countdown & Clarifications ─────────── */
+.contest-countdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper);
+  font-family: var(--font-outlier);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-ink);
+}
+.sb-cell,
+.data-table th.sb-cell,
+.data-table td.sb-cell {
+  text-align: center;
+  font-family: var(--font-outlier);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  min-width: 58px;
+}
+.sb-cell__badge {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 46px;
+  padding: 3px 6px;
+  border-radius: var(--radius-inner);
+  line-height: 1.25;
+}
+.sb-cell__badge--ac {
+  background: var(--verdict-ac-wash);
+  color: var(--verdict-ac);
+  font-weight: 600;
+}
+.sb-cell__badge--wa {
+  background: var(--verdict-wa-wash);
+  color: var(--verdict-wa);
+}
+.sb-cell__badge--partial {
+  background: var(--verdict-partial-wash, var(--color-paper-2));
+  color: var(--color-ink);
+  font-weight: 500;
+}
+.sb-cell__sub {
+  font-size: 10px;
+  font-weight: 400;
+  opacity: 0.85;
+}
+.clar-stack,
+.disc-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.clar-card,
+.disc-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.clar-card--ann {
+  border-color: var(--color-rule-2);
+  background: var(--color-paper-2);
+}
+.clar-card__head,
+.disc-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+}
+.clar-card__answer {
+  padding: 8px 10px;
+  border-radius: var(--radius-inner);
+  border: var(--rule-hair) solid var(--color-rule);
+  background: var(--color-paper-2);
+  font-size: var(--text-xs);
+  color: var(--color-ink);
+}
+
+/* ─── Subtle Collapsible Draft Helper (Understated, Non-Intrusive) ──── */
+.subtle-helper {
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-panel);
+  background: var(--color-paper-2);
+  padding: 8px 12px;
+}
+.subtle-helper__summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--color-ink-2);
+  user-select: none;
+}
+.subtle-helper__summary::-webkit-details-marker {
+  display: none;
+}
+.subtle-helper__body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: var(--rule-hair) solid var(--color-rule);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ─── Ops Queue Health Strip ────────────────────────────────────────── */
+.ops-health-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  margin-bottom: var(--space-md);
+}
+.roster-students-list {
+  font-family: var(--font-outlier);
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+  word-break: break-word;
+}

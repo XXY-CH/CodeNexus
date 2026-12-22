@@ -190,7 +190,7 @@ fn profile(
     let mut exhausted = |_: &ParseState| start.elapsed() >= MAX_PARSE_TIME;
     let options = ParseOptions::new().progress_callback(&mut exhausted);
     let Some(tree) = parser.parse_with_options(
-        &mut |offset, _| &reference.source.as_bytes()[offset..],
+        &mut |offset, _| reference.source.as_bytes().get(offset..).unwrap_or(&[]),
         None,
         Some(options),
     ) else {
@@ -728,5 +728,23 @@ int main() {
         assert_eq!(ordered_overlap(&[1, 9, 2, 3], &[1, 2, 8, 3]), 3);
         assert_eq!(ordered_overlap(&[1, 2, 3, 4, 5], &[1, 3, 5]), 3);
         assert_eq!(ordered_overlap(&[1, 3, 5], &[1, 2, 3, 4, 5]), 3);
+    }
+
+    #[test]
+    fn tree_sitter_read_callback_never_panics_past_eof() {
+        // Short Python and C++ snippets without trailing newlines or with multi-byte UTF-8
+        // cause tree-sitter's C lexer to probe past slice length; callback must return &[] safely.
+        let samples = [
+            python("n = int(input())\nprint(n // 2)"),
+            python("# 中文注释无换行\nx = 1 + 2"),
+            python("a, b = map(int, input().split())\nprint(a + b)"),
+            cpp("#include <iostream>\nint main(){int a,b;std::cin>>a>>b;std::cout<<a+b;}"),
+            cpp("// 结尾中文注释\nint main() { return 0; }"),
+        ];
+        for i in 0..samples.len() {
+            for j in 0..samples.len() {
+                let _ = compare_problems(&[samples[i]], &[samples[j]]);
+            }
+        }
     }
 }

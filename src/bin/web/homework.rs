@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use axum::{
     extract::{rejection::PathRejection, DefaultBodyLimit, Path, Request, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
     routing::{on, MethodFilter, MethodRouter},
@@ -35,6 +35,7 @@ enum Resource {
     Publish,
     Grade,
     Report,
+    Csv,
 }
 
 pub(super) fn router() -> Router<WebState> {
@@ -46,6 +47,7 @@ pub(super) fn router() -> Router<WebState> {
         .route(&format!("{DETAIL}/publish"), route(M::POST, Publish))
         .route(&format!("{DETAIL}/grade"), route(M::GET, Grade))
         .route(&format!("{DETAIL}/report"), route(M::GET, Report))
+        .route(&format!("{DETAIL}/report.csv"), route(M::GET, Csv))
         .route_layer(middleware::from_fn(browser::no_store))
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
@@ -94,6 +96,7 @@ async fn serve(
             Resource::Publish => Action::Publish(id),
             Resource::Grade => Action::Grade(id),
             Resource::Report => Action::Report(id),
+            Resource::Csv => Action::Csv(id),
             Resource::List => unreachable!(),
         }
     };
@@ -110,12 +113,15 @@ enum Action {
     Publish(String),
     Grade(String),
     Report(String),
+    Csv(String),
 }
 
 impl Action {
     fn run(self, store: &mut Store, actor: &Principal, class: &str) -> Result<Response> {
         let expected_role = match self {
-            Self::Draft(..) | Self::Publish(..) | Self::Report(..) => Some(Role::Teacher),
+            Self::Draft(..) | Self::Publish(..) | Self::Report(..) | Self::Csv(..) => {
+                Some(Role::Teacher)
+            }
             Self::Grade(..) => Some(Role::Student),
             Self::List | Self::Detail(..) => None,
         };
@@ -156,7 +162,102 @@ impl Action {
                     .collect();
                 json!({ "questions": questions, "learners": learners })
             })),
+            Self::Csv(id) => match store.homework_report(actor, class, &id)? {
+                None => StatusCode::NOT_FOUND.into_response(),
+                Some(questions) => {
+                    let mut totals = BTreeMap::<String, GradeTotals>::new();
+                    let mut per_learner = BTreeMap::<String, Vec<String>>::new();
+                    for question in &questions {
+                        for grade in &question.learners {
+                            totals
+                                .entry(grade.learner_id.clone())
+                                .or_default()
+                                .add(grade);
+                        }
+                    }
+                    let learner_ids: Vec<String> = totals.keys().cloned().collect();
+                    for lid in &learner_ids {
+                        per_learner.insert(lid.clone(), Vec::with_capacity(questions.len()));
+                    }
+                    for question in &questions {
+                        let by_id: HashMap<&str, &LearnerAssignmentReport> = question
+                            .learners
+                            .iter()
+                            .map(|g| (g.learner_id.as_str(), g))
+                            .collect();
+                        for lid in &learner_ids {
+                            let cell = match by_id.get(lid.as_str()) {
+                                Some(g) => {
+                                    let on_time = g
+                                        .on_time
+                                        .as_ref()
+                                        .map(|r| r.score_basis_points / 100);
+                                    let late = g
+                                        .late
+                                        .as_ref()
+                                        .map(|r| r.score_basis_points / 100);
+                                    match (on_time, late) {
+                                        (Some(o), Some(l)) if l > o => format!("{o} (late {l})"),
+                                        (Some(o), _) => format!("{o}"),
+                                        (None, Some(l)) => format!("0 (late {l})"),
+                                        (None, None) => "-".to_owned(),
+                                    }
+                                }
+                                None => "-".to_owned(),
+                            };
+                            per_learner.get_mut(lid).unwrap().push(cell);
+                        }
+                    }
+                    let mut csv = String::from("\u{FEFF}learner_id");
+                    for question in &questions {
+                        csv.push(',');
+                        csv.push_str(&csv_cell(&question.problem_id));
+                    }
+                    csv.push_str(",on_time_score,late_score,max_score\r\n");
+                    for lid in &learner_ids {
+                        csv.push_str(&csv_cell(lid));
+                        if let Some(cells) = per_learner.get(lid) {
+                            for cell in cells {
+                                csv.push(',');
+                                csv.push_str(&csv_cell(cell));
+                            }
+                        }
+                        let t = &totals[lid];
+                        csv.push_str(&format!(
+                            ",{},{},{}\r\n",
+                            t.on_time_basis_points / 100,
+                            t.late_basis_points / 100,
+                            t.max_basis_points / 100
+                        ));
+                    }
+                    (
+                        [
+                            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                            (
+                                header::CONTENT_DISPOSITION,
+                                "attachment; filename=\"homework-grades.csv\"",
+                            ),
+                        ],
+                        csv,
+                    )
+                        .into_response()
+                }
+            },
         })
+    }
+}
+
+fn csv_cell(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    let safe = if trimmed.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{raw}")
+    } else {
+        raw.to_owned()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 

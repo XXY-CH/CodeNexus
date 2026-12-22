@@ -2,7 +2,7 @@ use postgres::Transaction;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Language, Principal, Result, RunResult, Store};
+use super::{JudgeAttemptDetails, JudgeCaseRecord, Language, Principal, Result, RunResult, Store};
 
 const REJUDGE_LOCK_PYTHON_SQL: &str =
     "SELECT attempt,result,partial_score FROM public.codenexus_v2_tasks WHERE submission_id=$1 FOR UPDATE";
@@ -73,6 +73,21 @@ pub struct OperationalSubmission {
     pub rejudge_count: i64,
     pub fault_count: i64,
     pub last_fault: Option<JudgeFaultRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cases: Option<Vec<JudgeCaseRecord>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OperationalHealth {
+    pub queued_python: i64,
+    pub running_python: i64,
+    pub queued_cpp: i64,
+    pub running_cpp: i64,
+    pub finished_last_hour: i64,
+    pub system_errors_last_hour: i64,
+    pub enabled_languages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -126,7 +141,9 @@ impl Store {
                     CASE WHEN t.result IS NULL OR t.result='\"system_error\"'::jsonb THEN NULL
                          WHEN t.result='\"accepted\"'::jsonb THEN 10000
                          ELSE coalesce(t.partial_score, 0) END,
-                    coalesce(s.judge_revision, s.revision)
+                    coalesce(s.judge_revision, s.revision),
+                    s.received_at,
+                    jd.details
              FROM public.codenexus_v2_submissions s
              JOIN LATERAL (
                  SELECT attempt, lease_until, result, partial_score FROM public.codenexus_v2_tasks
@@ -138,6 +155,8 @@ impl Store {
              ) t ON true
              LEFT JOIN LATERAL (SELECT attempt,reason,recorded_at FROM public.codenexus_v2_judge_faults
                  WHERE submission_id=s.id ORDER BY attempt DESC LIMIT 1) fault ON true
+             LEFT JOIN public.codenexus_v2_judge_details jd
+               ON jd.submission_id=s.id AND jd.attempt=t.attempt
              WHERE s.id=$1 AND ($2::text IS NULL OR starts_with(s.class_id,$2))",
             &[&id,&prefix])?;
         tx.commit()?;
@@ -166,6 +185,10 @@ impl Store {
                 recorded_at: None,
             });
         }
+        let cases = row
+            .try_get::<_, Option<Value>>(14)?
+            .and_then(|v| serde_json::from_value::<JudgeAttemptDetails>(v).ok())
+            .map(|d| d.cases);
         Ok(Some(OperationalSubmission {
             submission_id: id.into(),
             problem_id: row.get(0),
@@ -182,7 +205,47 @@ impl Store {
             rejudge_count: row.get(6),
             fault_count,
             last_fault,
+            received_at: row.try_get(13)?,
+            cases,
         }))
+    }
+
+    pub fn operational_health(
+        &mut self,
+        actor: &Principal,
+        scope: OperationScope<'_>,
+    ) -> Result<OperationalHealth> {
+        let mut tx = self.client.transaction()?;
+        let _prefix = authorize(&mut tx, actor, scope)?;
+        let row = tx.query_one(
+            "SELECT
+                (SELECT count(*) FROM public.codenexus_v2_tasks WHERE result IS NULL AND (lease_until IS NULL OR lease_until <= statement_timestamp())),
+                (SELECT count(*) FROM public.codenexus_v2_tasks WHERE result IS NULL AND lease_until > statement_timestamp()),
+                (SELECT count(*) FROM public.codenexus_v2_cpp_tasks WHERE result IS NULL AND (lease_until IS NULL OR lease_until <= statement_timestamp())),
+                (SELECT count(*) FROM public.codenexus_v2_cpp_tasks WHERE result IS NULL AND lease_until > statement_timestamp()),
+                (SELECT count(*) FROM public.codenexus_v2_submissions s
+                 JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                 WHERE t.result IS NOT NULL AND s.received_at >= floor(extract(epoch FROM statement_timestamp()))::bigint - 3600),
+                (SELECT count(*) FROM public.codenexus_v2_submissions s
+                 JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                 WHERE t.result = '\"system_error\"'::jsonb AND s.received_at >= floor(extract(epoch FROM statement_timestamp()))::bigint - 3600)",
+            &[],
+        )?;
+        tx.commit()?;
+        let enabled_languages = self
+            .enabled_judge_languages()?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        Ok(OperationalHealth {
+            queued_python: row.get(0),
+            running_python: row.get(1),
+            queued_cpp: row.get(2),
+            running_cpp: row.get(3),
+            finished_last_hour: row.get(4),
+            system_errors_last_hour: row.get(5),
+            enabled_languages,
+        })
     }
 
     /// Retry keys are scoped to one actor and submission. A replay after the

@@ -1,8 +1,9 @@
 //! Bounded database workers for interactive practice requests.
 use std::{
-    sync::{mpsc, Arc, Mutex},
+    collections::HashMap,
+    sync::{mpsc, Arc, Mutex, RwLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -238,10 +239,20 @@ struct Job {
     reply: oneshot::Sender<Result<(StatusCode, Bytes)>>,
 }
 
+const PROBLEM_CACHE_MAX: usize = 256;
+const PROBLEM_CACHE_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct ReadCache {
+    problems: HashMap<String, (Instant, Bytes)>,
+    languages: Option<(Instant, Bytes)>,
+}
+
 #[derive(Clone)]
 pub(super) struct PracticeService {
     practice: mpsc::SyncSender<Job>,
     credentials: mpsc::SyncSender<Job>,
+    cache: Arc<RwLock<ReadCache>>,
 }
 
 impl PracticeService {
@@ -251,6 +262,7 @@ impl PracticeService {
         Ok(Self {
             practice: Self::start_pool(url, "practice-http", practice_workers, practice_queue)?,
             credentials: Self::start_pool(url, "auth-http", auth_workers, auth_queue)?,
+            cache: Arc::new(RwLock::new(ReadCache::default())),
         })
     }
 
@@ -325,6 +337,36 @@ impl PracticeService {
         if !codenexus_core::api_keys::is_valid_bearer_token(token) && !(public && token.is_empty()) {
             return (StatusCode::UNAUTHORIZED, Bytes::new());
         }
+        // Serve hot read-mostly public payloads from a bounded concurrent RwLock TTL cache
+        // so bursty traffic (e.g. contest/class start) avoids hammering PostgreSQL.
+        let cache_key = if token.is_empty() || matches!(&read, Action::Problem(_) | Action::Languages) {
+            match &read {
+                Action::Problem(id) => Some(id.to_ascii_lowercase()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let is_languages = matches!(&read, Action::Languages);
+        if token.is_empty() {
+            if is_languages {
+                if let Ok(guard) = self.cache.read() {
+                    if let Some((at, body)) = &guard.languages {
+                        if at.elapsed() < PROBLEM_CACHE_TTL {
+                            return (StatusCode::OK, body.clone());
+                        }
+                    }
+                }
+            } else if let Some(key) = &cache_key {
+                if let Ok(guard) = self.cache.read() {
+                    if let Some((at, body)) = guard.problems.get(key) {
+                        if at.elapsed() < PROBLEM_CACHE_TTL {
+                            return (StatusCode::OK, body.clone());
+                        }
+                    }
+                }
+            }
+        }
         let (reply, result) = oneshot::channel();
         let queue = if matches!(read, Action::Login(_) | Action::Register(_)) {
             &self.credentials
@@ -342,6 +384,33 @@ impl PracticeService {
             if let Ok(Ok(Ok(response))) =
                 tokio::time::timeout(Duration::from_secs(30), result).await
             {
+                if response.0 == StatusCode::OK {
+                    if is_languages {
+                        if let Ok(mut guard) = self.cache.write() {
+                            guard.languages = Some((Instant::now(), response.1.clone()));
+                        }
+                    } else if let Some(key) = cache_key {
+                        if let Ok(mut guard) = self.cache.write() {
+                            if guard.problems.len() >= PROBLEM_CACHE_MAX
+                                && !guard.problems.contains_key(&key)
+                            {
+                                let now = Instant::now();
+                                guard.problems.retain(|_, (at, _)| now.duration_since(*at) < PROBLEM_CACHE_TTL);
+                                if guard.problems.len() >= PROBLEM_CACHE_MAX {
+                                    if let Some(oldest) = guard
+                                        .problems
+                                        .iter()
+                                        .min_by_key(|(_, (at, _))| *at)
+                                        .map(|(k, _)| k.clone())
+                                    {
+                                        guard.problems.remove(&oldest);
+                                    }
+                                }
+                            }
+                            guard.problems.insert(key, (Instant::now(), response.1.clone()));
+                        }
+                    }
+                }
                 return response;
             }
         }

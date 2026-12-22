@@ -32,11 +32,22 @@ pub struct SampleRequest<'a> {
     pub receipt: JobReceipt,
 }
 
+pub struct CustomSampleRequest<'a> {
+    pub problem_id: &'a str,
+    pub revision: &'a str,
+    pub custom_input: String,
+    pub custom_expected: Option<String>,
+    pub language: Language,
+    pub source: String,
+    pub receipt: JobReceipt,
+}
+
 pub struct PreparedSample {
     pub job: PublicSampleJob,
     pub limits: ExecutionLimits,
     checker: Option<String>,
     interactor: Option<String>,
+    custom_no_expected: bool,
 }
 
 impl Store {
@@ -87,6 +98,61 @@ impl Store {
             limits: detail.limits,
             checker,
             interactor,
+            custom_no_expected: false,
+        }))
+    }
+
+    /// Run a custom stdin self-test bounded by the authorized problem's execution limits.
+    pub fn prepare_custom_sample(
+        &mut self,
+        principal: &Principal,
+        scope: &SubmissionContext,
+        enabled: &[Language],
+        request: CustomSampleRequest<'_>,
+    ) -> Result<Option<PreparedSample>> {
+        let Some((detail, checker, interactor)) =
+            self.scoped_problem_with_judge(principal, scope, request.problem_id)?
+        else {
+            return Ok(None);
+        };
+        if detail.entry.revision != request.revision {
+            return Ok(None);
+        }
+        if request.custom_input.contains('\0')
+            || request
+                .custom_expected
+                .as_deref()
+                .is_some_and(|exp| exp.contains('\0'))
+        {
+            return Err(crate::ide::IdeError::InvalidSample.into());
+        }
+        let custom_no_expected = request.custom_expected.is_none();
+        let sample = PublicSample::new(
+            "__custom__".to_owned(),
+            request.custom_input,
+            request.custom_expected.unwrap_or_default(),
+        )?;
+        let problem = AuthorizedProblem::new(
+            detail.entry.problem_id,
+            detail.entry.revision,
+            scope.clone(),
+            enabled.iter().copied(),
+            [sample],
+        )?;
+        let job = run_public_sample(
+            principal,
+            &problem,
+            request.receipt,
+            request.language,
+            request.source,
+            "__custom__",
+        )?;
+        Ok(Some(PreparedSample {
+            job,
+            limits: detail.limits,
+            checker: if custom_no_expected { None } else { checker },
+            interactor,
+            custom_no_expected,
         }))
     }
 }
@@ -121,21 +187,25 @@ impl PreparedSample {
         python_image: Option<&str>,
     ) -> Result<CompletedSample> {
         use crate::runtime::runner::{execute_judged_sample, SampleJudge};
-        let judge = match (
-            self.checker.as_deref(),
-            self.interactor.as_deref(),
-            python_image,
-        ) {
-            (None, None, _) => SampleJudge::Text,
-            (Some(source), None, Some(python_image)) => SampleJudge::Checker {
+        let judge = if self.custom_no_expected && self.interactor.is_none() {
+            SampleJudge::Custom
+        } else {
+            match (
+                self.checker.as_deref(),
+                self.interactor.as_deref(),
                 python_image,
-                source,
-            },
-            (None, Some(source), Some(python_image)) => SampleJudge::Interactive {
-                python_image,
-                source,
-            },
-            _ => return Err("public sample judge is unavailable".into()),
+            ) {
+                (None, None, _) => SampleJudge::Text,
+                (Some(source), None, Some(python_image)) => SampleJudge::Checker {
+                    python_image,
+                    source,
+                },
+                (None, Some(source), Some(python_image)) => SampleJudge::Interactive {
+                    python_image,
+                    source,
+                },
+                _ => return Err("public sample judge is unavailable".into()),
+            }
         };
         Ok(CompletedSample {
             feedback: execute_judged_sample(image, &self.job, self.limits, judge)?,

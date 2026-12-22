@@ -17,8 +17,9 @@ use codenexus_core::{
     roster::{ClassLabel, Grade, RosterScope},
     runtime::{
         store::{
-            ContestDefinition, ContestEligibility, ContestError, ContestFormat, ContestInfo,
-            ContestOptions, ContestProblem, ContestRosterAudience, ContestSubmissionReceipt, Store,
+            ClarificationError, ContestDefinition, ContestEligibility, ContestError, ContestFormat,
+            ContestInfo, ContestOptions, ContestProblem, ContestRosterAudience,
+            ContestSubmissionReceipt, Store,
         },
         Result,
     },
@@ -47,6 +48,8 @@ enum Resource {
     Submit,
     Scoreboard,
     Unfreeze,
+    Clarifications,
+    ClarificationReply,
 }
 
 pub(super) fn router() -> Router<WebState> {
@@ -77,6 +80,14 @@ pub(super) fn router() -> Router<WebState> {
         )
         .route(&format!("{CONTEST}/scoreboard"), route(M::GET, Scoreboard))
         .route(&format!("{CONTEST}/unfreeze"), route(M::POST, Unfreeze))
+        .route(
+            &format!("{CONTEST}/clarifications"),
+            route(M::GET.or(M::POST), Clarifications),
+        )
+        .route(
+            &format!("{CONTEST}/clarifications/{{clarification_id}}/reply"),
+            route(M::POST, ClarificationReply),
+        )
         .route_layer(middleware::from_fn(browser::no_store))
         .layer(DefaultBodyLimit::max(MAX_SOURCE_BYTES * 6 + 32768))
 }
@@ -163,6 +174,22 @@ async fn serve(
                 }
                 Resource::Scoreboard => ContestAction::Scoreboard,
                 Resource::Unfreeze => ContestAction::Unfreeze,
+                Resource::Clarifications => {
+                    if request.method() == Method::GET {
+                        ContestAction::ListClarifications
+                    } else {
+                        let input = body::<CreateClarificationInput>(&state, request).await?;
+                        ContestAction::CreateClarification(input)
+                    }
+                }
+                Resource::ClarificationReply => {
+                    let cid: i64 = take("clarification_id")?.parse().map_err(|_| invalid)?;
+                    if cid <= 0 {
+                        return Err(invalid);
+                    }
+                    let input = body::<ReplyClarificationInput>(&state, request).await?;
+                    ContestAction::ReplyClarification(cid, input)
+                }
                 Resource::Directory => unreachable!(),
             };
             Action::Contest(contest, action)
@@ -183,6 +210,28 @@ async fn body<T: DeserializeOwned>(state: &WebState, request: Request) -> HttpRe
             StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
             status => status,
         })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateClarificationInput {
+    #[serde(default)]
+    problem_id: Option<String>,
+    question: String,
+    #[serde(default)]
+    is_announcement: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplyClarificationInput {
+    answer: String,
+    #[serde(default = "default_public_reply")]
+    is_public: bool,
+}
+
+fn default_public_reply() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -419,6 +468,9 @@ enum ContestAction {
     Submit(String, String, SubmissionInput),
     Scoreboard,
     Unfreeze,
+    ListClarifications,
+    CreateClarification(CreateClarificationInput),
+    ReplyClarification(i64, ReplyClarificationInput),
 }
 
 impl Action {
@@ -435,6 +487,14 @@ impl Action {
         };
         match result {
             Err(error) => {
+                if let Some(ce) = error.downcast_ref::<ClarificationError>() {
+                    let status = match ce {
+                        ClarificationError::NotFound => StatusCode::NOT_FOUND,
+                        ClarificationError::Forbidden => StatusCode::FORBIDDEN,
+                        ClarificationError::InvalidInput => StatusCode::BAD_REQUEST,
+                    };
+                    return Ok(status.into_response());
+                }
                 let status = match error.downcast_ref::<ContestError>() {
                     Some(ContestError::Invalid(_)) => StatusCode::BAD_REQUEST,
                     Some(ContestError::AccessDenied(_)) => StatusCode::NOT_FOUND,
@@ -507,6 +567,30 @@ impl ContestAction {
             Self::Unfreeze => {
                 store.unfreeze_contest(actor, contest)?;
                 StatusCode::NO_CONTENT.into_response()
+            }
+            Self::ListClarifications => {
+                let items = store.list_contest_clarifications(actor, contest)?;
+                Json(json!({ "clarifications": items })).into_response()
+            }
+            Self::CreateClarification(input) => {
+                let item = store.create_contest_clarification(
+                    actor,
+                    contest,
+                    input.problem_id.as_deref(),
+                    &input.question,
+                    input.is_announcement,
+                )?;
+                (StatusCode::CREATED, Json(item)).into_response()
+            }
+            Self::ReplyClarification(cid, input) => {
+                let item = store.reply_contest_clarification(
+                    actor,
+                    contest,
+                    cid,
+                    &input.answer,
+                    input.is_public,
+                )?;
+                Json(item).into_response()
             }
         })
     }

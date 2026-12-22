@@ -279,16 +279,26 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
         if method == "GET" {
             return ApiRoutePolicy::Require(ApiScope::Read);
         }
-        if path == "/v2/contests" || path.ends_with("/unfreeze") {
+        if path == "/v2/contests" || path.ends_with("/unfreeze") || path.ends_with("/reply") {
             return ApiRoutePolicy::Require(ApiScope::ContestsManage);
         }
         if path.ends_with("/register")
             || path.ends_with("/confirm")
             || path.ends_with("/submissions")
+            || path.ends_with("/clarifications")
         {
             return ApiRoutePolicy::Require(ApiScope::PracticeWrite);
         }
         return ApiRoutePolicy::SessionOnly;
+    }
+
+    // Problem discussions & editorials
+    if path.starts_with("/v2/problems/") && path.contains("/discussions") {
+        return if method == "GET" {
+            ApiRoutePolicy::Require(ApiScope::Read)
+        } else {
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        };
     }
 
     // Classroom assignments & homework

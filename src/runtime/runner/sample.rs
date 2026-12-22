@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::{
     checker::check_output, compile_cpp_output, judge_interactive_case, run_cpp, run_python,
     CaseOutput, ExecutionLimits, LearnerProgram, Result, RunResult, TestCase, OUTPUT_LIMIT,
@@ -37,6 +39,10 @@ pub struct SampleExecution {
     pub diagnostic: Option<TextPreview>,
     #[serde(default)]
     pub judge_mode: SampleJudgeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -46,10 +52,12 @@ pub enum SampleJudgeMode {
     Text,
     Checker,
     Interactive,
+    Custom,
 }
 
 pub(crate) enum SampleJudge<'a> {
     Text,
+    Custom,
     Checker {
         python_image: &'a str,
         source: &'a str,
@@ -97,6 +105,7 @@ pub(crate) fn execute_judged_sample(
                         result,
                         (!stderr.is_empty())
                             .then(|| TextPreview::new(&String::from_utf8_lossy(&stderr))),
+                        None,
                     ))
                 }
             },
@@ -104,23 +113,42 @@ pub(crate) fn execute_judged_sample(
         let program = compiled
             .as_ref()
             .map_or_else(|| LearnerProgram::Python(job.source()), LearnerProgram::Cpp);
+        let start = Instant::now();
         let result = judge_interactive_case(image, program, &case, limits, python_image, source)
             .map_err(|(_, error)| error)?;
-        return Ok(interactive_feedback(job, result, None));
+        let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+        return Ok(interactive_feedback(job, result, None, Some(elapsed_ms)));
     }
-    let output = match job.language() {
-        Language::Python3 => run_python(image, job.source(), sample.input(), limits, OUTPUT_LIMIT)?,
+    let (output, elapsed_ms) = match job.language() {
+        Language::Python3 => {
+            let start = Instant::now();
+            let output = run_python(image, job.source(), sample.input(), limits, OUTPUT_LIMIT)?;
+            let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            (output, Some(elapsed_ms))
+        }
         Language::Cpp => match compile_cpp_output(image, job.source())? {
-            Ok(program) => run_cpp(image, &program, sample.input(), limits, OUTPUT_LIMIT)?,
-            Err((result, stderr)) => CaseOutput {
-                peak_memory_bytes: None,
-                failure: Some(result),
-                stdout: Vec::new(),
-                stderr,
-            },
+            Ok(program) => {
+                let start = Instant::now();
+                let output = run_cpp(image, &program, sample.input(), limits, OUTPUT_LIMIT)?;
+                let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+                (output, Some(elapsed_ms))
+            }
+            Err((result, stderr)) => (
+                CaseOutput {
+                    peak_memory_bytes: None,
+                    failure: Some(result),
+                    stdout: Vec::new(),
+                    stderr,
+                },
+                None,
+            ),
         },
     };
     let (result, judge_mode) = match judge {
+        SampleJudge::Custom => (
+            output.failure.unwrap_or(RunResult::Accepted),
+            SampleJudgeMode::Custom,
+        ),
         SampleJudge::Checker {
             python_image,
             source,
@@ -168,6 +196,8 @@ pub(crate) fn execute_judged_sample(
             ))
         .then(|| TextPreview::new(&String::from_utf8_lossy(&output.stderr))),
         judge_mode,
+        elapsed_ms,
+        peak_memory_bytes: output.peak_memory_bytes,
     })
 }
 
@@ -175,6 +205,7 @@ fn interactive_feedback(
     job: &PublicSampleJob,
     result: RunResult,
     diagnostic: Option<TextPreview>,
+    elapsed_ms: Option<u32>,
 ) -> SampleExecution {
     SampleExecution {
         job_id: job.id().to_owned(),
@@ -186,5 +217,7 @@ fn interactive_feedback(
         first_different_line: None,
         diagnostic,
         judge_mode: SampleJudgeMode::Interactive,
+        elapsed_ms,
+        peak_memory_bytes: None,
     }
 }

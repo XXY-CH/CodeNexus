@@ -267,10 +267,37 @@ fn calculate(
                  FROM attempts
              ), solves AS (
                  SELECT DISTINCT ON (learner_id, problem_id) learner_id, problem_id,
+                        (received_at_us - $2) / 60000000 AS solve_minutes,
+                        wrong_attempts,
                         (received_at_us - $2) / 60000000 + $6::bigint * wrong_attempts AS penalty_minutes
                  FROM ordered
                  WHERE result = $4
                  ORDER BY learner_id, problem_id, received_at_us, id
+             ), per_problem AS (
+                 SELECT learner_id, problem_id,
+                        COUNT(*) FILTER (WHERE result <> $4) AS total_wrong
+                 FROM attempts
+                 GROUP BY learner_id, problem_id
+             ), problem_cells AS (
+                 SELECT p.learner_id,
+                        jsonb_object_agg(
+                            p.problem_id,
+                            CASE WHEN s.problem_id IS NOT NULL THEN
+                                jsonb_build_object(
+                                    'solved', true,
+                                    'wrong_attempts', s.wrong_attempts,
+                                    'solve_minutes', s.solve_minutes
+                                )
+                            ELSE
+                                jsonb_build_object(
+                                    'solved', false,
+                                    'wrong_attempts', p.total_wrong
+                                )
+                            END
+                        ) AS cells
+                 FROM per_problem p
+                 LEFT JOIN solves s USING (learner_id, problem_id)
+                 GROUP BY p.learner_id
              ), totals AS (
                  SELECT registration.learner_id, COUNT(solves.problem_id) AS solved,
                         COALESCE(SUM(solves.penalty_minutes), 0)::bigint AS penalty_minutes
@@ -279,9 +306,11 @@ fn calculate(
                  WHERE registration.contest_id = $1
                  GROUP BY registration.learner_id
              )
-             SELECT learner_id, RANK() OVER (ORDER BY solved DESC, penalty_minutes),
-                    solved, penalty_minutes
-             FROM totals ORDER BY solved DESC, penalty_minutes, learner_id COLLATE \"C\"",
+             SELECT totals.learner_id, RANK() OVER (ORDER BY totals.solved DESC, totals.penalty_minutes),
+                    totals.solved, totals.penalty_minutes, COALESCE(pc.cells, '{}'::jsonb)
+             FROM totals
+             LEFT JOIN problem_cells pc USING (learner_id)
+             ORDER BY totals.solved DESC, totals.penalty_minutes, totals.learner_id COLLATE \"C\"",
         &[
             &contest_id,
             starts_at_us,
@@ -295,16 +324,19 @@ fn calculate(
         contest_id: contest_id.to_owned(),
         frozen: cutoff_us.is_some(),
         rows: rows
-            .iter()
-            .map(|row| ContestScoreboardRow {
-                learner_id: row.get(0),
-                rank: row.get(1),
-                solved: row.get(2),
-                penalty_minutes: row.get(3),
-                total_basis_points: None,
-                problem_basis_points: None,
+            .into_iter()
+            .map(|row| {
+                Ok(ContestScoreboardRow {
+                    learner_id: row.get(0),
+                    rank: row.get(1),
+                    solved: row.get(2),
+                    penalty_minutes: row.get(3),
+                    total_basis_points: None,
+                    problem_basis_points: None,
+                    problem_results: Some(serde_json::from_value(row.get(4))?),
+                })
             })
-            .collect(),
+            .collect::<Result<_>>()?,
     })
 }
 
@@ -330,6 +362,7 @@ fn calculate_ioi(
                     penalty_minutes: 0,
                     total_basis_points: Some(row.get(3)),
                     problem_basis_points: Some(serde_json::from_value(row.get(4))?),
+                    problem_results: None,
                 })
             })
             .collect::<Result<_>>()?,

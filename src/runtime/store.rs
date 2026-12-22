@@ -18,8 +18,12 @@ mod assignment_receipt;
 pub use assignment_receipt::AssignmentReceipt;
 pub mod catalog;
 pub use catalog::{CatalogEntry, CatalogPage, ProblemDetail, PublicProblem};
+mod clarifications;
+pub use clarifications::{ClarificationError, ContestClarification};
 mod collections;
 pub use collections::{PersonalList, PersonalListsPage, ProblemShelf};
+mod community;
+pub use community::{CommunityError, DiscussionPost, RecentPublicSubmission};
 mod contest;
 mod contest_ratings;
 pub use contest_ratings::{
@@ -39,7 +43,7 @@ pub use legacy_history::{LegacyHistoryPage, LegacyReceipt};
 mod operations;
 pub use operations::{
     CorrectionContext, CorrectionOutcome, CorrectionRequest, JudgeFault, JudgeFaultRecord,
-    OperationError, OperationScope, OperationalSubmission, RejudgeOutcome,
+    OperationError, OperationScope, OperationalHealth, OperationalSubmission, RejudgeOutcome,
 };
 mod poll;
 mod practice;
@@ -51,7 +55,7 @@ pub use practice_batch::{PracticeInput, MAX_PRACTICE_BATCH};
 pub use practice_rankings::{PracticeRankingEntry, PracticeRankingPage, RankingPreferences};
 pub use problem_codes::{format_problem_code, ProblemPrefix, MAX_ALLOCATE_BATCH};
 mod sample;
-pub use sample::{CompletedSample, PreparedSample, SampleRequest};
+pub use sample::{CompletedSample, CustomSampleRequest, PreparedSample, SampleRequest};
 mod submission_source;
 pub use submission_source::SubmissionSource;
 mod school;
@@ -61,9 +65,9 @@ mod homework;
 mod standings;
 mod teaching;
 pub use contest::{
-    ContestDefinition, ContestEligibility, ContestError, ContestFormat, ContestInfo,
-    ContestListing, ContestOptions, ContestProblem, ContestProblemVersion, ContestRosterAudience,
-    ContestRules, ContestScoreboard, ContestScoreboardRow,
+    AcmProblemStanding, ContestDefinition, ContestEligibility, ContestError, ContestFormat,
+    ContestInfo, ContestListing, ContestOptions, ContestProblem, ContestProblemVersion,
+    ContestRosterAudience, ContestRules, ContestScoreboard, ContestScoreboardRow,
 };
 pub use homework::{Homework, HomeworkDefinition, HomeworkProblem, HomeworkQuestion};
 pub use teaching::{
@@ -497,6 +501,8 @@ impl Store {
         transaction.batch_execute(include_str!("store/contest_ratings.sql"))?;
         transaction.batch_execute(include_str!("store/api_keys.sql"))?;
         transaction.batch_execute(include_str!("store/problem_codes.sql"))?;
+        transaction.batch_execute(include_str!("store/clarifications.sql"))?;
+        transaction.batch_execute(include_str!("store/community.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();

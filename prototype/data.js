@@ -78,6 +78,7 @@ export const VERDICTS = {
   QUEUED: { code: "QUEUED", label: "排队中", cls: "verdict--queued" },
   RUNNING: { code: "RUNNING", label: "评测中", cls: "verdict--running" },
   SYS: { code: "SYS", label: "系统异常", cls: "verdict--sys" },
+  SKIPPED: { code: "SKIPPED", label: "跳过", cls: "verdict--none" },
   NONE: { code: "NONE", label: "未尝试", cls: "verdict--none" },
 };
 
@@ -98,6 +99,7 @@ export const ICONS = {
   wrench: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10.8 2.4a3.2 3.2 0 0 0-3.7 4.4L3 10.9a1.4 1.4 0 1 0 2 2l4.1-4.1a3.2 3.2 0 0 0 4.4-3.7l-1.9 1.9-1.7-.4-.4-1.7 1.3-2.5Z"/></svg>`,
   sidebarCollapse: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M11 6 9 8l2 2"/></svg>`,
   sidebarExpand: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M9.5 6 11.5 8l-2 2"/></svg>`,
+  activity: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.5 8h3l2-4.5 3 9 2-4.5h3"/></svg>`,
 };
 
 export function renderBrandLogo(extraClass = "") {

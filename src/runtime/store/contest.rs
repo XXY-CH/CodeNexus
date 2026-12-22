@@ -65,6 +65,14 @@ pub struct ContestScoreboard {
     pub rows: Vec<ContestScoreboardRow>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct AcmProblemStanding {
+    pub solved: bool,
+    pub wrong_attempts: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solve_minutes: Option<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ContestScoreboardRow {
     pub learner_id: String,
@@ -77,6 +85,9 @@ pub struct ContestScoreboardRow {
     /// Best valid receipt by problem for IOI. Unattempted problems have no entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem_basis_points: Option<std::collections::BTreeMap<String, u16>>,
+    /// Per-problem solve status & wrong attempts for ACM. Unattempted problems have no entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem_results: Option<std::collections::BTreeMap<String, AcmProblemStanding>>,
 }
 
 #[derive(Clone, Copy)]

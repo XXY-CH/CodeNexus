@@ -599,6 +599,7 @@ export function mountCodeEditor(container, options = {}) {
     id = "code-editor",
     ariaLabel = "源码输入区",
     readOnly = false,
+    showSubmitHint = true,
   } = options;
 
   let currentLang = normalizeLanguage(language);
@@ -653,7 +654,7 @@ export function mountCodeEditor(container, options = {}) {
         <span class="cn-editor__lang-badge">${escapeHtml(getLanguageLabel(currentLang))}</span>
       </div>
       <div class="cn-editor__status-right">
-        <span class="cn-editor__shortcut"><kbd class="cn-editor__kbd">⌘↵</kbd><span>提交</span></span>
+        ${showSubmitHint ? `<span class="cn-editor__shortcut"><kbd class="cn-editor__kbd">⌘↵</kbd><span>提交</span></span>` : ""}
         <button class="cn-editor__btn cn-editor__btn--copy" type="button" data-editor-action="copy">复制</button>
         <button class="cn-editor__btn" type="button" data-editor-action="reset">重置</button>
       </div>
@@ -980,13 +981,19 @@ export function mountCodeEditor(container, options = {}) {
   }
 
   // Initialize content
-  textarea.value = String(value ?? "").replace(/\r\n?/g, "\n");
-  textarea.setSelectionRange(0, 0);
+  const initialCode = String(value ?? "").replace(/\r\n?/g, "\n");
+  textarea.value = initialCode;
+  textarea.defaultValue = initialCode;
+  try { textarea.setSelectionRange(0, 0); } catch {}
   textarea.scrollTop = 0;
   textarea.scrollLeft = 0;
   renderCode();
 
   const api = {
+    isMountedIn(el) {
+      return !destroyed && Boolean(el && el.contains(root));
+    },
+
     setLanguage(nextLang) {
       if (destroyed) return;
       currentLang = normalizeLanguage(nextLang);
@@ -999,12 +1006,11 @@ export function mountCodeEditor(container, options = {}) {
     setValue(nextCode) {
       if (destroyed) return;
       const normalized = String(nextCode ?? "").replace(/\r\n?/g, "\n");
-      if (textarea.value !== normalized) {
-        textarea.value = normalized;
-        textarea.setSelectionRange(0, 0);
-        textarea.scrollTop = 0;
-        textarea.scrollLeft = 0;
-      }
+      textarea.value = normalized;
+      textarea.defaultValue = normalized;
+      try { textarea.setSelectionRange(0, 0); } catch {}
+      textarea.scrollTop = 0;
+      textarea.scrollLeft = 0;
       renderCode();
     },
 

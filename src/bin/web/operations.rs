@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 
-use super::{browser, teaching, WebState};
+use super::{api_errors::ErrorCode, browser, teaching, WebState};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +31,8 @@ struct ScopeQuery {
 #[serde(deny_unknown_fields)]
 struct Rejudge {
     request_id: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +44,8 @@ struct Correction {
     expected_judge_revision: String,
     judge_revision: String,
     request_id: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +63,7 @@ enum Context {
 
 pub(super) fn router() -> Router<WebState> {
     Router::new()
+        .route("/v2/ops/status", get(status))
         .route("/v2/ops/submissions/{id}", get(handle))
         .route("/v2/ops/submissions/{id}/rejudge", post(handle))
         .route("/v2/ops/corrections", post(correct))
@@ -107,17 +112,58 @@ fn operation_response(result: Result<Response>) -> Result<Response> {
     match result {
         Ok(response) => Ok(response),
         Err(error) => {
-            let status = match error.downcast_ref::<OperationError>() {
-                Some(OperationError::AccessDenied) => StatusCode::FORBIDDEN,
-                Some(OperationError::InvalidKey | OperationError::SameCorrectionRevision) => {
-                    StatusCode::BAD_REQUEST
-                }
-                Some(OperationError::CorrectionKeyConflict) => StatusCode::CONFLICT,
+            let (status, code) = match error.downcast_ref::<OperationError>() {
+                Some(OperationError::AccessDenied) => (StatusCode::FORBIDDEN, None),
+                Some(OperationError::SameCorrectionRevision) => (
+                    StatusCode::BAD_REQUEST,
+                    Some(ErrorCode("same_correction_revision")),
+                ),
+                Some(OperationError::InvalidKey) => (
+                    StatusCode::BAD_REQUEST,
+                    Some(ErrorCode("invalid_request_key")),
+                ),
+                Some(OperationError::CorrectionKeyConflict) => (
+                    StatusCode::CONFLICT,
+                    Some(ErrorCode("correction_key_conflict")),
+                ),
                 None => return Err(error),
             };
-            Ok(status.into_response())
+            let mut resp = status.into_response();
+            if let Some(c) = code {
+                resp.extensions_mut().insert(c);
+            }
+            Ok(resp)
         }
     }
+}
+
+async fn status(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let query = parse_scope_query(request.uri())?;
+    let samples_enabled = state.gateway.samples.is_some();
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let res = store.operational_health(actor, query.scope()).map(|h| {
+                Json(json!({
+                    "queued_python": h.queued_python,
+                    "running_python": h.running_python,
+                    "queued_cpp": h.queued_cpp,
+                    "running_cpp": h.running_cpp,
+                    "finished_last_hour": h.finished_last_hour,
+                    "system_errors_last_hour": h.system_errors_last_hour,
+                    "enabled_languages": h.enabled_languages,
+                    "samples_enabled": samples_enabled,
+                }))
+                .into_response()
+            });
+            operation_response(res)
+        })
+        .await
 }
 
 fn parse_scope_query(uri: &axum::http::Uri) -> std::result::Result<ScopeQuery, StatusCode> {
@@ -147,6 +193,10 @@ async fn correct(
     ]
     .into_iter()
     .all(|id| identifier(id))
+        || input
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.len() > 512 || r.chars().any(char::is_control))
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -217,7 +267,15 @@ async fn handle(
         return Err(StatusCode::BAD_REQUEST);
     }
     let rejudge = if request.method() == Method::POST {
-        Some(body::<Rejudge>(request, &state).await?)
+        let parsed = body::<Rejudge>(request, &state).await?;
+        if parsed
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.len() > 512 || r.chars().any(char::is_control))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Some(parsed)
     } else {
         None
     };

@@ -27,6 +27,7 @@ import {
   renderIdeJudgeDrawerInner,
   renderIdeView,
   renderLeaderboardView,
+  renderSubmissionsFeedView,
   renderAuthView,
   renderProfileView,
 } from "./views-public.js";
@@ -61,6 +62,7 @@ const VALID_VIEWS = [
   "home",
   "problems",
   "ide",
+  "submissions",
   "contests",
   "contest-room",
   "leaderboard",
@@ -133,6 +135,9 @@ const state = {
     ideAssignmentId: null,
     ideIsHomework: false,
     selectedSampleId: null,
+    customSampleInput: "",
+    customSampleExpected: "",
+    drawerMode: "submission", // "sample" | "submission"
     sampleRunBusy: false,
     sampleRunResult: null,
     sampleRunError: null,
@@ -140,6 +145,13 @@ const state = {
     pendingSubmit: null,
     submissions: [],
     submissionsNext: null,
+    recentFeed: [],
+    recentFeedLoading: false,
+    recentFeedError: null,
+    discussionsByProblem: {},
+    discussionsLoading: false,
+    discussionsError: null,
+    contestClarifications: [],
     favorites: [],
     favoriteIds: new Set(),
     problemLists: [],
@@ -220,11 +232,28 @@ const state = {
     sampleCount: 2,
     hiddenCount: 4,
     extra: "",
+    expanded: false,
     busy: false,
     error: "",
     notice: "",
     refSolution: "",
     refLang: "",
+  },
+  recentFeedProblem: "",
+  discussionForm: {
+    kind: "discussion",
+    title: "",
+    body: "",
+    open: false,
+    busy: false,
+    error: null,
+  },
+  clarForm: {
+    problemId: "",
+    question: "",
+    isAnnouncement: true,
+    busy: false,
+    error: null,
   },
   aiHint: {
     level: 1,
@@ -287,6 +316,7 @@ const state = {
 
   ops: {
     health: null,
+    queueStatus: null,
     healthError: null,
     lookupId: "",
     schoolId: "",
@@ -294,6 +324,7 @@ const state = {
     lookupError: null,
     lookupBusy: false,
     rejudgeSubId: "",
+    rejudgeReason: "",
     rejudgeReqId: "",
     rejudgeBusy: false,
     rejudgeRes: null,
@@ -306,6 +337,7 @@ const state = {
     corrOrigRev: "v1",
     corrExpectedRev: "v1",
     corrTargetRev: "v2",
+    corrReason: "",
     corrReqId: "",
     corrSchoolId: "",
     corrBusy: false,
@@ -416,9 +448,20 @@ function readUrlState() {
   if (VALID_VIEWS.includes(params.get("view"))) {
     state.view = params.get("view");
   }
-  if (params.get("problem")) state.problemId = params.get("problem");
-  if (params.get("contest")) state.activeContestId = params.get("contest");
-  if (["problems", "scoreboard", "submissions", "invitations"].includes(params.get("ctab"))) {
+  if (params.get("problem")) {
+    state.problemId = params.get("problem");
+    if (state.view === "ide" && !params.get("contest") && !params.get("class")) {
+      state.ideContext = "public";
+    }
+  }
+  const nextContest = params.get("contest");
+  if (nextContest) {
+    if (nextContest !== state.activeContestId && !params.get("ctab")) {
+      state.contestTab = "problems";
+    }
+    state.activeContestId = nextContest;
+  }
+  if (["problems", "scoreboard", "submissions", "clarifications", "invitations"].includes(params.get("ctab"))) {
     state.contestTab = params.get("ctab");
   }
   if (params.get("class")) state.classroomId = params.get("class");
@@ -519,10 +562,18 @@ function toApiLang(lang) {
 // ─── Real Data Normalizers & View-Model Helpers ──────────────────────────
 function normalizeLiveProblemSummary(p) {
   const pid = p.problem_id || p.id;
-  const mySubs = state.live.submissions.filter((s) => s.problemId === pid);
+  // Strictly public-practice submissions count toward public problem solved/attempted status.
+  const mySubs = state.live.submissions.filter(
+    (s) => s.problemId === pid && (s.rawContext || "public") === "public"
+  );
   let status = "NONE";
   if (mySubs.some((s) => s.verdict === "AC")) status = "AC";
   else if (mySubs.some((s) => s.verdict !== "NONE" && s.verdict !== "SYS")) status = "WA";
+  const rawStatement = typeof p.statement === "string"
+    ? p.statement
+    : Array.isArray(p.statement)
+    ? p.statement.join("\n\n")
+    : "";
   return {
     id: pid,
     version: p.revision || "v1",
@@ -532,10 +583,9 @@ function normalizeLiveProblemSummary(p) {
     status,
     timeLimitMs: p.limits?.time_ms ?? 1000,
     memoryLimitMb: p.limits?.memory_mib ?? 256,
-    statement: typeof p.statement === "string"
-      ? p.statement.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean)
-      : Array.isArray(p.statement)
-      ? p.statement
+    rawStatement: rawStatement || "暂无题面说明。",
+    statement: rawStatement
+      ? rawStatement.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean)
       : ["暂无题面说明。"],
     samples: Array.isArray(p.samples)
       ? p.samples.map((s, idx) => ({
@@ -562,6 +612,8 @@ function normalizeLiveSubmission(s) {
     id: s.submission_id || s.id,
     problemId: s.problem_id || s.problemId,
     version: s.revision || "v1",
+    rawContext: s.context || "public",
+    contestId: s.contest_id || s.contestId || null,
     context: ctxMap[s.context] || s.context || "公开练习",
     language: formatLangLabel(s.language),
     rawLanguage: s.language || "python3",
@@ -622,7 +674,9 @@ function normalizeLiveContest(c) {
     registrationOpen: Boolean(c.registration_open),
     registrationEligible: Boolean(c.registration_eligible),
     isOrganizer: Boolean(c.organizer),
-    frozen: Boolean(c.frozen),
+    unfrozen: Boolean(c.unfrozen),
+    frozen: Boolean(c.frozen || status === "frozen"),
+    canUnfreeze: Boolean(c.can_unfreeze || (c.organizer && freezeAt && !c.unfrozen && endsAt > 0 && nowSec >= endsAt)),
   };
 }
 
@@ -661,7 +715,7 @@ function getViewer() {
     username: v.id,
     handle: v.id,
     initials: String(v.id || "U").slice(0, 1).toUpperCase(),
-    classLabel: firstCls ? `${firstCls.academic_year} ${firstCls.grade}年级 ${firstCls.label}` : "",
+    classLabel: firstCls ? `${firstCls.academic_year} ${firstCls.grade}年级 ${firstCls.label}班` : "",
     publicSolved: solved,
     practiceScore,
     contestRating,
@@ -756,11 +810,21 @@ function getIdeViewModel() {
   const viewer = getViewer();
   const problem = getProblem(state.problemId);
   const detailKey = getIdeDetailCacheKey(problem?.id || state.problemId);
-  const problemSubs = problem ? state.live.submissions.filter((s) => s.problemId === problem.id) : [];
-  const activeJudge = state.live.activeSubmission || problemSubs[0] || null;
   const isAssignment = state.ideContext === "assignment" && viewer.hasClassroom;
   const isContest = state.ideContext === "contest";
   const activeContest = getContest(state.activeContestId);
+  const problemSubs = problem
+    ? state.live.submissions.filter((s) => {
+        if (s.problemId !== problem.id) return false;
+        if (isContest && state.activeContestId) {
+          return s.rawContext === "contest" && (!s.contestId || s.contestId === state.activeContestId);
+        }
+        return true;
+      })
+    : [];
+  const rawActive = state.live.activeSubmission;
+  const scopedActive = rawActive && (!problem || rawActive.problemId === problem.id) ? rawActive : null;
+  const activeJudge = scopedActive || problemSubs[0] || null;
   return { viewer, problem, detailKey, problemSubs, activeJudge, isAssignment, isContest, activeContest };
 }
 
@@ -834,6 +898,8 @@ function clearLiveUserCaches() {
   state.live.contests = [];
   state.live.contestsNext = null;
   state.live.contestDetail = null;
+  state.live.contestRoomNotice = "";
+  state.ideContext = "public";
   state.live.contestProblems = [];
   state.live.contestScoreboard = null;
   state.live.contestInvitations = [];
@@ -955,11 +1021,22 @@ async function hydrateLiveInitialData() {
 }
 
 function refreshLiveProblemStatuses() {
+  const calcPublicStatus = (pid) => {
+    const subs = state.live.submissions.filter(
+      (s) => s.problemId === pid && (s.rawContext || "public") === "public"
+    );
+    if (subs.some((s) => s.verdict === "AC")) return "AC";
+    if (subs.some((s) => s.verdict !== "NONE" && s.verdict !== "SYS")) return "WA";
+    return "NONE";
+  };
   for (const p of state.live.problems) {
-    const subs = state.live.submissions.filter((s) => s.problemId === p.id);
-    if (subs.some((s) => s.verdict === "AC")) p.status = "AC";
-    else if (subs.some((s) => s.verdict !== "NONE" && s.verdict !== "SYS")) p.status = "WA";
-    else p.status = "NONE";
+    p.status = calcPublicStatus(p.id);
+  }
+  for (const key of Object.keys(state.live.problemDetails || {})) {
+    const det = state.live.problemDetails[key];
+    if (det && det.id && key.startsWith("public:")) {
+      det.status = calcPublicStatus(det.id);
+    }
   }
 }
 
@@ -1133,14 +1210,19 @@ async function loadLiveContests({ append = false, silent = false } = {}) {
 async function loadLiveContestRoom(contestId = state.activeContestId) {
   if (!state.live.backendOnline || !state.live.viewer || !contestId) return;
   state.live.contestRoomError = null;
+  if (state.live.contestDetail && state.live.contestDetail.id !== contestId) {
+    state.live.contestRoomNotice = "";
+  }
   render();
   try {
     const detailRaw = await API.getContest(contestId);
     const detail = normalizeLiveContest(detailRaw);
-    const [rulesRes, probsRes, sbRes] = await Promise.all([
+    const canListProblems = Boolean(detail.isRegistered || detail.isOrganizer || detail.status === "ended");
+    const [rulesRes, probsRes, sbRes, clarRes] = await Promise.all([
       API.getContestRules(contestId).catch(() => null),
-      API.listContestProblems(contestId).catch(() => ({ problems: [] })),
+      canListProblems ? API.listContestProblems(contestId).catch(() => ({ problems: [] })) : Promise.resolve({ problems: [] }),
       API.getContestScoreboard(contestId).catch(() => null),
+      API.listContestClarifications(contestId).catch(() => ({ clarifications: [] })),
     ]);
     if (rulesRes) {
       detail.format = rulesRes.format || detail.format;
@@ -1154,6 +1236,7 @@ async function loadLiveContestRoom(contestId = state.activeContestId) {
       title: p.title || p.problem_id,
     }));
     state.live.contestScoreboard = sbRes;
+    state.live.contestClarifications = clarRes?.clarifications || [];
     if (detail.isOrganizer) {
       state.live.invitationsLoading = true;
       state.live.invitationsError = null;
@@ -1468,11 +1551,50 @@ async function loadLiveOpsHealth({ silent = false } = {}) {
   try {
     await API.checkHealth();
     state.ops.health = { ok: true };
+    if (state.live.viewer?.role === "teacher") {
+      const qs = await API.getOpsStatus(state.ops.schoolId.trim() || undefined).catch(() => null);
+      if (qs) state.ops.queueStatus = qs;
+    }
   } catch (err) {
     state.ops.health = { ok: false };
     state.ops.healthError = formatApiErr(err);
   }
   if (!silent) render();
+}
+
+async function loadLiveRecentFeed({ silent = false } = {}) {
+  if (!state.live.backendOnline) return;
+  state.live.recentFeedLoading = true;
+  state.live.recentFeedError = null;
+  if (!silent) render();
+  try {
+    const res = await API.listRecentPublicSubmissions({
+      problem_id: state.recentFeedProblem.trim() || undefined,
+      limit: 40,
+    });
+    state.live.recentFeed = res?.entries || [];
+  } catch (err) {
+    state.live.recentFeedError = formatApiErr(err);
+  } finally {
+    state.live.recentFeedLoading = false;
+    if (!silent) render();
+  }
+}
+
+async function loadLiveDiscussions(problemId = state.problemId, { silent = false } = {}) {
+  if (!state.live.backendOnline || !problemId || state.ideContext === "contest") return;
+  state.live.discussionsLoading = true;
+  state.live.discussionsError = null;
+  if (!silent) render();
+  try {
+    const res = await API.listProblemDiscussions(problemId, { limit: 50 });
+    state.live.discussionsByProblem[problemId] = res?.posts || [];
+  } catch (err) {
+    state.live.discussionsError = formatApiErr(err);
+  } finally {
+    state.live.discussionsLoading = false;
+    if (!silent) render();
+  }
 }
 
 async function refreshLiveSampleRun(jobId) {
@@ -1494,12 +1616,17 @@ async function loadLiveDataForCurrentView() {
   if (!state.live.backendOnline) return;
   if (state.view === "problems") {
     await loadLiveProblems({ append: false });
+  } else if (state.view === "submissions") {
+    await loadLiveRecentFeed();
   } else if (state.view === "ide") {
     if (!state.problemId && state.live.problems.length > 0) {
       state.problemId = state.live.problems[0].id;
     }
     await Promise.all([
       state.problemId ? loadLiveProblemDetail(state.problemId) : Promise.resolve(),
+      state.problemId && state.ideContext !== "contest"
+        ? loadLiveDiscussions(state.problemId, { silent: true })
+        : Promise.resolve(),
       loadLiveAiStatus({ silent: true }),
     ]);
     render();
@@ -1584,13 +1711,8 @@ async function runLiveSample() {
   if (!state.live.backendOnline || !state.live.viewer || state.live.sampleRunBusy) return;
   const problem = getProblem(state.problemId);
   if (!problem) return;
-  const sampleId = state.live.selectedSampleId || problem.samples?.[0]?.id;
-  if (!sampleId) {
-    state.live.sampleRunError = { message: "当前题目无公开样例可试跑。", requestId: null };
-    state.drawerCollapsed = false;
-    render();
-    return;
-  }
+  const selectedId = state.live.selectedSampleId || problem.samples?.[0]?.id || "__custom__";
+  const isCustom = selectedId === "__custom__";
   const source = ideEditor ? ideEditor.getValue() : getCodeFor(problem, state.language);
   const apiLang = toApiLang(state.language);
   let scope = { kind: "practice" };
@@ -1602,26 +1724,40 @@ async function runLiveSample() {
 
   state.live.sampleRunBusy = true;
   state.live.sampleRunError = null;
+  state.live.drawerMode = "sample";
   state.drawerCollapsed = false;
   render();
 
   try {
-    state.live.sampleRunResult = await API.runSample({
-      scope,
-      problem_id: problem.id,
-      revision: problem.version,
-      sample_id: sampleId,
-      language: apiLang,
-      source,
-    });
+    const reqPayload = isCustom
+      ? {
+          scope,
+          problem_id: problem.id,
+          revision: problem.version,
+          custom_input: state.live.customSampleInput ?? "",
+          custom_expected: state.live.customSampleExpected || undefined,
+          language: apiLang,
+          source,
+        }
+      : {
+          scope,
+          problem_id: problem.id,
+          revision: problem.version,
+          sample_id: selectedId,
+          language: apiLang,
+          source,
+        };
+    const res = await API.runSample(reqPayload);
+    state.live.sampleRunResult = { ...res, _problemId: problem.id, _context: state.ideContext };
   } catch (err) {
     if (err && err.status === 404) {
       state.live.sampleRunError = {
-        message: "公开样例试跑服务（codenexus-samples）未启用，当前环境未运行 Docker 沙箱。",
+        message: "样例试跑服务（codenexus-samples）未启用，当前环境未运行 Docker 沙箱。",
         requestId: err.requestId || null,
+        _problemId: problem.id,
       };
     } else {
-      state.live.sampleRunError = formatApiErr(err);
+      state.live.sampleRunError = { ...formatApiErr(err), _problemId: problem.id };
     }
   } finally {
     state.live.sampleRunBusy = false;
@@ -1653,9 +1789,13 @@ async function runLiveSubmission() {
   }
 
   state.isJudging = true;
+  state.live.drawerMode = "submission";
   state.drawerCollapsed = false;
   state.live.activeSubmission = {
     id: null,
+    problemId: problem.id,
+    rawContext: state.ideContext === "assignment" ? "assignment" : state.ideContext === "contest" ? "contest" : "public",
+    contestId: state.ideContext === "contest" ? state.activeContestId : null,
     state: "queued",
     verdict: "NONE",
     score: null,
@@ -1705,6 +1845,8 @@ async function runLiveSubmission() {
       version: problem.version,
       language: formatLangLabel(apiLang),
       rawLanguage: apiLang,
+      rawContext: state.ideContext === "assignment" ? "assignment" : state.ideContext === "contest" ? "contest" : "public",
+      contestId: state.ideContext === "contest" ? state.activeContestId : null,
       context: state.ideContext === "assignment" ? "班级作业" : state.ideContext === "contest" ? `竞赛 ${state.activeContestId}` : "公开练习",
       state: "queued",
       verdict: "QUEUED",
@@ -1743,9 +1885,11 @@ async function runLiveSubmission() {
     activePollController = null;
 
     const finalVerdict = API.mapBackendVerdict(finalStatus.result, finalStatus.score_basis_points);
+    const activeContestObj = state.ideContext === "contest" ? getContest(state.activeContestId) : null;
+    const hideDetails = Boolean(activeContestObj && activeContestObj.status !== "ended");
     const [details, diag] = await Promise.all([
-      API.getSubmissionDetails(subId).catch(() => null),
-      finalVerdict === "CE" ? API.getCompilationDiagnostic(subId).catch(() => null) : Promise.resolve(null),
+      hideDetails ? Promise.resolve(null) : API.getSubmissionDetails(subId).catch(() => null),
+      finalVerdict === "CE" && !hideDetails ? API.getCompilationDiagnostic(subId).catch(() => null) : Promise.resolve(null),
     ]);
 
     state.live.activeSubmission = {
@@ -1760,6 +1904,12 @@ async function runLiveSubmission() {
       diagnostic: diag,
       error: null,
     };
+    state.live.submissions = state.live.submissions.map((s) =>
+      s.id === subId
+        ? { ...s, state: finalStatus.state, rawResult: finalStatus.result, verdict: finalVerdict, score: state.live.activeSubmission.score, scoreBasisPoints: finalStatus.score_basis_points }
+        : s
+    );
+    refreshLiveProblemStatuses();
 
     Promise.all([
       API.listMySubmissions({ limit: 25 }).then((res) => {
@@ -1793,9 +1943,10 @@ async function inspectLiveSubmission(subId) {
   if (!state.live.backendOnline || !subId) return;
   const sub = state.live.submissions.find((s) => s.id === subId);
   state.latestJudgeId = subId;
+  state.live.drawerMode = "submission";
   state.drawerCollapsed = false;
   state.live.activeSubmission = {
-    ...(sub || { id: subId, problemId: state.problemId, version: "v1", language: "Python 3", context: "公开练习", verdict: "NONE", receivedAt: "—" }),
+    ...(sub || { id: subId, problemId: state.problemId, version: "v1", language: "Python 3", rawContext: "public", context: "公开练习", verdict: "NONE", receivedAt: "—" }),
     details: null,
     diagnostic: null,
     source: null,
@@ -1805,13 +1956,20 @@ async function inspectLiveSubmission(subId) {
   render();
 
   try {
-    const [status, details, diag, srcRes] = await Promise.all([
+    const [status, srcRes] = await Promise.all([
       API.getSubmissionStatus(subId).catch(() => null),
-      API.getSubmissionDetails(subId).catch(() => null),
-      API.getCompilationDiagnostic(subId).catch(() => null),
       API.getSubmissionSource(subId).catch(() => null),
     ]);
     const verdict = status ? API.mapBackendVerdict(status.result, status.score_basis_points) : (sub?.verdict || "NONE");
+    const subContest = sub?.contestId ? getContest(sub.contestId) : (state.ideContext === "contest" ? getContest(state.activeContestId) : null);
+    const isContestSub = sub?.rawContext === "contest" || state.ideContext === "contest";
+    const hideDetails = Boolean(
+      isContestSub && !(subContest && subContest.status === "ended" && subContest.unfrozen === true)
+    );
+    const [details, diag] = await Promise.all([
+      hideDetails ? Promise.resolve(null) : API.getSubmissionDetails(subId).catch(() => null),
+      verdict === "CE" && !hideDetails ? API.getCompilationDiagnostic(subId).catch(() => null) : Promise.resolve(null),
+    ]);
     state.live.activeSubmission = {
       ...state.live.activeSubmission,
       state: status?.state || "finished",
@@ -2150,10 +2308,15 @@ function mountOrSyncIdeEditor() {
   const code = getCodeFor(problem, editorLang);
   const nextKey = `${problem.id}:${editorLang}`;
 
+  if (ideEditor && (!ideEditor.isMountedIn || !ideEditor.isMountedIn(mountEl))) {
+    destroyIdeEditor();
+  }
+
   if (!ideEditor) {
     ideEditor = mountCodeEditor(mountEl, {
       language: editorLang,
       value: code,
+      showSubmitHint: Boolean(state.live.viewer),
       onChange: (nextCode) => {
         const curProb = getProblem(state.problemId);
         if (!curProb) return;
@@ -2398,10 +2561,13 @@ function resetIdeLiveTransient() {
   state.live.activeSubmission = null;
   state.live.pendingSubmit = null;
   state.live.selectedSampleId = null;
+  state.live.drawerMode = "submission";
   state.aiHint.error = "";
   state.aiHint.result = null;
   state.aiHint.disclaimer = "";
   state.aiHint.busy = false;
+  state.discussionForm.open = false;
+  state.discussionForm.error = null;
 }
 
 // ─── Command Palette (⌘K) ────────────────────────────────────────────────
@@ -2582,9 +2748,15 @@ function renderCommandList() {
     .join("");
 }
 
+let cmdClosedAt = 0;
+
 function openCommandPalette() {
+  if (Date.now() - cmdClosedAt < 180) return;
   const dialog = document.getElementById("cmd-dialog");
   if (!dialog) return;
+  if (document.activeElement && typeof document.activeElement.blur === "function") {
+    try { document.activeElement.blur(); } catch {}
+  }
   state.personaPopoverOpen = false;
   syncShellChrome();
   state.cmdQuery = "";
@@ -2597,8 +2769,13 @@ function openCommandPalette() {
 }
 
 function closeCommandPalette() {
+  cmdClosedAt = Date.now();
   const dialog = document.getElementById("cmd-dialog");
   if (dialog && dialog.open) dialog.close();
+  const mainEl = document.getElementById("app-main");
+  if (mainEl && typeof mainEl.focus === "function") {
+    try { mainEl.focus({ preventScroll: true }); } catch {}
+  }
 }
 
 function executeCommandItem(index) {
@@ -2654,6 +2831,10 @@ function render() {
       <button class="nav-item" type="button" data-nav="ide" aria-current="${state.view === "ide" ? "page" : "false"}" title="做题">
         ${ICONS.code}
         <span class="nav-item__label">做题</span>
+      </button>
+      <button class="nav-item" type="button" data-nav="submissions" aria-current="${state.view === "submissions" ? "page" : "false"}" title="评测记录">
+        ${ICONS.activity}
+        <span class="nav-item__label">评测记录</span>
       </button>
       ${
         viewer.canSubmit
@@ -2752,6 +2933,7 @@ function render() {
     home: "首页",
     problems: "题库",
     ide: state.problemId ? `做题 / ${state.problemId}` : "做题",
+    submissions: "评测记录",
     contests: "竞赛",
     "contest-room": state.activeContestId ? `竞赛 / ${state.activeContestId}` : "竞赛",
     leaderboard: "排名",
@@ -2778,7 +2960,8 @@ function render() {
 
   if (state.view === "ide") {
     const vm = getIdeViewModel();
-    if (ideEditor && document.getElementById("ide-editor-mount")) {
+    const mountEl = document.getElementById("ide-editor-mount");
+    if (ideEditor && mountEl && (!ideEditor.isMountedIn || ideEditor.isMountedIn(mountEl))) {
       updateIdeInPlace();
     } else {
       destroyIdeEditor();
@@ -2790,6 +2973,7 @@ function render() {
     destroyIdeEditor();
     if (state.view === "home") mainEl.innerHTML = renderHomeView(state, viewCtx);
     else if (state.view === "problems") mainEl.innerHTML = renderProblemsView(state, viewCtx);
+    else if (state.view === "submissions") mainEl.innerHTML = renderSubmissionsFeedView(state);
     else if (state.view === "contests") mainEl.innerHTML = renderContestsView(state, viewCtx);
     else if (state.view === "contest-room") mainEl.innerHTML = renderContestRoomView(state, viewCtx);
     else if (state.view === "leaderboard") mainEl.innerHTML = renderLeaderboardView(state, viewCtx);
@@ -2816,6 +3000,7 @@ function render() {
 
   document.getElementById("drawer-root").innerHTML = renderInspectorDrawer(state);
   writeUrlState();
+  tickContestCountdowns();
 }
 
 // ─── Event Delegation ────────────────────────────────────────────────────
@@ -2867,6 +3052,9 @@ document.addEventListener("click", (e) => {
   if (navBtn) {
     e.preventDefault();
     state.view = navBtn.dataset.nav;
+    if (["ide", "problems", "home", "submissions"].includes(state.view)) {
+      state.ideContext = "public";
+    }
     state.mobileMenuOpen = false;
     state.personaPopoverOpen = false;
     state.inspectedCell = null;
@@ -3052,11 +3240,28 @@ document.addEventListener("click", (e) => {
     state.live.apiKeysNotice = "";
     API.revokeApiKey(keyId)
       .then(() => {
+        if (state.live.apiKeyCreated?.key?.key_id === keyId) {
+          state.live.apiKeyCreated = null;
+        }
         state.live.apiKeysNotice = `已吊销 API 密钥 ${keyId}。`;
         return loadLiveApiKeys();
       })
       .catch((err) => {
         state.live.apiKeysError = formatApiErr(err);
+        render();
+      });
+    return;
+  }
+
+  const delDiscBtn = e.target.closest("[data-delete-disc]");
+  if (delDiscBtn) {
+    const postId = Number(delDiscBtn.dataset.deleteDisc);
+    const pid = delDiscBtn.dataset.discPid || state.problemId;
+    if (!postId || !pid) return;
+    API.deleteProblemDiscussion(pid, postId)
+      .then(() => loadLiveDiscussions(pid))
+      .catch((err) => {
+        state.live.discussionsError = formatApiErr(err);
         render();
       });
     return;
@@ -3369,6 +3574,9 @@ document.addEventListener("click", (e) => {
   if (ideTab) {
     state.ideLeftTab = ideTab.dataset.ideTab;
     render();
+    if (state.ideLeftTab === "discussions" && state.problemId && state.ideContext !== "contest") {
+      loadLiveDiscussions(state.problemId);
+    }
     return;
   }
 
@@ -3617,6 +3825,20 @@ document.addEventListener("click", (e) => {
     runLiveSample();
   } else if (act === "refresh-api-audit") {
     loadLiveApiKeyAudit();
+  } else if (act === "toggle-disc-form") {
+    state.discussionForm.open = !state.discussionForm.open;
+    state.discussionForm.error = null;
+    render();
+  } else if (act === "refresh-recent-feed") {
+    loadLiveRecentFeed();
+  } else if (act === "clear-feed-filter") {
+    state.recentFeedProblem = "";
+    loadLiveRecentFeed();
+  } else if (act === "toggle-draft-helper") {
+    state.aiDraftForm.expanded = !state.aiDraftForm.expanded;
+  } else if (act === "prefill-roster-rows") {
+    prefillRosterRowsFromSnapshot(state.rosterForm);
+    render();
   } else if (act === "dismiss-api-key-reveal") {
     state.live.apiKeyCreated = null;
     render();
@@ -3643,10 +3865,18 @@ document.addEventListener("click", (e) => {
         if (res?.status === "ok" && res.draft) {
           const d = res.draft;
           const pf = state.problemForm;
-          pf.id = d.suggested_id || pf.id;
-          pf.title = d.title || "";
+          if (!pf.id.trim() && d.suggested_id) {
+            pf.id = d.suggested_id;
+          }
+          const prefixChar = String(pf.id || "").trim().charAt(0).toUpperCase();
+          if (["P", "B", "T", "U"].includes(prefixChar)) {
+            pf.prefix = prefixChar;
+          }
+          pf.title = String(d.title || "").replace(/（AI\s*生成示例）|\(AI\s*生成示例\)/g, "").trim();
           pf.difficulty = d.difficulty || af.difficulty;
-          pf.tags = Array.isArray(d.tags) ? d.tags.join(", ") : "";
+          pf.tags = Array.isArray(d.tags)
+            ? d.tags.filter((t) => !/^ai/i.test(String(t || "").trim())).join(", ")
+            : "";
           pf.timeLimitMs = d.limits?.time_ms || 1000;
           pf.memoryLimitMb = d.limits?.memory_mib || 256;
           pf.statement = d.statement || "";
@@ -3659,9 +3889,9 @@ document.addEventListener("click", (e) => {
               : [{ input: "", expected: "" }];
           af.refSolution = d.reference_solution || "";
           af.refLang = d.solution_language || "";
-          af.notice = `已由 ${res.model || "AI"} 生成题目草稿「${d.title}」（含 ${pf.hiddenCases.length} 组隐藏测试点）并自动回填表单，校对后可保存或发布。`;
+          af.notice = `已生成初稿「${pf.title}」（含 ${pf.hiddenCases.length} 组隐藏测试点）并回填表单，校对后可保存或发布。`;
         } else {
-          af.error = res?.message || `AI 生成失败（${res?.error || res?.status || "unknown"}）。`;
+          af.error = res?.message || `初稿生成失败（${res?.error || res?.status || "unknown"}）。`;
         }
         render();
       })
@@ -3678,7 +3908,7 @@ document.addEventListener("click", (e) => {
   } else if (act === "request-ai-hint") {
     const h = state.aiHint;
     if (!state.problemId || state.ideContext === "contest") {
-      h.error = "竞赛场景禁用 AI 引导。";
+      h.error = "竞赛期间不提供思路提示。";
       render();
       return;
     }
@@ -3714,7 +3944,7 @@ document.addEventListener("click", (e) => {
             h.result = res.hint;
             h.disclaimer = res.disclaimer || "";
           } else {
-            h.error = res?.message || `AI 引导暂不可用（${res?.error || res?.status || "unknown"}）。`;
+            h.error = res?.message || `思路提示暂不可用（${res?.error || res?.status || "unknown"}）。`;
           }
           render();
         })
@@ -3725,7 +3955,7 @@ document.addEventListener("click", (e) => {
         });
     } catch (err) {
       h.busy = false;
-      h.error = err?.message || "构建 AI 引导请求失败，请刷新重试。";
+      h.error = err?.message || "获取思路提示失败，请刷新重试。";
       render();
     }
   } else if (act === "load-more-problems") {
@@ -3745,12 +3975,13 @@ document.addEventListener("click", (e) => {
       state.language = eLang;
       state.codeDrafts[`${state.problemId}:${eLang}`] = sub.source;
       state.live.pendingSubmit = null;
+      ideMountedKey = null;
+      render();
       if (ideEditor) {
         ideEditor.setLanguage(eLang);
         ideEditor.setValue(sub.source);
         ideMountedKey = `${state.problemId}:${eLang}`;
       }
-      render();
     }
   } else if (act === "live-logout") {
     handleLiveLogout();
@@ -3786,7 +4017,10 @@ document.addEventListener("click", (e) => {
     const cid = actionEl.dataset.contestId || state.activeContestId;
     if (!cid) return;
     API.unfreezeContest(cid)
-      .then(() => loadLiveContestRoom(cid))
+      .then(() => {
+        state.live.contestRoomNotice = "已解除封榜，最终榜单已对外公布。";
+        return loadLiveContestRoom(cid);
+      })
       .catch((err) => {
         state.live.contestRoomError = formatApiErr(err);
         render();
@@ -4006,7 +4240,8 @@ document.addEventListener("click", (e) => {
     API.getSchoolRoster(rf.schoolId.trim(), Number(rf.academicYear), Number(rf.grade))
       .then((snap) => {
         rf.snapshot = snap;
-        rf.notice = `已加载 ${snap.school_id} ${snap.academic_year} 学年 ${snap.grade} 年级名册（${(snap.classes || []).length} 个班级）。`;
+        prefillRosterRowsFromSnapshot(rf);
+        rf.notice = `已加载 ${snap.school_id} ${snap.academic_year} 学年 ${snap.grade} 年级名册（${(snap.classes || []).length} 个班级），已自动填充下方编辑行。`;
       })
       .catch((err) => { rf.error = formatApiErr(err); })
       .finally(() => {
@@ -4045,7 +4280,10 @@ document.addEventListener("click", (e) => {
     req
       .then((snap) => {
         rf.snapshot = snap;
-        rf.notice = `名册操作成功，共 ${(snap?.classes || []).length} 个班级。`;
+        if (snap?.academic_year) rf.academicYear = snap.academic_year;
+        if (snap?.grade) rf.grade = snap.grade;
+        prefillRosterRowsFromSnapshot(rf);
+        rf.notice = `名册操作成功，已生成 ${snap?.academic_year || rf.academicYear} 学年 ${snap?.grade || rf.grade} 年级，共 ${(snap?.classes || []).length} 个班级。`;
         return loadLiveClassesAndAssignments();
       })
       .catch((err) => { rf.error = formatApiErr(err); })
@@ -4240,6 +4478,7 @@ document.addEventListener("input", (e) => {
   } else if (id === "ops-sub-id") state.ops.lookupId = e.target.value;
   else if (id === "ops-school-id") state.ops.schoolId = e.target.value;
   else if (id === "ops-rejudge-sub-id") state.ops.rejudgeSubId = e.target.value;
+  else if (id === "ops-rejudge-reason") state.ops.rejudgeReason = e.target.value;
   else if (id === "ops-rejudge-req") state.ops.rejudgeReqId = e.target.value;
   else if (id === "ops-corr-pid") state.ops.corrProblemId = e.target.value;
   else if (id === "ops-corr-class") state.ops.corrClassId = e.target.value;
@@ -4248,8 +4487,15 @@ document.addEventListener("input", (e) => {
   else if (id === "ops-corr-orig") state.ops.corrOrigRev = e.target.value;
   else if (id === "ops-corr-exp") state.ops.corrExpectedRev = e.target.value;
   else if (id === "ops-corr-target") state.ops.corrTargetRev = e.target.value;
+  else if (id === "ops-corr-reason") state.ops.corrReason = e.target.value;
   else if (id === "ops-corr-req") state.ops.corrReqId = e.target.value;
   else if (id === "ops-corr-school") state.ops.corrSchoolId = e.target.value;
+  else if (id === "ide-custom-input") state.live.customSampleInput = e.target.value;
+  else if (id === "ide-custom-expected") state.live.customSampleExpected = e.target.value;
+  else if (id === "feed-problem-filter") state.recentFeedProblem = e.target.value;
+  else if (id === "disc-title") state.discussionForm.title = e.target.value;
+  else if (id === "disc-body") state.discussionForm.body = e.target.value;
+  else if (id === "clar-question") state.clarForm.question = e.target.value;
   else if (id === "import-md-input") state.problemImport.mdText = e.target.value;
   else if (e.target.dataset.importPid !== undefined) {
     const found = state.problemImport.queue.find((q) => q.uid === e.target.dataset.importPid);
@@ -4279,8 +4525,16 @@ document.addEventListener("change", (e) => {
   }
   if (id === "ide-sample-select") {
     state.live.selectedSampleId = e.target.value;
+    if (e.target.value === "__custom__") {
+      state.live.drawerMode = "sample";
+      state.drawerCollapsed = false;
+    }
+    render();
     return;
   }
+  if (id === "disc-kind") { state.discussionForm.kind = e.target.value; return; }
+  if (id === "clar-problem") { state.clarForm.problemId = e.target.value; return; }
+  if (id === "clar-type") { state.clarForm.isAnnouncement = e.target.value === "announcement"; return; }
   if (id === "scope-class") {
     state.classroomId = e.target.value;
     state.analysisQuestionIdx = 0;
@@ -4329,7 +4583,15 @@ document.addEventListener("change", (e) => {
     return;
   }
   if (id === "cp-judge-mode") { state.problemForm.judgeMode = e.target.value; render(); return; }
-  if (id === "author-pub-vis") { state.authorPubVisibility = e.target.value; render(); return; }
+  if (id === "author-pub-vis") {
+    state.authorPubVisibility = e.target.value;
+    if (state.authorPubVisibility === "public_at" && !state.authorPubAt) {
+      const tomorrow = Math.floor(Date.now() / 1000) + 86400;
+      state.authorPubAt = API.formatUnixTime(tomorrow, { includeYear: true, includeSeconds: false });
+    }
+    render();
+    return;
+  }
   if (id === "sim-lang") { state.authorSim.lang = e.target.value; return; }
   if (e.target.dataset.refLang !== undefined) {
     const idx = Number(e.target.dataset.refLang);
@@ -4337,7 +4599,19 @@ document.addEventListener("change", (e) => {
     return;
   }
   if (id === "roster-grade") { state.rosterForm.grade = Number(e.target.value) || 10; render(); return; }
-  if (id === "roster-mode") { state.rosterForm.mode = e.target.value; render(); return; }
+  if (id === "roster-mode") {
+    state.rosterForm.mode = e.target.value;
+    if (e.target.value === "regroup") state.rosterForm.grade = 10;
+    else if (e.target.value === "promote") state.rosterForm.grade = 11;
+    if (state.rosterForm.snapshot) {
+      if (state.rosterForm.snapshot.grade === state.rosterForm.grade && state.rosterForm.snapshot.academic_year) {
+        state.rosterForm.academicYear = state.rosterForm.snapshot.academic_year;
+      }
+      prefillRosterRowsFromSnapshot(state.rosterForm);
+    }
+    render();
+    return;
+  }
   if (id === "ops-corr-kind") { state.ops.corrKind = e.target.value; render(); return; }
   if (id === "import-publish-mode") { state.problemImport.publishMode = e.target.value; return; }
   if (id === "import-file-input") {
@@ -4472,6 +4746,7 @@ document.addEventListener("submit", async (e) => {
         eligibility,
       });
       f.createdId = created?.contest_id || slug;
+      f.selectedProblemIds = [];
       await loadLiveContests({ append: false, silent: true });
     } catch (err) {
       f.error = formatApiErr(err).message;
@@ -4511,24 +4786,17 @@ document.addEventListener("submit", async (e) => {
     });
     try {
       f.error = "";
-      if (chosen.length === 1) {
-        await API.createClassAssignment(f.classroomId, {
-          assignment_id: slug,
-          problem_id: chosen[0].problem_id,
-          revision: chosen[0].revision,
-          deadline: deadlineUnix,
-        });
-        f.createdId = slug;
-      } else {
-        await API.createHomework(f.classroomId, slug, {
-          title: f.title.trim(),
-          deadline: deadlineUnix,
-          allow_late: Boolean(f.allowUpsolving),
-          problems: chosen,
-        });
-        await API.publishHomework(f.classroomId, slug);
-        f.createdId = `hw:${slug}`;
-      }
+      // Always publish through homework API so 1-problem assignments keep their custom title,
+      // allow_late setting, and CSV export cleanly.
+      await API.createHomework(f.classroomId, slug, {
+        title: f.title.trim(),
+        deadline: deadlineUnix,
+        allow_late: Boolean(f.allowUpsolving),
+        problems: chosen,
+      });
+      await API.publishHomework(f.classroomId, slug);
+      f.createdId = `hw:${slug}`;
+      f.selectedProblemIds = [];
       await loadLiveClassItems(f.classroomId);
     } catch (err) {
       f.error = formatApiErr(err).message;
@@ -4590,7 +4858,12 @@ document.addEventListener("submit", async (e) => {
       state.live.authorNotice = targetVisibility === "draft"
         ? `已保存草稿 ${pid} (${rev})（未公开发布）。`
         : `已发布题目 ${pid} (${rev})。`;
-      await Promise.all([loadLiveTeacherProblems(), loadLiveProblems({ append: false, silent: true })]);
+      state.authorSelectedPid = pid;
+      await Promise.all([
+        loadLiveTeacherProblems(),
+        loadLiveProblemRevisions(pid, { silent: true }),
+        loadLiveProblems({ append: false, silent: true }),
+      ]);
     } catch (err) {
       f.error = formatApiErr(err).message;
     }
@@ -4756,8 +5029,10 @@ document.addEventListener("submit", async (e) => {
     try {
       ops.rejudgeRes = await API.rejudgeOpsSubmission(sid, {
         request_id: ops.rejudgeReqId.trim() || undefined,
+        reason: ops.rejudgeReason.trim() || undefined,
         school_id: ops.schoolId.trim() || undefined,
       });
+      loadLiveOpsHealth({ silent: false });
     } catch (err) {
       ops.rejudgeError = formatApiErr(err);
     } finally {
@@ -4767,11 +5042,103 @@ document.addEventListener("submit", async (e) => {
     return;
   }
 
+  if (e.target.id === "form-problem-discussion") {
+    e.preventDefault();
+    const df = state.discussionForm;
+    if (!state.problemId || !df.title.trim() || !df.body.trim()) {
+      df.error = "请填写标题和正文内容。";
+      render();
+      return;
+    }
+    df.busy = true;
+    df.error = null;
+    render();
+    try {
+      await API.createProblemDiscussion(state.problemId, {
+        kind: df.kind || "discussion",
+        title: df.title.trim(),
+        body: df.body.trim(),
+      });
+      df.title = "";
+      df.body = "";
+      df.open = false;
+      await loadLiveDiscussions(state.problemId);
+    } catch (err) {
+      df.error = formatApiErr(err);
+    } finally {
+      df.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-contest-clar") {
+    e.preventDefault();
+    const cf = state.clarForm;
+    const contest = getContest(state.activeContestId);
+    if (!contest || !cf.question.trim()) {
+      cf.error = "请填写公告或提问内容。";
+      render();
+      return;
+    }
+    cf.busy = true;
+    cf.error = null;
+    render();
+    try {
+      await API.createContestClarification(contest.id, {
+        problem_id: cf.problemId || null,
+        question: cf.question.trim(),
+        is_announcement: contest.isOrganizer && cf.isAnnouncement !== false,
+      });
+      cf.question = "";
+      const res = await API.listContestClarifications(contest.id).catch(() => null);
+      if (res) state.live.contestClarifications = res.clarifications || [];
+    } catch (err) {
+      cf.error = formatApiErr(err);
+    } finally {
+      cf.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.classList && e.target.classList.contains("clar-reply-form")) {
+    e.preventDefault();
+    const clarId = Number(e.target.dataset.replyClar);
+    const cid = e.target.dataset.contestId || state.activeContestId;
+    const answerEl = e.target.querySelector('input[name="answer"]');
+    const pubEl = e.target.querySelector('input[name="is_public"]');
+    const answer = (answerEl?.value || "").trim();
+    if (!clarId || !cid || !answer) return;
+    try {
+      await API.replyContestClarification(cid, clarId, {
+        answer,
+        is_public: pubEl ? pubEl.checked : true,
+      });
+      const res = await API.listContestClarifications(cid).catch(() => null);
+      if (res) state.live.contestClarifications = res.clarifications || [];
+    } catch (err) {
+      state.live.contestRoomError = formatApiErr(err);
+    }
+    render();
+    return;
+  }
+
   if (e.target.id === "form-ops-correction") {
     e.preventDefault();
     const ops = state.ops;
     ops.corrError = null;
     ops.corrRes = null;
+    if (!ops.corrProblemId.trim()) {
+      ops.corrError = { message: "请填写题号。", requestId: null };
+      render();
+      return;
+    }
+    if (ops.corrExpectedRev.trim() && ops.corrExpectedRev.trim() === ops.corrTargetRev.trim()) {
+      ops.corrError = { message: "目标判题版本必须与当前判题版本不同。", requestId: null };
+      render();
+      return;
+    }
     let context = { kind: "practice" };
     if (ops.corrKind === "assignment") {
       context = { kind: "assignment", class_id: ops.corrClassId.trim(), assignment_id: ops.corrAssignId.trim() };
@@ -4788,10 +5155,12 @@ document.addEventListener("submit", async (e) => {
           original_revision: ops.corrOrigRev.trim(),
           expected_judge_revision: ops.corrExpectedRev.trim(),
           judge_revision: ops.corrTargetRev.trim(),
+          reason: ops.corrReason.trim() || undefined,
           request_id: ops.corrReqId.trim() || undefined,
         },
         ops.corrSchoolId.trim() || undefined
       );
+      loadLiveOpsHealth({ silent: false });
     } catch (err) {
       ops.corrError = formatApiErr(err);
     } finally {
@@ -4836,6 +5205,7 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       executeCommandItem(state.cmdActiveIndex);
       return;
     }
@@ -5027,8 +5397,62 @@ document.addEventListener("drop", (e) => {
   else if (dz.id === "case-dropzone") handleCaseFilesDropOrPick(files);
 });
 
+// ─── Roster Prefill & Contest Countdown Timer ───────────────────────────
+function prefillRosterRowsFromSnapshot(rf) {
+  const classes = rf?.snapshot?.classes;
+  if (!Array.isArray(classes) || classes.length === 0) return;
+  const isRegroup = rf.mode === "regroup";
+  rf.rows = classes.map((c, idx) => {
+    let label = String(c.label || "").trim();
+    if (isRegroup && /^\d+$/.test(label)) {
+      const prefix = idx % 2 === 0 ? "A" : "B";
+      const num = Math.floor(idx / 2) + 1;
+      label = `${prefix}${num}`;
+    }
+    return {
+      label,
+      students: Array.isArray(c.students) ? c.students.join(", ") : "",
+      teachers: Array.isArray(c.teachers) ? c.teachers.join(", ") : "",
+    };
+  });
+}
+
+function formatCountdownDuration(totalSec) {
+  const sec = Math.max(0, Math.floor(totalSec));
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return d > 0 ? `${d}天 ${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
+function tickContestCountdowns() {
+  const els = document.querySelectorAll(".contest-countdown");
+  if (!els.length) return;
+  const now = Math.floor(Date.now() / 1000);
+  els.forEach((el) => {
+    const starts = Number(el.dataset.countdownStarts || 0);
+    const ends = Number(el.dataset.countdownEnds || 0);
+    const freeze = Number(el.dataset.countdownFreeze || 0);
+    let text = "已结束";
+    if (starts && now < starts) {
+      text = `距开赛 ${formatCountdownDuration(starts - now)}`;
+    } else if (ends && now < ends) {
+      const rem = formatCountdownDuration(ends - now);
+      text = freeze && now >= freeze ? `封榜中 · 剩余 ${rem}` : `剩余 ${rem}`;
+    }
+    if (el.textContent !== text) el.textContent = text;
+  });
+}
+
+let contestCountdownTimerId = null;
+
 // ─── Boot (Real Backend Only — Zero Mock Fallback) ───────────────────────
 async function boot() {
+  if (!contestCountdownTimerId) {
+    contestCountdownTimerId = window.setInterval(tickContestCountdowns, 1000);
+  }
   loadSidebarPreference();
   loadIdeSplitPreference();
   readUrlState();

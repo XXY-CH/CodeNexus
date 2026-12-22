@@ -1,5 +1,6 @@
 // Public & Learner Views (100% Real Backend Data, Concentric Rounded Geometry)
 import * as API from "./api.js";
+import { renderMarkdownCached } from "./markdown.js";
 import {
   DIFFICULTIES,
   DIFF_ORDER,
@@ -510,12 +511,16 @@ export function renderIdeContextBannerHtml(state, vm) {
   const { activeContest, isAssignment, isContest } = vm;
   let ctxTitle = "公开练习";
   let ctxDesc = "";
+  let countdownHtml = "";
   if (isAssignment) {
     ctxTitle = `班级作业 ${state.live.ideAssignmentId || ""}`;
     ctxDesc = state.live.ideClassId ? `班级 ${state.live.ideClassId}` : "";
   } else if (isContest && activeContest) {
     ctxTitle = `${activeContest.format} ${activeContest.id} · ${state.ideContestLetter} 题`;
     ctxDesc = activeContest.status === "ended" ? "赛后补题" : activeContest.statusLabel;
+    if (activeContest.status === "running" || activeContest.status === "frozen" || activeContest.status === "upcoming") {
+      countdownHtml = `<span class="contest-countdown" data-countdown-starts="${activeContest.startsAt || 0}" data-countdown-ends="${activeContest.endsAt || 0}" data-countdown-freeze="${activeContest.freezeAt || 0}">计算中…</span>`;
+    }
   }
 
   return `
@@ -523,6 +528,7 @@ export function renderIdeContextBannerHtml(state, vm) {
       <div class="context-banner__meta">
         <span class="context-banner__strong">${escapeHtml(ctxTitle)}</span>
         ${ctxDesc ? `<span>${escapeHtml(ctxDesc)}</span>` : ""}
+        ${countdownHtml}
       </div>
       <div class="context-banner__meta">
         ${
@@ -555,12 +561,17 @@ export function renderIdeLeftPaneInner(state, vm) {
 
   const isFav = state.live.favoriteIds.has(problem.id);
   const samples = Array.isArray(problem.samples) ? problem.samples : [];
-  const allowAiHint = viewer.canSubmit && !isContest;
-  const activeTab = !allowAiHint && state.ideLeftTab === "ai-hint" ? "statement" : state.ideLeftTab;
-  const aiHint = state.aiHint;
   const aiStatus = state.live.aiStatus;
   const aiReady = Boolean(aiStatus?.configured);
+  const allowAiHint = viewer.canSubmit && !isContest && aiReady;
+  const allowDiscussions = !isContest;
+  let activeTab = state.ideLeftTab;
+  if (!allowAiHint && activeTab === "ai-hint") activeTab = "statement";
+  if (!allowDiscussions && activeTab === "discussions") activeTab = "statement";
+  const aiHint = state.aiHint;
   const latestDiag = activeJudge?.diagnostic?.text || state.live.sampleRunResult?.diagnostic?.text || "";
+  const discList = state.live.discussionsByProblem?.[problem.id] || [];
+  const discForm = state.discussionForm || { kind: "discussion", title: "", body: "", busy: false, error: null, open: false };
 
   return `
     <div class="ide-left__tabs">
@@ -568,8 +579,13 @@ export function renderIdeLeftPaneInner(state, vm) {
         <button class="tab" type="button" role="tab" aria-selected="${activeTab === "statement"}" data-ide-tab="statement">题面</button>
         <button class="tab" type="button" role="tab" aria-selected="${activeTab === "submissions"}" data-ide-tab="submissions">提交 <span class="tab__count">${problemSubs.length}</span></button>
         ${
+          allowDiscussions
+            ? `<button class="tab" type="button" role="tab" aria-selected="${activeTab === "discussions"}" data-ide-tab="discussions">讨论${discList.length > 0 ? ` <span class="tab__count">${discList.length}</span>` : ""}</button>`
+            : ""
+        }
+        ${
           allowAiHint
-            ? `<button class="tab" type="button" role="tab" aria-selected="${activeTab === "ai-hint"}" data-ide-tab="ai-hint">AI 引导</button>`
+            ? `<button class="tab" type="button" role="tab" aria-selected="${activeTab === "ai-hint"}" data-ide-tab="ai-hint">思路提示</button>`
             : ""
         }
       </div>
@@ -605,9 +621,9 @@ export function renderIdeLeftPaneInner(state, vm) {
         }
 
         <div class="statement-section">
-          <h2>题目描述</h2>
+          ${/^\s*#{1,4}\s+/.test(String(problem.rawStatement || "")) ? "" : "<h2>题目描述</h2>"}
           <div class="statement-body">
-            ${problem.statement.map((p) => `<p>${escapeHtml(p)}</p>`).join("")}
+            ${renderMarkdownCached(problem.rawStatement || problem.statement)}
           </div>
         </div>
 
@@ -641,36 +657,102 @@ export function renderIdeLeftPaneInner(state, vm) {
           }
         </div>
       `
+          : activeTab === "discussions" && allowDiscussions
+          ? `
+        <div class="disc-stack" aria-label="题目讨论与题解">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <span class="page-head__sub">支持 Markdown 代码块与行内/块级 LaTeX 数学公式。</span>
+            ${
+              viewer.canSubmit
+                ? `<button class="btn btn--sm" type="button" data-action="toggle-disc-form">${discForm.open ? "收起发帖" : "发布讨论 / 题解"}</button>`
+                : ""
+            }
+          </div>
+          ${renderApiBanner(state.live.discussionsError)}
+          ${
+            discForm.open && viewer.canSubmit
+              ? `
+            <form id="form-problem-discussion" class="ai-assist-card" novalidate>
+              <div class="form-grid">
+                <div class="form-field">
+                  <label for="disc-kind">类型</label>
+                  <select id="disc-kind" class="field-select">
+                    <option value="discussion" ${discForm.kind === "discussion" ? "selected" : ""}>讨论交流</option>
+                    <option value="editorial" ${discForm.kind === "editorial" ? "selected" : ""}>题解分享（需先通过本题或教师）</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="disc-title">标题</label>
+                  <input id="disc-title" class="field-input" type="text" value="${escapeHtml(discForm.title)}" placeholder="简明概括思路或疑问">
+                </div>
+                <div class="form-field form-field--full">
+                  <label for="disc-body">正文（支持 Markdown 与公式）</label>
+                  <textarea id="disc-body" class="field-textarea" rows="4" placeholder="分享解题思路、复杂度分析或边界讨论…">${escapeHtml(discForm.body)}</textarea>
+                </div>
+              </div>
+              ${discForm.error ? renderApiBanner(discForm.error, "error") : ""}
+              <div class="form-actions" style="margin-top: 0;">
+                <button class="btn btn--primary btn--sm" type="submit" ${discForm.busy ? "disabled" : ""}>${discForm.busy ? "发布中…" : "发布"}</button>
+              </div>
+            </form>
+          `
+              : ""
+          }
+          ${
+            state.live.discussionsLoading && discList.length === 0
+              ? `<div class="skeleton-stack"><div class="skeleton-row"></div></div>`
+              : discList.length === 0
+              ? `<p class="page-head__sub">暂无讨论或题解，欢迎分享你的解题思路。</p>`
+              : discList
+                  .map((post) => {
+                    const canDelete = viewer.isTeacher || post.author_id === viewer.handle;
+                    return `
+                  <article class="disc-card ${post.kind === "editorial" ? "disc-card--editorial" : ""}">
+                    <div class="disc-card__head">
+                      <div style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+                        <span class="rule-badge ${post.kind === "editorial" ? "verdict--ac" : "verdict--none"}">${post.kind === "editorial" ? "题解" : "讨论"}</span>
+                        <strong style="color: var(--color-ink); font-size: var(--text-sm);">${escapeHtml(post.title)}</strong>
+                      </div>
+                      <div style="display: inline-flex; align-items: center; gap: 8px;">
+                        <span>${escapeHtml(post.author_name || post.author_id)}${post.author_role === "teacher" ? " · 教师" : ""}</span>
+                        <span class="cell-code">${escapeHtml(API.formatUnixTime(post.created_at, { includeYear: false }))}</span>
+                        ${
+                          canDelete
+                            ? `<button class="btn btn--quiet btn--sm" type="button" data-delete-disc="${post.id}" data-disc-pid="${escapeHtml(problem.id)}">删除</button>`
+                            : ""
+                        }
+                      </div>
+                    </div>
+                    <div class="statement-body">${renderMarkdownCached(post.body)}</div>
+                  </article>
+                `;
+                  })
+                  .join("")
+          }
+        </div>
+      `
           : activeTab === "ai-hint" && allowAiHint
           ? `
-        <div class="ai-hint-panel" aria-label="受控 AI 引导提示">
-          <div class="ai-assist-tray">
-            <div class="tray__head" style="padding: 2px 6px;">
-              <h2 class="tray__title">苏格拉底式 AI 引导</h2>
-              <span class="ai-status-pill ${aiReady ? "is-ready" : ""}">
-                ${aiReady ? `模型就绪 · ${escapeHtml(aiStatus.model || "AI")}` : "未配置模型"}
-              </span>
+        <div class="ai-hint-panel" aria-label="分步思路提示">
+          <div class="ai-assist-card">
+            <div class="seg-control" role="group" aria-label="提示层级">
+              <button class="seg-control__btn" type="button" data-ai-hint-level="1" aria-pressed="${aiHint.level === 1}">L1 思路方向</button>
+              <button class="seg-control__btn" type="button" data-ai-hint-level="2" aria-pressed="${aiHint.level === 2}">L2 复杂度与结构</button>
+              <button class="seg-control__btn" type="button" data-ai-hint-level="3" aria-pressed="${aiHint.level === 3}">L3 边界与排查</button>
             </div>
-            <div class="ai-assist-card">
-              <div class="seg-control" role="group" aria-label="提示层级">
-                <button class="seg-control__btn" type="button" data-ai-hint-level="1" aria-pressed="${aiHint.level === 1}">L1 思路启发</button>
-                <button class="seg-control__btn" type="button" data-ai-hint-level="2" aria-pressed="${aiHint.level === 2}">L2 算法复杂度</button>
-                <button class="seg-control__btn" type="button" data-ai-hint-level="3" aria-pressed="${aiHint.level === 3}">L3 边界与排查</button>
-              </div>
-              <div class="form-field">
-                <label for="ai-hint-question">卡壳点或想问的问题（可选）</label>
-                <input id="ai-hint-question" class="field-input" type="text" value="${escapeHtml(aiHint.question)}" placeholder="例如：为什么大样例超时？边界条件怎么处理？">
-              </div>
-              <label style="display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--color-ink-2); cursor: pointer;">
-                <input id="ai-hint-attach-code" type="checkbox" ${aiHint.attachCode ? "checked" : ""}>
-                <span>附带当前编辑器代码片段${latestDiag ? "与最新报错诊断" : ""}（不返回直接 AC 源码）</span>
-              </label>
-              ${aiHint.error ? renderApiBanner(aiHint.error, "error") : ""}
-              <div class="form-actions" style="margin-top: 0;">
-                <button class="btn btn--primary" type="button" id="btn-request-ai-hint" data-action="request-ai-hint" ${aiHint.busy ? 'aria-busy="true" disabled' : ""}>
-                  ${aiHint.busy ? "生成引导中…" : "获取本级引导"}
-                </button>
-              </div>
+            <div class="form-field">
+              <label for="ai-hint-question">当前疑问（可选）</label>
+              <input id="ai-hint-question" class="field-input" type="text" value="${escapeHtml(aiHint.question)}" placeholder="例如：边界条件怎么处理？为什么复杂度偏高？">
+            </div>
+            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--color-ink-2); cursor: pointer;">
+              <input id="ai-hint-attach-code" type="checkbox" ${aiHint.attachCode ? "checked" : ""}>
+              <span>结合当前代码片段${latestDiag ? "与最新诊断" : ""}分析（不提供完整答案代码）</span>
+            </label>
+            ${aiHint.error ? renderApiBanner(aiHint.error, "error") : ""}
+            <div class="form-actions" style="margin-top: 0;">
+              <button class="btn" type="button" id="btn-request-ai-hint" data-action="request-ai-hint" ${aiHint.busy ? 'aria-busy="true" disabled' : ""}>
+                ${aiHint.busy ? "整理提示中…" : "查看本级提示"}
+              </button>
             </div>
           </div>
 
@@ -678,9 +760,9 @@ export function renderIdeLeftPaneInner(state, vm) {
             aiHint.result
               ? `
             <div class="ai-hint-result" role="status" aria-live="polite">
-              <p class="ai-hint-result__summary">L${aiHint.result.level} 核心点拨：${escapeHtml(aiHint.result.summary)}</p>
+              <p class="ai-hint-result__summary">L${aiHint.result.level} 要点：${escapeHtml(aiHint.result.summary)}</p>
               <div>
-                <div class="stat-cell__label" style="margin-bottom: 4px;">分步启发</div>
+                <div class="stat-cell__label" style="margin-bottom: 4px;">分步参考</div>
                 <ol class="ai-hint-list">
                   ${(aiHint.result.hints || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("")}
                 </ol>
@@ -697,11 +779,11 @@ export function renderIdeLeftPaneInner(state, vm) {
               `
                   : ""
               }
-              <div class="ai-hint-next"><strong>建议下一步：</strong>${escapeHtml(aiHint.result.next_step || "")}</div>
-              <p class="ai-hint-disclaimer">${escapeHtml(aiHint.disclaimer || "AI 引导仅提供思路启发与排查建议，不提供直接通过源码；正式比赛已禁用。")}</p>
+              <div class="ai-hint-next"><strong>下一步建议：</strong>${escapeHtml(aiHint.result.next_step || "")}</div>
+              <p class="ai-hint-disclaimer">仅提供解题方向与排查要点，正式比赛中自动关闭。</p>
             </div>
           `
-              : `<p class="page-head__sub">选择提示层级后点击「获取本级引导」。正式比赛期间 AI 引导默认禁用。</p>`
+              : `<p class="page-head__sub">卡壳时可按需选择 L1–L3 层级获取渐进式提示。</p>`
           }
         </div>
       `
@@ -723,7 +805,7 @@ export function renderIdeLeftPaneInner(state, vm) {
                   : problemSubs
                       .map(
                         (s) => `
-                  <tr class="${s.id === activeJudge?.id ? "is-highlighted" : ""}">
+                  <tr class="row-clickable ${s.id === activeJudge?.id ? "is-highlighted" : ""}" data-select-judge="${escapeHtml(s.id)}">
                     <td class="cell-code">
                       <button class="score-btn" type="button" data-select-judge="${escapeHtml(s.id)}" title="${escapeHtml(`${s.id} · ${s.context}`)}">${escapeHtml(shortId(s.id, 10, 5))}</button>
                     </td>
@@ -764,13 +846,14 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
       </select>
 
       ${
-        samples.length > 1
+        viewer.canSubmit && problem
           ? `
-        <label class="visually-hidden" for="ide-sample-select">选择试跑样例</label>
+        <label class="visually-hidden" for="ide-sample-select">选择试跑样例或自定义输入</label>
         <select id="ide-sample-select" class="editor-select">
           ${samples
             .map((s, idx) => `<option value="${escapeHtml(s.id)}" ${activeSampleId === s.id ? "selected" : ""}>样例 ${idx + 1}</option>`)
             .join("")}
+          <option value="__custom__" ${activeSampleId === "__custom__" ? "selected" : ""}>自定义输入</option>
         </select>
       `
           : ""
@@ -784,24 +867,13 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
           : !problem
           ? ""
           : `
-        ${
-          !vm.isContest
-            ? `<button class="btn btn--quiet" type="button" id="btn-ide-ai-hint" data-action="open-ai-hint" aria-pressed="${state.ideLeftTab === "ai-hint"}">AI 引导</button>`
-            : ""
-        }
-        ${
-          samples.length > 0 && state.live.viewer?.role === "student"
-            ? `
-          <button
-            class="btn"
-            type="button"
-            id="btn-run-sample"
-            data-action="run-sample"
-            ${state.live.sampleRunBusy ? 'aria-busy="true" disabled' : ""}
-          >${state.live.sampleRunBusy ? "试跑中…" : "运行样例"}</button>
-        `
-            : ""
-        }
+        <button
+          class="btn"
+          type="button"
+          id="btn-run-sample"
+          data-action="run-sample"
+          ${state.live.sampleRunBusy ? 'aria-busy="true" disabled' : ""}
+        >${state.live.sampleRunBusy ? "试跑中…" : activeSampleId === "__custom__" ? "运行自测" : "运行样例"}</button>
         <button
           class="btn btn--primary"
           type="button"
@@ -814,38 +886,65 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
   `;
 }
 
-function renderLiveSampleRunHtml(state) {
+function renderLiveSampleRunHtml(state, problem) {
+  const isCustomMode = state.live.selectedSampleId === "__custom__";
+  const customBox = isCustomMode && state.live.viewer
+    ? `
+      <div class="custom-io-box" aria-label="自定义输入自测">
+        <div class="custom-io-grid">
+          <div class="form-field">
+            <label for="ide-custom-input">自定义标准输入 (stdin)</label>
+            <textarea id="ide-custom-input" placeholder="在此输入测试数据…">${escapeHtml(state.live.customSampleInput || "")}</textarea>
+          </div>
+          <div class="form-field">
+            <label for="ide-custom-expected">期望输出（可选，留空仅查看实际输出）</label>
+            <textarea id="ide-custom-expected" placeholder="选填，填写后自动逐行比对">${escapeHtml(state.live.customSampleExpected || "")}</textarea>
+          </div>
+        </div>
+      </div>
+    `
+    : "";
+
   if (state.live.sampleRunBusy) {
-    return `
+    return `${customBox}
       <div class="sample-run-box" role="status" aria-live="polite">
         <div class="sample-run-box__head">
-          <span class="sample-run-box__meta">正在运行公开样例…</span>
+          <span class="sample-run-box__meta">${isCustomMode ? "正在运行自定义自测…" : "正在运行公开样例…"}</span>
         </div>
         <div class="skeleton-row"></div>
       </div>
     `;
   }
-  if (state.live.sampleRunError) {
-    return renderApiBanner(state.live.sampleRunError);
+  if (state.live.sampleRunError && (!state.live.sampleRunError._problemId || state.live.sampleRunError._problemId === problem?.id)) {
+    return `${customBox}${renderApiBanner(state.live.sampleRunError)}`;
   }
   const run = state.live.sampleRunResult;
-  if (!run) return "";
+  if (!run || (run._problemId && problem && run._problemId !== problem.id)) {
+    return customBox;
+  }
+  if (state.live.drawerMode === "submission" && !isCustomMode) {
+    return customBox;
+  }
 
   const vCode = API.mapBackendVerdict(run.result);
-  const vLabel = API.formatBackendVerdictLabel(run.result);
-  return `
-    <div class="sample-run-box" aria-label="公开样例试跑结果">
+  const vLabel = run.judge_mode === "custom" && vCode === "AC" ? "运行完成" : API.formatBackendVerdictLabel(run.result);
+  const msText = run.elapsed_ms != null ? `${run.elapsed_ms} ms` : "";
+  const kbText = run.peak_memory_bytes != null ? `${Math.round(run.peak_memory_bytes / 1024)} KiB` : "";
+  const metricsStr = [msText, kbText].filter(Boolean).join(" · ");
+  const isCustomRun = run.sample_id === "__custom__" || run.judge_mode === "custom";
+  return `${customBox}
+    <div class="sample-run-box" aria-label="${isCustomRun ? "自定义自测结果" : "公开样例试跑结果"}">
       <div class="sample-run-box__head">
         <div class="sample-run-box__meta">
-          <span>样例 <span class="cell-code">${escapeHtml(run.sample_id || "")}</span></span>
+          <span>${isCustomRun ? "自定义自测" : `样例 <span class="cell-code">${escapeHtml(run.sample_id || "")}</span>`}</span>
           <span class="rule-badge ${(VERDICTS[vCode] || VERDICTS.NONE).cls}">${escapeHtml(vLabel)}</span>
-          ${run.judge_mode ? `<code class="inline-code-pill">${escapeHtml(run.judge_mode)}</code>` : ""}
+          ${metricsStr ? `<span class="cell-code">${escapeHtml(metricsStr)}</span>` : ""}
           ${run.first_different_line ? `<span class="sample-run-box__diff-note">差异行 ${run.first_different_line}</span>` : ""}
         </div>
         ${
           run.job_id
             ? `<div style="display: inline-flex; align-items: center; gap: 6px;">
-                <code class="inline-code-pill">${escapeHtml(run.job_id)}</code>
+                <code class="inline-code-pill">${escapeHtml(shortId(run.job_id, 10, 4))}</code>
                 <button class="btn btn--quiet btn--sm" type="button" data-action="refresh-sample-run" data-job-id="${escapeHtml(run.job_id)}">刷新</button>
               </div>`
             : ""
@@ -856,10 +955,16 @@ function renderLiveSampleRunHtml(state) {
           <div class="sample-diff-col__head">输入</div>
           <pre>${escapeHtml(run.input?.text ?? "")}</pre>
         </div>
+        ${
+          run.judge_mode === "custom"
+            ? ""
+            : `
         <div class="sample-diff-col">
           <div class="sample-diff-col__head">期望输出</div>
           <pre>${escapeHtml(run.expected?.text ?? "")}</pre>
         </div>
+        `
+        }
         <div class="sample-diff-col">
           <div class="sample-diff-col__head">实际输出</div>
           <pre>${escapeHtml(run.actual?.text ?? "—")}</pre>
@@ -871,22 +976,29 @@ function renderLiveSampleRunHtml(state) {
 }
 
 export function renderIdeJudgeDrawerInner(state, vm) {
-  const { activeJudge } = vm;
-  const sampleHtml = renderLiveSampleRunHtml(state);
-  const liveCases = activeJudge?.details?.cases || [];
-  const diagText = activeJudge?.diagnostic?.text || null;
+  const { activeJudge, problem, viewer, isContest, activeContest } = vm;
+  const showingSample = state.live.drawerMode === "sample" && !state.isJudging;
+  const sampleHtml = renderLiveSampleRunHtml(state, problem);
+  const showFormal = !showingSample && (state.isJudging || Boolean(activeJudge));
+  const liveCases = showFormal ? (activeJudge?.details?.cases || []) : [];
+  const diagText = showFormal ? (activeJudge?.diagnostic?.text || null) : null;
+  const hideContestDetails = Boolean(
+    (isContest || activeJudge?.rawContext === "contest") &&
+    !activeJudge?.details &&
+    (!activeContest || activeContest.status !== "ended" || !activeContest.unfrozen)
+  );
 
   return `
     <div class="judge-drawer__bar">
       <div class="judge-drawer__title">
-        <span>评测结果</span>
-        ${activeJudge?.id ? `<button class="copy-id-btn" type="button" data-copy-text="${escapeHtml(activeJudge.id)}" title="点击复制完整编号：${escapeHtml(activeJudge.id)}">${escapeHtml(shortId(activeJudge.id))}</button>` : ""}
-        ${activeJudge?.verdict && activeJudge.verdict !== "NONE" ? renderVerdictBadge(activeJudge.verdict) : ""}
-        ${activeJudge?.score !== null && activeJudge?.score !== undefined ? `<span class="cell-code">${activeJudge.score} / 100</span>` : ""}
+        <span>${showingSample ? "样例 / 自测" : "评测结果"}</span>
+        ${showFormal && activeJudge?.id ? `<button class="copy-id-btn" type="button" data-copy-text="${escapeHtml(activeJudge.id)}" title="点击复制完整编号：${escapeHtml(activeJudge.id)}">${escapeHtml(shortId(activeJudge.id))}</button>` : ""}
+        ${showFormal && activeJudge?.verdict && activeJudge.verdict !== "NONE" ? renderVerdictBadge(activeJudge.verdict) : ""}
+        ${showFormal && activeJudge?.score !== null && activeJudge?.score !== undefined ? `<span class="cell-code">${activeJudge.score} / 100</span>` : ""}
       </div>
       <div style="display: inline-flex; align-items: center; gap: 4px;">
         ${
-          activeJudge?.source
+          showFormal && activeJudge?.source
             ? `<button class="btn btn--quiet btn--sm" type="button" data-action="load-sub-source">载入编辑器</button>`
             : ""
         }
@@ -899,9 +1011,11 @@ export function renderIdeJudgeDrawerInner(state, vm) {
 
     <div class="judge-drawer__body">
       ${sampleHtml}
-      ${activeJudge?.error ? renderApiBanner(activeJudge.error) : ""}
+      ${showFormal && activeJudge?.error ? renderApiBanner(activeJudge.error) : ""}
       ${
-        state.isJudging
+        !viewer.canSubmit
+          ? `<p class="page-head__sub">请先登录账号，再运行样例、自定义自测或提交评测。</p>`
+          : state.isJudging
           ? `
         <div role="status" aria-live="polite">
           <p class="page-head__sub">${escapeHtml(activeJudge?.note || "评测运行中…")}</p>
@@ -919,7 +1033,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
           }
         </div>
       `
-          : activeJudge && !activeJudge.error
+          : showFormal && activeJudge && !activeJudge.error
           ? `
         ${
           activeJudge.verdict === "SYS"
@@ -948,9 +1062,10 @@ export function renderIdeJudgeDrawerInner(state, vm) {
           <div class="testcase-grid">
             ${liveCases
               .map((tc, idx) => {
-                const vc = API.mapBackendVerdict(tc.verdict || tc.status);
+                const vc = tc.state === "skipped" ? "SKIPPED" : API.mapBackendVerdict(tc.verdict || tc.status);
                 const ms = tc.time_ms ?? tc.elapsed_ms;
-                const kb = tc.memory_bytes != null ? Math.round(tc.memory_bytes / 1024) : null;
+                const rawMem = tc.peak_memory_bytes ?? tc.memory_bytes;
+                const kb = rawMem != null ? Math.round(rawMem / 1024) : null;
                 return `
                   <div class="tc-cell">
                     <div class="tc-cell__top">
@@ -964,6 +1079,8 @@ export function renderIdeJudgeDrawerInner(state, vm) {
               .join("")}
           </div>
         `
+            : hideContestDetails
+            ? `<p class="page-head__sub" style="margin-top: var(--space-xs);">赛中仅展示总判定与得分，比赛结束并解封后公布逐点评测详情。</p>`
             : ""
         }
       `
@@ -1489,6 +1606,86 @@ export function renderLeaderboardView(state, ctx) {
 }
 
 // ─── View 9: Standalone Auth (Clean Single-Column Concentric Card) ───────
+export function renderSubmissionsFeedView(state) {
+  const entries = state.live.recentFeed || [];
+  const qPid = state.recentFeedProblem || "";
+  return `
+    <header class="page-head">
+      <div class="page-head__title">
+        <h1>公开评测记录</h1>
+        <p class="page-head__sub">展示公开题库的实时评测状态（不包含私有源码、课堂作业及赛中提交）。</p>
+      </div>
+      <div class="page-head__actions">
+        <button class="btn" type="button" data-action="refresh-recent-feed" ${state.live.recentFeedLoading ? "disabled" : ""}>${state.live.recentFeedLoading ? "刷新中…" : "刷新"}</button>
+      </div>
+    </header>
+
+    ${renderOfflineBanner(state)}
+    ${renderApiBanner(state.live.recentFeedError)}
+
+    <div class="toolbar" role="search">
+      <label class="visually-hidden" for="feed-problem-filter">按题号筛选</label>
+      <input id="feed-problem-filter" class="field-input toolbar__search" type="search" value="${escapeHtml(qPid)}" placeholder="按题号筛选（如 P1001）">
+      <button class="btn btn--sm" type="button" data-action="refresh-recent-feed">筛选</button>
+      ${qPid ? `<button class="btn btn--quiet btn--sm" type="button" data-action="clear-feed-filter">重置</button>` : ""}
+    </div>
+
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>提交</th>
+            <th>选手</th>
+            <th>题目</th>
+            <th>判定</th>
+            <th class="num">得分</th>
+            <th class="num hide-sm">耗时 / 内存</th>
+            <th class="hide-sm">语言</th>
+            <th class="num hide-sm">时间</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            state.live.recentFeedLoading && entries.length === 0
+              ? `<tr><td colspan="8">正在加载评测记录…</td></tr>`
+              : entries.length === 0
+              ? `<tr><td colspan="8">暂无公开评测记录。</td></tr>`
+              : entries
+                  .map((e) => {
+                    const vCode = e.state === "queued"
+                      ? "QUEUED"
+                      : e.state === "running"
+                      ? "RUNNING"
+                      : API.mapBackendVerdict(e.result, e.score_basis_points);
+                    const scoreVal = API.formatBasisPoints(e.score_basis_points);
+                    const ms = e.elapsed_ms != null ? `${e.elapsed_ms} ms` : "—";
+                    const kb = e.peak_memory_bytes != null ? ` · ${Math.round(e.peak_memory_bytes / 1024)} KiB` : "";
+                    return `
+                  <tr>
+                    <td class="cell-code">${escapeHtml(e.submission_id)}</td>
+                    <td>${escapeHtml(e.display_name || e.learner_id)}</td>
+                    <td>
+                      <a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(e.problem_id)}`)}" data-open-problem="${escapeHtml(e.problem_id)}" data-context="public">
+                        <span class="cell-code">${escapeHtml(e.problem_id)}</span>
+                        ${e.problem_title && e.problem_title !== e.problem_id ? `<span class="problem-title-sub">${escapeHtml(e.problem_title)}</span>` : ""}
+                      </a>
+                    </td>
+                    <td>${renderVerdictBadge(vCode)}</td>
+                    <td class="num cell-code">${scoreVal !== null ? scoreVal : "—"}</td>
+                    <td class="num cell-code hide-sm">${ms}${kb}</td>
+                    <td class="hide-sm">${escapeHtml(formatLangLabel(e.language))}</td>
+                    <td class="num cell-code hide-sm">${escapeHtml(API.formatUnixTime(e.received_at, { includeYear: false, includeSeconds: true }))}</td>
+                  </tr>
+                `;
+                  })
+                  .join("")
+          }
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
 export function renderAuthView(state) {
   const isReg = state.authTab === "register";
   return `
@@ -1604,7 +1801,7 @@ export function renderProfileView(state, ctx) {
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "overview"}" data-profile-tab="overview">概览与收藏</button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "lists"}" data-profile-tab="lists">我的题单 <span class="tab__count">${lists.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "legacy"}" data-profile-tab="legacy">历史提交 (UOJ)</button>
-      <button class="tab" type="button" role="tab" aria-selected="${pTab === "api-keys"}" data-profile-tab="api-keys">AI 接入与密钥 <span class="tab__count">${(state.live.apiKeys || []).filter((k) => k.active).length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${pTab === "api-keys"}" data-profile-tab="api-keys">API 密钥 <span class="tab__count">${(state.live.apiKeys || []).filter((k) => k.active).length}</span></button>
     </div>
 
     ${
@@ -1838,16 +2035,16 @@ export function renderProfileView(state, ctx) {
           : ""
       }
 
-      <section class="tray" style="margin-bottom: var(--space-lg);" aria-label="创建受限 AI API 密钥">
+      <section class="tray" style="margin-bottom: var(--space-lg);" aria-label="创建受限 API 密钥">
         <div class="tray__head">
-          <h2 class="tray__title">创建受限 API 密钥（用于 MCP / AI Agent 自动化接入）</h2>
+          <h2 class="tray__title">创建受限 API 密钥（CLI / 脚本 / 外部工具接入）</h2>
         </div>
         <div class="tray__card">
           <form id="form-create-api-key" class="form-stack" novalidate>
             <div class="form-grid">
               <div class="form-field">
                 <label for="ak-name">密钥名称</label>
-                <input id="ak-name" class="field-input" type="text" value="${escapeHtml(akForm.name)}" placeholder="例如：Antigravity 出题助手 / CI 查重机器人">
+                <input id="ak-name" class="field-input" type="text" value="${escapeHtml(akForm.name)}" placeholder="${viewer.isTeacher ? "例如：题库同步脚本 / 课堂报表工具" : "例如：本地练习同步脚本 / CLI 工具"}">
               </div>
               <div class="form-field">
                 <label for="ak-ttl">有效期</label>
@@ -2031,6 +2228,13 @@ export function renderProfileView(state, ctx) {
               ).join("")}
             </div>
             <p class="profile-ladder__note">仅公开题库首次 AC 按难度计入练习积分；课堂作业与比赛提交独立结算，不混入练习积分。</p>
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 8px; border-top: var(--rule-hair) solid var(--color-rule);">
+              <label for="lb-pref-input" style="font-size: var(--text-xs); color: var(--color-muted);">榜单展示昵称</label>
+              <input id="lb-pref-input" class="field-input" type="text" style="width: 168px; min-height: 30px;" value="${escapeHtml(state.live.rankingPrefInput || state.live.rankingDisplayName || viewer.handle)}" placeholder="展示昵称">
+              <button class="btn btn--sm" type="button" data-action="save-ranking-pref" ${state.live.rankingPrefBusy ? "disabled" : ""}>保存昵称</button>
+              ${state.live.rankingDisplayName ? `<button class="btn btn--quiet btn--sm" type="button" data-action="hide-ranking-pref" ${state.live.rankingPrefBusy ? "disabled" : ""}>隐藏上榜</button>` : ""}
+              ${state.live.rankingPrefNotice ? `<span class="page-head__sub">${escapeHtml(state.live.rankingPrefNotice)}</span>` : ""}
+            </div>
           </div>
         </div>
 

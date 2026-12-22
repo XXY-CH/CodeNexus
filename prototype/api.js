@@ -115,6 +115,27 @@ export function mapApiErrorMessage(status, code = null, retryAfter = null) {
   if (status === 0) {
     return "网络连接失败，请检查服务是否可用";
   }
+  const codeMessages = {
+    same_correction_revision: "目标判题版本必须与原判题版本不同",
+    invalid_request_key: "请求幂等键格式无效",
+    correction_key_conflict: "该幂等键已被其他参数占用，请更换或留空自动生成",
+    roster_source_missing: "未找到前置年级名册（请先初始化高一，再分班升入高二，或升入高三）",
+    roster_already_published: "目标学年年级的名册已发布，不可重复覆盖",
+    roster_transition_required: "请通过分班重组（高一→高二）或升年级指派（高二→高三）完成升级",
+    roster_student_in_other_grade: "部分学生已存在于其他年级名册中，不能重复编入",
+    roster_invalid_class_label: "班号格式不合法：高一请使用数字班号（如 1、2），高二/高三分班请使用字母+数字（如 A1、B1）",
+    roster_invalid_transition: "年级流转不合法：分班重组适用于高一(10)→高二(11)，升年级指派适用于高二(11)→高三(12)",
+    roster_duplicate_student: "同一名册中存在重复的学生账号，请检查各班名单",
+    roster_duplicate_class: "存在重复的班号，请确保每个班级班号唯一",
+    roster_invalid_members: "学生或教师账号不存在、未启用或角色不匹配，且重组须包含原年级全部学生",
+    roster_validation_failed: "名册校验未通过，请确认学生集合完整且班号符合年级规范",
+    editorial_requires_solve: "需先在公开题库通过本题，方可发布题解（普通讨论不限）",
+    contest_ai_disabled: "正式比赛期间已禁用辅助提示",
+    language_disabled: "当前评测环境未启用所选语言",
+  };
+  if (code && codeMessages[code]) {
+    return codeMessages[code];
+  }
   switch (status) {
     case 400:
       return "请求参数无效，请检查输入内容";
@@ -698,12 +719,30 @@ export function requestAiHint(payload, opts = {}) {
  * }} payload
  */
 export function runSample(
-  { scope = { kind: "practice" }, problem_id, revision, sample_id, language, source },
+  {
+    scope = { kind: "practice" },
+    problem_id,
+    revision,
+    sample_id,
+    custom_input,
+    custom_expected,
+    language,
+    source,
+  },
   opts = {},
 ) {
+  const payload = { scope, problem_id, revision, language, source };
+  if (custom_input !== undefined && custom_input !== null) {
+    payload.custom_input = custom_input;
+    if (custom_expected !== undefined && custom_expected !== null && custom_expected !== "") {
+      payload.custom_expected = custom_expected;
+    }
+  } else {
+    payload.sample_id = sample_id;
+  }
   return api("/v2/sample-runs", {
     method: "POST",
-    json: { scope, problem_id, revision, sample_id, language, source },
+    json: payload,
     signal: opts.signal,
   });
 }
@@ -1131,6 +1170,10 @@ export function getHomeworkReport(classId, homeworkId, opts = {}) {
   });
 }
 
+export function getHomeworkReportCsvUrl(classId, homeworkId) {
+  return `/v2/classes/${seg(classId)}/homework/${seg(homeworkId)}/report.csv`;
+}
+
 /**
  * Per-question homework helpers: published homework questions use their stable `assignment_id`
  * on the standard `/v2/classes/{class}/assignments/{assignment}/*` routes.
@@ -1233,6 +1276,66 @@ export function getContestScoreboard(contestId, opts = {}) {
 export function unfreezeContest(contestId, opts = {}) {
   return api(`/v2/contests/${seg(contestId)}/unfreeze`, {
     method: "POST",
+    signal: opts.signal,
+  });
+}
+
+export function listContestClarifications(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/clarifications`, { signal: opts.signal });
+}
+
+export function createContestClarification(contestId, { problem_id, question, is_announcement = false }, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/clarifications`, {
+    method: "POST",
+    json: {
+      problem_id: problem_id || null,
+      question,
+      is_announcement: Boolean(is_announcement),
+    },
+    signal: opts.signal,
+  });
+}
+
+export function replyContestClarification(contestId, clarificationId, { answer, is_public = true }, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/clarifications/${seg(clarificationId)}/reply`, {
+    method: "POST",
+    json: { answer, is_public: Boolean(is_public) },
+    signal: opts.signal,
+  });
+}
+
+// ============================================================================
+// Public Submissions Feed & Problem Discussions (/v2/submissions/recent, /v2/problems/{id}/discussions)
+// ============================================================================
+
+export function listRecentPublicSubmissions(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/submissions/recent", {
+      problem_id: params.problem_id,
+      limit: params.limit,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+export function listProblemDiscussions(problemId, params = {}, opts = {}) {
+  return api(
+    withQuery(`/v2/problems/${seg(problemId)}/discussions`, { limit: params.limit }),
+    { signal: opts.signal },
+  );
+}
+
+export function createProblemDiscussion(problemId, { kind = "discussion", title, body }, opts = {}) {
+  return api(`/v2/problems/${seg(problemId)}/discussions`, {
+    method: "POST",
+    json: { kind, title, body },
+    signal: opts.signal,
+  });
+}
+
+export function deleteProblemDiscussion(problemId, postId, opts = {}) {
+  return api(`/v2/problems/${seg(problemId)}/discussions/${seg(postId)}`, {
+    method: "DELETE",
     signal: opts.signal,
   });
 }
@@ -1359,6 +1462,12 @@ export function promoteSchoolRoster(schoolId, academicYear, grade, teachers, opt
   });
 }
 
+export function getOpsStatus(schoolId, opts = {}) {
+  return api(withQuery("/v2/ops/status", { school_id: schoolId }), {
+    signal: opts.signal,
+  });
+}
+
 export function getOpsSubmission(submissionId, schoolId, opts = {}) {
   return api(
     withQuery(`/v2/ops/submissions/${seg(submissionId)}`, { school_id: schoolId }),
@@ -1366,12 +1475,14 @@ export function getOpsSubmission(submissionId, schoolId, opts = {}) {
   );
 }
 
-export function rejudgeOpsSubmission(submissionId, { request_id, school_id } = {}, opts = {}) {
+export function rejudgeOpsSubmission(submissionId, { request_id, reason, school_id } = {}, opts = {}) {
+  const payload = { request_id: request_id || createRequestId() };
+  if (reason) payload.reason = reason;
   return api(
     withQuery(`/v2/ops/submissions/${seg(submissionId)}/rejudge`, { school_id }),
     {
       method: "POST",
-      json: { request_id: request_id || createRequestId() },
+      json: payload,
       signal: opts.signal,
     },
   );
@@ -1386,20 +1497,23 @@ export function correctOpsJudgeRevision(payload, schoolId, opts = {}) {
     expected_judge_revision,
     judge_revision,
     request_id,
+    reason,
   } = payload || {};
   const resolvedSchoolId = schoolId ?? bodySchoolId;
+  const body = {
+    context,
+    problem_id,
+    original_revision,
+    expected_judge_revision,
+    judge_revision,
+    request_id: request_id || createRequestId(),
+  };
+  if (reason) body.reason = reason;
   return api(
     withQuery("/v2/ops/corrections", { school_id: resolvedSchoolId }),
     {
       method: "POST",
-      json: {
-        context,
-        problem_id,
-        original_revision,
-        expected_judge_revision,
-        judge_revision,
-        request_id: request_id || createRequestId(),
-      },
+      json: body,
       signal: opts.signal,
     },
   );
@@ -1419,20 +1533,22 @@ const BACKEND_VERDICT_LABELS = {
   output_limit_exceeded: "超出输出限制",
   partial: "部分通过",
   system_error: "系统异常",
+  skipped: "跳过",
 };
 
 /**
  * Map a backend RunResult string (and optional score_basis_points) to one of the
- * frontend VERDICTS codes: "AC" | "WA" | "TLE" | "CE" | "PARTIAL" | "SYS" | "NONE".
+ * frontend VERDICTS codes: "AC" | "WA" | "TLE" | "CE" | "PARTIAL" | "SYS" | "SKIPPED" | "NONE".
  * @param {string | null | undefined} result
  * @param {number | null} [scoreBasisPoints]
- * @returns {"AC" | "WA" | "TLE" | "CE" | "PARTIAL" | "SYS" | "NONE"}
+ * @returns {"AC" | "WA" | "TLE" | "CE" | "PARTIAL" | "SYS" | "SKIPPED" | "NONE"}
  */
 export function mapBackendVerdict(result, scoreBasisPoints) {
   if (result == null || result === "") {
     return "NONE";
   }
   const key = String(result).trim().toLowerCase();
+  if (key === "skipped") return "SKIPPED";
   if (key === "accepted" || key === "ac") return "AC";
   if (key === "compilation_error" || key === "compile_error" || key === "ce") return "CE";
   if (key === "partial" || key === "partially_accepted" || key === "pa") return "PARTIAL";
