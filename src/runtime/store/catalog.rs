@@ -106,7 +106,7 @@ pub(super) fn validate_metadata_for_test(problem: &PublicProblem<'_>, draft: boo
     validate_metadata(problem, draft)
 }
 
-const PUBLIC_PROBLEM_SQL: &str = "SELECT problem_id,revision,title,difficulty,tags,statement,samples,time_limit_ms,memory_limit_mib FROM public.codenexus_v2_visible_catalog JOIN public.codenexus_v2_problem_versions USING(problem_id,revision) WHERE problem_id=$1";
+const PUBLIC_PROBLEM_SQL: &str = "SELECT problem_id,revision,title,difficulty,tags,statement,samples,time_limit_ms,memory_limit_mib FROM public.codenexus_v2_visible_catalog JOIN public.codenexus_v2_problem_versions USING(problem_id,revision) WHERE problem_id=$1 OR lower(problem_id)=lower($1) ORDER BY (problem_id=$1) DESC LIMIT 1";
 
 impl Store {
     /// A trusted publisher explicitly selects the visible revision and its public samples.

@@ -34,39 +34,6 @@ use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 const INTERNAL_AUTH_HEADER: &str = "x-codenexus-internal-auth";
 const INTERNAL_CLIENT_IP_HEADER: &str = "x-codenexus-internal-client-ip";
 
-const B64URL_CHAR: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut b = b'A';
-    while b <= b'Z' {
-        table[b as usize] = true;
-        b += 1;
-    }
-    let mut b = b'a';
-    while b <= b'z' {
-        table[b as usize] = true;
-        b += 1;
-    }
-    let mut b = b'0';
-    while b <= b'9' {
-        table[b as usize] = true;
-        b += 1;
-    }
-    table[b'-' as usize] = true;
-    table[b'_' as usize] = true;
-    table
-};
-
-const B64URL_LAST_CHAR: [bool; 256] = {
-    let mut table = [false; 256];
-    let valid = b"AEIMQUYcgkosw048";
-    let mut i = 0;
-    while i < valid.len() {
-        table[valid[i] as usize] = true;
-        i += 1;
-    }
-    table
-};
-
 #[inline]
 fn valid_token(token: &str) -> bool {
     codenexus_core::api_keys::is_valid_bearer_token(token)

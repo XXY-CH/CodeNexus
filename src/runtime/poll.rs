@@ -218,7 +218,11 @@ impl PollDispatcher {
             return Err(PollError::Overloaded);
         }
         let (reply, receive) = oneshot::channel();
-        let token = if token.len() == 43 { token } else { "" };
+        let token = if crate::api_keys::is_valid_bearer_token(token) {
+            token
+        } else {
+            ""
+        };
         queue.outstanding_id_bytes += id.len();
         queue.jobs.push_back(Job {
             token: token.to_owned(),

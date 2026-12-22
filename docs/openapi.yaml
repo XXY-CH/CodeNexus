@@ -120,7 +120,8 @@ paths:
       security: &optionalAuth [{}, { Bearer: [] }, { BrowserSession: [] }]
       parameters:
         - $ref: '#/components/parameters/Limit'
-        - { name: id, in: query, schema: { type: string }, description: Exact problem ID. }
+        - { name: q, in: query, schema: { type: string }, description: Unified case-insensitive substring match against both problem_id (e.g. P1001, p1001, 1001) and title. }
+        - { name: id, in: query, schema: { type: string }, description: Case-insensitive exact problem ID. }
         - { name: title, in: query, schema: { type: string }, description: Case-insensitive literal title substring. }
         - { name: tag, in: query, schema: { type: string } }
         - { name: difficulty, in: query, schema: { $ref: '#/components/schemas/Difficulty' } }
@@ -500,6 +501,36 @@ paths:
         '403': { $ref: '#/components/responses/GatewayForbidden' }
         '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
         '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/teacher/problems/allocate-id:
+    post:
+      operationId: allocateProblemIds
+      summary: Atomically allocate 1 to 50 unused standard letter+4-digit problem codes (P/B/T/U)
+      security: *requiredAuth
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                prefix: { type: string, enum: [P, B, T, U], default: P }
+                count: { type: integer, minimum: 1, maximum: 50, default: 1 }
+      responses:
+        '200':
+          description: Allocated unused standard problem codes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [prefix, problem_id, problem_ids]
+                properties:
+                  prefix: { type: string, enum: [P, B, T, U] }
+                  problem_id: { type: string }
+                  problem_ids: { type: array, items: { type: string } }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
   /v2/teacher/problems/{id}/revisions:
     parameters: [{ $ref: '#/components/parameters/ProblemId' }]
     get:

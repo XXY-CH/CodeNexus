@@ -109,6 +109,7 @@ impl Action {
                     filter.progress = Some(serde_json::from_value(value.into()).ok()?)
                 }
                 "title" if filter.title.is_none() => filter.title = Some(value),
+                "q" if filter.query.is_none() => filter.query = Some(value),
                 "solved" if !filter.personal() => filter.solved = Some(value.parse::<bool>().ok()?),
                 "id" if filter.problem_id.is_none() => filter.problem_id = Some(value),
                 "tag" if filter.tag.is_none() => filter.tag = Some(value),
@@ -321,7 +322,7 @@ impl PracticeService {
             Action::Catalog { filter, .. } => !filter.personal(),
             _ => false,
         };
-        if token.len() != 43 && !(public && token.is_empty()) {
+        if !codenexus_core::api_keys::is_valid_bearer_token(token) && !(public && token.is_empty()) {
             return (StatusCode::UNAUTHORIZED, Bytes::new());
         }
         let (reply, result) = oneshot::channel();

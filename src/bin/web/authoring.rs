@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use axum::{
+    body::to_bytes,
     extract::{
         rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
     },
@@ -18,7 +19,7 @@ use codenexus_core::{
         runner::ExecutionLimits,
         store::{
             catalog::{AuthoringError, DraftDetail, ProblemPublication, TeacherRevision},
-            ProblemDetail, PublicProblem, Store,
+            ProblemDetail, ProblemPrefix, PublicProblem, Store, MAX_ALLOCATE_BATCH,
         },
         Result, Subtask, TestCase,
     },
@@ -36,6 +37,10 @@ type HttpResult<T> = std::result::Result<T, StatusCode>;
 pub(super) fn router() -> Router<WebState> {
     Router::new()
         .route("/v2/teacher/problems", get(problems))
+        .route(
+            "/v2/teacher/problems/allocate-id",
+            post(allocate_id).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/v2/teacher/problems/{id}/revisions", get(revisions))
         .route(
             "/v2/teacher/problems/{id}/draft/judge",
@@ -161,6 +166,54 @@ impl Page {
             .filter(|_| rows.len() == usize::from(self.limit()))
             .map(|row| cursor(row).clone())
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllocateIdInput {
+    #[serde(default)]
+    prefix: ProblemPrefix,
+    #[serde(default)]
+    count: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct AllocateIdResponse {
+    prefix: ProblemPrefix,
+    problem_id: String,
+    problem_ids: Vec<String>,
+}
+
+async fn allocate_id(State(state): State<WebState>, request: Request) -> HttpResult<Response> {
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let token = token(&state, &request)?.to_owned();
+    let bytes = timeout(Duration::from_secs(5), to_bytes(request.into_body(), 4096))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let input: AllocateIdInput = if bytes.iter().all(u8::is_ascii_whitespace) {
+        AllocateIdInput::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
+    let count = input.count.unwrap_or(1);
+    if !(1..=MAX_ALLOCATE_BATCH).contains(&count) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let prefix = input.prefix;
+    teacher(&state, &token, move |store, _| {
+        let problem_ids = store.allocate_problem_ids(prefix, count)?;
+        let problem_id = problem_ids[0].clone();
+        Ok(Json(AllocateIdResponse {
+            prefix,
+            problem_id,
+            problem_ids,
+        })
+        .into_response())
+    })
+    .await
 }
 
 #[derive(Serialize)]

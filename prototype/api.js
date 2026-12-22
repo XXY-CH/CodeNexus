@@ -483,13 +483,14 @@ export function logoutSession(opts = {}) {
 
 /**
  * GET /v2/problems
- * @param {{ limit?: number, id?: string, title?: string, tag?: string, difficulty?: string, progress?: "unattempted"|"attempted"|"solved", solved?: boolean, after?: string }} [params]
+ * @param {{ limit?: number, id?: string, title?: string, q?: string, tag?: string, difficulty?: string, progress?: "unattempted"|"attempted"|"solved", solved?: boolean, after?: string }} [params]
  */
 export function listPublicProblems(params = {}, opts = {}) {
   const query = {
     limit: params.limit,
     id: params.id,
     title: params.title,
+    q: params.q,
     tag: params.tag,
     difficulty: params.difficulty,
     after: params.after,
@@ -661,6 +662,14 @@ export function generateAiProblemDraft(payload, opts = {}) {
   return api("/v2/teacher/ai/problem-draft", {
     method: "POST",
     json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function allocateProblemIds({ prefix = "P", count = 1 } = {}, opts = {}) {
+  return api("/v2/teacher/problems/allocate-id", {
+    method: "POST",
+    json: { prefix, count },
     signal: opts.signal,
   });
 }

@@ -928,6 +928,14 @@ function renderProblemImportTab(state) {
       <div class="import-queue__bar">
         <h2>待导入清单 (${imp.queue.length})</h2>
         <div class="import-queue__controls">
+          <label for="import-code-prefix" class="visually-hidden">批量分配题号前缀</label>
+          <select id="import-code-prefix" class="field-select" title="一键批量分配标准题号前缀">
+            <option value="P" ${imp.codePrefix === "P" ? "selected" : ""}>P · 主库题号</option>
+            <option value="B" ${imp.codePrefix === "B" ? "selected" : ""}>B · 入门题号</option>
+            <option value="T" ${imp.codePrefix === "T" ? "selected" : ""}>T · 教师私题</option>
+            <option value="U" ${imp.codePrefix === "U" ? "selected" : ""}>U · 导入题号</option>
+          </select>
+          <button class="btn" type="button" data-action="allocate-import-ids" ${imp.busy || selectedCount === 0 ? "disabled" : ""}>分配标准题号</button>
           <label for="import-publish-mode" class="visually-hidden">批量发布策略</label>
           <select id="import-publish-mode" class="field-select">
             <option value="draft" ${imp.publishMode === "draft" ? "selected" : ""}>仅保存草稿</option>
@@ -1192,9 +1200,20 @@ function renderProblemDraftTab(state, f, teacherProbs) {
           <div class="tray__head"><h2 class="tray__title">基本信息与限制</h2></div>
           <div class="form-section__card">
             <div class="form-grid">
-              <div class="form-field">
-                <label for="cp-id">题号</label>
-                <input id="cp-id" class="field-input" type="text" value="${escapeHtml(f.id)}" placeholder="留空自动生成">
+              <div class="form-field form-field--full">
+                <label for="cp-id">题号（标准字母 + 4 位数字，留空保存时自动分配）</label>
+                <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+                  <select id="cp-prefix" class="field-select" style="width: auto; min-width: 128px;" aria-label="自动分配题号前缀">
+                    <option value="P" ${(f.prefix || "P") === "P" ? "selected" : ""}>P · 公开主库</option>
+                    <option value="B" ${f.prefix === "B" ? "selected" : ""}>B · 入门专项</option>
+                    <option value="T" ${f.prefix === "T" ? "selected" : ""}>T · 教师私题</option>
+                    <option value="U" ${f.prefix === "U" ? "selected" : ""}>U · 迁移导入</option>
+                  </select>
+                  <input id="cp-id" class="field-input" style="flex: 1; min-width: 160px;" type="text" value="${escapeHtml(f.id)}" placeholder="留空自动分配（如 P1001），或手动指定">
+                  <button class="btn" type="button" id="btn-allocate-pid" data-action="allocate-problem-id" ${f.allocBusy ? 'aria-busy="true" disabled' : ""}>
+                    ${f.allocBusy ? "分配中…" : "自动分配题号"}
+                  </button>
+                </div>
               </div>
 
               <div class="form-field">

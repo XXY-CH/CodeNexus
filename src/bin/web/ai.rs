@@ -16,12 +16,13 @@ use codenexus_core::{
     classroom::ProviderError,
     identity::Role,
     judging::SubmissionContext,
+    runtime::store::ProblemPrefix,
 };
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{sync::Semaphore, time::timeout};
 
-use super::{browser, WebState};
+use super::{api_errors::ErrorCode, browser, WebState};
 
 const DRAFT_TIMEOUT: Duration = Duration::from_secs(30);
 const HINT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -252,11 +253,21 @@ async fn teacher_problem_draft(
     });
 
     let body = match timeout(DRAFT_TIMEOUT, &mut job).await {
-        Ok(Ok(Ok(draft))) => json!({
-            "status": "ok",
-            "model": model_name,
-            "draft": draft,
-        }),
+        Ok(Ok(Ok(mut draft))) => {
+            let prefix = ProblemPrefix::for_difficulty(draft.difficulty);
+            if let Ok(next_id) = state
+                .browser
+                .dispatch(move |store| store.peek_next_problem_id(prefix))
+                .await
+            {
+                draft.suggested_id = next_id;
+            }
+            json!({
+                "status": "ok",
+                "model": model_name,
+                "draft": draft,
+            })
+        }
         Ok(Ok(Err(err))) => json!({
             "status": "failed",
             "error": provider_error_label(err),
@@ -299,14 +310,11 @@ async fn student_hint(
 
     // HARD ANTI-CHEAT GATE: AI hints are strictly forbidden in contests.
     if input.context.eq_ignore_ascii_case("contest") {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "contest_ai_disabled",
-                "message": "竞赛场景禁止使用 AI 引导提示，请独立完成作答",
-            })),
-        )
-            .into_response());
+        let mut response = StatusCode::FORBIDDEN.into_response();
+        response
+            .extensions_mut()
+            .insert(ErrorCode("contest_ai_disabled"));
+        return Ok(response);
     }
     if !matches!(input.context.as_str(), "public" | "assignment")
         || input.problem_id.trim().is_empty()

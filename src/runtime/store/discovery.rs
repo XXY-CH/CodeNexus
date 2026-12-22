@@ -9,8 +9,9 @@ const CATALOG_PAGE_SQL: &str = "SELECT problem_id,revision,title,difficulty,tags
  WHERE ($1::text IS NULL OR problem_id COLLATE \"C\">$1)
    AND ($2::text IS NULL OR tags @> ARRAY[$2::text])
    AND ($3::text IS NULL OR difficulty=$3)
-   AND ($4::text IS NULL OR problem_id=$4)
+   AND ($4::text IS NULL OR lower(problem_id)=lower($4))
    AND ($5::text IS NULL OR strpos(lower(title),lower($5))>0)
+   AND ($10::text IS NULL OR strpos(lower(problem_id),lower($10))>0 OR strpos(lower(title),lower($10))>0)
    AND ($6::boolean IS NULL OR $6=EXISTS (
         SELECT 1 FROM public.codenexus_v2_practice_evidence e
         WHERE e.problem_id=catalog.problem_id AND e.owner=$8))
@@ -55,6 +56,7 @@ pub struct CatalogFilter {
     pub difficulty: Option<Difficulty>,
     pub problem_id: Option<String>,
     pub title: Option<String>,
+    pub query: Option<String>,
     pub progress: Option<PracticeProgress>,
 }
 
@@ -104,6 +106,7 @@ impl Store {
             filter.tag.as_deref(),
             filter.problem_id.as_deref(),
             filter.title.as_deref(),
+            filter.query.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -128,6 +131,7 @@ impl Store {
                 &solved,
                 &owner,
                 &(i64::from(limit) + 1),
+                &filter.query,
             ],
         )?;
         catalog_page_from_rows(&rows, limit)

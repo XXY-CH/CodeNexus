@@ -27,7 +27,7 @@
 
 ## 核心工具与安全护栏
 - **只读查询 (`read`)**：`oj_health`、`oj_list_problems`、`oj_get_problem`、`oj_list_rankings`、`oj_my_profile`、`oj_list_teacher_problems`、`oj_get_problem_draft`、`oj_list_contests`、`oj_get_contest_scoreboard`、`oj_list_classes`、`oj_list_assignments`、`oj_list_api_keys_and_audit`
-- **命题与查重 (`problems:draft` / `problems:publish`)**：`oj_save_problem_draft`、`oj_set_draft_judge_mode`、`oj_publish_problem`、`oj_set_problem_publication`、`oj_replace_reference_solutions`、`oj_check_problem_similarity`
+- **命题与查重 (`problems:draft` / `problems:publish`)**：`oj_allocate_problem_ids`（原子分配 `P/B/T/U` 标准题号）、`oj_save_problem_draft`（省略 `problem_id` 自动分配）、`oj_set_draft_judge_mode`、`oj_publish_problem`、`oj_set_problem_publication`、`oj_replace_reference_solutions`、`oj_check_problem_similarity`
 - **竞赛与教学 (`contests:manage` / `teaching:manage`)**：`oj_create_contest`、`oj_unfreeze_contest`（须 `confirm: true`）、`oj_publish_assignment`、`oj_get_assignment_report`、`oj_manage_roster`（`regroup`/`promote` 须 `confirm: true`）
 - **内置 AI (`ai:invoke`)**：`oj_ai_generate_problem_draft`、`oj_ai_student_hint`（竞赛场景服务端硬禁止）
 - **练习与高危运维 (`practice:write` / `ops:manage`)**：`oj_submit_practice`、`oj_ops_submission`（`rejudge`/`correction` 须 `confirm: true` 且仍需数据库运维授权）

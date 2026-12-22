@@ -139,10 +139,11 @@ const TOOLS = [
   },
   {
     name: "oj_list_problems",
-    description: "Browse or search the public problem catalog with optional difficulty, tag, title, id, or personal progress filters.",
+    description: "Browse or search the public problem catalog with unified case-insensitive 'q' (problem code like P1001/1001 or title), or specific difficulty, tag, title, id, or personal progress filters.",
     inputSchema: {
       type: "object",
       properties: {
+        q: { type: "string", description: "Case-insensitive search across both problem ID (e.g. P1001, p1001, 1001) and title." },
         difficulty: { type: "string", enum: ["unrated", "introductory", "basic", "intermediate", "advanced", "challenge", "elite", "extreme"] },
         tag: { type: "string" },
         title: { type: "string" },
@@ -231,13 +232,28 @@ const TOOLS = [
       (await ojRequest("GET", `/v2/teacher/problems/${enc(problem_id)}/draft${buildQuery({ revision })}`)).data,
   },
   {
-    name: "oj_save_problem_draft",
-    description: "Create or update a teacher problem draft including statement, difficulty, tags, samples, hidden_cases, subtasks, and limits (requires problems:draft scope).",
+    name: "oj_allocate_problem_ids",
+    description: "Atomically allocate 1 to 50 unused standard letter+4-digit problem codes (P=public main, B=beginner, T=teacher private, U=imported; requires teacher role + problems:draft scope).",
     inputSchema: {
       type: "object",
-      required: ["problem_id", "title", "statement", "difficulty"],
       properties: {
-        problem_id: { type: "string" },
+        prefix: { type: "string", enum: ["P", "B", "T", "U"], default: "P" },
+        count: { type: "integer", minimum: 1, maximum: 50, default: 1 },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ prefix = "P", count = 1 } = {}) =>
+      (await ojRequest("POST", "/v2/teacher/problems/allocate-id", { body: { prefix, count } })).data,
+  },
+  {
+    name: "oj_save_problem_draft",
+    description: "Create or update a teacher problem draft including statement, difficulty, tags, samples, hidden_cases, subtasks, and limits. If problem_id is omitted, automatically allocates a standard P/B/T/U code (requires problems:draft scope).",
+    inputSchema: {
+      type: "object",
+      required: ["title", "statement", "difficulty"],
+      properties: {
+        problem_id: { type: "string", description: "Optional. Omit to atomically allocate a standard code like P1007." },
+        prefix: { type: "string", enum: ["P", "B", "T", "U"], default: "P", description: "Prefix used when problem_id is omitted." },
         revision: { type: "string", default: "v1" },
         title: { type: "string" },
         statement: { type: "string" },
@@ -267,13 +283,18 @@ const TOOLS = [
       },
       additionalProperties: false,
     },
-    handler: async ({ problem_id, revision = "v1", ...draft }) => {
+    handler: async ({ problem_id, prefix = "P", revision = "v1", ...draft }) => {
+      let pid = problem_id ? String(problem_id).trim() : "";
+      if (!pid) {
+        const alloc = (await ojRequest("POST", "/v2/teacher/problems/allocate-id", { body: { prefix, count: 1 } })).data;
+        pid = alloc.problem_id;
+      }
       const res = await ojRequest(
         "PUT",
-        `/v2/teacher/problems/${enc(problem_id)}/draft${buildQuery({ revision })}`,
+        `/v2/teacher/problems/${enc(pid)}/draft${buildQuery({ revision })}`,
         { body: draft }
       );
-      return { saved: true, problem_id, revision, result: res.data };
+      return { saved: true, problem_id: pid, revision, result: res.data };
     },
   },
   {

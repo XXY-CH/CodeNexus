@@ -388,7 +388,7 @@ export function renderProblemsView(state, ctx) {
 
     <div class="toolbar" role="search" aria-label="题库筛选">
       <label class="visually-hidden" for="problem-search">按题号或标题检索</label>
-      <input id="problem-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.search)}" placeholder="搜索题号或标题">
+      <input id="problem-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.search)}" placeholder="搜索题号（如 P1001、1001）或标题">
 
       <div class="toolbar__group">
         <label class="visually-hidden" for="filter-tag">按算法标签筛选</label>

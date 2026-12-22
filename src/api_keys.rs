@@ -252,6 +252,7 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
             return ApiRoutePolicy::Require(ApiScope::Read);
         }
         if path == "/v2/teacher/problems/similarity"
+            || path == "/v2/teacher/problems/allocate-id"
             || path.ends_with("/draft")
             || path.ends_with("/draft/judge")
             || path.ends_with("/reference-solutions")
@@ -365,6 +366,10 @@ mod tests {
         );
         assert_eq!(
             required_scope_for_route("PUT", "/v2/teacher/problems/a-plus-b/draft"),
+            ApiRoutePolicy::Require(ApiScope::ProblemsDraft)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/teacher/problems/allocate-id"),
             ApiRoutePolicy::Require(ApiScope::ProblemsDraft)
         );
         assert_eq!(

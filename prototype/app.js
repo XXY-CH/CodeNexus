@@ -246,6 +246,7 @@ const state = {
   problemImport: {
     queue: [],
     publishMode: "draft",
+    codePrefix: "U",
     mdText: "",
     busy: false,
     notice: "",
@@ -380,6 +381,8 @@ const state = {
   // Create Problem Form
   problemForm: {
     id: "",
+    prefix: "P",
+    allocBusy: false,
     revision: "v1",
     title: "",
     difficulty: "basic",
@@ -983,7 +986,7 @@ async function loadLiveProblems({ append = false, silent = false } = {}) {
   if (state.difficulty !== "all") params.difficulty = state.difficulty;
   if (state.tagFilter !== "all") params.tag = state.tagFilter;
   const q = state.search.trim();
-  if (q) params.title = q;
+  if (q) params.q = q;
   if (state.live.viewer && state.statusFilter !== "all") {
     if (state.statusFilter === "AC") params.progress = "solved";
     else if (state.statusFilter === "WA") params.progress = "attempted";
@@ -994,13 +997,7 @@ async function loadLiveProblems({ append = false, silent = false } = {}) {
   }
 
   try {
-    let res = await API.listPublicProblems(params, reqOpts);
-    if (!append && q && (!res.problems || res.problems.length === 0)) {
-      const byId = await API.listPublicProblems({ ...params, title: undefined, id: q }, reqOpts).catch(() => null);
-      if (byId && Array.isArray(byId.problems) && byId.problems.length > 0) {
-        res = byId;
-      }
-    }
+    const res = await API.listPublicProblems(params, reqOpts);
     if (controller?.signal.aborted) return;
     const items = (res?.problems || []).map(normalizeLiveProblemSummary);
     state.live.problems = append ? [...state.live.problems, ...items] : items;
@@ -2526,11 +2523,25 @@ function buildCommandGroups(query) {
       }));
   }
 
-  return rawGroups
-    .map((g) => ({
-      label: g.label,
-      items: g.items.filter((it) => `${it.title} ${it.meta} ${it.keywords}`.toLowerCase().includes(q)),
-    }))
+  const looksLikeCode = /^[pbtu]?\d+$/i.test(q);
+  const orderedGroups = looksLikeCode
+    ? [rawGroups[2], rawGroups[3], rawGroups[0], rawGroups[1]]
+    : rawGroups;
+
+  return orderedGroups
+    .map((g) => {
+      const matched = g.items.filter((it) => `${it.title} ${it.meta} ${it.keywords}`.toLowerCase().includes(q));
+      if (g.label === "公开题目") {
+        matched.sort((a, b) => {
+          const aid = a.id.slice(5).toLowerCase();
+          const bid = b.id.slice(5).toLowerCase();
+          const aExact = aid === q ? 0 : aid.startsWith(q) ? 1 : aid.includes(q) ? 2 : 3;
+          const bExact = bid === q ? 0 : bid.startsWith(q) ? 1 : bid.includes(q) ? 2 : 3;
+          return aExact - bExact;
+        });
+      }
+      return { label: g.label, items: matched };
+    })
     .filter((g) => g.items.length > 0);
 }
 
@@ -3862,6 +3873,51 @@ document.addEventListener("click", (e) => {
         state.live.authorError = formatApiErr(err);
         render();
       });
+  } else if (act === "allocate-problem-id") {
+    const f = state.problemForm;
+    if (f.allocBusy) return;
+    const prefix = f.prefix || (f.visibility === "class" || f.visibility === "draft" ? "T" : "P");
+    f.allocBusy = true;
+    f.error = "";
+    render();
+    API.allocateProblemIds({ prefix, count: 1 })
+      .then((res) => {
+        f.allocBusy = false;
+        if (res?.problem_id) {
+          f.id = res.problem_id;
+          state.live.authorNotice = `已自动分配标准题号 ${res.problem_id}。`;
+        }
+        render();
+      })
+      .catch((err) => {
+        f.allocBusy = false;
+        f.error = formatApiErr(err).message;
+        render();
+      });
+  } else if (act === "allocate-import-ids") {
+    const imp = state.problemImport;
+    const targets = imp.queue.filter((q) => q.selected);
+    if (imp.busy || targets.length === 0) return;
+    const prefix = imp.codePrefix || "U";
+    imp.busy = true;
+    imp.error = null;
+    imp.notice = "";
+    render();
+    API.allocateProblemIds({ prefix, count: Math.min(50, targets.length) })
+      .then((res) => {
+        const ids = res?.problem_ids || [];
+        targets.slice(0, ids.length).forEach((entry, idx) => {
+          entry.item.problem_id = ids[idx];
+        });
+        imp.busy = false;
+        imp.notice = ids.length > 0 ? `已为 ${ids.length} 道待导入题目分配标准题号（${ids[0]} ~ ${ids[ids.length - 1]}）。` : "";
+        render();
+      })
+      .catch((err) => {
+        imp.busy = false;
+        imp.error = formatApiErr(err);
+        render();
+      });
   } else if (act === "save-problem-draft") {
     forceDraftOnlySubmit = true;
     submitFormSafe(document.getElementById("form-create-problem"));
@@ -4250,7 +4306,16 @@ document.addEventListener("change", (e) => {
   if (id === "ca-class") { state.assignmentForm.classroomId = e.target.value; return; }
   if (id === "ca-publish") { state.assignmentForm.publishMode = e.target.value; return; }
   if (id === "ca-upsolve") { state.assignmentForm.allowUpsolving = e.target.checked; return; }
-  if (id === "cp-vis") { state.problemForm.visibility = e.target.value; return; }
+  if (id === "cp-vis") {
+    state.problemForm.visibility = e.target.value;
+    if (!state.problemForm.id.trim()) {
+      state.problemForm.prefix = e.target.value === "class" ? "T" : (state.problemForm.prefix === "T" ? "P" : state.problemForm.prefix);
+    }
+    render();
+    return;
+  }
+  if (id === "cp-prefix") { state.problemForm.prefix = e.target.value; return; }
+  if (id === "import-code-prefix") { state.problemImport.codePrefix = e.target.value; return; }
   if (id === "cp-diff") { state.problemForm.difficulty = e.target.value; return; }
   if (id === "ai-draft-diff") { state.aiDraftForm.difficulty = e.target.value; return; }
   if (id === "ai-hint-attach-code") { state.aiHint.attachCode = e.target.checked; return; }
@@ -4484,7 +4549,7 @@ document.addEventListener("submit", async (e) => {
       return;
     }
     const tags = f.tags.split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
-    const pid = f.id.trim() || `prob-${Date.now().toString(36)}`;
+    let pid = f.id.trim();
     const hiddenCases = (f.hiddenCases || [])
       .filter((c) => c.input !== "" || c.expected !== "")
       .map((c) => ({ input: String(c.input), expected: String(c.expected) }));
@@ -4506,6 +4571,12 @@ document.addEventListener("submit", async (e) => {
     };
     try {
       f.error = "";
+      if (!pid) {
+        const prefix = f.prefix || (targetVisibility === "class" || targetVisibility === "draft" ? "T" : "P");
+        const alloc = await API.allocateProblemIds({ prefix, count: 1 });
+        pid = alloc?.problem_id || `P${Date.now().toString().slice(-4)}`;
+        f.id = pid;
+      }
       const rev = (f.revision || "v1").trim() || "v1";
       await API.saveTeacherProblemDraft(pid, rev, draft);
       if (f.judgeMode !== "text" && f.judgeSource.trim()) {
@@ -4764,6 +4835,7 @@ document.addEventListener("keydown", (e) => {
     }
     if (e.key === "Enter") {
       e.preventDefault();
+      e.stopPropagation();
       executeCommandItem(state.cmdActiveIndex);
       return;
     }
