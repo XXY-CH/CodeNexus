@@ -177,8 +177,129 @@ export function renderContestsView(state, ctx) {
   `;
 }
 
+function renderPlagiarismPanelHtml(state, opts) {
+  const { scopeKind, classId, assignmentId, contestId, problems = [], title = "学生代码两两查重（AST 结构比对）" } = opts;
+  const activePid = state.plagProblemId && problems.some((p) => p.problemId === state.plagProblemId)
+    ? state.plagProblemId
+    : (problems[0]?.problemId || "");
+  const report = state.live.plagiarismReport;
+  const pairs = report?.pairs || [];
+  const selectedIdx = Math.min(state.plagSelectedIdx || 0, Math.max(0, pairs.length - 1));
+  const selectedPair = pairs[selectedIdx] || null;
+
+  return `
+    <section class="tray" style="margin-top: var(--space-lg);" aria-label="学生代码查重">
+      <div class="tray__head">
+        <h2 class="tray__title">${escapeHtml(title)}</h2>
+        <span class="page-head__sub">基于 Tree-sitter AST 结构覆盖率自动检出高度相似代码</span>
+      </div>
+      <div class="tray__card">
+        ${renderApiBanner(state.live.plagiarismError)}
+        <div class="toolbar" style="margin-bottom: var(--space-sm);">
+          ${
+            problems.length > 1
+              ? `
+            <select id="plag-problem-select" class="field-select">
+              ${problems
+                .map((p) => `<option value="${escapeHtml(p.problemId)}" ${p.problemId === activePid ? "selected" : ""}>${escapeHtml(p.label || p.problemId)}</option>`)
+                .join("")}
+            </select>
+          `
+              : `<span class="cell-code">题目：${escapeHtml(activePid || "—")}</span>`
+          }
+          <select id="plag-threshold-select" class="field-select">
+            <option value="0.5" ${Number(state.plagMinCoverage) === 0.5 ? "selected" : ""}>阈值 ≥ 50%</option>
+            <option value="0.65" ${Number(state.plagMinCoverage) === 0.65 ? "selected" : ""}>阈值 ≥ 65%</option>
+            <option value="0.75" ${Number(state.plagMinCoverage) === 0.75 ? "selected" : ""}>阈值 ≥ 75%</option>
+          </select>
+          <button
+            class="btn btn--primary btn--sm"
+            type="button"
+            id="btn-scan-plagiarism"
+            data-action="scan-plagiarism"
+            data-plag-scope="${escapeHtml(scopeKind)}"
+            data-plag-class="${escapeHtml(classId || "")}"
+            data-plag-assignment="${escapeHtml(assignmentId || "")}"
+            data-plag-contest="${escapeHtml(contestId || "")}"
+            data-plag-problem="${escapeHtml(activePid)}"
+            ${state.live.plagiarismLoading || !activePid ? "disabled" : ""}
+          >${state.live.plagiarismLoading ? "扫描中…" : "开始查重扫描"}</button>
+        </div>
+
+        ${
+          report
+            ? `
+          <p class="page-head__sub" style="margin-bottom: var(--space-sm);">
+            题目 <span class="cell-code">${escapeHtml(report.problem_id)}</span>：已扫描 <span class="cell-code">${report.submissions_scanned}</span> 份学生代码，两两比对 <span class="cell-code">${report.pairs_compared}</span> 对，检出 <span class="cell-code">${pairs.length}</span> 对相似记录。
+          </p>
+          ${
+            pairs.length === 0
+              ? `<p class="page-head__sub">未检出高于当前阈值的雷同代码对。</p>`
+              : `
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>学生 A</th>
+                    <th>学生 B</th>
+                    <th>语言</th>
+                    <th class="num">结构覆盖率</th>
+                    <th class="num hide-sm">标识符联动</th>
+                    <th class="num hide-sm">共享片段</th>
+                    <th class="num">比对</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${pairs
+                    .map((pair, idx) => {
+                      const ordPct = Math.round((pair.ordered_coverage || 0) * 100);
+                      const lnkPct = Math.round((pair.linked_coverage || 0) * 100);
+                      const isSel = idx === selectedIdx;
+                      return `
+                        <tr class="${isSel ? "is-selected" : ""}">
+                          <td><button class="user-link" type="button" data-open-user="${escapeHtml(pair.left_learner)}">${escapeHtml(pair.left_learner)}</button></td>
+                          <td><button class="user-link" type="button" data-open-user="${escapeHtml(pair.right_learner)}">${escapeHtml(pair.right_learner)}</button></td>
+                          <td>${escapeHtml(formatLangLabel(pair.language))}</td>
+                          <td class="num"><span class="rule-badge ${ordPct >= 75 ? "verdict--wa" : "verdict--partial"}">${ordPct}%</span></td>
+                          <td class="num cell-code hide-sm">${lnkPct}%</td>
+                          <td class="num cell-code hide-sm">${pair.shared_fragments ?? 0}</td>
+                          <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-plag-pair-idx="${idx}">${isSel ? "对比中" : "查看源码"}</button></td>
+                        </tr>
+                      `;
+                    })
+                    .join("")}
+                </tbody>
+              </table>
+            </div>
+            ${
+              selectedPair
+                ? `
+              <div class="plagiarism-diff-grid" aria-label="相似代码并排对比">
+                <div class="sample-diff-col">
+                  <div class="sample-diff-col__head">${escapeHtml(selectedPair.left_learner)} · ${escapeHtml(shortId(selectedPair.left_submission_id, 10, 4))}</div>
+                  <pre>${escapeHtml(selectedPair.left_excerpt || "")}</pre>
+                </div>
+                <div class="sample-diff-col">
+                  <div class="sample-diff-col__head">${escapeHtml(selectedPair.right_learner)} · ${escapeHtml(shortId(selectedPair.right_submission_id, 10, 4))}</div>
+                  <pre>${escapeHtml(selectedPair.right_excerpt || "")}</pre>
+                </div>
+              </div>
+            `
+                : ""
+            }
+          `
+          }
+        `
+            : `<p class="page-head__sub">点击「开始查重扫描」对本题下学生最新通过/有效提交执行两两 AST 结构查重。</p>`
+        }
+      </div>
+    </section>
+  `;
+}
+
 // ─── View 5: Contest Room ────────────────────────────────────────────────
 export function renderContestRoomView(state, ctx) {
+  const viewer = ctx.getViewer();
   const contest = ctx.getContest(state.activeContestId);
   if (!contest) {
     return `
@@ -199,6 +320,9 @@ export function renderContestRoomView(state, ctx) {
   );
   const clarList = state.live.contestClarifications || [];
   const clarForm = state.clarForm || { problemId: "", question: "", isAnnouncement: false, busy: false, error: null };
+  const vc = state.live.virtualContest && state.live.virtualContest.contest_id === contest.id
+    ? state.live.virtualContest
+    : null;
 
   return `
     <header class="page-head">
@@ -208,6 +332,11 @@ export function renderContestRoomView(state, ctx) {
       </div>
       <div class="page-head__actions">
         <button class="btn" type="button" data-nav="contests">竞赛列表</button>
+        ${
+          contest.status === "ended" && viewer.canSubmit && !viewer.isTeacher
+            ? `<button class="btn btn--primary" type="button" id="btn-start-virtual" data-action="start-virtual-contest" data-contest-id="${escapeHtml(contest.id)}" ${state.live.virtualBusy ? "disabled" : ""}>${state.live.virtualBusy ? "启动中…" : vc ? "重新虚拟参赛" : "虚拟参赛"}</button>`
+            : ""
+        }
         ${
           contest.isOrganizer && contest.canUnfreeze
             ? `<button class="btn btn--primary" type="button" data-action="unfreeze-contest" data-contest-id="${escapeHtml(contest.id)}">解除封榜</button>`
@@ -248,6 +377,23 @@ export function renderContestRoomView(state, ctx) {
       </div>
     </div>
 
+    ${
+      vc
+        ? `
+      <div class="virtual-banner" role="status" aria-live="polite">
+        <div class="virtual-banner__meta">
+          <span class="rule-badge ${vc.active ? "verdict--ac" : "verdict--none"}">${vc.active ? "虚拟参赛进行中" : "虚拟参赛已结束"}</span>
+          ${vc.active ? `<span class="contest-countdown" data-countdown-starts="${vc.started_at}" data-countdown-ends="${vc.ends_at}" data-countdown-freeze="0">计算中…</span>` : ""}
+          <span>过题 <strong class="cell-code">${vc.solved}</strong></span>
+          <span>罚时 <strong class="cell-code">${vc.penalty_minutes}m</strong></span>
+          ${vc.virtual_rank != null ? `<span>模拟名次 <strong class="cell-code">#${vc.virtual_rank}</strong></span>` : ""}
+        </div>
+        <span class="page-head__sub">虚拟提交仅用于个人练习，不计入正式榜单与 Elo 结算。</span>
+      </div>
+    `
+        : ""
+    }
+
     <div class="tablist" role="tablist" aria-label="比赛内视图">
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "problems"}" data-ctab="problems">赛题 <span class="tab__count">${probs.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "scoreboard"}" data-ctab="scoreboard">${sb?.frozen ? "榜单（封榜中）" : "榜单"} <span class="tab__count">${rows.length}</span></button>
@@ -255,13 +401,21 @@ export function renderContestRoomView(state, ctx) {
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "submissions"}" data-ctab="submissions">我的提交 <span class="tab__count">${mySubs.length}</span></button>
       ${
         contest.isOrganizer
-          ? `<button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "invitations"}" data-ctab="invitations">受邀确认 <span class="tab__count">${state.live.contestInvitations.length}</span></button>`
+          ? `<button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "invitations"}" data-ctab="invitations">受邀确认 <span class="tab__count">${state.live.contestInvitations.length}</span></button>
+             <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "plagiarism"}" data-ctab="plagiarism">代码查重</button>`
           : ""
       }
     </div>
 
     ${
-      state.contestTab === "invitations" && contest.isOrganizer
+      state.contestTab === "plagiarism" && contest.isOrganizer
+        ? renderPlagiarismPanelHtml(state, {
+            scopeKind: "contest",
+            contestId: contest.id,
+            problems: probs.map((p) => ({ problemId: p.problemId, label: `${p.letter}. ${p.problemId}` })),
+            title: "赛题代码两两查重（AST 结构比对）",
+          })
+        : state.contestTab === "invitations" && contest.isOrganizer
         ? `
       ${renderApiBanner(state.live.invitationsError)}
       <div class="table-wrap">
@@ -376,9 +530,13 @@ export function renderContestRoomView(state, ctx) {
       </div>
     `
         : state.contestTab === "scoreboard"
-        ? rows.length === 0
+        ? rows.length === 0 && !vc
           ? renderStatePanel({ title: "暂无榜单记录", description: "开赛并产生有效提交后自动更新。" })
           : `
+        <div class="toolbar" style="margin-bottom: var(--space-sm); justify-content: space-between;">
+          <span class="page-head__sub">${sb?.frozen ? "当前处于封榜期，赛后解封公布完整终榜。" : "绿底带 ★ 表示该题全场首个通过（First Blood）。"}</span>
+          <a class="btn btn--sm" href="${safeHref(API.getContestScoreboardCsvUrl(contest.id))}" download="contest-${escapeHtml(contest.id)}-scoreboard.csv">导出榜单 CSV</a>
+        </div>
         <div class="table-wrap">
           <table class="data-table">
             <thead>
@@ -391,6 +549,30 @@ export function renderContestRoomView(state, ctx) {
               </tr>
             </thead>
             <tbody>
+              ${
+                vc
+                  ? `
+                <tr class="is-highlighted">
+                  <td class="rank-num">~#${vc.virtual_rank ?? "—"}</td>
+                  <td><span>${escapeHtml(vc.learner_id)}</span> <span class="rule-badge verdict--partial">虚拟参赛</span></td>
+                  <td class="num rank-num">${vc.solved ?? 0}</td>
+                  <td class="num cell-code">${vc.penalty_minutes ?? 0}</td>
+                  ${probs
+                    .map((p) => {
+                      const res = (vc.problem_results || {})[p.problemId];
+                      if (!res) return `<td class="sb-cell">—</td>`;
+                      if (res.solved) {
+                        const tries = res.wrong_attempts > 0 ? `+${res.wrong_attempts}` : "+";
+                        const mins = res.solve_minutes != null ? `${Math.max(0, res.solve_minutes)}m` : "";
+                        return `<td class="sb-cell"><span class="sb-cell__badge sb-cell__badge--ac"><span>${tries}</span>${mins ? `<span class="sb-cell__sub">${mins}</span>` : ""}</span></td>`;
+                      }
+                      return `<td class="sb-cell"><span class="sb-cell__badge sb-cell__badge--wa">-${res.wrong_attempts || 1}</span></td>`;
+                    })
+                    .join("")}
+                </tr>
+              `
+                  : ""
+              }
               ${rows
                 .map((r, i) => {
                   const totalScore = isIoi ? API.formatBasisPoints(r.total_basis_points) : r.solved;
@@ -410,7 +592,9 @@ export function renderContestRoomView(state, ctx) {
                       if (res.solved) {
                         const tries = res.wrong_attempts > 0 ? `+${res.wrong_attempts}` : "+";
                         const mins = res.solve_minutes != null ? `${Math.max(0, res.solve_minutes)}m` : "";
-                        return `<td class="sb-cell"><span class="sb-cell__badge sb-cell__badge--ac"><span>${tries}</span>${mins ? `<span class="sb-cell__sub">${mins}</span>` : ""}</span></td>`;
+                        const fbCls = res.first_blood ? "sb-cell__badge--fb" : "sb-cell__badge--ac";
+                        const fbTitle = res.first_blood ? ' title="一血（全场首个通过）"' : "";
+                        return `<td class="sb-cell"><span class="sb-cell__badge ${fbCls}"${fbTitle}><span>${res.first_blood ? "★ " : ""}${tries}</span>${mins ? `<span class="sb-cell__sub">${mins}</span>` : ""}</span></td>`;
                       }
                       return `<td class="sb-cell"><span class="sb-cell__badge sb-cell__badge--wa">-${res.wrong_attempts || 1}</span></td>`;
                     })
@@ -418,7 +602,7 @@ export function renderContestRoomView(state, ctx) {
                   return `
                   <tr>
                     <td class="rank-num">#${r.rank ?? i + 1}</td>
-                    <td>${escapeHtml(r.learner_id)}</td>
+                    <td><button class="user-link" type="button" data-open-user="${escapeHtml(r.learner_id)}">${escapeHtml(r.learner_id)}</button></td>
                     <td class="num rank-num">${totalScore ?? 0}</td>
                     <td class="num cell-code">${isIoi ? (r.total_basis_points ?? 0) : (r.penalty_minutes ?? 0)}</td>
                     ${cellsHtml}
@@ -1949,6 +2133,22 @@ export function renderClassroomView(state, ctx) {
           </div>
         </aside>
       </div>
+      ${(() => {
+        const qIdx = state.analysisQuestionIdx || 0;
+        const plagAssignId = activeItem.kind === "homework"
+          ? (activeItem.questions?.[qIdx]?.assignment_id || activeItem.id)
+          : activeItem.id;
+        const plagPid = activeItem.kind === "homework"
+          ? (activeItem.problems?.[qIdx]?.problem_id || plagAssignId)
+          : activeItem.problemId;
+        return renderPlagiarismPanelHtml(state, {
+          scopeKind: "assignment",
+          classId: cls.class_id,
+          assignmentId: plagAssignId,
+          problems: plagPid ? [{ problemId: plagPid, label: plagPid }] : [],
+          title: "班级作业两两查重（AST 结构比对）",
+        });
+      })()}
     `
         : viewer.isTeacher && activeItem.kind === "homework" && !activeItem.published
         ? renderStatePanel({
@@ -2378,6 +2578,148 @@ export function renderOpsView(state, ctx) {
             </div>
           </div>
         </form>
+    </div>
+
+    <div class="ops-forms-grid" style="margin-top: var(--space-lg);">
+      <section class="form-section" aria-label="全站公告管理">
+        <div class="tray__head"><h2 class="tray__title">全站公告管理</h2></div>
+        <div class="form-section__card">
+          ${renderApiBanner(ops.annError)}
+          ${ops.annNotice ? renderApiBanner(ops.annNotice, "ok") : ""}
+          <form id="form-ops-announcement" class="form-stack" novalidate>
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="ops-ann-title">公告标题</label>
+                <input id="ops-ann-title" class="field-input" type="text" value="${escapeHtml(ops.annTitle || "")}" placeholder="如：系统例行维护通知">
+              </div>
+              <div class="form-field">
+                <label for="ops-ann-severity">级别</label>
+                <select id="ops-ann-severity" class="field-select">
+                  <option value="info" ${(ops.annSeverity || "info") === "info" ? "selected" : ""}>普通通知</option>
+                  <option value="warning" ${ops.annSeverity === "warning" ? "selected" : ""}>重要提醒</option>
+                  <option value="maintenance" ${ops.annSeverity === "maintenance" ? "selected" : ""}>维护通知</option>
+                </select>
+              </div>
+              <div class="form-field form-field--full">
+                <label for="ops-ann-body">公告正文</label>
+                <textarea id="ops-ann-body" class="field-textarea" rows="2" placeholder="输入简明公告内容，发布后顶部横幅即时可见…">${escapeHtml(ops.annBody || "")}</textarea>
+              </div>
+            </div>
+            <div class="form-actions" style="margin-top: 0;">
+              <button class="btn btn--primary btn--sm" type="submit" id="btn-ops-publish-ann" ${ops.annBusy ? "disabled" : ""}>${ops.annBusy ? "发布中…" : "发布全站公告"}</button>
+            </div>
+          </form>
+
+          <div class="table-wrap" style="margin-top: var(--space-md);">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>标题</th>
+                  <th>状态</th>
+                  <th class="num">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  (ops.announcements || []).length === 0
+                    ? `<tr><td colspan="3">暂无全站公告记录。</td></tr>`
+                    : (ops.announcements || [])
+                        .map(
+                          (a) => `
+                        <tr>
+                          <td>
+                            <strong style="font-size: var(--text-xs);">${escapeHtml(a.title)}</strong>
+                            <div class="page-head__sub">${escapeHtml(a.body)}</div>
+                          </td>
+                          <td><span class="rule-badge ${a.active ? "verdict--ac" : "verdict--none"}">${a.active ? "展示中" : "已下线"}</span></td>
+                          <td class="num">
+                            ${
+                              a.active
+                                ? `<button class="btn btn--quiet btn--sm" type="button" data-deactivate-ann="${a.id}">下线</button>`
+                                : `<span class="cell-code">—</span>`
+                            }
+                          </td>
+                        </tr>
+                      `
+                        )
+                        .join("")
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="form-section" aria-label="账号与权限管理">
+        <div class="tray__head"><h2 class="tray__title">账号与权限管理</h2></div>
+        <div class="form-section__card">
+          ${renderApiBanner(ops.accountsError)}
+          ${ops.accountsNotice ? renderApiBanner(ops.accountsNotice, "ok") : ""}
+          <form id="form-ops-accounts-search" class="toolbar" style="margin-bottom: var(--space-sm);" novalidate>
+            <input id="ops-accounts-q" class="field-input toolbar__search" type="search" value="${escapeHtml(ops.accountsQuery || "")}" placeholder="按账号 ID 检索…">
+            <button class="btn btn--sm" type="submit" ${ops.accountsLoading ? "disabled" : ""}>${ops.accountsLoading ? "查询中…" : "搜索账号"}</button>
+          </form>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>账号 ID</th>
+                  <th>角色</th>
+                  <th>状态</th>
+                  <th class="num hide-sm">会话</th>
+                  <th class="num">管理</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  (ops.accounts || []).length === 0
+                    ? `<tr><td colspan="5">暂无匹配账号或无站级运维权限。</td></tr>`
+                    : (ops.accounts || [])
+                        .map((acct) => {
+                          const isSelf = acct.id === viewer.handle;
+                          const isResetOpen = ops.resetTargetId === acct.id;
+                          return `
+                          <tr>
+                            <td class="cell-code">${escapeHtml(acct.id)}</td>
+                            <td><span class="rule-badge ${acct.role === "teacher" ? "verdict--ac" : "verdict--none"}">${acct.role === "teacher" ? "教师" : "学生"}</span></td>
+                            <td><span class="rule-badge ${acct.enabled ? "verdict--ac" : "verdict--wa"}">${acct.enabled ? "正常" : "已禁用"}</span></td>
+                            <td class="num cell-code hide-sm">${acct.active_sessions ?? 0}</td>
+                            <td class="num">
+                              <span class="action-group-nowrap">
+                                ${
+                                  !isSelf
+                                    ? `<button class="btn btn--quiet btn--sm" type="button" data-ops-toggle-role="${escapeHtml(acct.id)}" data-next-role="${acct.role === "teacher" ? "student" : "teacher"}">${acct.role === "teacher" ? "设为学生" : "设为教师"}</button>
+                                       <button class="btn btn--quiet btn--sm" type="button" data-ops-toggle-enabled="${escapeHtml(acct.id)}" data-next-enabled="${acct.enabled ? "0" : "1"}">${acct.enabled ? "禁用" : "启用"}</button>`
+                                    : ""
+                                }
+                                <button class="btn btn--quiet btn--sm" type="button" data-ops-open-reset="${escapeHtml(acct.id)}">重设密码</button>
+                              </span>
+                            </td>
+                          </tr>
+                          ${
+                            isResetOpen
+                              ? `
+                            <tr>
+                              <td colspan="5">
+                                <form class="toolbar" data-ops-reset-form="${escapeHtml(acct.id)}" style="margin: 0;">
+                                  <input class="field-input" style="flex: 1; min-width: 160px;" type="password" name="new_password" placeholder="为 ${escapeHtml(acct.id)} 输入 8 位以上新密码…" autocomplete="new-password">
+                                  <button class="btn btn--primary btn--sm" type="submit">确认重设</button>
+                                  <button class="btn btn--quiet btn--sm" type="button" data-ops-open-reset="">取消</button>
+                                </form>
+                              </td>
+                            </tr>
+                          `
+                              : ""
+                          }
+                        `;
+                        })
+                        .join("")
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </div>
   `;
 }

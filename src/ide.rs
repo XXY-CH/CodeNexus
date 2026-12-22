@@ -11,6 +11,32 @@ pub const MAX_PREVIEW_BYTES: usize = 4096;
 pub enum Language {
     Python3,
     Cpp,
+    Java,
+    Rust,
+    Go,
+}
+
+impl Language {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Python3 => "python3",
+            Self::Cpp => "cpp",
+            Self::Java => "java",
+            Self::Rust => "rust",
+            Self::Go => "go",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "python3" => Some(Self::Python3),
+            "cpp" => Some(Self::Cpp),
+            "java" => Some(Self::Java),
+            "rust" => Some(Self::Rust),
+            "go" => Some(Self::Go),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

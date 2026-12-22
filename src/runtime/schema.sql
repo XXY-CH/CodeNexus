@@ -149,7 +149,7 @@ CREATE INDEX IF NOT EXISTS codenexus_v2_contest_standings
 -- submissions get the Python3 default, including inserts from older processes.
 ALTER TABLE public.codenexus_v2_submissions
     ADD COLUMN IF NOT EXISTS language text NOT NULL DEFAULT 'python3'
-        CHECK (language IN ('python3', 'cpp'));
+        CHECK (language IN ('python3', 'cpp', 'java', 'rust', 'go'));
 
 CREATE TABLE IF NOT EXISTS public.codenexus_v2_cpp_tasks (
     submission_id text PRIMARY KEY REFERENCES public.codenexus_v2_submissions (id),

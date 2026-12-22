@@ -9,7 +9,7 @@
 ), python_tasks AS (
     INSERT INTO public.codenexus_v2_tasks(submission_id) SELECT id FROM inserted WHERE language='python3'
 ), cpp_tasks AS (
-    INSERT INTO public.codenexus_v2_cpp_tasks(submission_id) SELECT id FROM inserted WHERE language='cpp'
+    INSERT INTO public.codenexus_v2_cpp_tasks(submission_id) SELECT id FROM inserted WHERE language<>'python3'
 )
 SELECT r.owner, r.id, (i.id IS NOT NULL AND c.ord = r.ord) IS TRUE AS created, r.enabled
 FROM requests r LEFT JOIN candidates c ON c.id=r.id LEFT JOIN inserted i ON i.id=r.id ORDER BY r.ord

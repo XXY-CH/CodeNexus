@@ -5,7 +5,10 @@ use serde::Deserialize;
 use super::{catalog::entry, CatalogPage, Principal, Result, StmtKey, Store};
 use crate::progression::Difficulty;
 
-const CATALOG_PAGE_SQL: &str = "SELECT problem_id,revision,title,difficulty,tags FROM public.codenexus_v2_visible_catalog catalog
+const CATALOG_PAGE_SQL: &str = "SELECT problem_id,revision,title,difficulty,tags,
+ (SELECT count(*) FROM public.codenexus_v2_submissions s WHERE s.problem_id=catalog.problem_id AND s.class_id IS NULL AND s.contest_id IS NULL) AS submission_count,
+ (SELECT count(*) FROM public.codenexus_v2_submissions s JOIN public.codenexus_v2_all_tasks t ON t.submission_id=s.id WHERE s.problem_id=catalog.problem_id AND s.class_id IS NULL AND s.contest_id IS NULL AND t.result='\"accepted\"'::jsonb) AS accepted_count
+ FROM public.codenexus_v2_visible_catalog catalog
  WHERE ($1::text IS NULL OR problem_id COLLATE \"C\">$1)
    AND ($2::text IS NULL OR tags @> ARRAY[$2::text])
    AND ($3::text IS NULL OR difficulty=$3)

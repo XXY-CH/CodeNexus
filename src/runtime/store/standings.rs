@@ -267,12 +267,17 @@ fn calculate(
                  FROM attempts
              ), solves AS (
                  SELECT DISTINCT ON (learner_id, problem_id) learner_id, problem_id,
+                        received_at_us, id,
                         (received_at_us - $2) / 60000000 AS solve_minutes,
                         wrong_attempts,
                         (received_at_us - $2) / 60000000 + $6::bigint * wrong_attempts AS penalty_minutes
                  FROM ordered
                  WHERE result = $4
                  ORDER BY learner_id, problem_id, received_at_us, id
+             ), first_bloods AS (
+                 SELECT DISTINCT ON (problem_id) problem_id, learner_id
+                 FROM solves
+                 ORDER BY problem_id, received_at_us, id
              ), per_problem AS (
                  SELECT learner_id, problem_id,
                         COUNT(*) FILTER (WHERE result <> $4) AS total_wrong
@@ -286,7 +291,8 @@ fn calculate(
                                 jsonb_build_object(
                                     'solved', true,
                                     'wrong_attempts', s.wrong_attempts,
-                                    'solve_minutes', s.solve_minutes
+                                    'solve_minutes', s.solve_minutes,
+                                    'first_blood', (fb.learner_id IS NOT NULL)
                                 )
                             ELSE
                                 jsonb_build_object(
@@ -297,6 +303,7 @@ fn calculate(
                         ) AS cells
                  FROM per_problem p
                  LEFT JOIN solves s USING (learner_id, problem_id)
+                 LEFT JOIN first_bloods fb ON fb.problem_id = s.problem_id AND fb.learner_id = s.learner_id
                  GROUP BY p.learner_id
              ), totals AS (
                  SELECT registration.learner_id, COUNT(solves.problem_id) AS solved,

@@ -26,15 +26,15 @@
 
 ## 概览
 
-CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root 的 Docker 判题与试跑沙箱（Python 3 / C++20）、高并发查分与同源网关，以及零构建 Web 前端组成；前端原生支持**中/英双语切换（`zh-CN` / `en`）**与浅/深双主题。
+CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root 的 Docker 判题与试跑沙箱（Python 3 / C++20 / Java 21 / Rust / Go）、高并发查分与同源网关，以及零构建 Web 前端组成；前端原生支持**中/英双语切换（`zh-CN` / `en`）**与浅/深双主题。
 
 ### 核心能力
 
-- **题库检索与分级成长**：原子分配 `P/B/T/U` 标准题号并支持前缀/数字统一检索；按 8 档难度分级加分（首次公开 AC 计 `+1` 至 `+35` 分），提供标签筛选、收藏、个人题单、6 档成长等级与独立公开练习榜（自动排除教师与教务账号，支持展示昵称与隐藏上榜）。
-- **可拖拽分栏 IDE 与隔离自测**：左右/上下可调分栏布局并持久化偏好，零依赖双层语法高亮（Python 3 / C++20）、同步行号槽与 `⌘↵` 提交；通过独立 `codenexus-samples` 容器支持公开样例试跑与自定义 `stdin` 自测，返回真实 `ms` 耗时与 `KiB` 峰值内存、逐点明细（含 `跳过` 状态）及编译诊断；内置零依赖防 XSS 的 Markdown + LaTeX 数学渲染器与有界 `O(1)` LRU 缓存。
-- **ACM / IOI 竞赛与独立 Elo 排名**：锁定赛题版本、无重绘 1 秒实时倒计时、居中对齐的 `A / B / C` 逐题矩阵榜单、封榜冻结与组织者赛后解榜、赛中公告与答疑、按赛事隔离的「我的提交」、赛中自动隐藏逐点详情/提示/讨论，并仅对已结束且解榜的正式比赛独立结算 Elo Rating。
-- **班级教学与校级名册**：按学年与年级管理校级名册（高一数字班初始化、高一→高二 A/B 分班重组、高二→高三升年级指派教师）；支持单题与多题作业草稿/发布、按服务端接收时间区分按时与补交、CSV 成绩导出、侧滑源码核对抽屉与标签通过统计。
-- **教师出题、多格式导题与运维**：多版本题目草稿与公开发布/定时公开/私有权限控制，支持标准文本比对、Python Checker 与交互题 Interactor；纯前端导入 Hydro/UOJ `.zip`、FPS `.xml`、CodeNexus `.json`、Markdown 及 `.in/.out/.ans` 批量配对；Tree-sitter 参考解 AST 结构查重；运维中心提供实时 Python/C++ 队列健康条、提交诊断（含逐点耗时/内存）与单条/按范围批量重判。
+- **题库检索、公开档案与分级成长**：原子分配 `P/B/T/U` 标准题号并支持前缀/数字统一检索，展示公开题通过率（`AC / 总提交`）；按 8 档难度分级加分（首次公开 AC 计 `+1` 至 `+35` 分），提供标签筛选、收藏、个人题单、6 档成长等级、近 26 周练习热力图、公开选手主页（`#view=user&id=...`）与独立公开练习榜（自动排除教师与教务账号，支持展示昵称与隐藏上榜）。
+- **可拖拽分栏 IDE 与隔离自测**：左右/上下可调分栏布局并持久化偏好，零依赖双层语法高亮（Python 3 / C++20 / Java 21 / Rust / Go）、同步行号槽、本地代码导入/下载、洁净题面打印（`@media print`）与 `⌘↵` 提交；通过独立 `codenexus-samples` 容器支持公开样例试跑与自定义 `stdin` 自测，返回真实 `ms` 耗时与 `KiB` 峰值内存、Subtask 分组得分与逐点明细（含 `跳过` 状态）及编译诊断；内置零依赖防 XSS 的 Markdown + LaTeX 数学渲染器与有界 `O(1)` LRU 缓存。
+- **ACM / IOI 竞赛、虚拟参赛与独立 Elo 排名**：锁定赛题版本、无重绘 1 秒实时倒计时、居中对齐的 `A / B / C` 逐题矩阵榜单（含一血 `★` 高亮）、防公式注入 CSV 榜单导出、已结束比赛的个人虚拟参赛模式（独立倒计时与模拟名次，严格隔离正式榜与 Elo）、封榜冻结与组织者赛后解榜、赛中公告与答疑、按赛事隔离的「我的提交」、赛中自动隐藏逐点详情/提示/讨论，并仅对已结束且解榜的正式比赛独立结算 Elo Rating。
+- **班级教学、校级名册与学生两两查重**：按学年与年级管理校级名册（高一数字班初始化、高一→高二 A/B 分班重组、高二→高三升年级指派教师）；支持单题与多题作业草稿/发布、按服务端接收时间区分按时与补交、CSV 成绩导出、侧滑源码核对抽屉、标签通过统计，以及基于 Tree-sitter AST 的课堂作业与赛题学生代码两两查重与并排源码对比。
+- **教师出题、多格式导题与站点运维**：多版本题目草稿与公开发布/定时公开/私有权限控制，支持标准文本比对、Python Checker 与交互题 Interactor；纯前端导入 Hydro/UOJ `.zip`、FPS `.xml`、CodeNexus `.json`、Markdown 及 `.in/.out/.ans` 批量配对；Tree-sitter 参考解 AST 结构查重；支持用户自助改密（自动吊销其他设备会话）、站级运维账号管理（启停、教师/学生角色切换、重设密码）、全站公告横幅管理、实时队列健康条、提交诊断（含逐点耗时/内存）与单条/按范围批量重判。
 - **社区、受限 API 密钥与可选辅助**：脱敏全站公开评测记录（严格过滤源码、作业与赛中提交）、题目讨论与 AC 门槛题解；遵循最小权限原则的 `cn_ak_...` 受限 API 密钥与调用审计日志、官方 MCP Server（`mcp/codenexus-mcp`），以及默认克制、可按需开启的辅助能力（赛中禁用的 L1–L3 思路提示、默认折叠的辅助起草、班级教学参考）。
 - **高并发缓存与环境兼容**：热点读接口（`/v2/problems/{id}`、`/v2/judge/languages`、`/v2/submissions/recent`）内置并发有界 `RwLock` TTL 缓存，赛事榜单采用 `StandingsCache`，查分轮询由 `PollDispatcher` 合批，静态 `.js`/`.css` 启用 `Cache-Control`；前端兼容 Chrome 109+ 及非 HTTPS 校园局域网。
 
@@ -82,12 +82,12 @@ CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root
 
 | 组件 | 路径 / 二进制 | 职责 |
 | --- | --- | --- |
-| Web 前端 | `prototype/` | 零构建同源单页应用（13 个视图），原生 `zh-CN` / `en` 国际化、浅/深双主题与 Markdown+LaTeX LRU 缓存 |
+| Web 前端 | `prototype/` | 零构建同源单页应用（14 个视图），原生 `zh-CN` / `en` 国际化、浅/深双主题与 Markdown+LaTeX LRU 缓存 |
 | 同源网关 | `codenexus-web` | 托管静态资源（含 `Cache-Control`）、同源 Cookie 会话（`/v2/browser/*`）、Origin 校验及教学/竞赛/出题/社区/运维路由，反代查分服务 |
 | 查分与认证服务 | `codenexus-status` | Hyper 高并发服务，承接认证、带并发读缓存的公开题库、合批轮询（`PollDispatcher`）与公开交题 |
-| 判题 Worker | `codenexus-worker` | 基于 PostgreSQL 租约队列领取任务，在无网络、非 root Docker 容器中编译和评测 Python 3 / C++20 提交 |
+| 判题 Worker | `codenexus-worker` | 基于 PostgreSQL 租约队列领取任务，在无网络、非 root Docker 容器中编译和评测 Python 3 / C++20 / Java 21 / Rust / Go 提交 |
 | 样例与自测服务 | `codenexus-samples` | 独立隔离容器执行器，承接 IDE 公开样例试跑与自定义 `stdin` 自测（`/v2/sample-runs`） |
-| 数据库初始化 | `codenexus-init` | 事务化初始化与升级 PostgreSQL 16 schema，以及开关 C++ 等判题语言配置 |
+| 数据库初始化 | `codenexus-init` | 事务化初始化与升级 PostgreSQL 16 schema，以及开关 C++ / Java / Rust / Go 等判题语言配置 |
 | Rust 领域内核 | `src/` (`codenexus-core`) | 承载名册、作业、判题状态机、分级积分、Elo 评级、课堂聚合、Tree-sitter 查重与 UOJ 迁移的共享库 |
 | 官方 MCP Server | `mcp/codenexus-mcp/` | 基于受限 API 密钥（`cn_ak_...`）的 stdio Model Context Protocol 接入服务 |
 

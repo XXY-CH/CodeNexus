@@ -25,9 +25,16 @@ use super::{
 
 const FEED_CACHE_TTL: Duration = Duration::from_secs(2);
 const FEED_CACHE_MAX: usize = 64;
+const PROFILE_CACHE_TTL: Duration = Duration::from_secs(5);
+const PROFILE_CACHE_MAX: usize = 128;
+const ANN_CACHE_TTL: Duration = Duration::from_secs(5);
 
 static RECENT_FEED_CACHE: LazyLock<RwLock<HashMap<String, (Instant, serde_json::Value)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+static USER_PROFILE_CACHE: LazyLock<RwLock<HashMap<String, (Instant, serde_json::Value)>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+static ANNOUNCEMENTS_CACHE: LazyLock<RwLock<Option<(Instant, serde_json::Value)>>> =
+    LazyLock::new(|| RwLock::new(None));
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +64,9 @@ fn default_kind() -> String {
 
 pub(super) fn router() -> Router<WebState> {
     Router::new()
+        .route("/v2/announcements", get(active_announcements))
+        .route("/v2/me/activity", get(my_activity))
+        .route("/v2/users/{user_id}/profile", get(public_user_profile))
         .route("/v2/submissions/recent", get(recent_submissions))
         .route(
             "/v2/problems/{problem_id}/discussions",
@@ -241,4 +251,92 @@ async fn delete_discussion(
             }
         })
         .await
+}
+
+async fn active_announcements(
+    State(state): State<WebState>,
+) -> std::result::Result<Response, StatusCode> {
+    if let Ok(guard) = ANNOUNCEMENTS_CACHE.read() {
+        if let Some((at, payload)) = guard.as_ref() {
+            if at.elapsed() < ANN_CACHE_TTL {
+                return Ok(Json(payload.clone()).into_response());
+            }
+        }
+    }
+    let payload = state
+        .browser
+        .dispatch(|store| {
+            let items = store.list_active_announcements()?;
+            Ok(json!({ "announcements": items }))
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if let Ok(mut guard) = ANNOUNCEMENTS_CACHE.write() {
+        *guard = Some((Instant::now(), payload.clone()));
+    }
+    Ok(Json(payload).into_response())
+}
+
+async fn my_activity(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let days = store.user_activity_heatmap(actor.id(), 182)?;
+            Ok(Json(json!({ "days": days })).into_response())
+        })
+        .await
+}
+
+async fn public_user_profile(
+    State(state): State<WebState>,
+    path: std::result::Result<Path<String>, PathRejection>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    if !valid_escapes(request.uri().path()) || request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Path(user_id) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !valid_id(&user_id, 256) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let cache_key = user_id.to_owned();
+    if let Ok(guard) = USER_PROFILE_CACHE.read() {
+        if let Some((at, payload)) = guard.get(&cache_key) {
+            if at.elapsed() < PROFILE_CACHE_TTL {
+                return Ok(Json(payload.clone()).into_response());
+            }
+        }
+    }
+    let uid = user_id.clone();
+    let profile = state
+        .browser
+        .dispatch(move |store| store.public_user_profile(&uid))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let Some(profile) = profile else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let payload = serde_json::to_value(profile).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Ok(mut guard) = USER_PROFILE_CACHE.write() {
+        if guard.len() >= PROFILE_CACHE_MAX && !guard.contains_key(&cache_key) {
+            let now = Instant::now();
+            guard.retain(|_, (at, _)| now.duration_since(*at) < PROFILE_CACHE_TTL);
+            if guard.len() >= PROFILE_CACHE_MAX {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        guard.insert(cache_key, (Instant::now(), payload.clone()));
+    }
+    Ok(Json(payload).into_response())
 }

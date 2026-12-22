@@ -150,7 +150,7 @@ impl Store {
                  WHERE s.language='python3' AND submission_id=s.id
                  UNION ALL
                  SELECT attempt, lease_until, result, partial_score FROM public.codenexus_v2_cpp_tasks
-                 WHERE s.language='cpp' AND submission_id=s.id
+                 WHERE s.language<>'python3' AND submission_id=s.id
                  LIMIT 1
              ) t ON true
              LEFT JOIN LATERAL (SELECT attempt,reason,recorded_at FROM public.codenexus_v2_judge_faults
@@ -272,14 +272,13 @@ impl Store {
         let Some(row) = submission else {
             return Ok(RejudgeOutcome::NotFound);
         };
-        let language = match row.get::<_, &str>(0) {
-            "cpp" => Language::Cpp,
-            "python3" => Language::Python3,
-            _ => return Err("unknown submission language".into()),
-        };
+        let language = Language::from_id(row.get::<_, &str>(0))
+            .ok_or("unknown submission language")?;
         let (lock_sql, reset_sql) = match language {
             Language::Python3 => (REJUDGE_LOCK_PYTHON_SQL, REJUDGE_RESET_PYTHON_SQL),
-            Language::Cpp => (REJUDGE_LOCK_CPP_SQL, REJUDGE_RESET_CPP_SQL),
+            Language::Cpp | Language::Java | Language::Rust | Language::Go => {
+                (REJUDGE_LOCK_CPP_SQL, REJUDGE_RESET_CPP_SQL)
+            }
         };
         let task = tx.query_one(lock_sql, &[&id])?;
         let attempt: i64 = task.get(0);
@@ -314,6 +313,9 @@ impl Store {
 pub enum OperationError {
     InvalidKey,
     AccessDenied,
+    Forbidden,
+    NotFound,
+    InvalidInput(&'static str),
     SameCorrectionRevision,
     CorrectionKeyConflict,
 }
@@ -323,6 +325,9 @@ impl std::fmt::Display for OperationError {
         formatter.write_str(match self {
             Self::InvalidKey => "invalid rejudge request key",
             Self::AccessDenied => "operations access denied",
+            Self::Forbidden => "operations access forbidden",
+            Self::NotFound => "operation target not found",
+            Self::InvalidInput(code) => code,
             Self::SameCorrectionRevision => "correction requires a different judge revision",
             Self::CorrectionKeyConflict => {
                 "correction request key already used with different parameters"

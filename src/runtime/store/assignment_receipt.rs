@@ -26,7 +26,7 @@ const SUBMIT_ASSIGNMENT_SQL: &str = "WITH eligible AS (
      SELECT id FROM inserted WHERE language = 'python3'
  ), cpp_tasks AS (
      INSERT INTO public.codenexus_v2_cpp_tasks (submission_id)
-     SELECT id FROM inserted WHERE language = 'cpp'
+     SELECT id FROM inserted WHERE language <> 'python3'
  ) SELECT EXISTS (SELECT FROM inserted),
           EXISTS (SELECT FROM eligible WHERE NOT allow_late AND received_at > deadline)";
 

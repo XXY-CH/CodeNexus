@@ -9,16 +9,16 @@ use axum::{
     Json, Router,
 };
 use codenexus_core::{
-    identity::Principal,
+    identity::{zeroize_string, Principal},
     runtime::{
-        store::{PersonalList, ProblemShelf, Store},
+        store::{PasswordChangeError, PersonalList, ProblemShelf, Store},
         Result,
     },
 };
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
-use super::{browser, WebState};
+use super::{api_errors::ErrorCode, browser, WebState};
 
 const MAX_LIST_TEXT: usize = 256;
 const MAX_ID: usize = 4096;
@@ -34,12 +34,14 @@ enum Resource {
     List,
     ListProblems,
     ListProblem,
+    Password,
 }
 
 pub(super) fn router() -> Router<WebState> {
     use MethodFilter as M;
     use Resource::*;
     Router::new()
+        .route("/v2/me/password", route(M::POST, Password))
         .route("/v2/submissions/{id}/source", route(M::GET, Source))
         .route(
             "/v2/submissions/{id}/compilation-diagnostic",
@@ -163,6 +165,10 @@ async fn serve(
                 Action::Save(shelf, take("id", MAX_ID)?, method == Method::PUT)
             }
         }
+        Password => {
+            let input: PasswordInput = body(&state, request).await?;
+            Action::ChangePassword(token.clone(), input)
+        }
     };
     state
         .browser
@@ -257,6 +263,20 @@ struct TitleInput {
     title: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordInput {
+    current_password: String,
+    new_password: String,
+}
+
+impl Drop for PasswordInput {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.current_password);
+        zeroize_string(&mut self.new_password);
+    }
+}
+
 enum Shelf {
     Favorites,
     List(String),
@@ -280,6 +300,7 @@ enum Action {
     CreateList(ListInput),
     RenameList(String, String),
     DeleteList(String),
+    ChangePassword(String, PasswordInput),
 }
 
 fn found<T: Serialize>(value: Option<T>) -> Response {
@@ -332,6 +353,27 @@ impl Action {
                 changed(store.rename_problem_list(viewer, &key, &title)?)
             }
             Self::DeleteList(key) => changed(store.delete_problem_list(viewer, &key)?),
+            Self::ChangePassword(token, input) => {
+                match store.change_own_password(
+                    viewer,
+                    &token,
+                    &input.current_password,
+                    &input.new_password,
+                )? {
+                    Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                    Err(PasswordChangeError::WrongCurrentPassword) => {
+                        let mut resp = StatusCode::FORBIDDEN.into_response();
+                        resp.extensions_mut().insert(ErrorCode("wrong_current_password"));
+                        resp
+                    }
+                    Err(PasswordChangeError::InvalidPassword) => {
+                        let mut resp = StatusCode::BAD_REQUEST.into_response();
+                        resp.extensions_mut().insert(ErrorCode("invalid_password"));
+                        resp
+                    }
+                    Err(PasswordChangeError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
         })
     }
 }

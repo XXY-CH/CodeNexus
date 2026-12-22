@@ -209,7 +209,11 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
     // Credential / browser session routes are never operated with an API key.
     if matches!(
         path,
-        "/v2/sessions" | "/v2/students" | "/v2/browser/session" | "/v2/browser/students"
+        "/v2/sessions"
+            | "/v2/students"
+            | "/v2/browser/session"
+            | "/v2/browser/students"
+            | "/v2/me/password"
     ) {
         return ApiRoutePolicy::SessionOnly;
     }
@@ -246,7 +250,10 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
         return ApiRoutePolicy::Require(ApiScope::OpsManage);
     }
 
-    // Teacher problem authoring & similarity
+    // Teacher problem authoring, similarity & pairwise plagiarism
+    if path == "/v2/teacher/plagiarism/scan" && method == "POST" {
+        return ApiRoutePolicy::Require(ApiScope::TeachingManage);
+    }
     if path.starts_with("/v2/teacher/problems") {
         if method == "GET" {
             return ApiRoutePolicy::Require(ApiScope::Read);
@@ -286,6 +293,7 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
             || path.ends_with("/confirm")
             || path.ends_with("/submissions")
             || path.ends_with("/clarifications")
+            || path.ends_with("/virtual/start")
         {
             return ApiRoutePolicy::Require(ApiScope::PracticeWrite);
         }

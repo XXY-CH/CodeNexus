@@ -1,7 +1,8 @@
 use super::{
-    docker_container, elapsed_ms, run_container, run_cpp, run_python, validate_docker_image,
-    CaseMetrics, CommandResult, CppProgram, ExecutionLimits, Result, RunResult, TestCase,
-    BATCH_STDOUT_LIMIT, DOCKER_TIMEOUT, OUTPUT_LIMIT, RUN_FSIZE_LIMIT,
+    docker_container, elapsed_ms, run_container, run_cpp, run_elf, run_java, run_python,
+    validate_docker_image, CaseMetrics, CommandResult, CppProgram, ExecutionLimits, GoProgram,
+    JavaProgram, Result, RunResult, RustProgram, TestCase, BATCH_STDOUT_LIMIT, DOCKER_TIMEOUT,
+    OUTPUT_LIMIT, RUN_FSIZE_LIMIT,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use crate::runtime::store::JudgeFault;
@@ -11,6 +12,9 @@ use std::time::Instant;
 pub enum LearnerProgram<'a> {
     Python(&'a str),
     Cpp(&'a CppProgram),
+    Java(&'a JavaProgram),
+    Rust(&'a RustProgram),
+    Go(&'a GoProgram),
 }
 
 /// The case answer and checker source enter only the second, fresh container.
@@ -50,6 +54,15 @@ pub fn judge_case_measured(
             run_python(image, source, &case.input, limits, stdout_limit)
         }
         LearnerProgram::Cpp(program) => run_cpp(image, program, &case.input, limits, stdout_limit),
+        LearnerProgram::Java(program) => {
+            run_java(image, &program.0, &case.input, limits, stdout_limit)
+        }
+        LearnerProgram::Rust(program) => {
+            run_elf(image, &program.0, &case.input, limits, stdout_limit)
+        }
+        LearnerProgram::Go(program) => {
+            run_elf(image, &program.0, &case.input, limits, stdout_limit)
+        }
     }
     .map_err(|error| (JudgeFault::ExecutionInfrastructure, error))?;
     if output.failure != Some(RunResult::CompilationError) {

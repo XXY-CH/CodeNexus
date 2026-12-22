@@ -13,19 +13,33 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let cpp_enabled = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => None,
-        [arg] if arg == "--enable-cpp" => Some(true),
-        [arg] if arg == "--disable-cpp" => Some(false),
-        _ => return Err("usage: codenexus-init [--enable-cpp | --disable-cpp]".into()),
-    };
+    use codenexus_core::ide::Language;
+    let mut toggles: Vec<(Language, bool)> = Vec::new();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--enable-cpp" => toggles.push((Language::Cpp, true)),
+            "--disable-cpp" => toggles.push((Language::Cpp, false)),
+            "--enable-java" => toggles.push((Language::Java, true)),
+            "--disable-java" => toggles.push((Language::Java, false)),
+            "--enable-rust" => toggles.push((Language::Rust, true)),
+            "--disable-rust" => toggles.push((Language::Rust, false)),
+            "--enable-go" => toggles.push((Language::Go, true)),
+            "--disable-go" => toggles.push((Language::Go, false)),
+            _ => {
+                return Err(
+                    "usage: codenexus-init [--enable-cpp|--disable-cpp|--enable-java|--disable-java|--enable-rust|--disable-rust|--enable-go|--disable-go]..."
+                        .into(),
+                )
+            }
+        }
+    }
     let database_url = std::env::var("CODENEXUS_DATABASE_URL")
         .map_err(|_| "CODENEXUS_DATABASE_URL environment variable is required")?;
     let mut store = Store::connect(&database_url)
         .map_err(|err| redact_database_url(&err.to_string()))?;
     store.init()?;
-    if let Some(enabled) = cpp_enabled {
-        store.set_cpp_enabled(enabled)?;
+    for (lang, enabled) in toggles {
+        store.set_language_enabled(lang, enabled)?;
     }
     Ok(())
 }

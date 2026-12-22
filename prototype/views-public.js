@@ -34,6 +34,60 @@ function renderOfflineBanner(state) {
   );
 }
 
+function formatPassRateCell(accepted, total) {
+  const n = Number(total) || 0;
+  const ac = Number(accepted) || 0;
+  if (n <= 0) return `<span class="pass-rate-pill">—</span>`;
+  const pct = Math.round((ac / n) * 100);
+  return `<span class="pass-rate-pill" title="${ac} / ${n}">${ac} / ${n} · ${pct}%</span>`;
+}
+
+function renderActivityHeatmapHtml(days) {
+  const map = new Map();
+  let totalSubs = 0;
+  let totalAc = 0;
+  for (const d of days || []) {
+    if (!d?.date) continue;
+    const subs = Number(d.submissions) || 0;
+    const ac = Number(d.accepted) || 0;
+    map.set(d.date, { subs, ac });
+    totalSubs += subs;
+    totalAc += ac;
+  }
+  const today = new Date();
+  const endUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+  const totalDays = 182; // 26 weeks
+  const cells = [];
+  for (let i = totalDays - 1; i >= 0; i -= 1) {
+    const dt = new Date(endUtc - i * 86400000);
+    const iso = dt.toISOString().slice(0, 10);
+    const rec = map.get(iso);
+    const subs = rec?.subs || 0;
+    const ac = rec?.ac || 0;
+    const lvl = subs === 0 ? 0 : subs === 1 ? 1 : subs <= 3 ? 2 : subs <= 6 ? 3 : 4;
+    const cls = lvl > 0 ? `heatmap-cell heatmap-cell--l${lvl}` : "heatmap-cell";
+    const tip = `${iso} · ${subs} 次提交 · ${ac} AC`;
+    cells.push(`<span class="${cls}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}"></span>`);
+  }
+  return `
+    <div class="heatmap-wrap">
+      <div class="heatmap-head">
+        <span class="page-head__sub">近 26 周公开练习：${totalSubs} 次提交 · ${totalAc} 次通过</span>
+        <div class="heatmap-legend" aria-hidden="true">
+          <span>少</span>
+          <span class="heatmap-cell"></span>
+          <span class="heatmap-cell heatmap-cell--l1"></span>
+          <span class="heatmap-cell heatmap-cell--l2"></span>
+          <span class="heatmap-cell heatmap-cell--l3"></span>
+          <span class="heatmap-cell heatmap-cell--l4"></span>
+          <span>多</span>
+        </div>
+      </div>
+      <div class="heatmap-grid" role="img" aria-label="近 26 周练习活跃度热力图">${cells.join("")}</div>
+    </div>
+  `;
+}
+
 // ─── View 0: Home ────────────────────────────────────────────────────────
 export function renderHomeView(state, ctx) {
   const viewer = ctx.getViewer();
@@ -450,7 +504,7 @@ export function renderProblemsView(state, ctx) {
               <th>难度</th>
               <th class="hide-sm">标签</th>
               ${viewer.canSubmit ? "<th>状态</th>" : ""}
-              <th class="num hide-sm">版本</th>
+              <th class="num hide-sm">通过率</th>
               <th class="num">操作</th>
             </tr>
           </thead>
@@ -473,7 +527,7 @@ export function renderProblemsView(state, ctx) {
                   </div>
                 </td>
                 ${viewer.canSubmit ? `<td>${renderVerdictBadge(p.status)}</td>` : ""}
-                <td class="num cell-code hide-sm">${escapeHtml(p.version)}</td>
+                <td class="num hide-sm">${formatPassRateCell(p.acceptedCount, p.submissionCount)}</td>
                 <td class="num">
                   <span style="display: inline-flex; align-items: center; gap: 4px;">
                     ${
@@ -607,10 +661,16 @@ export function renderIdeLeftPaneInner(state, vm) {
             <span>时限 <span class="cell-code">${problem.timeLimitMs}&nbsp;ms</span></span>
             <span>内存 <span class="cell-code">${problem.memoryLimitMb}&nbsp;MB</span></span>
             ${
+              problem.submissionCount > 0
+                ? `<span>通过率 ${formatPassRateCell(problem.acceptedCount, problem.submissionCount)}</span>`
+                : ""
+            }
+            ${
               viewer.canSubmit && state.ideContext === "public"
                 ? `<button class="fav-btn" type="button" data-toggle-fav="${escapeHtml(problem.id)}" aria-pressed="${isFav}" aria-label="${isFav ? "取消收藏" : "收藏题目"}">${ICONS.star}<span>${isFav ? "已收藏" : "收藏"}</span></button>`
                 : ""
             }
+            <button class="fav-btn" type="button" data-action="print-statement" title="打印题面"><span>打印题面</span></button>
           </div>
         </div>
 
@@ -714,7 +774,7 @@ export function renderIdeLeftPaneInner(state, vm) {
                         <strong style="color: var(--color-ink); font-size: var(--text-sm);">${escapeHtml(post.title)}</strong>
                       </div>
                       <div style="display: inline-flex; align-items: center; gap: 8px;">
-                        <span>${escapeHtml(post.author_name || post.author_id)}${post.author_role === "teacher" ? " · 教师" : ""}</span>
+                        <button class="user-link" type="button" data-open-user="${escapeHtml(post.author_id)}">${escapeHtml(post.author_name || post.author_id)}</button>${post.author_role === "teacher" ? "<span> · 教师</span>" : ""}
                         <span class="cell-code">${escapeHtml(API.formatUnixTime(post.created_at, { includeYear: false }))}</span>
                         ${
                           canDelete
@@ -858,6 +918,16 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
       `
           : ""
       }
+
+      ${
+        problem
+          ? `
+        <input id="ide-code-file" type="file" accept=".py,.cpp,.cc,.cxx,.c,.java,.rs,.go,.txt" hidden>
+        <button class="btn btn--quiet btn--sm" type="button" data-action="upload-ide-code" title="导入本地代码文件">导入代码</button>
+        <button class="btn btn--quiet btn--sm" type="button" data-action="download-ide-code" title="下载当前代码文件">下载代码</button>
+      `
+          : ""
+      }
     </div>
 
     <div class="editor-bar__right">
@@ -981,6 +1051,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
   const sampleHtml = renderLiveSampleRunHtml(state, problem);
   const showFormal = !showingSample && (state.isJudging || Boolean(activeJudge));
   const liveCases = showFormal ? (activeJudge?.details?.cases || []) : [];
+  const liveGroups = showFormal ? (activeJudge?.details?.groups || []) : [];
   const diagText = showFormal ? (activeJudge?.diagnostic?.text || null) : null;
   const hideContestDetails = Boolean(
     (isContest || activeJudge?.rawContext === "contest") &&
@@ -1057,7 +1128,51 @@ export function renderIdeJudgeDrawerInner(state, vm) {
         </dl>
         ${diagText ? `<pre class="diag-block">${escapeHtml(diagText)}</pre>` : ""}
         ${
-          liveCases.length > 0
+          liveGroups.length > 1
+            ? liveGroups
+                .map((grp, gi) => {
+                  const gIdx = grp.group_index ?? gi;
+                  const gCases = liveCases.filter((tc) => (tc.group_index ?? gi) === gIdx);
+                  const earned = API.formatBasisPoints(grp.earned_basis_points) ?? 0;
+                  const possible = API.formatBasisPoints(grp.possible_basis_points) ?? 0;
+                  const grpBadge = grp.passed || (possible > 0 && earned >= possible)
+                    ? "AC"
+                    : earned > 0
+                    ? "PARTIAL"
+                    : "WA";
+                  return `
+                    <div class="subtask-group">
+                      <div class="subtask-group__head">
+                        <span>Subtask #${gi + 1}</span>
+                        <span style="display: inline-flex; align-items: center; gap: 8px;">
+                          ${renderVerdictBadge(grpBadge)}
+                          <span class="cell-code">${earned} / ${possible}</span>
+                        </span>
+                      </div>
+                      <div class="testcase-grid" style="margin-top: 0;">
+                        ${gCases
+                          .map((tc, idx) => {
+                            const vc = tc.state === "skipped" ? "SKIPPED" : API.mapBackendVerdict(tc.verdict || tc.status);
+                            const ms = tc.time_ms ?? tc.elapsed_ms;
+                            const rawMem = tc.peak_memory_bytes ?? tc.memory_bytes;
+                            const kb = rawMem != null ? Math.round(rawMem / 1024) : null;
+                            return `
+                              <div class="tc-cell">
+                                <div class="tc-cell__top">
+                                  <span class="cell-code">#${(tc.case_index ?? idx) + 1}</span>
+                                  ${renderVerdictBadge(vc)}
+                                </div>
+                                <span class="tc-cell__metrics">${ms != null ? `${ms}&nbsp;ms` : "—"}${kb != null ? ` · ${kb}&nbsp;KiB` : ""}</span>
+                              </div>
+                            `;
+                          })
+                          .join("")}
+                      </div>
+                    </div>
+                  `;
+                })
+                .join("")
+            : liveCases.length > 0
             ? `
           <div class="testcase-grid">
             ${liveCases
@@ -1663,7 +1778,7 @@ export function renderSubmissionsFeedView(state) {
                     return `
                   <tr>
                     <td class="cell-code">${escapeHtml(e.submission_id)}</td>
-                    <td>${escapeHtml(e.display_name || e.learner_id)}</td>
+                    <td><button class="user-link" type="button" data-open-user="${escapeHtml(e.learner_id)}">${escapeHtml(e.display_name || e.learner_id)}</button></td>
                     <td>
                       <a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(e.problem_id)}`)}" data-open-problem="${escapeHtml(e.problem_id)}" data-context="public">
                         <span class="cell-code">${escapeHtml(e.problem_id)}</span>
@@ -1791,6 +1906,7 @@ export function renderProfileView(state, ctx) {
         <p class="page-head__sub">@${escapeHtml(viewer.handle)}${viewer.classLabel ? ` · ${escapeHtml(viewer.classLabel)}` : ""}</p>
       </div>
       <div class="page-head__actions">
+        <button class="btn" type="button" data-open-user="${escapeHtml(viewer.handle)}">公开名片</button>
         <button class="btn btn--primary" type="button" data-nav="problems">公开题库</button>
       </div>
     </header>
@@ -1802,6 +1918,7 @@ export function renderProfileView(state, ctx) {
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "lists"}" data-profile-tab="lists">我的题单 <span class="tab__count">${lists.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "legacy"}" data-profile-tab="legacy">历史提交 (UOJ)</button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "api-keys"}" data-profile-tab="api-keys">API 密钥 <span class="tab__count">${(state.live.apiKeys || []).filter((k) => k.active).length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${pTab === "security"}" data-profile-tab="security">账号安全</button>
     </div>
 
     ${
@@ -2189,6 +2306,34 @@ export function renderProfileView(state, ctx) {
       </section>
     `;
           })()
+        : pTab === "security"
+        ? `
+      <section class="tray" aria-label="修改登录密码" style="max-width: 560px;">
+        <div class="tray__head"><h2 class="tray__title">修改登录密码</h2></div>
+        <div class="tray__card">
+          ${state.pwForm?.error ? renderApiBanner(state.pwForm.error, "error") : ""}
+          ${state.pwForm?.notice ? renderApiBanner(state.pwForm.notice, "ok") : ""}
+          <form id="form-change-password" class="form-stack" novalidate>
+            <div class="form-field">
+              <label for="pw-current">当前密码</label>
+              <input id="pw-current" class="field-input" type="password" autocomplete="current-password" required value="${escapeHtml(state.pwForm?.current || "")}" placeholder="请输入当前密码">
+            </div>
+            <div class="form-field">
+              <label for="pw-new">新密码（至少 8 位）</label>
+              <input id="pw-new" class="field-input" type="password" autocomplete="new-password" required value="${escapeHtml(state.pwForm?.next || "")}" placeholder="请输入 8 位以上新密码">
+            </div>
+            <div class="form-field">
+              <label for="pw-confirm">确认新密码</label>
+              <input id="pw-confirm" class="field-input" type="password" autocomplete="new-password" required value="${escapeHtml(state.pwForm?.confirm || "")}" placeholder="请再次输入新密码">
+            </div>
+            <p class="page-head__sub">密码修改后，当前浏览器将保持登录，其他设备上的历史登录会话将自动失效。</p>
+            <div class="form-actions" style="margin-top: 0;">
+              <button class="btn btn--primary" type="submit" id="btn-change-password" ${state.pwForm?.busy ? "disabled" : ""}>${state.pwForm?.busy ? "更新中…" : "更新密码"}</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    `
         : `
       <section class="profile-band">
         <div class="tray">
@@ -2328,6 +2473,15 @@ export function renderProfileView(state, ctx) {
         </div>
       </section>
 
+      <section aria-label="练习活跃度" style="margin-bottom: var(--space-lg);">
+        <div class="tray">
+          <div class="tray__head"><h2 class="tray__title">练习热力图</h2></div>
+          <div class="tray__card">
+            ${renderActivityHeatmapHtml(state.live.myActivity)}
+          </div>
+        </div>
+      </section>
+
       <section aria-label="我的收藏" style="margin-bottom: var(--space-lg);">
         <h2 style="margin-bottom: var(--space-sm);">我的收藏 (${favs.length})</h2>
         ${
@@ -2422,5 +2576,156 @@ export function renderProfileView(state, ctx) {
       </section>
     `
     }
+  `;
+}
+
+// ─── View 11: Public User Profile (#view=user&id=...) ────────────────────
+export function renderPublicUserView(state, ctx) {
+  const user = state.live.publicUser;
+  if (state.live.publicUserLoading && !user) {
+    return `
+      <header class="page-head">
+        <div class="page-head__title"><h1>选手主页</h1></div>
+        <div class="page-head__actions"><button class="btn" type="button" data-nav="leaderboard">返回排名</button></div>
+      </header>
+      <section class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></section>
+    `;
+  }
+  if (!user) {
+    return `
+      <header class="page-head">
+        <div class="page-head__title"><h1>选手主页</h1></div>
+        <div class="page-head__actions"><button class="btn" type="button" data-nav="leaderboard">返回排名</button></div>
+      </header>
+      ${renderApiBanner(state.live.publicUserError)}
+      ${renderStatePanel({
+        title: "未找到该选手档案",
+        description: "该账号不存在或已停用。",
+        actionsHtml: `<button class="btn btn--primary" type="button" data-nav="leaderboard">查看排名</button>`,
+      })}
+    `;
+  }
+
+  const practiceScore = user.practice_score ?? 0;
+  const breakdown = DIFF_ORDER.map((key) => ({ key, count: user.solved_by_difficulty?.[key] ?? 0 }));
+  const maxBar = Math.max(...breakdown.map((b) => b.count), 1);
+  const subs = user.recent_submissions || [];
+  const tierInfo = user.contest_rating != null ? resolveContestTier(user.contest_rating) : null;
+
+  return `
+    <header class="page-head">
+      <div class="page-head__title">
+        <h1>${renderUserLevel(user.display_name || user.user_id, practiceScore)}</h1>
+        <p class="page-head__sub">@${escapeHtml(user.user_id)} · ${user.role === "teacher" ? "教师" : "学生"}${tierInfo ? ` · ${escapeHtml(tierInfo.name)} (${user.contest_rating})` : ""}</p>
+      </div>
+      <div class="page-head__actions">
+        <button class="btn" type="button" data-nav="submissions">公开评测记录</button>
+        <button class="btn" type="button" data-nav="leaderboard">返回排名</button>
+      </div>
+    </header>
+
+    <section class="profile-band">
+      <div class="tray">
+        <div class="tray__head"><h2 class="tray__title">公开战绩概览</h2></div>
+        <div class="tray__card">
+          <div class="stat-strip">
+            <div class="stat-cell">
+              <span class="stat-cell__label">练习积分</span>
+              <span class="stat-cell__value">${practiceScore}</span>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-cell__label">公开 AC</span>
+              <span class="stat-cell__value">${user.public_solved ?? 0}</span>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-cell__label">比赛 Rating</span>
+              <span class="stat-cell__value">${user.contest_rating != null ? user.contest_rating : "未定级"}</span>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-cell__label">已结算场次</span>
+              <span class="stat-cell__value">${user.contests_rated ?? 0}</span>
+            </div>
+          </div>
+          ${renderActivityHeatmapHtml(user.activity_days)}
+        </div>
+      </div>
+
+      <div class="tray">
+        <div class="tray__head"><h2 class="tray__title">难度通过与积分分布</h2></div>
+        <div class="tray__card">
+          <div class="diff-bars">
+            ${breakdown
+              .map((b) => {
+                const d = DIFFICULTIES[b.key];
+                const pct = Math.round((b.count / maxBar) * 100);
+                const pts = b.count * d.points;
+                return `
+                  <div class="diff-bar-row ${d.cls}">
+                    ${renderDifficultyBadge(b.key)}
+                    <div class="diff-bar-row__track">
+                      <div class="diff-bar-row__fill" style="width: ${pct}%;"></div>
+                    </div>
+                    <span class="num cell-code diff-bar-row__val">${b.count} 题${pts > 0 ? ` · +${pts}` : ""}</span>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-label="近期公开提交">
+      <h2 style="margin-bottom: var(--space-sm);">近期公开提交 (${subs.length})</h2>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>提交</th>
+              <th>题目</th>
+              <th>判定</th>
+              <th class="num">得分</th>
+              <th class="num hide-sm">耗时 / 内存</th>
+              <th class="hide-sm">语言</th>
+              <th class="num hide-sm">时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              subs.length === 0
+                ? `<tr><td colspan="7">暂无公开练习提交。</td></tr>`
+                : subs
+                    .map((e) => {
+                      const vCode = e.state === "queued"
+                        ? "QUEUED"
+                        : e.state === "running"
+                        ? "RUNNING"
+                        : API.mapBackendVerdict(e.result, e.score_basis_points);
+                      const scoreVal = API.formatBasisPoints(e.score_basis_points);
+                      const ms = e.elapsed_ms != null ? `${e.elapsed_ms} ms` : "—";
+                      const kb = e.peak_memory_bytes != null ? ` · ${Math.round(e.peak_memory_bytes / 1024)} KiB` : "";
+                      return `
+                        <tr>
+                          <td class="cell-code">${escapeHtml(e.submission_id)}</td>
+                          <td>
+                            <a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(e.problem_id)}`)}" data-open-problem="${escapeHtml(e.problem_id)}" data-context="public">
+                              <span class="cell-code">${escapeHtml(e.problem_id)}</span>
+                              ${e.problem_title && e.problem_title !== e.problem_id ? `<span class="problem-title-sub">${escapeHtml(e.problem_title)}</span>` : ""}
+                            </a>
+                          </td>
+                          <td>${renderVerdictBadge(vCode)}</td>
+                          <td class="num cell-code">${scoreVal !== null ? scoreVal : "—"}</td>
+                          <td class="num cell-code hide-sm">${ms}${kb}</td>
+                          <td class="hide-sm">${escapeHtml(formatLangLabel(e.language))}</td>
+                          <td class="num cell-code hide-sm">${escapeHtml(API.formatUnixTime(e.received_at, { includeYear: false }))}</td>
+                        </tr>
+                      `;
+                    })
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
   `;
 }

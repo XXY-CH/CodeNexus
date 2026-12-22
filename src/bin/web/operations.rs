@@ -5,9 +5,10 @@ use axum::{
     http::{Method, StatusCode},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
+use codenexus_core::identity::{zeroize_string, Role};
 use codenexus_core::runtime::{
     store::{
         CorrectionContext, CorrectionOutcome, CorrectionRequest, OperationError, OperationScope,
@@ -64,10 +65,17 @@ enum Context {
 pub(super) fn router() -> Router<WebState> {
     Router::new()
         .route("/v2/ops/status", get(status))
+        .route("/v2/ops/accounts", get(list_accounts))
+        .route("/v2/ops/accounts/{account_id}", post(update_account))
+        .route(
+            "/v2/ops/announcements",
+            get(list_announcements).post(create_announcement),
+        )
+        .route("/v2/ops/announcements/{id}", delete(deactivate_announcement))
         .route("/v2/ops/submissions/{id}", get(handle))
         .route("/v2/ops/submissions/{id}/rejudge", post(handle))
         .route("/v2/ops/corrections", post(correct))
-        .layer(DefaultBodyLimit::max(4096))
+        .layer(DefaultBodyLimit::max(8192))
         .route_layer(middleware::from_fn(browser::no_store))
 }
 
@@ -113,7 +121,13 @@ fn operation_response(result: Result<Response>) -> Result<Response> {
         Ok(response) => Ok(response),
         Err(error) => {
             let (status, code) = match error.downcast_ref::<OperationError>() {
-                Some(OperationError::AccessDenied) => (StatusCode::FORBIDDEN, None),
+                Some(OperationError::AccessDenied | OperationError::Forbidden) => {
+                    (StatusCode::FORBIDDEN, None)
+                }
+                Some(OperationError::NotFound) => (StatusCode::NOT_FOUND, None),
+                Some(OperationError::InvalidInput(code)) => {
+                    (StatusCode::BAD_REQUEST, Some(ErrorCode(code)))
+                }
                 Some(OperationError::SameCorrectionRevision) => (
                     StatusCode::BAD_REQUEST,
                     Some(ErrorCode("same_correction_revision")),
@@ -304,6 +318,167 @@ async fn handle(
                         None => StatusCode::NOT_FOUND.into_response(),
                     })
             };
+            operation_response(result)
+        })
+        .await
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountsQuery {
+    q: Option<String>,
+    limit: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateAccountInput {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    reset_password: Option<String>,
+}
+
+impl Drop for UpdateAccountInput {
+    fn drop(&mut self) {
+        if let Some(pw) = &mut self.reset_password {
+            zeroize_string(pw);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateAnnouncementInput {
+    title: String,
+    body: String,
+    #[serde(default = "default_ann_severity")]
+    severity: String,
+}
+
+fn default_ann_severity() -> String {
+    "info".to_owned()
+}
+
+async fn list_accounts(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let uri = request.uri();
+    if !teaching::valid_escapes(uri.path())
+        || uri.query().is_some_and(|q| !teaching::valid_escapes(q))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Query(query) =
+        Query::<AccountsQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let result = store
+                .list_managed_accounts(actor, query.q.as_deref(), limit)
+                .map(|accounts| Json(json!({ "accounts": accounts })).into_response());
+            operation_response(result)
+        })
+        .await
+}
+
+async fn update_account(
+    State(state): State<WebState>,
+    path: std::result::Result<Path<String>, PathRejection>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let Path(account_id) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !identifier(&account_id) || request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let input = body::<UpdateAccountInput>(request, &state).await?;
+    let role = match input.role.as_deref() {
+        None => None,
+        Some("student") => Some(Role::Student),
+        Some("teacher") => Some(Role::Teacher),
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+    };
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let result = store
+                .update_managed_account(
+                    actor,
+                    &account_id,
+                    input.enabled,
+                    role,
+                    input.reset_password.as_deref(),
+                )
+                .map(|acct| Json(acct).into_response());
+            operation_response(result)
+        })
+        .await
+}
+
+async fn list_announcements(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let result = store
+                .list_all_announcements(actor)
+                .map(|items| Json(json!({ "announcements": items })).into_response());
+            operation_response(result)
+        })
+        .await
+}
+
+async fn create_announcement(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let input = body::<CreateAnnouncementInput>(request, &state).await?;
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let result = store
+                .create_announcement(actor, &input.title, &input.body, &input.severity)
+                .map(|ann| (StatusCode::CREATED, Json(ann)).into_response());
+            operation_response(result)
+        })
+        .await
+}
+
+async fn deactivate_announcement(
+    State(state): State<WebState>,
+    path: std::result::Result<Path<i64>, PathRejection>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let Path(id) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if id <= 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let result = store.deactivate_announcement(actor, id).map(|ok| {
+                if ok {
+                    StatusCode::NO_CONTENT.into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            });
             operation_response(result)
         })
         .await

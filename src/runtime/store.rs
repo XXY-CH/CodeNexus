@@ -12,6 +12,8 @@ use crate::identity::Principal;
 use crate::judging::SubmissionContext;
 
 mod accounts;
+mod announcements;
+pub use announcements::SiteAnnouncement;
 mod api_keys;
 pub use api_keys::{ApiKeyAuditEntry, ApiKeyError, ApiKeySummary, CreatedApiKey};
 mod assignment_receipt;
@@ -23,7 +25,9 @@ pub use clarifications::{ClarificationError, ContestClarification};
 mod collections;
 pub use collections::{PersonalList, PersonalListsPage, ProblemShelf};
 mod community;
-pub use community::{CommunityError, DiscussionPost, RecentPublicSubmission};
+pub use community::{
+    ActivityDay, CommunityError, DiscussionPost, PublicUserProfile, RecentPublicSubmission,
+};
 mod contest;
 mod contest_ratings;
 pub use contest_ratings::{
@@ -45,6 +49,8 @@ pub use operations::{
     CorrectionContext, CorrectionOutcome, CorrectionRequest, JudgeFault, JudgeFaultRecord,
     OperationError, OperationScope, OperationalHealth, OperationalSubmission, RejudgeOutcome,
 };
+mod plagiarism;
+pub use plagiarism::{PlagiarismPair, PlagiarismScanReport, PlagiarismScope};
 mod poll;
 mod practice;
 mod practice_batch;
@@ -59,11 +65,13 @@ pub use sample::{CompletedSample, CustomSampleRequest, PreparedSample, SampleReq
 mod submission_source;
 pub use submission_source::SubmissionSource;
 mod school;
-pub use accounts::{Registration, Session};
+pub use accounts::{ManagedAccount, PasswordChangeError, Registration, Session};
 pub use school::{MyClass, SchoolRosterError};
 mod homework;
 mod standings;
 mod teaching;
+mod virtual_contests;
+pub use virtual_contests::{VirtualContestError, VirtualContestSession};
 pub use contest::{
     AcmProblemStanding, ContestDefinition, ContestEligibility, ContestError, ContestFormat,
     ContestInfo, ContestListing, ContestOptions, ContestProblem, ContestProblemVersion,
@@ -193,10 +201,7 @@ fn limits_from_row(row: &postgres::Row) -> Result<ExecutionLimits> {
 }
 
 fn language_id(language: Language) -> &'static str {
-    match language {
-        Language::Python3 => "python3",
-        Language::Cpp => "cpp",
-    }
+    language.as_str()
 }
 
 const INSERT_PYTHON_TASK_SQL: &str =
@@ -219,11 +224,13 @@ const CLAIM_PYTHON_SQL: &str = "WITH next_task AS (
  RETURNING task.submission_id, task.attempt";
 
 const CLAIM_CPP_SQL: &str = "WITH next_task AS (
-     SELECT submission_id FROM public.codenexus_v2_cpp_tasks
-     WHERE result IS NULL
-       AND (lease_until IS NULL OR lease_until <= statement_timestamp())
-     ORDER BY queued_at, submission_id
-     LIMIT 1 FOR UPDATE SKIP LOCKED
+     SELECT t.submission_id FROM public.codenexus_v2_cpp_tasks t
+     JOIN public.codenexus_v2_submissions s ON s.id = t.submission_id
+     WHERE t.result IS NULL
+       AND (t.lease_until IS NULL OR t.lease_until <= statement_timestamp())
+       AND s.language = $2
+     ORDER BY t.queued_at, t.submission_id
+     LIMIT 1 FOR UPDATE OF t SKIP LOCKED
  )
  UPDATE public.codenexus_v2_cpp_tasks AS task
  SET attempt = task.attempt + 1,
@@ -297,7 +304,7 @@ const STATUS_SQL: &str = "SELECT submission.id, submission.problem_id, submissio
      WHERE submission.language = 'python3' AND submission_id = submission.id
      UNION ALL
      SELECT result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks
-     WHERE submission.language = 'cpp' AND submission_id = submission.id
+     WHERE submission.language <> 'python3' AND submission_id = submission.id
      LIMIT 1
  ) AS task ON true
  WHERE submission.id = $1 AND submission.learner_id = $2";
@@ -503,6 +510,8 @@ impl Store {
         transaction.batch_execute(include_str!("store/problem_codes.sql"))?;
         transaction.batch_execute(include_str!("store/clarifications.sql"))?;
         transaction.batch_execute(include_str!("store/community.sql"))?;
+        transaction.batch_execute(include_str!("store/announcements.sql"))?;
+        transaction.batch_execute(include_str!("store/virtual_contests.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();
@@ -579,23 +588,41 @@ impl Store {
 
     /// Accepted languages for new submissions in this database.
     pub fn enabled_judge_languages(&mut self) -> Result<Vec<&'static str>> {
-        let cpp: bool = self
-            .client
-            .query_one("SELECT public.codenexus_v2_language_enabled('cpp')", &[])?
-            .get(0);
-        Ok(if cpp {
-            vec!["python3", "cpp"]
-        } else {
-            vec!["python3"]
-        })
+        let row = self.client.query_one(
+            "SELECT cpp_enabled, java_enabled, rust_enabled, go_enabled
+             FROM public.codenexus_v2_judge_languages WHERE singleton",
+            &[],
+        )?;
+        let mut langs = vec!["python3"];
+        if row.get::<_, bool>(0) {
+            langs.push("cpp");
+        }
+        if row.get::<_, bool>(1) {
+            langs.push("java");
+        }
+        if row.get::<_, bool>(2) {
+            langs.push("rust");
+        }
+        if row.get::<_, bool>(3) {
+            langs.push("go");
+        }
+        Ok(langs)
     }
 
     /// Deployment administration. Existing jobs remain available to their workers.
     pub fn set_cpp_enabled(&mut self, enabled: bool) -> Result<()> {
-        self.client.execute(
-            "UPDATE public.codenexus_v2_judge_languages SET cpp_enabled=$1 WHERE singleton",
-            &[&enabled],
-        )?;
+        self.set_language_enabled(Language::Cpp, enabled)
+    }
+
+    pub fn set_language_enabled(&mut self, language: Language, enabled: bool) -> Result<()> {
+        let sql = match language {
+            Language::Python3 => return Ok(()),
+            Language::Cpp => "UPDATE public.codenexus_v2_judge_languages SET cpp_enabled=$1 WHERE singleton",
+            Language::Java => "UPDATE public.codenexus_v2_judge_languages SET java_enabled=$1 WHERE singleton",
+            Language::Rust => "UPDATE public.codenexus_v2_judge_languages SET rust_enabled=$1 WHERE singleton",
+            Language::Go => "UPDATE public.codenexus_v2_judge_languages SET go_enabled=$1 WHERE singleton",
+        };
+        self.client.execute(sql, &[&enabled])?;
         Ok(())
     }
 
@@ -640,7 +667,7 @@ impl Store {
         if inserted == 1 {
             let insert_task_sql = match language {
                 Language::Python3 => INSERT_PYTHON_TASK_SQL,
-                Language::Cpp => INSERT_CPP_TASK_SQL,
+                Language::Cpp | Language::Java | Language::Rust | Language::Go => INSERT_CPP_TASK_SQL,
             };
             transaction.execute(insert_task_sql, &[&submission.id()])?;
         } else {
@@ -675,7 +702,9 @@ impl Store {
         }
         let claim_stmt = match language {
             Language::Python3 => self.prepare_cached(StmtKey::ClaimPython, CLAIM_PYTHON_SQL)?,
-            Language::Cpp => self.prepare_cached(StmtKey::ClaimCpp, CLAIM_CPP_SQL)?,
+            Language::Cpp | Language::Java | Language::Rust | Language::Go => {
+                self.prepare_cached(StmtKey::ClaimCpp, CLAIM_CPP_SQL)?
+            }
         };
         let detail_stmt = self.prepare_cached(StmtKey::ClaimDetail, CLAIM_DETAIL_SQL)?;
         let mut transaction = self
@@ -683,7 +712,12 @@ impl Store {
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
-        let row = transaction.query_opt(&claim_stmt, &[&lease_secs])?;
+        let row = match language {
+            Language::Python3 => transaction.query_opt(&claim_stmt, &[&lease_secs])?,
+            Language::Cpp | Language::Java | Language::Rust | Language::Go => {
+                transaction.query_opt(&claim_stmt, &[&lease_secs, &language_id(language)])?
+            }
+        };
         let claim = if let Some(task) = row {
             let submission_id: String = task.get(0);
             // Read the effective revision after locking the task, using a fresh snapshot.
@@ -809,7 +843,9 @@ impl Store {
         let mut transaction = self.client.transaction()?;
         let (lock_sql, update_sql) = match claim.language {
             Language::Python3 => (FINISH_LOCK_PYTHON_SQL, FINISH_UPDATE_PYTHON_SQL),
-            Language::Cpp => (FINISH_LOCK_CPP_SQL, FINISH_UPDATE_CPP_SQL),
+            Language::Cpp | Language::Java | Language::Rust | Language::Go => {
+                (FINISH_LOCK_CPP_SQL, FINISH_UPDATE_CPP_SQL)
+            }
         };
         // Check the database clock after acquiring the lock, so waiting cannot extend a lease.
         let task = transaction.query_opt(lock_sql, &[&claim.submission_id])?;
@@ -887,7 +923,9 @@ impl Store {
         }
         let stmt = match claim.language {
             Language::Python3 => self.prepare_cached(StmtKey::RenewPython, RENEW_PYTHON_SQL)?,
-            Language::Cpp => self.prepare_cached(StmtKey::RenewCpp, RENEW_CPP_SQL)?,
+            Language::Cpp | Language::Java | Language::Rust | Language::Go => {
+                self.prepare_cached(StmtKey::RenewCpp, RENEW_CPP_SQL)?
+            }
         };
         // The materialized lock query supplies the lease timestamp only after
         // acquiring the row lock, including when a lock holder never updates it.

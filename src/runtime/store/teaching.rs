@@ -54,7 +54,7 @@ const ASSIGNMENT_SUBMISSION_HISTORY_SQL: &str = "SELECT s.id, s.received_at, s.p
          WHERE sub.language = 'python3' AND submission_id = sub.id
          UNION ALL
          SELECT result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks
-         WHERE sub.language = 'cpp' AND submission_id = sub.id
+         WHERE sub.language <> 'python3' AND submission_id = sub.id
          LIMIT 1
      ) t ON true
      ORDER BY sub.received_at DESC, sub.id COLLATE \"C\" DESC
@@ -408,7 +408,7 @@ impl Store {
                      WHERE submission.language = 'python3' AND submission_id = submission.id
                      UNION ALL
                      SELECT result, partial_score FROM public.codenexus_v2_cpp_tasks
-                     WHERE submission.language = 'cpp' AND submission_id = submission.id
+                     WHERE submission.language <> 'python3' AND submission_id = submission.id
                      LIMIT 1
                  ) AS task ON true
              ), activity AS (
@@ -586,7 +586,7 @@ pub(super) fn assignment_grades_batch(
                  WHERE submission.language = 'python3' AND submission_id = submission.id
                  UNION ALL
                  SELECT result, partial_score FROM public.codenexus_v2_cpp_tasks
-                 WHERE submission.language = 'cpp' AND submission_id = submission.id
+                 WHERE submission.language <> 'python3' AND submission_id = submission.id
                  LIMIT 1
              ) AS task ON true
          ), activity AS (

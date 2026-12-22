@@ -407,6 +407,9 @@ impl AssignmentAction {
                 let language = match input.language.as_str() {
                     "python3" => Language::Python3,
                     "cpp" => Language::Cpp,
+                    "java" => Language::Java,
+                    "rust" => Language::Rust,
+                    "go" => Language::Go,
                     _ => return Ok(language_disabled()),
                 };
                 match store.submit_assignment(actor, &class, &id, &key, language, &input.source)? {

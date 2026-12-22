@@ -71,6 +71,8 @@ pub struct AcmProblemStanding {
     pub wrong_attempts: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub solve_minutes: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_blood: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

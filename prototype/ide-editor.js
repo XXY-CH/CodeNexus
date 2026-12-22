@@ -80,20 +80,78 @@ const CPP_OPERATORS = [
 
 const MOUNTED_INSTANCES = new WeakMap();
 
+const JAVA_KEYWORDS = new Set([
+  "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
+  "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally",
+  "float", "for", "if", "implements", "import", "instanceof", "int", "interface", "long",
+  "new", "null", "package", "private", "protected", "public", "return", "short", "static",
+  "super", "switch", "synchronized", "this", "throw", "throws", "true", "false", "try",
+  "var", "void", "while",
+]);
+
+const JAVA_TYPES = new Set([
+  "String", "System", "Scanner", "BufferedReader", "InputStreamReader", "PrintWriter",
+  "StringBuilder", "StringTokenizer", "Arrays", "Collections", "Math", "Integer", "Long",
+  "Double", "Character", "List", "ArrayList", "LinkedList", "Map", "HashMap", "TreeMap",
+  "Set", "HashSet", "TreeSet", "Queue", "ArrayDeque", "PriorityQueue", "Object", "Exception",
+]);
+
+const RUST_KEYWORDS = new Set([
+  "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+  "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+  "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+  "trait", "true", "type", "unsafe", "use", "where", "while",
+]);
+
+const RUST_TYPES = new Set([
+  "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize",
+  "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
+  "String", "Vec", "Option", "Result", "Some", "None", "Ok", "Err",
+  "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap", "Box", "Rc", "Arc",
+  "println", "print", "eprintln", "format", "vec", "stdin", "stdout", "io", "BufRead", "Write",
+]);
+
+const GO_KEYWORDS = new Set([
+  "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough",
+  "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range",
+  "return", "select", "struct", "switch", "type", "var", "true", "false", "nil", "iota",
+]);
+
+const GO_TYPES = new Set([
+  "bool", "byte", "complex64", "complex128", "error", "float32", "float64",
+  "int", "int8", "int16", "int32", "int64", "rune", "string",
+  "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+  "append", "cap", "close", "copy", "delete", "len", "make", "max", "min", "new", "panic",
+  "fmt", "bufio", "os", "sort", "math", "strings", "strconv", "slices",
+]);
+
 export function normalizeLanguage(lang) {
   const raw = String(lang || "python").trim().toLowerCase();
   if (raw === "cpp" || raw === "c++" || raw === "cpp20" || raw === "cxx" || raw === "cc") {
     return "cpp";
   }
+  if (raw === "java" || raw === "java21") return "java";
+  if (raw === "rust" || raw === "rs") return "rust";
+  if (raw === "go" || raw === "golang") return "go";
   return "python";
 }
 
 function getLanguageLabel(lang) {
-  return normalizeLanguage(lang) === "cpp" ? "C++20" : "Python 3.12";
+  const n = normalizeLanguage(lang);
+  if (n === "cpp") return "C++20";
+  if (n === "java") return "Java 21";
+  if (n === "rust") return "Rust";
+  if (n === "go") return "Go";
+  return "Python 3.12";
 }
 
 function getFileName(lang) {
-  return normalizeLanguage(lang) === "cpp" ? "solution.cpp" : "solution.py";
+  const n = normalizeLanguage(lang);
+  if (n === "cpp") return "solution.cpp";
+  if (n === "java") return "Main.java";
+  if (n === "rust") return "main.rs";
+  if (n === "go") return "main.go";
+  return "solution.py";
 }
 
 function escapeHtml(str) {
@@ -501,9 +559,85 @@ function tokenizeCpp(src) {
   return tokens;
 }
 
+function tokenizeCLike(src, keywords, types) {
+  const tokens = [];
+  const len = src.length;
+  let i = 0;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === "/" && src[i + 1] === "/") {
+      let end = i + 2;
+      while (end < len && src[end] !== "\n") end++;
+      tokens.push({ type: "comment", value: src.slice(i, end) });
+      i = end;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      let end = i + 2;
+      while (end < len && !(src[end] === "*" && src[end + 1] === "/")) end++;
+      end = Math.min(len, end + 2);
+      tokens.push({ type: "comment", value: src.slice(i, end) });
+      i = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      let end = i + 1;
+      while (end < len) {
+        if (q !== "`" && src[end] === "\\") {
+          end += 2;
+          continue;
+        }
+        if (src[end] === q) {
+          end++;
+          break;
+        }
+        if (q !== "`" && src[end] === "\n") break;
+        end++;
+      }
+      tokens.push({ type: "string", value: src.slice(i, end) });
+      i = end;
+      continue;
+    }
+    if (isDigit(ch)) {
+      let end = i + 1;
+      while (end < len && (isIdentPart(src[end]) || src[end] === ".")) end++;
+      tokens.push({ type: "number", value: src.slice(i, end) });
+      i = end;
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      let end = i + 1;
+      while (end < len && isIdentPart(src[end])) end++;
+      const word = src.slice(i, end);
+      let type = "plain";
+      if (keywords.has(word)) type = "keyword";
+      else if (types.has(word)) type = "type";
+      else if (isFollowedByParen(src, end)) type = "func";
+      tokens.push({ type, value: word });
+      i = end;
+      continue;
+    }
+    const op = matchOperator(src, i, CPP_OPERATORS);
+    if (op) {
+      tokens.push({ type: "operator", value: op });
+      i += op.length;
+      continue;
+    }
+    tokens.push({ type: "plain", value: ch });
+    i++;
+  }
+  return tokens;
+}
+
 export function tokenizeCode(code, language) {
   const src = String(code ?? "").replace(/\r\n?/g, "\n");
-  return normalizeLanguage(language) === "cpp" ? tokenizeCpp(src) : tokenizePython(src);
+  const norm = normalizeLanguage(language);
+  if (norm === "cpp") return tokenizeCpp(src);
+  if (norm === "java") return tokenizeCLike(src, JAVA_KEYWORDS, JAVA_TYPES);
+  if (norm === "rust") return tokenizeCLike(src, RUST_KEYWORDS, RUST_TYPES);
+  if (norm === "go") return tokenizeCLike(src, GO_KEYWORDS, GO_TYPES);
+  return tokenizePython(src);
 }
 
 export function highlightCode(code, language) {

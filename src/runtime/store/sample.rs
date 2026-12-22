@@ -13,7 +13,7 @@ const COMPILATION_DIAGNOSTIC_SQL: &str = "SELECT d.message, d.truncated
      WHERE s.language='python3' AND submission_id=s.id
      UNION ALL
      SELECT attempt, result FROM public.codenexus_v2_cpp_tasks
-     WHERE s.language='cpp' AND submission_id=s.id
+     WHERE s.language<>'python3' AND submission_id=s.id
      LIMIT 1
  ) t ON true
  JOIN public.codenexus_v2_compile_diagnostics d

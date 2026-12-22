@@ -50,6 +50,9 @@ enum Resource {
     Unfreeze,
     Clarifications,
     ClarificationReply,
+    ScoreboardCsv,
+    VirtualGet,
+    VirtualStart,
 }
 
 pub(super) fn router() -> Router<WebState> {
@@ -79,6 +82,15 @@ pub(super) fn router() -> Router<WebState> {
             route(M::POST, Submit),
         )
         .route(&format!("{CONTEST}/scoreboard"), route(M::GET, Scoreboard))
+        .route(
+            &format!("{CONTEST}/scoreboard.csv"),
+            route(M::GET, ScoreboardCsv),
+        )
+        .route(&format!("{CONTEST}/virtual"), route(M::GET, VirtualGet))
+        .route(
+            &format!("{CONTEST}/virtual/start"),
+            route(M::POST, VirtualStart),
+        )
         .route(&format!("{CONTEST}/unfreeze"), route(M::POST, Unfreeze))
         .route(
             &format!("{CONTEST}/clarifications"),
@@ -173,6 +185,9 @@ async fn serve(
                     ContestAction::Submit(problem, key, input)
                 }
                 Resource::Scoreboard => ContestAction::Scoreboard,
+                Resource::ScoreboardCsv => ContestAction::ScoreboardCsv,
+                Resource::VirtualGet => ContestAction::VirtualGet,
+                Resource::VirtualStart => ContestAction::VirtualStart,
                 Resource::Unfreeze => ContestAction::Unfreeze,
                 Resource::Clarifications => {
                     if request.method() == Method::GET {
@@ -467,6 +482,9 @@ enum ContestAction {
     Problem(String),
     Submit(String, String, SubmissionInput),
     Scoreboard,
+    ScoreboardCsv,
+    VirtualGet,
+    VirtualStart,
     Unfreeze,
     ListClarifications,
     CreateClarification(CreateClarificationInput),
@@ -492,6 +510,15 @@ impl Action {
                         ClarificationError::NotFound => StatusCode::NOT_FOUND,
                         ClarificationError::Forbidden => StatusCode::FORBIDDEN,
                         ClarificationError::InvalidInput => StatusCode::BAD_REQUEST,
+                    };
+                    return Ok(status.into_response());
+                }
+                if let Some(ve) = error.downcast_ref::<codenexus_core::runtime::store::VirtualContestError>() {
+                    use codenexus_core::runtime::store::VirtualContestError;
+                    let status = match ve {
+                        VirtualContestError::NotFound => StatusCode::NOT_FOUND,
+                        VirtualContestError::Forbidden => StatusCode::FORBIDDEN,
+                        VirtualContestError::ContestNotEnded => StatusCode::CONFLICT,
                     };
                     return Ok(status.into_response());
                 }
@@ -564,6 +591,103 @@ impl ContestAction {
                 submit(store, actor, contest, &problem, &key, input)?
             }
             Self::Scoreboard => found(store.contest_scoreboard(actor, contest)?),
+            Self::ScoreboardCsv => {
+                let Some(sb) = store.contest_scoreboard(actor, contest)? else {
+                    return Ok(StatusCode::NOT_FOUND.into_response());
+                };
+                let probs = store.contest_problems(actor, contest)?;
+                let is_ioi = sb
+                    .rows
+                    .first()
+                    .is_some_and(|r| r.total_basis_points.is_some());
+                let csv_cell = |raw: &str| -> String {
+                    let safe = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                        format!("'{raw}")
+                    } else {
+                        raw.to_owned()
+                    };
+                    if safe.contains([',', '"', '\n', '\r']) {
+                        format!("\"{}\"", safe.replace('"', "\"\""))
+                    } else {
+                        safe
+                    }
+                };
+                let mut out = String::from("\u{FEFF}Rank,User,");
+                out.push_str(if is_ioi { "Score,BasisPoints" } else { "Solved,Penalty" });
+                for (i, p) in probs.iter().enumerate() {
+                    let letter = char::from(b'A' + (i as u8 % 26));
+                    out.push(',');
+                    out.push_str(&csv_cell(&format!("{letter} ({})", p.problem_id)));
+                }
+                out.push('\n');
+                for row in &sb.rows {
+                    out.push_str(&row.rank.to_string());
+                    out.push(',');
+                    out.push_str(&csv_cell(&row.learner_id));
+                    out.push(',');
+                    if is_ioi {
+                        let bp = row.total_basis_points.unwrap_or(0);
+                        out.push_str(&format!("{:.2},{bp}", bp as f64 / 100.0));
+                    } else {
+                        out.push_str(&format!("{},{}", row.solved, row.penalty_minutes));
+                    }
+                    for p in &probs {
+                        out.push(',');
+                        if is_ioi {
+                            let val = row
+                                .problem_basis_points
+                                .as_ref()
+                                .and_then(|m| m.get(&p.problem_id))
+                                .map(|bp| format!("{:.2}", f64::from(*bp) / 100.0))
+                                .unwrap_or_default();
+                            out.push_str(&val);
+                        } else {
+                            let val = row
+                                .problem_results
+                                .as_ref()
+                                .and_then(|m| m.get(&p.problem_id))
+                                .map(|st| {
+                                    if st.solved {
+                                        let tries = if st.wrong_attempts > 0 {
+                                            format!("+{}", st.wrong_attempts)
+                                        } else {
+                                            "+".to_owned()
+                                        };
+                                        let fb = if st.first_blood { " [FB]" } else { "" };
+                                        format!("{tries} ({}m){fb}", st.solve_minutes.unwrap_or(0))
+                                    } else {
+                                        format!("-{}", st.wrong_attempts)
+                                    }
+                                })
+                                .unwrap_or_default();
+                            out.push_str(&csv_cell(&val));
+                        }
+                    }
+                    out.push('\n');
+                }
+                (
+                    [
+                        (
+                            axum::http::header::CONTENT_TYPE,
+                            "text/csv; charset=utf-8",
+                        ),
+                        (
+                            axum::http::header::CONTENT_DISPOSITION,
+                            "attachment; filename=\"contest-scoreboard.csv\"",
+                        ),
+                    ],
+                    out,
+                )
+                    .into_response()
+            }
+            Self::VirtualGet => {
+                let session = store.get_virtual_contest(actor, contest)?;
+                Json(json!({ "session": session })).into_response()
+            }
+            Self::VirtualStart => {
+                let session = store.start_virtual_contest(actor, contest)?;
+                (StatusCode::CREATED, Json(json!({ "session": session }))).into_response()
+            }
             Self::Unfreeze => {
                 store.unfreeze_contest(actor, contest)?;
                 StatusCode::NO_CONTENT.into_response()
@@ -607,6 +731,9 @@ fn submit(
     let language = match input.language.as_str() {
         "python3" => Language::Python3,
         "cpp" => Language::Cpp,
+        "java" => Language::Java,
+        "rust" => Language::Rust,
+        "go" => Language::Go,
         _ => return Ok(language_disabled()),
     };
     Ok(

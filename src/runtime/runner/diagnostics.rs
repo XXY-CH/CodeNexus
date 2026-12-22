@@ -1,6 +1,6 @@
 use super::{
-    compile_cpp_output, docker_container, run_container, validate_docker_image, CommandResult,
-    Result, RunResult, TextPreview, DOCKER_TIMEOUT, OUTPUT_LIMIT, RUN_FSIZE_LIMIT,
+    compile_for_language_output, docker_container, run_container, validate_docker_image,
+    CommandResult, Result, RunResult, TextPreview, DOCKER_TIMEOUT, OUTPUT_LIMIT, RUN_FSIZE_LIMIT,
 };
 use crate::ide::Language;
 
@@ -30,10 +30,12 @@ pub fn compilation_diagnostic(
     source: &str,
 ) -> Result<Option<CompilationDiagnostic>> {
     let stderr = match language {
-        Language::Cpp => match compile_cpp_output(image, source)? {
-            Err((RunResult::CompilationError, stderr)) => stderr,
-            _ => return Ok(None),
-        },
+        Language::Cpp | Language::Java | Language::Rust | Language::Go => {
+            match compile_for_language_output(image, language, source)? {
+                Err((RunResult::CompilationError, stderr)) => stderr,
+                _ => return Ok(None),
+            }
+        }
         Language::Python3 => {
             validate_docker_image(image)?;
             let (mut run, name) = docker_container(&[

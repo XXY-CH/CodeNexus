@@ -60,6 +60,7 @@ impl Default for ExecutionLimits {
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const BATCH_STDOUT_LIMIT: usize = super::store::MAX_CASE_BYTES;
 const CPP_ARTIFACT_LIMIT: usize = 8 * 1024 * 1024;
+const COMPILED_ARTIFACT_LIMIT: usize = 20 * 1024 * 1024;
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(8);
 const RUN_FSIZE_LIMIT: &str = "--ulimit=fsize=16777216:16777216";
 const COMPILE_FSIZE_LIMIT: &str = "--ulimit=fsize=33554432:33554432";
@@ -348,6 +349,102 @@ fn run_learner(
 }
 
 pub struct CppProgram(Vec<u8>);
+pub struct JavaProgram(Vec<u8>);
+pub struct RustProgram(Vec<u8>);
+pub struct GoProgram(Vec<u8>);
+
+pub enum CompiledProgram {
+    Cpp(CppProgram),
+    Java(JavaProgram),
+    Rust(RustProgram),
+    Go(GoProgram),
+}
+
+impl CompiledProgram {
+    pub fn as_learner(&self) -> LearnerProgram<'_> {
+        match self {
+            Self::Cpp(p) => LearnerProgram::Cpp(p),
+            Self::Java(p) => LearnerProgram::Java(p),
+            Self::Rust(p) => LearnerProgram::Rust(p),
+            Self::Go(p) => LearnerProgram::Go(p),
+        }
+    }
+}
+
+const RUST_COMPILE: &str = r#"
+cat > /tmp/submission.rs || exit 125
+timeout 10 rustc -O --edition 2021 /tmp/submission.rs -o /tmp/submission >&2
+status=$?
+case "$status" in
+    0) cat /tmp/submission || exit 125 ;;
+    124|137) exit 124 ;;
+    125|126|127) exit 125 ;;
+    *) exit 43 ;;
+esac
+"#;
+
+const GO_COMPILE: &str = r#"
+mkdir -p /tmp/src /tmp/gocache /tmp/gopath || exit 125
+cat > /tmp/src/main.go || exit 125
+printf 'module submission\ngo 1.21\n' > /tmp/src/go.mod || exit 125
+cd /tmp/src && HOME=/tmp GOCACHE=/tmp/gocache GOPATH=/tmp/gopath CGO_ENABLED=0 timeout 10 go build -o /tmp/submission . >&2
+status=$?
+case "$status" in
+    0) cat /tmp/submission || exit 125 ;;
+    124|137) exit 124 ;;
+    125|126|127) exit 125 ;;
+    *) exit 43 ;;
+esac
+"#;
+
+const JAVA_COMPILE: &str = r#"
+mkdir -p /tmp/jbuild || exit 125
+cat > /tmp/jbuild/Main.java || exit 125
+timeout 10 javac -J-Xmx256m -encoding UTF-8 -d /tmp/jbuild /tmp/jbuild/Main.java >&2
+status=$?
+case "$status" in
+    0) (cd /tmp/jbuild && jar cf /tmp/submission.jar *.class) && cat /tmp/submission.jar || exit 125 ;;
+    124|137) exit 124 ;;
+    125|126|127) exit 125 ;;
+    *) exit 43 ;;
+esac
+"#;
+
+const ELF_RUN: &str = r#"
+dd of=/tmp/submission bs="$1" count=1 status=none || exit 125
+test "$(wc -c < /tmp/submission)" -eq "$1" || exit 125
+chmod 500 /tmp/submission || exit 125
+if test -x /usr/bin/python3; then
+    exec /usr/bin/python3 -I -B -u -c "$4" "$5" "$3" cpp
+fi
+if [ "$3" = interactive ]; then
+    printf R && read -r -t 10 -n 1 marker && [ "$marker" = G ] || exit 125
+fi
+timeout "$2" /bin/sh -c '/tmp/submission || exit 42'
+status=$?
+if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then exit 44; fi
+case "$status" in
+    0|42|124) exit "$status" ;;
+    137) exit 124 ;;
+    *) exit 125 ;;
+esac
+"#;
+
+const JAVA_RUN: &str = r#"
+dd of=/tmp/submission.jar bs="$1" count=1 status=none || exit 125
+test "$(wc -c < /tmp/submission.jar)" -eq "$1" || exit 125
+if [ "$3" = interactive ]; then
+    printf R && read -r -t 10 -n 1 marker && [ "$marker" = G ] || exit 125
+fi
+timeout "$2" java -Xms16m -Xmx"$4"m -XX:+UseSerialGC -cp /tmp/submission.jar Main
+status=$?
+if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then exit 44; fi
+case "$status" in
+    0) exit 0 ;;
+    124|137) exit 124 ;;
+    *) exit 42 ;;
+esac
+"#;
 
 fn learner_exit(code: Option<i32>) -> (Option<i32>, bool) {
     match code {
@@ -549,6 +646,193 @@ fn cpp_command(
     let mut stdin = Vec::with_capacity(program.0.len() + extra_stdin_bytes);
     stdin.extend_from_slice(&program.0);
     Ok((run, name, stdin))
+}
+
+pub fn compile_for_language_with_diagnostic(
+    image: &str,
+    language: crate::ide::Language,
+    source: &str,
+) -> Result<std::result::Result<CompiledProgram, (RunResult, Option<CompilationDiagnostic>)>> {
+    Ok(compile_for_language_output(image, language, source)?.map_err(|(result, stderr)| {
+        let diagnostic = if result == RunResult::CompilationError {
+            diagnostics::from_stderr(&stderr)
+        } else {
+            None
+        };
+        (result, diagnostic)
+    }))
+}
+
+pub(super) fn compile_for_language_output(
+    image: &str,
+    language: crate::ide::Language,
+    source: &str,
+) -> Result<std::result::Result<CompiledProgram, (RunResult, Vec<u8>)>> {
+    use crate::ide::Language;
+    match language {
+        Language::Python3 => Err("python3 does not use ahead-of-time compilation".into()),
+        Language::Cpp => Ok(compile_cpp_output(image, source)?.map(CompiledProgram::Cpp)),
+        Language::Rust => {
+            validate_docker_image(image)?;
+            let (mut run, name) = docker_container(&[
+                "--memory=1024m",
+                "--memory-swap=1024m",
+                COMPILE_FSIZE_LIMIT,
+                "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=128m",
+                "--entrypoint=/bin/sh",
+            ])?;
+            run.args(["--", image, "-c", RUST_COMPILE]);
+            compile_shell_artifact(&mut run, &name, source, COMPILED_ARTIFACT_LIMIT, "Rust")
+                .map(|res| res.map(|bytes| CompiledProgram::Rust(RustProgram(bytes))))
+        }
+        Language::Go => {
+            validate_docker_image(image)?;
+            let (mut run, name) = docker_container(&[
+                "--memory=1024m",
+                "--memory-swap=1024m",
+                COMPILE_FSIZE_LIMIT,
+                "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=128m",
+                "--entrypoint=/bin/sh",
+            ])?;
+            run.args(["--", image, "-c", GO_COMPILE]);
+            compile_shell_artifact(&mut run, &name, source, COMPILED_ARTIFACT_LIMIT, "Go")
+                .map(|res| res.map(|bytes| CompiledProgram::Go(GoProgram(bytes))))
+        }
+        Language::Java => {
+            validate_docker_image(image)?;
+            let (mut run, name) = docker_container(&[
+                "--memory=512m",
+                "--memory-swap=512m",
+                "--pids-limit=64",
+                COMPILE_FSIZE_LIMIT,
+                "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m",
+                "--entrypoint=/bin/sh",
+            ])?;
+            run.args(["--", image, "-c", JAVA_COMPILE]);
+            compile_shell_artifact(&mut run, &name, source, CPP_ARTIFACT_LIMIT, "Java")
+                .map(|res| res.map(|bytes| CompiledProgram::Java(JavaProgram(bytes))))
+        }
+    }
+}
+
+fn compile_shell_artifact(
+    run: &mut Command,
+    name: &str,
+    source: &str,
+    limit: usize,
+    label: &str,
+) -> Result<std::result::Result<Vec<u8>, (RunResult, Vec<u8>)>> {
+    match run_container(
+        run,
+        name,
+        source.as_bytes().to_vec(),
+        limit,
+        Duration::from_secs(15),
+    )? {
+        CommandResult::Exited(status, artifact, stderr) => match status.code() {
+            Some(0) if !artifact.is_empty() => Ok(Ok(artifact)),
+            Some(43) => Ok(Err((RunResult::CompilationError, stderr))),
+            Some(124) => Ok(Err((RunResult::TimeLimitExceeded, Vec::new()))),
+            _ => Err(io::Error::other(format!("Docker could not compile the {label} submission")).into()),
+        },
+        CommandResult::Overflow => Ok(Err((
+            RunResult::CompilationError,
+            b"Compiler output limit exceeded".to_vec(),
+        ))),
+        CommandResult::Timeout => {
+            Err(io::Error::other("Docker exceeded the compiler deadline").into())
+        }
+    }
+}
+
+fn elf_command(
+    image: &str,
+    binary: &[u8],
+    limits: ExecutionLimits,
+    interactive: bool,
+    extra_stdin_bytes: usize,
+) -> Result<(Command, String, Vec<u8>)> {
+    validate_docker_image(image)?;
+    let (mut run, name) = docker_container(&[
+        &format!("--memory={}m", limits.memory_mib),
+        &format!("--memory-swap={}m", limits.memory_mib),
+        RUN_FSIZE_LIMIT,
+        "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=32m",
+        "--entrypoint=/bin/sh",
+    ])?;
+    run.args([
+        "--",
+        image,
+        "-c",
+        ELF_RUN,
+        "codenexus-elf",
+        &binary.len().to_string(),
+        &format!("{}.{:03}s", limits.time_ms / 1000, limits.time_ms % 1000),
+        if interactive { "interactive" } else { "batch" },
+        LEARNER_SUPERVISOR,
+        &limits.time_ms.to_string(),
+    ]);
+    let mut stdin = Vec::with_capacity(binary.len() + extra_stdin_bytes);
+    stdin.extend_from_slice(binary);
+    Ok((run, name, stdin))
+}
+
+fn java_command(
+    image: &str,
+    jar: &[u8],
+    limits: ExecutionLimits,
+    interactive: bool,
+    extra_stdin_bytes: usize,
+) -> Result<(Command, String, Vec<u8>)> {
+    validate_docker_image(image)?;
+    let heap_mib = limits.memory_mib.saturating_sub(32).max(32);
+    let container_mib = limits.memory_mib.max(96);
+    let (mut run, name) = docker_container(&[
+        &format!("--memory={container_mib}m"),
+        &format!("--memory-swap={container_mib}m"),
+        "--pids-limit=64",
+        RUN_FSIZE_LIMIT,
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
+        "--entrypoint=/bin/sh",
+    ])?;
+    run.args([
+        "--",
+        image,
+        "-c",
+        JAVA_RUN,
+        "codenexus-java",
+        &jar.len().to_string(),
+        &format!("{}.{:03}s", limits.time_ms / 1000, limits.time_ms % 1000),
+        if interactive { "interactive" } else { "batch" },
+        &heap_mib.to_string(),
+    ]);
+    let mut stdin = Vec::with_capacity(jar.len() + extra_stdin_bytes);
+    stdin.extend_from_slice(jar);
+    Ok((run, name, stdin))
+}
+
+fn run_elf(
+    image: &str,
+    binary: &[u8],
+    input: &str,
+    limits: ExecutionLimits,
+    stdout_limit: usize,
+) -> Result<CaseOutput> {
+    let (mut run, name, mut stdin) = elf_command(image, binary, limits, false, input.len())?;
+    stdin.extend_from_slice(input.as_bytes());
+    run_learner(&mut run, &name, stdin, limits, stdout_limit)
+}
+
+fn run_java(
+    image: &str,
+    jar: &[u8],
+    input: &str,
+    limits: ExecutionLimits,
+    stdout_limit: usize,
+) -> Result<CaseOutput> {
+    let (mut run, name, mut stdin) = java_command(image, jar, limits, false, input.len())?;
+    stdin.extend_from_slice(input.as_bytes());
+    run_learner(&mut run, &name, stdin, limits, stdout_limit)
 }
 
 fn docker_base_args(name: &str, resources: &[&str]) -> Vec<String> {
@@ -787,5 +1071,21 @@ mod tests {
                 "CPP_COMPILE missing bomb protection flag: {flag}"
             );
         }
+    }
+
+    #[test]
+    fn multi_language_compile_scripts_enforce_timeouts_and_exit_codes() {
+        for (name, script) in [
+            ("RUST_COMPILE", RUST_COMPILE),
+            ("GO_COMPILE", GO_COMPILE),
+            ("JAVA_COMPILE", JAVA_COMPILE),
+        ] {
+            assert!(script.contains("timeout "), "{name} missing timeout cap");
+            assert!(script.contains("exit 43"), "{name} missing CE exit code 43");
+            assert!(script.contains("exit 124"), "{name} missing TLE exit code 124");
+        }
+        assert!(GO_COMPILE.contains("CGO_ENABLED=0"));
+        assert!(JAVA_COMPILE.contains("javac"));
+        assert!(JAVA_RUN.contains("oom_kill"));
     }
 }

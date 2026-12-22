@@ -36,6 +36,10 @@ pub(super) fn router() -> Router<WebState> {
             "/v2/teacher/problems/similarity",
             post(compare).layer(DefaultBodyLimit::max(2 * MAX_REFERENCE_JSON)),
         )
+        .route(
+            "/v2/teacher/plagiarism/scan",
+            post(scan_plagiarism).layer(DefaultBodyLimit::max(8192)),
+        )
         .route_layer(middleware::from_fn(browser::no_store))
 }
 
@@ -177,4 +181,75 @@ async fn compare(State(state): State<WebState>, request: Request) -> HttpResult<
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(evidence).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlagiarismScanInput {
+    scope: String,
+    #[serde(default)]
+    class_id: Option<String>,
+    #[serde(default)]
+    assignment_id: Option<String>,
+    #[serde(default)]
+    contest_id: Option<String>,
+    problem_id: String,
+    #[serde(default = "default_min_cov")]
+    min_coverage: f64,
+}
+
+fn default_min_cov() -> f64 {
+    0.35
+}
+
+async fn scan_plagiarism(State(state): State<WebState>, request: Request) -> HttpResult<Response> {
+    use codenexus_core::runtime::store::PlagiarismScope;
+    let token = authoring::token(&state, &request)?.to_owned();
+    let _permit = COMPARISONS
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let input: PlagiarismScanInput = timeout(BODY_TIMEOUT, authoring::body(&state, request))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
+    if !authoring::identifier(&input.problem_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let scope = match input.scope.as_str() {
+        "assignment" => {
+            let class_id = input
+                .class_id
+                .filter(|s| authoring::identifier(s))
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let assignment_id = input
+                .assignment_id
+                .filter(|s| authoring::identifier(s))
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            PlagiarismScope::Assignment {
+                class_id,
+                assignment_id,
+            }
+        }
+        "contest" => {
+            let contest_id = input
+                .contest_id
+                .filter(|s| authoring::identifier(s))
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            PlagiarismScope::Contest { contest_id }
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    authoring::teacher(&state, &token, move |store, teacher| {
+        Ok(
+            match store.scan_student_plagiarism(
+                teacher,
+                &scope,
+                &input.problem_id,
+                input.min_coverage,
+            )? {
+                Some(report) => Json(report).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
+        )
+    })
+    .await
 }

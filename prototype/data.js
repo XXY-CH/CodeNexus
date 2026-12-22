@@ -123,6 +123,9 @@ export function safeHref(url, fallback = "#") {
 export function formatLangLabel(lang) {
   if (lang === "python3" || lang === "python") return "Python 3";
   if (lang === "cpp") return "C++20";
+  if (lang === "java") return "Java 21";
+  if (lang === "rust") return "Rust";
+  if (lang === "go") return "Go";
   return String(lang || "Python 3");
 }
 

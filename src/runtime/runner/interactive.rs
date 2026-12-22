@@ -171,6 +171,9 @@ pub fn judge_interactive_case_measured(
     let (cmd, name, learner_input) = match program {
         LearnerProgram::Python(source) => python_command(image, source, hard_limits, true, 0),
         LearnerProgram::Cpp(binary) => cpp_command(image, binary, hard_limits, true, 0),
+        LearnerProgram::Java(jar) => java_command(image, &jar.0, hard_limits, true, 0),
+        LearnerProgram::Rust(binary) => elf_command(image, &binary.0, hard_limits, true, 0),
+        LearnerProgram::Go(binary) => elf_command(image, &binary.0, hard_limits, true, 0),
     }
     .map_err(|e| (EXECUTION, e))?;
     validate_docker_image(interactor_image).map_err(|e| (INTERACTOR, e))?;

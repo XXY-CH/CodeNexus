@@ -56,6 +56,9 @@ struct Service {
     active_accounts: Arc<Mutex<HashSet<String>>>,
     python: Option<String>,
     cpp: Option<String>,
+    java: Option<String>,
+    rust: Option<String>,
+    go: Option<String>,
 }
 
 fn credential_digest(token: &str) -> [u8; 32] {
@@ -95,6 +98,12 @@ enum RunLanguage {
     Python3,
     #[serde(rename = "cpp")]
     Cpp,
+    #[serde(rename = "java")]
+    Java,
+    #[serde(rename = "rust")]
+    Rust,
+    #[serde(rename = "go")]
+    Go,
 }
 
 impl RunLanguage {
@@ -102,14 +111,14 @@ impl RunLanguage {
         match self {
             Self::Python3 => Language::Python3,
             Self::Cpp => Language::Cpp,
+            Self::Java => Language::Java,
+            Self::Rust => Language::Rust,
+            Self::Go => Language::Go,
         }
     }
 
     fn name(self) -> &'static str {
-        match self {
-            Self::Python3 => "python3",
-            Self::Cpp => "cpp",
-        }
+        self.core().as_str()
     }
 }
 
@@ -210,6 +219,9 @@ impl Service {
         match language {
             RunLanguage::Python3 => self.python.as_deref(),
             RunLanguage::Cpp => self.cpp.as_deref(),
+            RunLanguage::Java => self.java.as_deref(),
+            RunLanguage::Rust => self.rust.as_deref(),
+            RunLanguage::Go => self.go.as_deref(),
         }
     }
 
@@ -527,6 +539,18 @@ async fn main() -> Result<()> {
     if let Some(image) = &cpp {
         validate_cpp_image(image)?;
     }
+    let java = optional_env("CODENEXUS_JAVA_IMAGE")?;
+    if let Some(image) = &java {
+        validate_docker_image(image)?;
+    }
+    let rust = optional_env("CODENEXUS_RUST_IMAGE")?;
+    if let Some(image) = &rust {
+        validate_docker_image(image)?;
+    }
+    let go = optional_env("CODENEXUS_GO_IMAGE")?;
+    if let Some(image) = &go {
+        validate_docker_image(image)?;
+    }
     let db_slots = capacity("CODENEXUS_SAMPLES_DB_CONCURRENCY", 4)?;
     let execution_slots = capacity("CODENEXUS_SAMPLES_CONCURRENCY", 2)?;
     let service = Arc::new(Service {
@@ -539,6 +563,9 @@ async fn main() -> Result<()> {
         active_accounts: Arc::new(Mutex::new(HashSet::new())),
         python,
         cpp,
+        java,
+        rust,
+        go,
     });
     let app = Router::new()
         .route("/v2/sample-runs", post(run))

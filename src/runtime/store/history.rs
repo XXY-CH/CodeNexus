@@ -13,7 +13,7 @@ macro_rules! const_concat_history {
             $filter,
             " ORDER BY received_at DESC, id COLLATE \"C\" DESC LIMIT $2) s
              JOIN LATERAL (SELECT result, lease_until, partial_score FROM public.codenexus_v2_tasks WHERE s.language='python3' AND submission_id=s.id
-                           UNION ALL SELECT result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks WHERE s.language='cpp' AND submission_id=s.id) t ON true
+                           UNION ALL SELECT result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks WHERE s.language<>'python3' AND submission_id=s.id) t ON true
              ORDER BY s.received_at DESC, s.id COLLATE \"C\" DESC"
         )
     };

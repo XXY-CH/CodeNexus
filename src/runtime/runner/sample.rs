@@ -1,8 +1,9 @@
 use std::time::Instant;
 
 use super::{
-    checker::check_output, compile_cpp_output, judge_interactive_case, run_cpp, run_python,
-    CaseOutput, ExecutionLimits, LearnerProgram, Result, RunResult, TestCase, OUTPUT_LIMIT,
+    checker::check_output, compile_for_language_output, judge_interactive_case, run_cpp, run_elf,
+    run_java, run_python, CaseOutput, CompiledProgram, ExecutionLimits, LearnerProgram, Result,
+    RunResult, TestCase, OUTPUT_LIMIT,
 };
 use crate::ide::{Language, PublicSampleJob, MAX_PREVIEW_BYTES};
 use serde::{Deserialize, Serialize};
@@ -97,7 +98,7 @@ pub(crate) fn execute_judged_sample(
     {
         let compiled = match job.language() {
             Language::Python3 => None,
-            Language::Cpp => match compile_cpp_output(image, job.source())? {
+            lang => match compile_for_language_output(image, lang, job.source())? {
                 Ok(program) => Some(program),
                 Err((result, stderr)) => {
                     return Ok(interactive_feedback(
@@ -112,7 +113,7 @@ pub(crate) fn execute_judged_sample(
         };
         let program = compiled
             .as_ref()
-            .map_or_else(|| LearnerProgram::Python(job.source()), LearnerProgram::Cpp);
+            .map_or_else(|| LearnerProgram::Python(job.source()), CompiledProgram::as_learner);
         let start = Instant::now();
         let result = judge_interactive_case(image, program, &case, limits, python_image, source)
             .map_err(|(_, error)| error)?;
@@ -126,10 +127,23 @@ pub(crate) fn execute_judged_sample(
             let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
             (output, Some(elapsed_ms))
         }
-        Language::Cpp => match compile_cpp_output(image, job.source())? {
+        lang => match compile_for_language_output(image, lang, job.source())? {
             Ok(program) => {
                 let start = Instant::now();
-                let output = run_cpp(image, &program, sample.input(), limits, OUTPUT_LIMIT)?;
+                let output = match &program {
+                    CompiledProgram::Cpp(p) => {
+                        run_cpp(image, p, sample.input(), limits, OUTPUT_LIMIT)?
+                    }
+                    CompiledProgram::Java(p) => {
+                        run_java(image, &p.0, sample.input(), limits, OUTPUT_LIMIT)?
+                    }
+                    CompiledProgram::Rust(p) => {
+                        run_elf(image, &p.0, sample.input(), limits, OUTPUT_LIMIT)?
+                    }
+                    CompiledProgram::Go(p) => {
+                        run_elf(image, &p.0, sample.input(), limits, OUTPUT_LIMIT)?
+                    }
+                };
                 let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
                 (output, Some(elapsed_ms))
             }

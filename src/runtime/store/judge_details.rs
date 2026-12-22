@@ -10,7 +10,7 @@ const OWN_JUDGE_DETAILS_SQL: &str = "SELECT d.details
      WHERE s.language='python3' AND submission_id=s.id
      UNION ALL
      SELECT attempt, result FROM public.codenexus_v2_cpp_tasks
-     WHERE s.language='cpp' AND submission_id=s.id
+     WHERE s.language<>'python3' AND submission_id=s.id
      LIMIT 1
  ) t ON true
  JOIN public.codenexus_v2_judge_details d ON d.submission_id=s.id AND d.attempt=t.attempt

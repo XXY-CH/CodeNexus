@@ -97,7 +97,7 @@ impl Store {
                      WHERE submission.language = 'python3' AND submission_id = submission.id
                      UNION ALL
                      SELECT result, partial_score FROM public.codenexus_v2_cpp_tasks
-                     WHERE submission.language = 'cpp' AND submission_id = submission.id
+                     WHERE submission.language <> 'python3' AND submission_id = submission.id
                      LIMIT 1
                  ) AS task ON true
              ), activity AS (

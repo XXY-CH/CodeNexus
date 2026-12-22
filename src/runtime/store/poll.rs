@@ -49,7 +49,7 @@ macro_rules! status_query {
         WHERE owned.language = 'python3' AND submission_id = owned.id
         UNION ALL
         SELECT submission_id, result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks
-        WHERE owned.language = 'cpp' AND submission_id = owned.id
+        WHERE owned.language <> 'python3' AND submission_id = owned.id
         LIMIT 1
     ) AS task ON true
     ORDER BY request.ordinal")

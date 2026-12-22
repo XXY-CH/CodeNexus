@@ -132,6 +132,10 @@ export function mapApiErrorMessage(status, code = null, retryAfter = null) {
     editorial_requires_solve: "需先在公开题库通过本题，方可发布题解（普通讨论不限）",
     contest_ai_disabled: "正式比赛期间已禁用辅助提示",
     language_disabled: "当前评测环境未启用所选语言",
+    wrong_current_password: "当前密码不正确，请重试",
+    invalid_password: "新密码长度须在 8 到 128 个字符之间",
+    cannot_modify_self: "不能禁用或降级当前登录的运维账号",
+    invalid_announcement: "请填写有效的公告标题、正文与级别",
   };
   if (code && codeMessages[code]) {
     return codeMessages[code];
@@ -1335,6 +1339,87 @@ export function createProblemDiscussion(problemId, { kind = "discussion", title,
 
 export function deleteProblemDiscussion(problemId, postId, opts = {}) {
   return api(`/v2/problems/${seg(problemId)}/discussions/${seg(postId)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+// ============================================================================
+// Password Change, Activity Heatmap, Public Profiles, Virtual Contests & Plagiarism
+// ============================================================================
+
+export function changeMyPassword(currentPassword, newPassword, opts = {}) {
+  return api("/v2/me/password", {
+    method: "POST",
+    json: { current_password: currentPassword, new_password: newPassword },
+    signal: opts.signal,
+  });
+}
+
+export function getMyActivity(opts = {}) {
+  return api("/v2/me/activity", { signal: opts.signal });
+}
+
+export function getPublicUserProfile(userId, opts = {}) {
+  return api(`/v2/users/${seg(userId)}/profile`, { signal: opts.signal });
+}
+
+export function listActiveAnnouncements(opts = {}) {
+  return api("/v2/announcements", { signal: opts.signal });
+}
+
+export function getContestScoreboardCsvUrl(contestId) {
+  return `/v2/contests/${seg(contestId)}/scoreboard.csv`;
+}
+
+export function getVirtualContest(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/virtual`, { signal: opts.signal });
+}
+
+export function startVirtualContest(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/virtual/start`, {
+    method: "POST",
+    signal: opts.signal,
+  });
+}
+
+export function scanStudentPlagiarism(payload, opts = {}) {
+  return api("/v2/teacher/plagiarism/scan", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function listOpsAccounts(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/ops/accounts", { q: params.q || undefined, limit: params.limit || 50 }),
+    { signal: opts.signal },
+  );
+}
+
+export function updateOpsAccount(accountId, payload, opts = {}) {
+  return api(`/v2/ops/accounts/${seg(accountId)}`, {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function listOpsAnnouncements(opts = {}) {
+  return api("/v2/ops/announcements", { signal: opts.signal });
+}
+
+export function createOpsAnnouncement(payload, opts = {}) {
+  return api("/v2/ops/announcements", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function deactivateOpsAnnouncement(id, opts = {}) {
+  return api(`/v2/ops/announcements/${seg(id)}`, {
     method: "DELETE",
     signal: opts.signal,
   });

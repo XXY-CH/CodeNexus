@@ -25,6 +25,9 @@ enum Mode {
 struct Images {
     python: String,
     cpp: Option<String>,
+    java: Option<String>,
+    rust: Option<String>,
+    go: Option<String>,
 }
 
 fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Claim) -> Result<()> {
@@ -39,11 +42,11 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
     let mut fault = JudgeFault::Unspecified;
     let mut aborted = false;
     let mut compile_diagnostic = None;
-    let program = if claim.language == Language::Cpp {
+    let program = if claim.language != Language::Python3 {
         if !store.renew(claim, LEASE_SECONDS)? {
             return Ok(());
         }
-        match runner::compile_cpp_with_diagnostic(image, &claim.source) {
+        match runner::compile_for_language_with_diagnostic(image, claim.language, &claim.source) {
             Ok(Ok(program)) => Some(program),
             Ok(Err((result, diagnostic))) => {
                 aborted = true;
@@ -92,7 +95,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
                 return Ok(());
             };
             let learner = match &program {
-                Some(binary) => runner::LearnerProgram::Cpp(binary),
+                Some(compiled) => compiled.as_learner(),
                 None => runner::LearnerProgram::Python(&claim.source),
             };
             let checker = claim
@@ -159,7 +162,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
     let diagnostic = if details.verdict == RunResult::CompilationError {
         if compile_diagnostic.is_some() {
             compile_diagnostic
-        } else if claim.language == Language::Cpp {
+        } else if claim.language != Language::Python3 {
             None
         } else {
             if !store.renew(claim, LEASE_SECONDS)? {
@@ -181,21 +184,30 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
 }
 
 fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBool) -> Result<()> {
-    let mut prefer_cpp = false;
+    let mut start_idx: usize = 0;
     let mut idle_delay = MIN_IDLE_DELAY;
+    let mut active_queues: Vec<(Language, &str)> = vec![(Language::Python3, images.python.as_str())];
+    if let Some(img) = images.cpp.as_deref() {
+        active_queues.push((Language::Cpp, img));
+    }
+    if let Some(img) = images.java.as_deref() {
+        active_queues.push((Language::Java, img));
+    }
+    if let Some(img) = images.rust.as_deref() {
+        active_queues.push((Language::Rust, img));
+    }
+    if let Some(img) = images.go.as_deref() {
+        active_queues.push((Language::Go, img));
+    }
+    let queue_len = active_queues.len();
     while !stop.load(Ordering::Relaxed) {
-        let python = (Language::Python3, images.python.as_str());
-        let cpp = images.cpp.as_deref().map(|image| (Language::Cpp, image));
-        let queues = if prefer_cpp {
-            [cpp, Some(python)]
-        } else {
-            [Some(python), cpp]
-        };
         let mut processed = false;
-        for (language, image) in queues.into_iter().flatten() {
+        for offset in 0..queue_len {
+            let idx = (start_idx + offset) % queue_len;
+            let (language, image) = active_queues[idx];
             if let Some(claim) = store.claim_for(language, LEASE_SECONDS)? {
                 judge_claim(&mut store, image, &images.python, &claim)?;
-                prefer_cpp = language == Language::Python3;
+                start_idx = (idx + 1) % queue_len;
                 processed = true;
                 idle_delay = MIN_IDLE_DELAY;
                 break;
@@ -244,9 +256,28 @@ fn main() -> Result<()> {
         Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(error.into()),
     };
+    let optional_image = |var: &str| -> Result<Option<String>> {
+        match env::var(var) {
+            Ok(image) if !image.trim().is_empty() => {
+                runner::validate_docker_image(&image)?;
+                Ok(Some(image))
+            }
+            Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let java = optional_image("CODENEXUS_JAVA_IMAGE")?;
+    let rust = optional_image("CODENEXUS_RUST_IMAGE")?;
+    let go = optional_image("CODENEXUS_GO_IMAGE")?;
     let python = env::var("CODENEXUS_PYTHON_IMAGE")?;
     runner::validate_docker_image(&python)?;
-    let images = Images { python, cpp };
+    let images = Images {
+        python,
+        cpp,
+        java,
+        rust,
+        go,
+    };
     let mut first = Store::connect(&url)?;
     first.init()?;
     if mode == Mode::CheckLanguages {

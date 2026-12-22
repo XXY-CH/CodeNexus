@@ -31,6 +31,7 @@ import {
   renderSubmissionsFeedView,
   renderAuthView,
   renderProfileView,
+  renderPublicUserView,
 } from "./views-public.js";
 import {
   renderContestsView,
@@ -68,6 +69,7 @@ const VALID_VIEWS = [
   "contest-room",
   "leaderboard",
   "profile",
+  "user",
   "classroom",
   "create-assignment",
   "create-contest",
@@ -122,6 +124,11 @@ const state = {
     entries: ["practice"],
     languages: ["python3", "cpp"],
     profile: null,
+    myActivity: [],
+    publicUser: null,
+    publicUserLoading: false,
+    publicUserError: null,
+    announcements: [],
     problems: [],
     problemsNext: null,
     problemsLoading: false,
@@ -193,6 +200,11 @@ const state = {
     contestDetail: null,
     contestProblems: [],
     contestScoreboard: null,
+    virtualContest: null,
+    virtualBusy: false,
+    plagiarismReport: null,
+    plagiarismLoading: false,
+    plagiarismError: null,
     contestInvitations: [],
     invitationsLoading: false,
     invitationsError: null,
@@ -220,6 +232,19 @@ const state = {
   // View UI state (clean empty defaults — no fake demo prefills)
   analysisQuestionIdx: 0,
   profileTab: "overview",
+  publicUserId: "",
+  dismissedAnnIds: new Set(),
+  plagProblemId: "",
+  plagMinCoverage: 0.65,
+  plagSelectedIdx: 0,
+  pwForm: {
+    current: "",
+    next: "",
+    confirm: "",
+    busy: false,
+    error: null,
+    notice: "",
+  },
   apiKeyForm: {
     name: "",
     expiresInDays: "30",
@@ -344,6 +369,19 @@ const state = {
     corrBusy: false,
     corrRes: null,
     corrError: null,
+    accounts: [],
+    accountsQuery: "",
+    accountsLoading: false,
+    accountsError: null,
+    accountsNotice: "",
+    resetTargetId: "",
+    announcements: [],
+    annTitle: "",
+    annBody: "",
+    annSeverity: "info",
+    annBusy: false,
+    annError: null,
+    annNotice: "",
   },
 
   // Filters
@@ -462,8 +500,11 @@ function readUrlState() {
     }
     state.activeContestId = nextContest;
   }
-  if (["problems", "scoreboard", "submissions", "clarifications", "invitations"].includes(params.get("ctab"))) {
+  if (["problems", "scoreboard", "submissions", "clarifications", "invitations", "plagiarism"].includes(params.get("ctab"))) {
     state.contestTab = params.get("ctab");
+  }
+  if (params.get("id") && state.view === "user") {
+    state.publicUserId = params.get("id");
   }
   if (params.get("class")) state.classroomId = params.get("class");
   if (["grading", "analytics", "roster"].includes(params.get("tab"))) {
@@ -479,6 +520,7 @@ function writeUrlState() {
   const params = new URLSearchParams();
   params.set("view", state.view);
   if (state.view === "ide" && state.problemId) params.set("problem", state.problemId);
+  if (state.view === "user" && state.publicUserId) params.set("id", state.publicUserId);
   if (state.view === "contest-room" && state.activeContestId) {
     params.set("contest", state.activeContestId);
     params.set("ctab", state.contestTab);
@@ -549,7 +591,8 @@ function formatApiErr(err) {
 }
 
 function toEditorLang(lang) {
-  return lang === "cpp" ? "cpp" : "python";
+  if (lang === "cpp" || lang === "java" || lang === "rust" || lang === "go") return lang;
+  return "python";
 }
 
 function toApiLang(lang) {
@@ -582,6 +625,8 @@ function normalizeLiveProblemSummary(p) {
     difficulty: DIFFICULTIES[p.difficulty] ? p.difficulty : "unrated",
     tags: Array.isArray(p.tags) ? p.tags : [],
     status,
+    submissionCount: Number(p.submission_count ?? 0),
+    acceptedCount: Number(p.accepted_count ?? 0),
     timeLimitMs: p.limits?.time_ms ?? 1000,
     memoryLimitMb: p.limits?.memory_mib ?? 256,
     rawStatement: rawStatement || "暂无题面说明。",
@@ -597,6 +642,9 @@ function normalizeLiveProblemSummary(p) {
       : [],
     starterPython: "# 在此编写 Python 3 代码\n",
     starterCpp: "#include <iostream>\nusing namespace std;\n\nint main() {\n    ios::sync_with_stdio(false);\n    cin.tie(nullptr);\n    return 0;\n}\n",
+    starterJava: "import java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n    }\n}\n",
+    starterRust: "use std::io::{self, Read};\n\nfn main() {\n    let mut input = String::new();\n    io::stdin().read_to_string(&mut input).unwrap();\n}\n",
+    starterGo: "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tin := bufio.NewReader(os.Stdin)\n\t_ = in\n\t_ = fmt.Println\n}\n",
   };
 }
 
@@ -799,12 +847,21 @@ function getKnownTags() {
   return Array.from(set);
 }
 
+function getStarterFor(problem, editorLang) {
+  if (!problem) return "";
+  if (editorLang === "cpp") return problem.starterCpp || "";
+  if (editorLang === "java") return problem.starterJava || "";
+  if (editorLang === "rust") return problem.starterRust || "";
+  if (editorLang === "go") return problem.starterGo || "";
+  return tr(problem.starterPython || "");
+}
+
 function getCodeFor(problem, lang) {
   if (!problem) return "";
   const editorLang = toEditorLang(lang);
   const key = `${problem.id}:${editorLang}`;
   if (state.codeDrafts[key] !== undefined) return state.codeDrafts[key];
-  return editorLang === "python" ? tr(problem.starterPython || "") : (problem.starterCpp || "");
+  return getStarterFor(problem, editorLang);
 }
 
 function getIdeViewModel() {
@@ -870,6 +927,14 @@ function clearLiveUserCaches() {
   destroyIdeEditor();
 
   state.live.profile = null;
+  state.live.myActivity = [];
+  state.live.virtualContest = null;
+  state.live.plagiarismReport = null;
+  state.live.plagiarismError = null;
+  state.pwForm = { current: "", next: "", confirm: "", busy: false, error: null, notice: "" };
+  state.ops.accounts = [];
+  state.ops.announcements = [];
+  state.ops.resetTargetId = "";
   state.live.submissions = [];
   state.live.submissionsNext = null;
   state.live.favorites = [];
@@ -957,6 +1022,11 @@ async function hydrateLiveInitialData() {
             state.language = toEditorLang(res.languages[0]);
           }
         }
+      })
+      .catch(() => {}),
+    API.listActiveAnnouncements()
+      .then((res) => {
+        state.live.announcements = res?.announcements || [];
       })
       .catch(() => {}),
     loadLiveProblems({ append: false, silent: true }),
@@ -1219,11 +1289,13 @@ async function loadLiveContestRoom(contestId = state.activeContestId) {
     const detailRaw = await API.getContest(contestId);
     const detail = normalizeLiveContest(detailRaw);
     const canListProblems = Boolean(detail.isRegistered || detail.isOrganizer || detail.status === "ended");
-    const [rulesRes, probsRes, sbRes, clarRes] = await Promise.all([
+    const fetchVirtual = detail.status === "ended" && state.live.viewer?.role === "student";
+    const [rulesRes, probsRes, sbRes, clarRes, virtRes] = await Promise.all([
       API.getContestRules(contestId).catch(() => null),
       canListProblems ? API.listContestProblems(contestId).catch(() => ({ problems: [] })) : Promise.resolve({ problems: [] }),
       API.getContestScoreboard(contestId).catch(() => null),
       API.listContestClarifications(contestId).catch(() => ({ clarifications: [] })),
+      fetchVirtual ? API.getVirtualContest(contestId).catch(() => null) : Promise.resolve(null),
     ]);
     if (rulesRes) {
       detail.format = rulesRes.format || detail.format;
@@ -1238,6 +1310,9 @@ async function loadLiveContestRoom(contestId = state.activeContestId) {
     }));
     state.live.contestScoreboard = sbRes;
     state.live.contestClarifications = clarRes?.clarifications || [];
+    state.live.virtualContest = virtRes?.session ?? virtRes?.virtual ?? null;
+    state.live.plagiarismReport = null;
+    state.live.plagiarismError = null;
     if (detail.isOrganizer) {
       state.live.invitationsLoading = true;
       state.live.invitationsError = null;
@@ -1546,6 +1621,52 @@ async function loadMoreSubmissions() {
   }
 }
 
+async function loadLiveOpsAccounts({ silent = false } = {}) {
+  if (!state.live.backendOnline || state.live.viewer?.role !== "teacher") return;
+  state.ops.accountsLoading = true;
+  state.ops.accountsError = null;
+  if (!silent) render();
+  try {
+    const res = await API.listOpsAccounts({ q: state.ops.accountsQuery.trim() || undefined, limit: 50 });
+    state.ops.accounts = res?.accounts || [];
+  } catch (err) {
+    if (!(err instanceof API.ApiError && err.status === 403)) {
+      state.ops.accountsError = formatApiErr(err);
+    }
+    state.ops.accounts = [];
+  } finally {
+    state.ops.accountsLoading = false;
+    if (!silent) render();
+  }
+}
+
+async function loadLiveOpsAnnouncements({ silent = false } = {}) {
+  if (!state.live.backendOnline || state.live.viewer?.role !== "teacher") return;
+  try {
+    const res = await API.listOpsAnnouncements();
+    state.ops.announcements = res?.announcements || [];
+  } catch {
+    state.ops.announcements = [];
+  }
+  if (!silent) render();
+}
+
+async function loadLivePublicUser(userId = state.publicUserId) {
+  if (!state.live.backendOnline || !userId) return;
+  state.live.publicUserLoading = true;
+  state.live.publicUserError = null;
+  state.live.publicUser = null;
+  render();
+  try {
+    state.live.publicUser = await API.getPublicUserProfile(userId);
+  } catch (err) {
+    state.live.publicUserError = formatApiErr(err);
+  } finally {
+    state.live.publicUserLoading = false;
+    render();
+  }
+}
+
 async function loadLiveOpsHealth({ silent = false } = {}) {
   if (!state.live.backendOnline) return;
   state.ops.healthError = null;
@@ -1553,7 +1674,11 @@ async function loadLiveOpsHealth({ silent = false } = {}) {
     await API.checkHealth();
     state.ops.health = { ok: true };
     if (state.live.viewer?.role === "teacher") {
-      const qs = await API.getOpsStatus(state.ops.schoolId.trim() || undefined).catch(() => null);
+      const [qs] = await Promise.all([
+        API.getOpsStatus(state.ops.schoolId.trim() || undefined).catch(() => null),
+        loadLiveOpsAccounts({ silent: true }),
+        loadLiveOpsAnnouncements({ silent: true }),
+      ]);
       if (qs) state.ops.queueStatus = qs;
     }
   } catch (err) {
@@ -1651,16 +1776,20 @@ async function loadLiveDataForCurrentView() {
     render();
   } else if (state.view === "ops") {
     await loadLiveOpsHealth();
+  } else if (state.view === "user") {
+    await loadLivePublicUser(state.publicUserId);
   } else if (state.view === "profile" && state.live.viewer) {
-    const [prof, subs, favs, pref, myContest] = await Promise.all([
+    const [prof, subs, favs, pref, myContest, act] = await Promise.all([
       API.getMyProfile().catch(() => null),
       API.listMySubmissions({ limit: 25 }).catch(() => null),
       API.listFavorites({ limit: 100 }).catch(() => null),
       API.getRankingPreferences().catch(() => null),
       API.getMyContestRating().catch(() => null),
+      API.getMyActivity().catch(() => null),
     ]);
     if (prof) state.live.profile = prof;
     if (myContest) state.live.myContestRating = myContest;
+    if (act) state.live.myActivity = act.days || [];
     if (subs) {
       state.live.submissions = (subs.entries || []).map(normalizeLiveSubmission);
       state.live.submissionsNext = subs.next ?? null;
@@ -2333,7 +2462,7 @@ function mountOrSyncIdeEditor() {
         const eLang = toEditorLang(state.language);
         delete state.codeDrafts[`${curProb.id}:${eLang}`];
         state.live.pendingSubmit = null;
-        return eLang === "python" ? (curProb.starterPython || "") : (curProb.starterCpp || "");
+        return getStarterFor(curProb, eLang);
       },
     });
     ideMountedKey = nextKey;
@@ -2818,8 +2947,40 @@ function copySampleText(btn, which) {
   copyTextSafe(text).then(markCopied).catch(markCopied);
 }
 
+function renderSiteAnnouncements() {
+  const el = document.getElementById("site-announcements");
+  if (!el) return;
+  const visible = (state.live.announcements || []).filter((a) => a.active && !state.dismissedAnnIds.has(a.id));
+  if (visible.length === 0) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  el.hidden = false;
+  el.innerHTML = visible
+    .map((a) => {
+      const cls = a.severity === "warning"
+        ? "site-ann site-ann--warning"
+        : a.severity === "maintenance"
+        ? "site-ann site-ann--maintenance"
+        : "site-ann";
+      return `
+        <div class="${cls}" role="status">
+          <div class="site-ann__content">
+            <span class="site-ann__title">${escapeHtml(a.title)}</span>
+            <span class="site-ann__body">${escapeHtml(a.body)}</span>
+          </div>
+          <button class="btn btn--quiet btn--sm" type="button" data-dismiss-ann="${a.id}" aria-label="关闭公告">✕</button>
+        </div>
+      `;
+    })
+    .join("");
+  translateDomTree(el);
+}
+
 // ─── Master Shell Render ─────────────────────────────────────────────────
 function render() {
+  renderSiteAnnouncements();
   const viewer = getViewer();
   const lvl = resolveUserLevel(viewer.practiceScore);
   const probCount = getCatalogTotal();
@@ -2954,6 +3115,7 @@ function render() {
     "contest-room": state.activeContestId ? `竞赛 / ${state.activeContestId}` : "竞赛",
     leaderboard: "排名",
     profile: "个人主页",
+    user: state.publicUserId ? `选手 / ${state.publicUserId}` : "选手主页",
     classroom: viewer.isTeacher ? "班级作业" : "我的作业",
     "create-assignment": "新建作业",
     "create-contest": "新建比赛",
@@ -2997,6 +3159,7 @@ function render() {
     else if (state.view === "contest-room") mainEl.innerHTML = renderContestRoomView(state, viewCtx);
     else if (state.view === "leaderboard") mainEl.innerHTML = renderLeaderboardView(state, viewCtx);
     else if (state.view === "profile") mainEl.innerHTML = renderProfileView(state, viewCtx);
+    else if (state.view === "user") mainEl.innerHTML = renderPublicUserView(state, viewCtx);
     else if (state.view === "classroom") mainEl.innerHTML = renderClassroomView(state, viewCtx);
     else if (state.view === "create-assignment") mainEl.innerHTML = renderCreateAssignmentView(state, viewCtx);
     else if (state.view === "create-contest") mainEl.innerHTML = renderCreateContestView(state, viewCtx);
@@ -3115,6 +3278,91 @@ document.addEventListener("click", (e) => {
     syncSidebarForView();
     render();
     loadLiveRankings({ append: false });
+    return;
+  }
+
+  const openUserBtn = e.target.closest("[data-open-user]");
+  if (openUserBtn) {
+    const uid = openUserBtn.dataset.openUser;
+    if (uid) {
+      state.publicUserId = uid;
+      state.view = "user";
+      state.mobileMenuOpen = false;
+      syncSidebarForView();
+      render();
+      loadLivePublicUser(uid);
+    }
+    return;
+  }
+
+  const dismissAnnBtn = e.target.closest("[data-dismiss-ann]");
+  if (dismissAnnBtn) {
+    state.dismissedAnnIds.add(Number(dismissAnnBtn.dataset.dismissAnn));
+    renderSiteAnnouncements();
+    return;
+  }
+
+  const plagPairBtn = e.target.closest("[data-plag-pair-idx]");
+  if (plagPairBtn) {
+    state.plagSelectedIdx = Number(plagPairBtn.dataset.plagPairIdx) || 0;
+    render();
+    return;
+  }
+
+  const deactAnnBtn = e.target.closest("[data-deactivate-ann]");
+  if (deactAnnBtn) {
+    const annId = Number(deactAnnBtn.dataset.deactivateAnn);
+    state.ops.annError = null;
+    state.ops.annNotice = "";
+    API.deactivateOpsAnnouncement(annId)
+      .then(() => {
+        state.ops.annNotice = "公告已下线。";
+        return Promise.all([
+          loadLiveOpsAnnouncements({ silent: true }),
+          API.listActiveAnnouncements().then((r) => { state.live.announcements = r?.announcements || []; }).catch(() => {}),
+        ]);
+      })
+      .catch((err) => { state.ops.annError = formatApiErr(err); })
+      .finally(() => render());
+    return;
+  }
+
+  const opsToggleRoleBtn = e.target.closest("[data-ops-toggle-role]");
+  if (opsToggleRoleBtn) {
+    const aid = opsToggleRoleBtn.dataset.opsToggleRole;
+    const nextRole = opsToggleRoleBtn.dataset.nextRole;
+    state.ops.accountsError = null;
+    state.ops.accountsNotice = "";
+    API.updateOpsAccount(aid, { role: nextRole })
+      .then(() => {
+        state.ops.accountsNotice = `已将账号 ${aid} 的角色调整为${nextRole === "teacher" ? "教师" : "学生"}。`;
+        return loadLiveOpsAccounts({ silent: true });
+      })
+      .catch((err) => { state.ops.accountsError = formatApiErr(err); })
+      .finally(() => render());
+    return;
+  }
+
+  const opsToggleEnabledBtn = e.target.closest("[data-ops-toggle-enabled]");
+  if (opsToggleEnabledBtn) {
+    const aid = opsToggleEnabledBtn.dataset.opsToggleEnabled;
+    const nextEnabled = opsToggleEnabledBtn.dataset.nextEnabled === "1";
+    state.ops.accountsError = null;
+    state.ops.accountsNotice = "";
+    API.updateOpsAccount(aid, { enabled: nextEnabled })
+      .then(() => {
+        state.ops.accountsNotice = `已${nextEnabled ? "启用" : "禁用"}账号 ${aid}。`;
+        return loadLiveOpsAccounts({ silent: true });
+      })
+      .catch((err) => { state.ops.accountsError = formatApiErr(err); })
+      .finally(() => render());
+    return;
+  }
+
+  const opsOpenResetBtn = e.target.closest("[data-ops-open-reset]");
+  if (opsOpenResetBtn) {
+    state.ops.resetTargetId = opsOpenResetBtn.dataset.opsOpenReset || "";
+    render();
     return;
   }
 
@@ -4360,6 +4608,68 @@ document.addEventListener("click", (e) => {
       })
       .catch((err) => { f.error = formatApiErr(err).message; })
       .finally(() => render());
+  } else if (act === "print-statement") {
+    window.print();
+  } else if (act === "upload-ide-code") {
+    document.getElementById("ide-code-file")?.click();
+  } else if (act === "download-ide-code") {
+    const problem = getProblem(state.problemId);
+    if (!problem) return;
+    const eLang = toEditorLang(state.language);
+    const extMap = { python: "py", cpp: "cpp", java: "java", rust: "rs", go: "go" };
+    const code = ideEditor ? ideEditor.getValue() : getCodeFor(problem, eLang);
+    const blob = new Blob([code], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${problem.id}.${extMap[eLang] || "txt"}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } else if (act === "start-virtual-contest") {
+    const cid = actionEl.dataset.contestId || state.activeContestId;
+    if (!cid || state.live.virtualBusy) return;
+    state.live.virtualBusy = true;
+    state.live.contestRoomError = null;
+    state.live.contestRoomNotice = "";
+    render();
+    API.startVirtualContest(cid)
+      .then((res) => {
+        state.live.virtualContest = res?.session ?? res?.virtual ?? null;
+        state.live.contestRoomNotice = "已开启个人虚拟参赛计时，可在「赛题」中正常提交并查看模拟排名。";
+      })
+      .catch((err) => { state.live.contestRoomError = formatApiErr(err); })
+      .finally(() => {
+        state.live.virtualBusy = false;
+        render();
+      });
+  } else if (act === "scan-plagiarism") {
+    const scopeKind = actionEl.dataset.plagScope;
+    const pid = actionEl.dataset.plagProblem || state.plagProblemId;
+    if (!pid || state.live.plagiarismLoading) return;
+    const payload = {
+      scope: scopeKind,
+      problem_id: pid,
+      min_coverage: Number(state.plagMinCoverage) || 0.65,
+    };
+    if (scopeKind === "assignment") {
+      payload.class_id = actionEl.dataset.plagClass;
+      payload.assignment_id = actionEl.dataset.plagAssignment;
+    } else if (scopeKind === "contest") {
+      payload.contest_id = actionEl.dataset.plagContest;
+    }
+    state.live.plagiarismLoading = true;
+    state.live.plagiarismError = null;
+    state.plagSelectedIdx = 0;
+    render();
+    API.scanStudentPlagiarism(payload)
+      .then((res) => { state.live.plagiarismReport = res; })
+      .catch((err) => { state.live.plagiarismError = formatApiErr(err); })
+      .finally(() => {
+        state.live.plagiarismLoading = false;
+        render();
+      });
   } else if (act === "ops-check-health") {
     loadLiveOpsHealth();
   } else if (act === "ops-rejudge") {
@@ -4529,6 +4839,12 @@ document.addEventListener("input", (e) => {
   else if (id === "disc-title") state.discussionForm.title = e.target.value;
   else if (id === "disc-body") state.discussionForm.body = e.target.value;
   else if (id === "clar-question") state.clarForm.question = e.target.value;
+  else if (id === "pw-current") state.pwForm.current = e.target.value;
+  else if (id === "pw-new") state.pwForm.next = e.target.value;
+  else if (id === "pw-confirm") state.pwForm.confirm = e.target.value;
+  else if (id === "ops-ann-title") state.ops.annTitle = e.target.value;
+  else if (id === "ops-ann-body") state.ops.annBody = e.target.value;
+  else if (id === "ops-accounts-q") state.ops.accountsQuery = e.target.value;
   else if (id === "import-md-input") state.problemImport.mdText = e.target.value;
   else if (e.target.dataset.importPid !== undefined) {
     const found = state.problemImport.queue.find((q) => q.uid === e.target.dataset.importPid);
@@ -4556,6 +4872,37 @@ document.addEventListener("change", (e) => {
     render();
     return;
   }
+  if (id === "ide-code-file") {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    const problem = getProblem(state.problemId);
+    if (!file || !problem) return;
+    if (file.size > 256 * 1024) {
+      state.live.problemError = { message: "代码文件超过 256 KB 上限。", requestId: null };
+      render();
+      return;
+    }
+    const ext = (file.name.split(".").pop() || "").toLowerCase();
+    const extLang = { py: "python3", cpp: "cpp", cc: "cpp", cxx: "cpp", c: "cpp", java: "java", rs: "rust", go: "go" }[ext];
+    if (extLang && state.live.languages.includes(extLang)) {
+      state.language = toEditorLang(extLang);
+    }
+    file.text().then((content) => {
+      const eLang = toEditorLang(state.language);
+      state.codeDrafts[`${problem.id}:${eLang}`] = content;
+      state.live.pendingSubmit = null;
+      if (ideEditor) {
+        ideEditor.setLanguage(eLang);
+        ideEditor.setValue(content);
+        ideMountedKey = `${problem.id}:${eLang}`;
+      }
+      render();
+    });
+    return;
+  }
+  if (id === "plag-problem-select") { state.plagProblemId = e.target.value; render(); return; }
+  if (id === "plag-threshold-select") { state.plagMinCoverage = Number(e.target.value) || 0.65; return; }
+  if (id === "ops-ann-severity") { state.ops.annSeverity = e.target.value; return; }
   if (id === "ide-sample-select") {
     state.live.selectedSampleId = e.target.value;
     if (e.target.value === "__custom__") {
@@ -5152,6 +5499,106 @@ document.addEventListener("submit", async (e) => {
       if (res) state.live.contestClarifications = res.clarifications || [];
     } catch (err) {
       state.live.contestRoomError = formatApiErr(err);
+    }
+    render();
+    return;
+  }
+
+  if (e.target.id === "form-change-password") {
+    e.preventDefault();
+    const f = state.pwForm;
+    f.error = null;
+    f.notice = "";
+    if (!f.current || !f.next) {
+      f.error = { message: "请填写当前密码与新密码。", requestId: null };
+      render();
+      return;
+    }
+    if (f.next.length < 8) {
+      f.error = { message: "新密码长度至少为 8 位。", requestId: null };
+      render();
+      return;
+    }
+    if (f.next !== f.confirm) {
+      f.error = { message: "两次输入的新密码不一致。", requestId: null };
+      render();
+      return;
+    }
+    f.busy = true;
+    render();
+    try {
+      await API.changeMyPassword(f.current, f.next);
+      f.current = "";
+      f.next = "";
+      f.confirm = "";
+      f.notice = "密码已更新，其他设备上的历史登录会话已失效。";
+    } catch (err) {
+      f.error = formatApiErr(err);
+    } finally {
+      f.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-ops-announcement") {
+    e.preventDefault();
+    const ops = state.ops;
+    ops.annError = null;
+    ops.annNotice = "";
+    if (!ops.annTitle.trim() || !ops.annBody.trim()) {
+      ops.annError = { message: "请填写公告标题与正文。", requestId: null };
+      render();
+      return;
+    }
+    ops.annBusy = true;
+    render();
+    try {
+      await API.createOpsAnnouncement({
+        title: ops.annTitle.trim(),
+        body: ops.annBody.trim(),
+        severity: ops.annSeverity || "info",
+      });
+      ops.annTitle = "";
+      ops.annBody = "";
+      ops.annNotice = "全站公告已发布。";
+      await Promise.all([
+        loadLiveOpsAnnouncements({ silent: true }),
+        API.listActiveAnnouncements().then((r) => { state.live.announcements = r?.announcements || []; }).catch(() => {}),
+      ]);
+    } catch (err) {
+      ops.annError = formatApiErr(err);
+    } finally {
+      ops.annBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-ops-accounts-search") {
+    e.preventDefault();
+    loadLiveOpsAccounts();
+    return;
+  }
+
+  if (e.target.dataset.opsResetForm) {
+    e.preventDefault();
+    const aid = e.target.dataset.opsResetForm;
+    const newPw = e.target.querySelector('input[name="new_password"]')?.value || "";
+    state.ops.accountsError = null;
+    state.ops.accountsNotice = "";
+    if (newPw.length < 8) {
+      state.ops.accountsError = { message: "新密码长度至少为 8 位。", requestId: null };
+      render();
+      return;
+    }
+    try {
+      await API.updateOpsAccount(aid, { reset_password: newPw });
+      state.ops.resetTargetId = "";
+      state.ops.accountsNotice = `已重置账号 ${aid} 的密码，原有会话已失效。`;
+      await loadLiveOpsAccounts({ silent: true });
+    } catch (err) {
+      state.ops.accountsError = formatApiErr(err);
     }
     render();
     return;

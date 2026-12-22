@@ -23,6 +23,21 @@ pub enum Registration {
     Invalid,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum PasswordChangeError {
+    InvalidPassword,
+    WrongCurrentPassword,
+    NotFound,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ManagedAccount {
+    pub id: String,
+    pub role: String,
+    pub enabled: bool,
+    pub active_sessions: i64,
+}
+
 /// A bearer credential returned once to the service for delivery to its caller.
 pub struct Session {
     pub principal: Principal,
@@ -347,6 +362,186 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Self-service password change. Verifies the current password, updates the Argon2id hash,
+    /// and revokes all other sessions for this account while preserving the active caller session.
+    pub fn change_own_password(
+        &mut self,
+        principal: &Principal,
+        current_token: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<std::result::Result<(), PasswordChangeError>> {
+        if current_password.is_empty()
+            || current_password.len() > MAX_PASSWORD_BYTES
+            || new_password.len() < 8
+            || new_password.len() > MAX_PASSWORD_BYTES
+        {
+            return Ok(Err(PasswordChangeError::InvalidPassword));
+        }
+        let Some(row) = self.client.query_opt(
+            "SELECT role, enabled, password_hash FROM public.codenexus_v2_accounts WHERE id = $1",
+            &[&principal.id()],
+        )?
+        else {
+            return Ok(Err(PasswordChangeError::NotFound));
+        };
+        let account = AccountRecord {
+            id: principal.id(),
+            role: row.get(0),
+            enabled: row.get(1),
+            password_hash: row.get(2),
+        };
+        if login(&account, current_password).is_err() {
+            return Ok(Err(PasswordChangeError::WrongCurrentPassword));
+        }
+        let new_hash = hash_password(new_password)?;
+        let current_digest = digest_pair(current_token).map(|(p, _)| p.to_vec());
+        let mut tx = self.client.transaction()?;
+        tx.execute(
+            "UPDATE public.codenexus_v2_accounts SET password_hash = $2 WHERE id = $1",
+            &[&principal.id(), &new_hash],
+        )?;
+        match current_digest {
+            Some(digest) => {
+                tx.execute(
+                    "DELETE FROM public.codenexus_v2_sessions WHERE account_id = $1 AND token_digest <> $2",
+                    &[&principal.id(), &digest.as_slice()],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM public.codenexus_v2_sessions WHERE account_id = $1",
+                    &[&principal.id()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Ok(()))
+    }
+
+    /// Site-operator account directory (never returns password hashes).
+    pub fn list_managed_accounts(
+        &mut self,
+        operator: &Principal,
+        query: Option<&str>,
+        limit: u16,
+    ) -> Result<Vec<ManagedAccount>> {
+        if operator.role() != Role::Teacher {
+            return Err(super::operations::OperationError::Forbidden.into());
+        }
+        let limit = i64::from(limit.clamp(1, 100));
+        let q = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains('\0'));
+        let mut tx = self.client.transaction()?;
+        let ok = tx
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                &[&operator.id()],
+            )?
+            .is_some();
+        if !ok {
+            return Err(super::operations::OperationError::Forbidden.into());
+        }
+        let rows = tx.query(
+            "SELECT a.id, a.role, a.enabled,
+                    (SELECT count(*) FROM public.codenexus_v2_sessions s
+                     WHERE s.account_id = a.id AND s.expires_at > statement_timestamp())
+             FROM public.codenexus_v2_accounts a
+             WHERE ($1::text IS NULL OR strpos(lower(a.id), lower($1)) > 0)
+             ORDER BY a.role DESC, a.id COLLATE \"C\"
+             LIMIT $2",
+            &[&q, &limit],
+        )?;
+        tx.commit()?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ManagedAccount {
+                id: r.get(0),
+                role: r.get(1),
+                enabled: r.get(2),
+                active_sessions: r.get(3),
+            })
+            .collect())
+    }
+
+    /// Site-operator account management: toggle enabled, switch role, or reset password.
+    pub fn update_managed_account(
+        &mut self,
+        operator: &Principal,
+        target_id: &str,
+        enabled: Option<bool>,
+        role: Option<Role>,
+        reset_password: Option<&str>,
+    ) -> Result<ManagedAccount> {
+        use super::operations::OperationError;
+        if operator.role() != Role::Teacher {
+            return Err(OperationError::Forbidden.into());
+        }
+        let target_id = target_id.trim();
+        if target_id.is_empty() || target_id.len() > 256 || target_id.contains('\0') {
+            return Err(OperationError::InvalidInput("invalid_account_id").into());
+        }
+        if target_id == operator.id() && (enabled == Some(false) || role == Some(Role::Student)) {
+            return Err(OperationError::InvalidInput("cannot_modify_self").into());
+        }
+        let new_hash = match reset_password {
+            Some(pw) => {
+                if pw.len() < 8 || pw.len() > MAX_PASSWORD_BYTES {
+                    return Err(OperationError::InvalidInput("invalid_password").into());
+                }
+                Some(hash_password(pw)?)
+            }
+            None => None,
+        };
+        let role_str = role.map(|r| match r {
+            Role::Teacher => "teacher",
+            Role::Student => "student",
+        });
+        let mut tx = self.client.transaction()?;
+        let ok = tx
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                &[&operator.id()],
+            )?
+            .is_some();
+        if !ok {
+            return Err(OperationError::Forbidden.into());
+        }
+        let Some(row) = tx.query_opt(
+            "UPDATE public.codenexus_v2_accounts
+             SET enabled = COALESCE($2, enabled),
+                 role = COALESCE($3, role),
+                 password_hash = COALESCE($4, password_hash)
+             WHERE id = $1
+             RETURNING id, role, enabled",
+            &[&target_id, &enabled, &role_str, &new_hash],
+        )?
+        else {
+            return Err(OperationError::NotFound.into());
+        };
+        let updated_enabled: bool = row.get(2);
+        if !updated_enabled || new_hash.is_some() {
+            tx.execute(
+                "DELETE FROM public.codenexus_v2_sessions WHERE account_id = $1",
+                &[&target_id],
+            )?;
+        }
+        let active_sessions: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM public.codenexus_v2_sessions WHERE account_id = $1 AND expires_at > statement_timestamp()",
+                &[&target_id],
+            )?
+            .get(0);
+        tx.commit()?;
+        Ok(ManagedAccount {
+            id: row.get(0),
+            role: row.get(1),
+            enabled: updated_enabled,
+            active_sessions,
+        })
     }
 
     /// Trusted account recovery. Existing sessions are revoked atomically.

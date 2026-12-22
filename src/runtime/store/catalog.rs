@@ -24,6 +24,8 @@ pub struct CatalogEntry {
     pub difficulty: Difficulty,
     pub color: crate::progression::Color,
     pub tags: Vec<String>,
+    pub submission_count: i64,
+    pub accepted_count: i64,
 }
 
 #[derive(Serialize)]
@@ -43,6 +45,8 @@ pub struct ProblemDetail {
 
 pub(super) fn entry(row: &postgres::Row) -> Result<CatalogEntry> {
     let difficulty: Difficulty = serde_json::from_value(serde_json::Value::String(row.get(3)))?;
+    let submission_count = row.try_get::<_, i64>("submission_count").unwrap_or(0);
+    let accepted_count = row.try_get::<_, i64>("accepted_count").unwrap_or(0);
     Ok(CatalogEntry {
         problem_id: row.get(0),
         revision: row.get(1),
@@ -50,6 +54,8 @@ pub(super) fn entry(row: &postgres::Row) -> Result<CatalogEntry> {
         difficulty,
         color: difficulty.label().1,
         tags: row.get(4),
+        submission_count,
+        accepted_count,
     })
 }
 
@@ -106,7 +112,14 @@ pub(super) fn validate_metadata_for_test(problem: &PublicProblem<'_>, draft: boo
     validate_metadata(problem, draft)
 }
 
-const PUBLIC_PROBLEM_SQL: &str = "SELECT problem_id,revision,title,difficulty,tags,statement,samples,time_limit_ms,memory_limit_mib FROM public.codenexus_v2_visible_catalog JOIN public.codenexus_v2_problem_versions USING(problem_id,revision) WHERE problem_id=$1 OR lower(problem_id)=lower($1) ORDER BY (problem_id=$1) DESC LIMIT 1";
+const PUBLIC_PROBLEM_SQL: &str = "SELECT c.problem_id,c.revision,c.title,c.difficulty,c.tags,
+ c.statement,c.samples,v.time_limit_ms,v.memory_limit_mib,
+ (SELECT count(*) FROM public.codenexus_v2_submissions s WHERE s.problem_id=c.problem_id AND s.class_id IS NULL AND s.contest_id IS NULL) AS submission_count,
+ (SELECT count(*) FROM public.codenexus_v2_submissions s JOIN public.codenexus_v2_all_tasks t ON t.submission_id=s.id WHERE s.problem_id=c.problem_id AND s.class_id IS NULL AND s.contest_id IS NULL AND t.result='\"accepted\"'::jsonb) AS accepted_count
+ FROM public.codenexus_v2_visible_catalog c
+ JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
+ WHERE c.problem_id=$1 OR lower(c.problem_id)=lower($1)
+ ORDER BY (c.problem_id=$1) DESC LIMIT 1";
 
 impl Store {
     /// A trusted publisher explicitly selects the visible revision and its public samples.
