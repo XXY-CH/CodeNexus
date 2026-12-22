@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <style>
+    .bg { fill: #ffffff; stroke: #cbd5e1; }
+    .mark { fill: #111827; }
+    .link { stroke: #0f5da8; }
+    .node { fill: #0f5da8; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #121721; stroke: #232c3b; }
+      .mark { fill: #edf1f7; }
+      .link { stroke: #7cc0fc; }
+      .node { fill: #7cc0fc; }
+    }
+  </style>
+  <rect class="bg" x="4" y="4" width="120" height="120" rx="28" stroke-width="3"/>
+  <g transform="translate(4, 24)">
+    <path class="mark" d="M30 20V30.2L20.2 40L30 49.8V60L11.8 41.8A2.55 2.55 0 0 1 11.8 38.2Z"/>
+    <path class="mark" d="M90 20V30.2L99.8 40L90 49.8V60L108.2 41.8A2.55 2.55 0 0 0 108.2 38.2Z"/>
+    <path class="mark" d="M47 20H57.8L75.6 46.8V26.5H83V60H74.4L53.4 27.4H47A2.6 2.6 0 0 0 44.4 30V50A2.6 2.6 0 0 0 47 52.6H54.5L49.8 60H47A10 10 0 0 1 37 50V30A10 10 0 0 1 47 20Z"/>
+    <path class="link" stroke-width="3.8" stroke-linecap="butt" d="M43 64.5L58.6 43.7M69.4 29.3L79 16.5"/>
+    <circle class="node" cx="43" cy="64.5" r="5.6"/>
+    <circle class="node" cx="79" cy="16.5" r="5.6"/>
+  </g>
+</svg>

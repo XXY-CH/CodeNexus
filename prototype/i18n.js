@@ -1,0 +1,1292 @@
+// CodeNexus V2 i18n (zh-CN / en) — Zero-dependency, Chrome 109+ safe, O(1) lookup
+
+const LOCALE_STORAGE_KEY = "codenexus.locale";
+
+function detectInitialLocale() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const q = (params.get("lang") || "").toLowerCase();
+    if (q === "en" || q.startsWith("en-")) return "en";
+    if (q === "zh" || q.startsWith("zh-")) return "zh-CN";
+  } catch {}
+  try {
+    const saved = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (saved === "en" || saved === "zh-CN") return saved;
+  } catch {}
+  return "zh-CN";
+}
+
+let currentLocale = detectInitialLocale();
+
+export function getLocale() {
+  return currentLocale;
+}
+
+export function isEnglish() {
+  return currentLocale === "en";
+}
+
+export function setLocale(next, persist = true) {
+  const normalized = next === "en" ? "en" : "zh-CN";
+  currentLocale = normalized;
+  if (persist) {
+    try {
+      localStorage.setItem(LOCALE_STORAGE_KEY, normalized);
+    } catch {}
+  }
+  if (typeof document !== "undefined") {
+    document.documentElement.lang = normalized;
+    document.title = normalized === "en" ? "CodeNexus — Online Judge" : "CodeNexus";
+  }
+  return currentLocale;
+}
+
+export function toggleLocale() {
+  return setLocale(currentLocale === "en" ? "zh-CN" : "en", true);
+}
+
+// ─── Exact Phrase Dictionary (zh-CN -> en) ───────────────────────────────
+const ZH_TO_EN = new Map([
+  // Shell, navigation & chrome
+  ["跳至主内容", "Skip to main content"],
+  ["CodeNexus 返回首页", "CodeNexus — Back to Home"],
+  ["CodeNexus 算法训练、在线评测与班级教学平台。", "CodeNexus — Online Judge, competitive programming, and classroom teaching platform."],
+  ["主导航", "Primary navigation"],
+  ["功能分组", "Navigation groups"],
+  ["当前位置", "Breadcrumb"],
+  ["账号菜单", "Account menu"],
+  ["打开导航菜单", "Open navigation menu"],
+  ["打开快速跳转", "Open command palette"],
+  ["快速跳转", "Quick Jump"],
+  ["搜索页面、题号或竞赛…", "Search views, problems, or contests…"],
+  ["搜索页面、题目或竞赛", "Search views, problems, or contests"],
+  ["↑↓ 选择", "↑↓ Select"],
+  ["↵ 打开", "↵ Open"],
+  ["⌘B 切换侧栏", "⌘B Toggle Sidebar"],
+  ["收起侧栏", "Collapse sidebar"],
+  ["收起侧栏 (⌘B)", "Collapse sidebar (⌘B)"],
+  ["展开侧栏", "Expand sidebar"],
+  ["展开侧栏 (⌘B)", "Expand sidebar (⌘B)"],
+  ["切换深色主题", "Switch to dark theme"],
+  ["切换浅色主题", "Switch to light theme"],
+  ["正在连接服务", "Connecting to server"],
+  ["未登录", "Guest"],
+  ["访", "G"],
+  ["登录 / 注册", "Sign in / Register"],
+  ["登录或注册", "Sign in or Register"],
+  ["登录", "Sign in"],
+  ["注册学生", "Register"],
+  ["注册学生账号", "Register student account"],
+  ["注册并登录", "Register & Sign in"],
+  ["退出登录", "Sign out"],
+  ["账号登录", "Sign in"],
+  ["当前账号", "Current account"],
+  ["页面导航", "Navigation"],
+  ["快捷操作", "Quick actions"],
+  ["未找到匹配项", "No matching results"],
+
+  // Sidebar groups & views
+  ["首页", "Home"],
+  ["题库", "Problems"],
+  ["做题", "IDE"],
+  ["评测记录", "Submissions"],
+  ["竞赛", "Contests"],
+  ["排名", "Rankings"],
+  ["个人", "Profile"],
+  ["个人主页", "Profile"],
+  ["班级作业", "Classroom"],
+  ["我的作业", "Assignments"],
+  ["班级教学", "Classroom"],
+  ["新建作业", "New Assignment"],
+  ["新建比赛", "New Contest"],
+  ["出题与版本", "Authoring"],
+  ["出题与版本管理", "Problem Authoring"],
+  ["出题管理", "Authoring"],
+  ["判题运维", "Operations"],
+  ["公开练习", "Practice"],
+  ["教师工作台", "Instructor Studio"],
+  ["任课教师", "Instructor"],
+  ["学生", "Student"],
+
+  // Difficulties & Levels & Contest Tiers
+  ["待评定", "Unrated"],
+  ["入门", "Introductory"],
+  ["基础", "Basic"],
+  ["进阶", "Intermediate"],
+  ["提高", "Advanced"],
+  ["挑战", "Challenge"],
+  ["专精", "Elite"],
+  ["竞赛精英", "Elite"],
+  ["极难", "Extreme"],
+  ["起步", "Starter"],
+  ["勤练", "Practitioner"],
+  ["熟练", "Proficient"],
+  ["能手", "Skilled"],
+  ["资深", "Veteran"],
+  ["大师", "Master"],
+  ["新手", "Newbie"],
+  ["见习", "Pupil"],
+  ["高手", "Specialist"],
+  ["专家", "Expert"],
+  ["候选大师", "Candidate Master"],
+  ["特级大师", "Grandmaster"],
+
+  // Verdicts
+  ["已通过", "Accepted"],
+  ["答案错误", "Wrong Answer"],
+  ["运行超时", "Time Limit"],
+  ["编译错误", "Compile Error"],
+  ["部分通过", "Partial"],
+  ["系统异常", "System Error"],
+  ["排队中", "Queued"],
+  ["排队中…", "Queued…"],
+  ["评测中", "Judging"],
+  ["跳过", "Skipped"],
+  ["未尝试", "Unattempted"],
+  ["尝试中", "Attempted"],
+
+  // Home & Problems
+  ["算法训练与在线评测", "Algorithm Training & Online Judge"],
+  ["公开题库", "Problem Bank"],
+  ["公开题目", "Public Problems"],
+  ["公开练习榜", "Practice Ranking"],
+  ["公开练习榜 Top 5", "Practice Ranking Top 5"],
+  ["近期竞赛", "Recent Contests"],
+  ["按难度浏览", "Browse by Difficulty"],
+  ["开始做题", "Start Solving"],
+  ["浏览题库", "Browse Problems"],
+  ["去刷题", "Solve Problems"],
+  ["完整榜单", "Full Leaderboard"],
+  ["进入竞赛", "View Contests"],
+  ["管理", "Manage"],
+  ["新建题目", "New Problem"],
+  ["题库筛选", "Problem filters"],
+  ["按题号或标题检索", "Search by problem code or title"],
+  ["搜索题号（如 P1001、1001）或标题", "Search code (e.g. P1001, 1001) or title"],
+  ["按难度筛选", "Filter by difficulty"],
+  ["按算法标签筛选", "Filter by tag"],
+  ["按完成状态筛选", "Filter by status"],
+  ["全部", "All"],
+  ["全部难度", "All difficulties"],
+  ["全部标签", "All tags"],
+  ["全部状态", "All statuses"],
+  ["全部题库", "All problems"],
+  ["全部记录", "All records"],
+  ["全部竞赛", "All contests"],
+  ["题库加载中", "Loading problems"],
+  ["正在加载题库…", "Loading problems…"],
+  ["无匹配题目", "No matching problems"],
+  ["暂无公开题目", "No public problems yet"],
+  ["当前暂无已发布的公开题目。", "No public problems have been published yet."],
+  ["服务端尚未发布公开题目。", "No public problems are published on the server yet."],
+  ["请调整关键词或筛选条件。", "Try adjusting your search query or filters."],
+  ["重置筛选", "Reset filters"],
+  ["清空筛选", "Clear filters"],
+  ["加载更多", "Load more"],
+  ["加载中…", "Loading…"],
+  ["题号", "Code"],
+  ["题目", "Problem"],
+  ["题目名称", "Title"],
+  ["题目标题", "Problem Title"],
+  ["难度", "Difficulty"],
+  ["标签", "Tags"],
+  ["状态", "Status"],
+  ["操作", "Action"],
+  ["打开题目", "Open"],
+  ["进入", "Open"],
+  ["查看", "View"],
+  ["详情", "Details"],
+  ["补题", "Upsolve"],
+  ["进入补题", "Upsolve"],
+  ["赛后补题", "Upsolving"],
+  ["进入赛场", "Enter Contest"],
+  ["返回列表", "Back to list"],
+  ["返回公开题库", "Back to Problems"],
+  ["返回赛场", "Back to Contest"],
+  ["返回作业", "Back to Assignment"],
+  ["题库列表", "Problems"],
+  ["竞赛列表", "Contests"],
+
+  // IDE & Editor
+  ["请选择题目", "Select a problem"],
+  ["从公开题库、班级作业或竞赛中打开任意题目即可开始编码。", "Open any problem from the problem bank, assignments, or contests to start coding."],
+  ["题面与提交切换", "Problem & submission tabs"],
+  ["题面与提交记录", "Problem statement & submissions"],
+  ["代码编辑器与评测面板", "Code editor & judge panel"],
+  ["题面", "Statement"],
+  ["提交", "Submit"],
+  ["讨论", "Discuss"],
+  ["思路提示", "Hints"],
+  ["题目描述", "Description"],
+  ["公开样例", "Public Samples"],
+  ["暂无公开样例。", "No public samples available."],
+  ["暂无题面说明。", "No problem statement provided."],
+  ["时限", "Time"],
+  ["内存", "Memory"],
+  ["收藏", "Bookmark"],
+  ["收藏题目", "Bookmark problem"],
+  ["已收藏", "Bookmarked"],
+  ["取消收藏", "Remove bookmark"],
+  ["输入", "Input"],
+  ["期望输出", "Expected Output"],
+  ["实际输出", "Actual Output"],
+  ["差异行", "Diff Line"],
+  ["复制", "Copy"],
+  ["已复制", "Copied"],
+  ["重置", "Reset"],
+  ["源码输入区", "Source code editor"],
+  ["编辑器状态栏", "Editor status bar"],
+  ["4 空格", "4 spaces"],
+  ["1 行", "1 line"],
+  ["选择编程语言", "Select language"],
+  ["选择试跑样例或自定义输入", "Select public sample or custom input"],
+  ["自定义输入", "Custom Input"],
+  ["自定义输入自测", "Custom Stdin Test"],
+  ["自定义自测", "Custom Test"],
+  ["自定义标准输入 (stdin)", "Custom Standard Input (stdin)"],
+  ["在此输入测试数据…", "Enter test input here…"],
+  ["期望输出（可选，留空仅查看实际输出）", "Expected output (optional; leave blank to inspect stdout)"],
+  ["选填，填写后自动逐行比对", "Optional — auto line-by-line diff if provided"],
+  ["运行样例", "Run Sample"],
+  ["运行自测", "Run Custom"],
+  ["试跑中…", "Running…"],
+  ["运行完成", "Completed"],
+  ["提交中…", "Submitting…"],
+  ["判题中…", "Judging…"],
+  ["评测运行中…", "Judging in progress…"],
+  ["正在提交至评测队列…", "Submitting to judge queue…"],
+  ["已进入队列，等待评测…", "Queued for judging…"],
+  ["沙箱评测中…", "Running in sandbox…"],
+  ["沙箱评测运行中…", "Running in sandbox…"],
+  ["正在运行公开样例…", "Running public sample…"],
+  ["正在运行自定义自测…", "Running custom test…"],
+  ["样例 / 自测", "Sample / Custom"],
+  ["样例", "Sample"],
+  ["评测结果", "Judge Result"],
+  ["评测详情", "Judge Details"],
+  ["载入编辑器", "Load in Editor"],
+  ["展开", "Expand"],
+  ["收起", "Collapse"],
+  ["展开 / 收起", "Toggle"],
+  ["关闭", "Close"],
+  ["请先登录账号，再运行样例、自定义自测或提交评测。", "Sign in to run samples, custom tests, or submit solutions."],
+  ["点击「运行样例」或「提交」查看评测结果。", "Click Run Sample or Submit to inspect judge output."],
+  ["赛中仅展示总判定与得分，比赛结束并解封后公布逐点评测详情。", "During an active or frozen contest, only overall verdict and score are shown. Per-case details are released after unfreezing."],
+  ["题目版本", "Revision"],
+  ["语言 / 来源", "Language / Scope"],
+  ["语言", "Language"],
+  ["接收时间", "Received"],
+  ["提交时间", "Submitted"],
+  ["当前状态", "Status"],
+  ["得分", "Score"],
+  ["版本", "Revision"],
+  ["编号", "ID"],
+  ["提交编号", "Submission ID"],
+  ["暂无提交记录。", "No submissions yet."],
+  ["暂无提交记录，打开任意题目即可提交评测。", "No submissions yet. Open any problem to submit a solution."],
+  ["左右拖动调整题面与代码区宽度，双击复位", "Drag to resize statement & editor split; double-click to reset"],
+  ["拖动调整左右宽度，双击复位", "Drag to resize horizontally; double-click to reset"],
+  ["上下拖动调整代码区与评测区高度，双击复位", "Drag to resize editor & judge drawer height; double-click to reset"],
+  ["拖动调整上下高度，双击复位", "Drag to resize vertically; double-click to reset"],
+
+  // Discussions & Subtle Hints
+  ["题目讨论与题解", "Discussions & Editorials"],
+  ["发布讨论 / 题解", "New Post"],
+  ["收起发帖", "Close Form"],
+  ["类型", "Type"],
+  ["讨论交流", "Discussion"],
+  ["题解", "Editorial"],
+  ["题解分享（需先通过本题或教师）", "Editorial (requires AC or instructor role)"],
+  ["标题", "Title"],
+  ["简明概括思路或疑问", "Concise summary of your idea or question"],
+  ["正文（支持 Markdown 与公式）", "Content (Markdown & LaTeX supported)"],
+  ["分享解题思路、复杂度分析或边界讨论…", "Share approaches, complexity analysis, or edge cases…"],
+  ["支持 Markdown 代码块与行内/块级 LaTeX 数学公式。", "Supports Markdown code blocks and inline/display LaTeX math."],
+  ["发布", "Publish"],
+  ["发布中…", "Publishing…"],
+  ["删除", "Delete"],
+  ["暂无讨论或题解，欢迎分享你的解题思路。", "No discussions or editorials yet. Share your approach!"],
+  ["分步思路提示", "Step-by-Step Hints"],
+  ["仅提供解题方向与排查要点，正式比赛中自动关闭。", "Provides conceptual guidance and edge-case checks only; automatically disabled during contests."],
+  ["提示层级", "Hint Level"],
+  ["L1 思路方向", "L1 Intuition"],
+  ["L2 复杂度与结构", "L2 Complexity & Data Structures"],
+  ["L3 边界与排查", "L3 Edge Cases & Debugging"],
+  ["当前疑问（可选）", "Your question (optional)"],
+  ["例如：边界条件怎么处理？为什么复杂度偏高？", "e.g., How should edge cases be handled? Why is my solution slow?"],
+  ["结合当前代码片段", "Include current code snippet"],
+  ["结合当前代码片段分析（不提供完整答案代码）", "Analyze with current code snippet (no full solution code)"],
+  ["结合当前代码片段与最新诊断分析（不提供完整答案代码）", "Analyze with current code & latest diagnostic (no full solution code)"],
+  ["与最新诊断", "and latest diagnostic"],
+  ["分析（不提供完整答案代码）", "(no full solution code provided)"],
+  ["查看本级提示", "Get Hint"],
+  ["整理提示中…", "Preparing hint…"],
+  ["卡壳时可按需选择 L1–L3 层级获取渐进式提示。", "Choose L1–L3 when stuck for progressive conceptual hints."],
+  ["分步参考", "Guided Steps"],
+  ["常见易错点", "Common Pitfalls"],
+  ["下一步建议：", "Next step: "],
+  ["要点：", "Focus: "],
+
+  // Public Submissions Feed
+  ["公开评测记录", "Public Submissions"],
+  ["展示公开题库的实时评测状态（不包含私有源码、课堂作业及赛中提交）。", "Real-time sanitized status of public practice submissions (excludes private source, homework, and contest runs)."],
+  ["刷新", "Refresh"],
+  ["刷新中…", "Refreshing…"],
+  ["按题号筛选", "Filter by problem code"],
+  ["按题号筛选（如 P1001）", "Filter by problem code (e.g. P1001)"],
+  ["筛选", "Filter"],
+  ["选手", "User"],
+  ["判定", "Verdict"],
+  ["耗时 / 内存", "Time / Memory"],
+  ["时间", "Time"],
+  ["正在加载评测记录…", "Loading submissions…"],
+  ["暂无公开评测记录。", "No public submissions yet."],
+
+  // Leaderboards
+  ["排行榜切换", "Leaderboard tabs"],
+  ["比赛 Ranking", "Contest Rating"],
+  ["公开练习榜按各难度加分累加积分排名，比赛 Ranking 独立结算", "Practice ranking sums tiered difficulty points; Contest Rating is settled independently via Elo."],
+  ["比赛 Ranking 按已结束且解榜的正式比赛独立结算（Elo Rating），与公开练习积分相互隔离", "Contest Rating uses Elo settled on completed, unfrozen official contests — strictly isolated from practice points."],
+  ["公开题目难度加分规则", "Difficulty Point Schedule"],
+  ["仅公开题库首次 AC 按难度计入练习积分；课堂作业与比赛提交独立结算，不混入练习积分。", "Only first public AC per problem earns practice points; classroom homework and contest runs are accounted separately."],
+  ["排名筛选", "Ranking filters"],
+  ["搜索选手昵称", "Search display name"],
+  ["搜索展示昵称", "Search display name"],
+  ["按积分等级筛选", "Filter by level"],
+  ["按赛场段位筛选", "Filter by tier"],
+  ["名次", "Rank"],
+  ["练习积分", "Points"],
+  ["公开 AC", "Public AC"],
+  ["当前 Rating", "Rating"],
+  ["历史峰值", "Peak"],
+  ["场次", "Contests"],
+  ["最近变动", "Last Δ"],
+  ["涨跌", "Delta"],
+  ["表现分", "Perf"],
+  ["已结算场次", "Rated Contests"],
+  ["我的公开排名设置", "My Practice Ranking Settings"],
+  ["我的比赛 Ranking 设置", "My Contest Rating Settings"],
+  ["榜单展示昵称", "Public Display Name"],
+  ["保存昵称", "Save Name"],
+  ["保存", "Save"],
+  ["隐藏上榜", "Hide from Board"],
+  ["隐藏", "Hide"],
+  ["暂未上榜", "Unranked"],
+  ["未定级", "Unrated"],
+  ["已定级（未公开）", "Rated (Hidden)"],
+  ["当前档位", "Current Tier"],
+  ["距下一档", "Next Tier"],
+  ["晋级进度", "Progression"],
+  ["等级进度", "Level Progress"],
+  ["等级晋级进度", "Level Progression"],
+  ["选手速览", "Overview"],
+  ["选手速览与等级分布", "Overview & Level Distribution"],
+  ["赛场选手速览", "Contest Overview"],
+  ["赛场选手速览与段位分布", "Overview & Tier Distribution"],
+  ["全站积分等级分布", "Global Level Distribution"],
+  ["全站赛场段位分布", "Global Contest Tier Distribution"],
+  ["练习积分等级梯度", "Practice Level Ladder"],
+  ["榜单与难度索引", "Rankings & Difficulty Index"],
+  ["查看比赛总榜", "View Contest Leaderboard"],
+  ["无匹配选手", "No matching users"],
+  ["暂无上榜学习者", "No ranked learners yet"],
+  ["暂无上榜记录。", "No leaderboard entries yet."],
+  ["暂无比赛 Ranking 记录", "No contest ratings yet"],
+  ["请调整搜索词或等级筛选。", "Try adjusting your search or level filter."],
+  ["请调整搜索词或段位筛选。", "Try adjusting your search or tier filter."],
+  ["通过公开题并设置展示昵称后即可按难度积分上榜。", "Solve a public problem and set a display name to appear on the practice board."],
+  ["已结束且解榜的正式比赛（至少 2 人参赛）将自动结算 Elo Rating。", "Completed, unfrozen official contests with at least 2 participants automatically settle Elo ratings."],
+  ["参加至少 2 人的正式比赛并结算后生成 Rating", "Compete in a rated contest (2+ participants) to earn an Elo rating."],
+  ["难度分值", "Difficulty Points"],
+  ["难度通过与积分分布", "Solved & Points by Difficulty"],
+
+  // Profile, Favorites, Problem Lists, Legacy UOJ, API Keys
+  ["个人主页视图", "Profile views"],
+  ["概览与收藏", "Overview & Bookmarks"],
+  ["个人成长", "Growth"],
+  ["个人题单", "Problem Lists"],
+  ["个人题单列表", "Problem Lists"],
+  ["我的题单", "My Lists"],
+  ["我的收藏", "Bookmarks"],
+  ["历史提交 (UOJ)", "Legacy History (UOJ)"],
+  ["历史提交查询", "Legacy UOJ History"],
+  ["API 密钥", "API Keys"],
+  ["登录后查看个人通过分布、收藏、题单与提交记录。", "Sign in to view your solve breakdown, bookmarks, lists, and submission history."],
+  ["任课班级", "Teaching Classes"],
+  ["暂无关联班级，可在名册管理中初始化。", "No linked classes yet. Initialize rosters in Classroom → Rosters."],
+  ["暂无收藏题目。", "No bookmarked problems yet."],
+  ["最近提交", "Recent Submissions"],
+  ["新建题单", "New List"],
+  ["题单标识", "List Slug"],
+  ["如 dp-week1", "e.g. dp-week1"],
+  ["题单名称", "List Name"],
+  ["如 区间 DP 专题", "e.g. Interval DP Practice"],
+  ["尚未创建题单。", "No problem lists yet."],
+  ["选择或新建题单", "Select or create a list"],
+  ["在左侧创建个人题单以整理公开题目。", "Create a custom list on the left to organize public problems."],
+  ["题单内容", "List Problems"],
+  ["重命名题单", "Rename"],
+  ["删除题单", "Delete List"],
+  ["添加公开题目", "Add Public Problem"],
+  ["输入或选择题号", "Enter or select problem code"],
+  ["加入", "Add"],
+  ["移出", "Remove"],
+  ["移除", "Remove"],
+  ["当前题单尚未收录题目。", "No problems in this list yet."],
+  ["历史 UOJ 实例标识", "Legacy UOJ Instance ID"],
+  ["输入实例标识", "Enter instance ID"],
+  ["查询", "Query"],
+  ["查询中…", "Querying…"],
+  ["原提交 ID", "Original ID"],
+  ["原题号", "Original Problem"],
+  ["暂无匹配的历史提交记录。", "No matching legacy submission records."],
+  ["创建受限 API 密钥（CLI / 脚本 / 外部工具接入）", "Create Scoped API Key (CLI / Scripts / External Tools)"],
+  ["创建受限 API 密钥", "Create Scoped API Key"],
+  ["生成受限 API 密钥", "Create API Key"],
+  ["创建中…", "Creating…"],
+  ["密钥名称", "Key Name"],
+  ["有效期", "Expiration"],
+  ["7 天", "7 days"],
+  ["30 天", "30 days"],
+  ["90 天", "90 days"],
+  ["365 天", "365 days"],
+  ["不过期", "Never expires"],
+  ["长期", "No expiry"],
+  ["尚未使用", "Never used"],
+  ["授权作用域（遵循最小权限原则，密钥无法创建或吊销其他密钥）", "Scopes (least privilege — keys cannot create or revoke other keys)"],
+  ["正在加载可用权限范围…", "Loading available scopes…"],
+  ["复制密钥", "Copy Key"],
+  ["复制 MCP 配置", "Copy MCP Config"],
+  ["我已保存", "I've Saved It"],
+  ["已有 API 密钥列表", "Existing API Keys"],
+  ["名称 / 前缀", "Name / Prefix"],
+  ["权限范围", "Scopes"],
+  ["最近使用", "Last Used"],
+  ["到期", "Expires"],
+  ["有效", "Active"],
+  ["已吊销", "Revoked"],
+  ["已过期", "Expired"],
+  ["吊销", "Revoke"],
+  ["尚未创建 API 密钥。", "No API keys created yet."],
+  ["API 密钥调用审计日志", "API Key Audit Log"],
+  ["刷新日志", "Refresh Log"],
+  ["密钥", "Key"],
+  ["作用域", "Scope"],
+  ["请求接口", "Endpoint"],
+
+  // Contests
+  ["登录后查看竞赛", "Sign in to view contests"],
+  ["赛事列表、报名、赛题与榜单需要登录账号。", "Sign in to view contests, register, solve contest problems, and check standings."],
+  ["按比赛状态筛选", "Filter contests by status"],
+  ["进行中", "Running"],
+  ["报名中", "Upcoming"],
+  ["封榜中", "Frozen"],
+  ["已结束", "Ended"],
+  ["焦点赛事", "Featured Contest"],
+  ["比赛时间进度", "Contest Progress"],
+  ["赛制", "Format"],
+  ["公开报名", "Open"],
+  ["受限报名", "Restricted"],
+  ["允许旁观", "Public Scoreboard"],
+  ["赛内可见", "Participants Only"],
+  ["报名", "Register"],
+  ["报名参赛", "Register"],
+  ["解除封榜", "Unfreeze"],
+  ["封榜中（赛后可解封）", "Frozen (Unfreeze after end)"],
+  ["比赛结束后方可解除封榜", "Scoreboard can be unfrozen after the contest ends"],
+  ["赛事信息", "Contest Info"],
+  ["比赛时间", "Schedule"],
+  ["计算中…", "Calculating…"],
+  ["比赛内视图", "Contest sections"],
+  ["赛题", "Problems"],
+  ["榜单", "Scoreboard"],
+  ["榜单（封榜中）", "Scoreboard (Frozen)"],
+  ["公告与答疑", "Clarifications"],
+  ["我的提交", "My Submissions"],
+  ["受邀确认", "Invitations"],
+  ["比赛未开始或当前账号尚未报名。", "Contest has not started or you have not registered yet."],
+  ["暂无比赛", "No contests"],
+  ["该分类下暂无比赛", "No contests in this category"],
+  ["当前账号下暂无可见赛事。", "No visible contests for this account."],
+  ["切换其他状态标签查看比赛。", "Switch to another status tab to view contests."],
+  ["查看全部", "View all"],
+  ["赛中公告与答疑", "Announcements & Clarifications"],
+  ["发布方式", "Post Type"],
+  ["全员赛事公告", "Official Announcement"],
+  ["普通答疑记录", "Clarification Entry"],
+  ["关联题目（可选）", "Related Problem (optional)"],
+  ["全局赛事", "General / Contest-wide"],
+  ["公告或说明内容", "Announcement or Clarification"],
+  ["向出题人提问", "Ask a Question"],
+  ["发布公告", "Publish Announcement"],
+  ["提交提问", "Submit Question"],
+  ["官方公告", "Announcement"],
+  ["已回复", "Answered"],
+  ["待回复", "Pending"],
+  ["公开答复", "Public reply"],
+  ["公开", "Public"],
+  ["仅提问者可见", "Private"],
+  ["回复", "Reply"],
+  ["输入回复内容…", "Write a reply…"],
+  ["暂无公告与答疑", "No announcements or clarifications"],
+  ["开赛后赛事公告及公开答疑将显示在此处。", "Contest announcements and public clarifications will appear here."],
+  ["暂无榜单记录", "No standings yet"],
+  ["开赛并产生有效提交后自动更新。", "Updates automatically once valid submissions arrive."],
+  ["过题", "Solved"],
+  ["罚时", "Penalty"],
+  ["总分", "Total"],
+  ["基点", "BP"],
+  ["暂无个人竞赛提交。", "No submissions in this contest yet."],
+  ["待确认账号", "Pending Invitees"],
+  ["待确认", "Pending"],
+  ["确认资格", "Confirm"],
+  ["当前暂无待确认的受邀选手。", "No pending invited participants."],
+  ["组织者", "Organizer"],
+  ["比赛", "Contest"],
+  ["开赛", "Start"],
+  ["结束", "End"],
+
+  // Create Contest / Assignment
+  ["需要教师权限", "Instructor Access Required"],
+  ["请使用教师账号登录后创建比赛。", "Sign in with an instructor account to create contests."],
+  ["请使用任课教师账号登录后发布班级作业。", "Sign in with an instructor account to create assignments."],
+  ["请使用教师账号登录后访问出题与查重工作台。", "Sign in with an instructor account to access problem authoring and similarity checking."],
+  ["基本信息", "Basic Info"],
+  ["比赛名称", "Contest Title"],
+  ["输入比赛标题", "Enter contest title"],
+  ["比赛 ID", "Contest Slug"],
+  ["留空自动生成", "Auto-generated if blank"],
+  ["开始时间", "Start Time"],
+  ["结束时间", "End Time"],
+  ["封榜时间（选填）", "Freeze Time (optional)"],
+  ["不封榜", "No freeze"],
+  ["报名资格", "Eligibility"],
+  ["限定班级（选填）", "Restrict to Class (optional)"],
+  ["不限班级（仅邀请名单）", "Any class (invite list only)"],
+  ["受邀学生账号（逗号分隔，选填）", "Invited Student IDs (comma-separated, optional)"],
+  ["如 student-1, student-2", "e.g. student-1, student-2"],
+  ["旁观榜单", "Spectator Scoreboard"],
+  ["允许未报名账号查看榜单", "Allow non-participants to view standings"],
+  ["指定范围 / 邀请名单", "Restricted / Invite Only"],
+  ["选择赛题", "Select Problems"],
+  ["赛题编排预览", "Problem Order Preview"],
+  ["请至少勾选 1 道题目。", "Select at least one problem."],
+  ["发布比赛", "Publish Contest"],
+  ["多题作业", "Multi-problem Homework"],
+  ["目标班级", "Target Class"],
+  ["作业标题", "Assignment Title"],
+  ["输入作业标题", "Enter assignment title"],
+  ["作业 ID", "Assignment Slug"],
+  ["截止时间", "Deadline"],
+  ["补交规则", "Late Policy"],
+  ["允许截止后补交", "Allow late submissions"],
+  ["截止后补交", "Late Allowed"],
+  ["仅截止后补交", "Late only"],
+  ["保存草稿", "Save Draft"],
+  ["发布作业", "Publish Assignment"],
+  ["立即发布作业", "Publish Immediately"],
+  ["标签分布预览", "Tag Distribution Preview"],
+  ["勾选题目后显示标签覆盖分布。", "Select problems to preview tag coverage."],
+  ["暂无可选题目。", "No problems available."],
+  ["暂无可选题目，请先发布题目。", "No problems available. Publish a problem first."],
+
+  // Classroom & School Rosters
+  ["登录后查看班级作业", "Sign in to view classroom assignments"],
+  ["请先登录教师或学生账号。", "Please sign in with an instructor or student account."],
+  ["暂无任课班级", "No teaching classes"],
+  ["暂无已加入的班级", "Not enrolled in any class"],
+  ["当前账号尚未关联任何学年班级名册。", "This account is not linked to any academic roster yet."],
+  ["班级与作业选择", "Class & Assignment Selector"],
+  ["当前作业", "Assignment"],
+  ["作业信息", "Assignment Info"],
+  ["暂无作业", "No assignments"],
+  ["当前班级暂无作业", "No assignments in this class"],
+  ["点击右上角「新建作业」布置题目。", "Click New Assignment in the top-right to assign problems."],
+  ["等待任课教师发布作业。", "Waiting for your instructor to publish an assignment."],
+  ["教师报告子视图", "Classroom sub-views"],
+  ["按人核分", "Grading"],
+  ["标签分析", "Analytics"],
+  ["名册管理", "Rosters"],
+  ["导出 CSV", "Export CSV"],
+  ["该作业处于草稿状态", "Assignment is a Draft"],
+  ["尚未向班级学生发布。发布后学生可见题面，并在此统计按人核分与标签分析。", "Not yet published to students. Publish to make problems visible and enable grading & analytics."],
+  ["作业提交汇总", "Submission Summary"],
+  ["分题核分明细", "Per-Problem Breakdown"],
+  ["按时", "On Time"],
+  ["按时通过", "Solved On Time"],
+  ["按时成绩", "On-time Score"],
+  ["迟交", "Late"],
+  ["迟交 / 补交", "Late"],
+  ["迟交成绩", "Late Score"],
+  ["未交", "Missing"],
+  ["未提交", "Not Submitted"],
+  ["已提交", "Submitted"],
+  ["作答", "Attempts"],
+  ["核对", "Inspect"],
+  ["查看核分", "Inspect"],
+  ["查看题面", "Open Problem"],
+  ["暂无学生核分数据。", "No student grading records yet."],
+  ["提交核对详情", "Submission Inspector"],
+  ["提交源码", "Submitted Source"],
+  ["// 暂无源码内容", "// No source code available"],
+  ["按题目查看标签统计", "Tag stats by problem"],
+  ["标签通过统计", "Tag Performance"],
+  ["标签分布", "Tag Distribution"],
+  ["占比", "Share"],
+  ["有判定人数", "Graded Students"],
+  ["通过 / 尝试", "Passed / Attempted"],
+  ["暂无聚合标签统计。", "No aggregated tag statistics yet."],
+  ["教学建议", "Teaching Notes"],
+  ["生成建议", "Generate Notes"],
+  ["分析中…", "Analyzing…"],
+  ["尚未生成", "Not Generated"],
+  ["暂未启用", "Disabled"],
+  ["暂无证据", "Insufficient Evidence"],
+  ["已生成", "Ready"],
+  ["调用失败", "Failed"],
+  ["当前未开启学情参考服务，仅展示上方聚合标签统计。", "Classroom insights service is not configured; showing aggregated tag statistics above."],
+  ["当前班级的有效作答与重试样本尚不足，待更多学生提交后即可生成针对性教学参考。", "Not enough graded submissions or retry attempts yet to produce evidence-backed notes."],
+  ["点击「生成建议」结合上方标签统计生成教学参考。", "Click Generate Notes to synthesize teaching suggestions from the tag statistics above."],
+  ["校级学年名册管理", "School Academic Rosters"],
+  ["按当前名册填充编辑行", "Prefill Rows from Roster"],
+  ["查询名册", "Query Roster"],
+  ["学校 ID", "School ID"],
+  ["输入学校 ID", "Enter school ID"],
+  ["学年", "Academic Year"],
+  ["源学年", "Source Year"],
+  ["年级", "Grade"],
+  ["源年级", "Source Grade"],
+  ["高一 (10)", "Grade 10"],
+  ["高二 (11)", "Grade 11"],
+  ["高三 (12)", "Grade 12"],
+  ["操作类型", "Operation"],
+  ["初始化高一数字班 (10)", "Initialize Grade 10 Numeric Classes"],
+  ["分班重组 (高一 10 → 高二 11 A/B 班)", "Regroup (Grade 10 → Grade 11 A/B Classes)"],
+  ["升年级指派教师 (高二 11 → 高三 12)", "Promote & Assign Teachers (Grade 11 → Grade 12)"],
+  ["初始化高一(10)名册，班号请使用数字（如 1、2）。", "Initialize Grade 10 roster using numeric class labels (e.g. 1, 2)."],
+  ["班级 ID", "Class ID"],
+  ["班号", "Class"],
+  ["学生名单", "Students"],
+  ["人数", "Count"],
+  ["该学年年级尚无已登记班级。", "No registered classes for this academic year and grade."],
+  ["班级名册", "Class Roster"],
+  ["班级名册（逗号分隔账号）", "Class Roster (comma-separated IDs)"],
+  ["高二 A/B 分班配置（逗号分隔账号）", "Grade 11 A/B Regrouping (comma-separated IDs)"],
+  ["高三目标班号与任课教师", "Grade 12 Classes & Instructors"],
+  ["+ 添加班级行", "+ Add Class Row"],
+  ["学生账号列表", "Student IDs"],
+  ["输入学生账号，逗号分隔", "Comma-separated student IDs"],
+  ["任课教师账号列表", "Instructor IDs"],
+  ["输入教师账号，逗号分隔", "Comma-separated instructor IDs"],
+  ["提交初始化名册", "Submit Initial Roster"],
+  ["提交分班重组", "Submit Regroup"],
+  ["执行升年级指派", "Submit Promotion"],
+  ["处理中…", "Processing…"],
+
+  // Authoring, Import, References & Similarity
+  ["教师出题功能切换", "Authoring tabs"],
+  ["我的题目", "My Problems"],
+  ["我的题目列表", "My Problems"],
+  ["编辑草稿", "Draft Editor"],
+  ["快捷导入", "Quick Import"],
+  ["参考解与查重", "References & Similarity"],
+  ["暂无题目，可在「编辑草稿」或「快捷导入」中创建。", "No problems yet. Create one in Draft Editor or Quick Import."],
+  ["尚未创建题目。", "No problems created yet."],
+  ["版本列表", "Revisions"],
+  ["版本与标题", "Revision & Title"],
+  ["暂无版本记录。", "No revisions yet."],
+  ["草稿", "Draft"],
+  ["已发布", "Published"],
+  ["载入", "Load"],
+  ["导出 JSON", "Export JSON"],
+  ["导出", "Export"],
+  ["更新可见性", "Update Visibility"],
+  ["目标可见性", "Target Visibility"],
+  ["立即公开", "Public Now"],
+  ["立即公开发布", "Publish Publicly"],
+  ["公开发布", "Publish Public"],
+  ["定时公开", "Scheduled Public"],
+  ["定时公开时间", "Publish At"],
+  ["公开时间", "Publish At"],
+  ["仅授权范围", "Restricted"],
+  ["仅授权范围私题", "Restricted Private"],
+  ["发布为私题", "Publish Private"],
+  ["仅保存草稿", "Save Draft Only"],
+  ["仅保存模式", "Draft Only"],
+  ["保存并发布", "Save & Publish"],
+  ["辅助起草（按知识点预填题面与样例结构，默认折叠）", "Draft Assistant (prefill statement & sample structure by topic)"],
+  ["知识点 / 题目构想", "Topic / Concept"],
+  ["例如：区间前缀和与二分查找结合的练习题", "e.g. Prefix sums combined with binary search"],
+  ["目标难度", "Target Difficulty"],
+  ["样例数量", "Samples"],
+  ["隐藏测试点数量", "Hidden Cases"],
+  ["补充约束（可选）", "Constraints (optional)"],
+  ["例如：数据范围 1e5，附 Python3 参考解", "e.g. n <= 1e5, include Python 3 reference"],
+  ["生成初稿并回填", "Generate Draft"],
+  ["生成中…", "Generating…"],
+  ["基本信息与限制", "Metadata & Limits"],
+  ["自动分配题号前缀", "Auto-Code Prefix"],
+  ["批量分配题号前缀", "Batch Prefix"],
+  ["一键批量分配标准题号前缀", "Assign standard codes to batch"],
+  ["P · 公开主库", "P · Main Public"],
+  ["P · 主库题号", "P · Main"],
+  ["B · 入门专项", "B · Beginner"],
+  ["B · 入门题号", "B · Beginner"],
+  ["T · 教师私题", "T · Teacher Private"],
+  ["U · 迁移导入", "U · Imported"],
+  ["U · 导入题号", "U · Imported"],
+  ["自动分配题号", "Auto-Assign Code"],
+  ["分配标准题号", "Assign Standard Codes"],
+  ["分配中…", "Assigning…"],
+  ["自动生成", "Auto"],
+  ["题号（标准字母 + 4 位数字，留空保存时自动分配）", "Problem Code (letter + 4 digits; auto-assigned if blank)"],
+  ["留空自动分配（如 P1001），或手动指定", "Leave blank to auto-assign (e.g. P1001)"],
+  ["输入题号", "Enter problem code"],
+  ["输入题目标题", "Enter problem title"],
+  ["草稿版本", "Revision"],
+  ["算法标签", "Tags"],
+  ["算法标签（逗号分隔）", "Tags (comma-separated)"],
+  ["如 前缀和, 二分", "e.g. prefix-sum, binary-search"],
+  ["时间限制 (ms)", "Time Limit (ms)"],
+  ["内存限制 (MB)", "Memory Limit (MB)"],
+  ["发布策略", "Publish Policy"],
+  ["批量发布策略", "Batch Publish Policy"],
+  ["判题模式", "Judge Mode"],
+  ["标准文本比对", "Standard Text Diff"],
+  ["自定义 Checker (Python)", "Custom Checker (Python)"],
+  ["交互题 Interactor (Python)", "Interactive Interactor (Python)"],
+  ["Checker Python 源码", "Checker Python Source"],
+  ["Interactor Python 源码", "Interactor Python Source"],
+  ["题面与公开样例", "Statement & Public Samples"],
+  ["输入题面、输入输出格式与数据范围…", "Write problem statement, I/O format, and constraints (Markdown + LaTeX)…"],
+  ["公开样例输入", "Sample Input"],
+  ["公开样例输出", "Sample Output"],
+  ["隐藏测试点", "Hidden Testcases"],
+  ["+ 添加用例", "+ Add Case"],
+  ["+ 添加", "+ Add"],
+  ["隐藏测试点拖放区", "Hidden testcases dropzone"],
+  ["拖入 .in / .out / .ans 或 .zip 自动配对", "Drop .in / .out / .ans or .zip to auto-pair"],
+  ["选择文件", "Choose Files"],
+  ["题包文件拖放区", "Problem package dropzone"],
+  ["拖入题包或批量测试文件", "Drop problem packages or testdata files"],
+  ["支持 Hydro / UOJ (.zip)、FPS (.xml)、CodeNexus (.json)、Markdown (.md) 或 .in / .out / .ans，单题上限 16 MiB。", "Supports Hydro / UOJ (.zip), FPS (.xml), CodeNexus (.json), Markdown (.md), or .in/.out/.ans (16 MiB max/problem)."],
+  ["粘贴 Markdown 题面", "Paste Markdown Statement"],
+  ["解析加入清单", "Parse & Queue"],
+  ["填入草稿表单", "Load into Draft Form"],
+  ["待导入清单", "Import Queue"],
+  ["待导入清单为空", "Import queue is empty"],
+  ["拖入文件或粘贴 Markdown 题面即可加入清单。", "Drop files or paste a Markdown statement to populate the queue."],
+  ["标题与来源", "Title & Source"],
+  ["样例 / 隐藏 / 参考解", "Samples / Hidden / Refs"],
+  ["样例 / 隐藏测试点数", "Samples / Hidden Cases"],
+  ["体积", "Size"],
+  ["待导入", "Pending"],
+  ["导入中", "Importing"],
+  ["导入中…", "Importing…"],
+  ["已保存", "Saved"],
+  ["已创建题目", "Problem Created"],
+  ["失败", "Failed"],
+  ["超过 16 MiB 上限", "Exceeds 16 MiB limit"],
+  ["清空", "Clear"],
+  ["参考解管理（最多 4 份）", "Reference Solutions (up to 4)"],
+  ["参考解", "Reference"],
+  ["参考解语言", "Language"],
+  ["粘贴参考解源码…", "Paste reference solution source…"],
+  ["读取", "Load"],
+  ["结构查重对比", "AST Structural Similarity"],
+  ["左侧基准", "Left Target"],
+  ["右侧对照", "Right Target"],
+  ["可选：粘贴待测代码", "Optional: paste target code"],
+  ["可选：粘贴对照代码", "Optional: paste comparison code"],
+  ["临时覆盖源码（留空读取服务端参考解）", "Override source (leave blank to use server references)"],
+  ["源码语言", "Language"],
+  ["执行查重", "Run Similarity Check"],
+  ["判定结论", "Verdict"],
+  ["顺序覆盖率", "Ordered Coverage"],
+  ["关联覆盖率", "Linked Coverage"],
+  ["共享 / 关联片段", "Shared / Linked Fragments"],
+  ["证据不足", "Insufficient Evidence"],
+  ["弱结构证据", "Weak Evidence"],
+  ["结构高度疑似", "High Similarity"],
+  ["未检测", "Not Checked"],
+
+  // Ops
+  ["无运维访问权限", "Operator Access Required"],
+  ["请使用授权教师或运维账号登录。", "Sign in with an authorized instructor or site operator account."],
+  ["评测队列与服务概览", "Judge Queue & Service Health"],
+  ["刷新状态", "Refresh Status"],
+  ["Python 排队 / 运行", "Python Queued / Running"],
+  ["C++ 排队 / 运行", "C++ Queued / Running"],
+  ["近 1 小时完成", "Finished (1h)"],
+  ["近 1 小时系统异常", "System Errors (1h)"],
+  ["启用语言", "Enabled Languages"],
+  ["样例自测服务", "Sample Runner"],
+  ["已启用", "Enabled"],
+  ["服务正常", "Healthy"],
+  ["异常不可用", "Unavailable"],
+  ["未连接", "Disconnected"],
+  ["按提交编号查询诊断", "Submission Diagnostics"],
+  ["查询提交", "Lookup"],
+  ["输入 submission_id（校管可查询本校作业提交）", "Enter submission_id (school admins can query school assignments)"],
+  ["学校 ID（校管选填）", "School ID (optional for school admin)"],
+  ["校管学校 ID（选填）", "School ID (optional)"],
+  ["留空按站点运维查询", "Leave blank for site operator lookup"],
+  ["仅校管校正本校作业时填写", "Required only for school-admin corrections"],
+  ["提交诊断", "Submission Diagnosis"],
+  ["锁定版本", "Locked Revision"],
+  ["判题版本", "Judge Revision"],
+  ["状态 / 尝试", "State / Attempts"],
+  ["重判 / 故障", "Rejudges / Faults"],
+  ["基点得分", "Score (bp)"],
+  ["重判", "Rejudge"],
+  ["重判中…", "Rejudging…"],
+  ["单条重判", "Single Rejudge"],
+  ["目标提交编号", "Target Submission ID"],
+  ["输入或沿用上方查询的 submission_id", "Enter or reuse looked-up submission_id"],
+  ["重判原因（选填）", "Reason (optional)"],
+  ["如：沙箱偶发异常 / 复核评测", "e.g. Sandbox transient fault / re-verification"],
+  ["幂等键（选填）", "Idempotency Key (optional)"],
+  ["幂等请求键（选填）", "Idempotency Key (optional)"],
+  ["执行重判", "Trigger Rejudge"],
+  ["已入队重判", "Requeued for Rejudge"],
+  ["已入队", "Queued"],
+  ["该幂等请求已受理", "Idempotent Request Accepted"],
+  ["当前判题版本已变更", "Judge Revision Changed"],
+  ["批量判题版本校正", "Batch Revision Correction"],
+  ["作用范围", "Scope"],
+  ["当前判题版本", "Current Judge Revision"],
+  ["原始版本", "Source Revision"],
+  ["目标判题版本", "Target Judge Revision"],
+  ["校正原因（选填）", "Correction Reason (optional)"],
+  ["如：修正隐藏数据边界用例", "e.g. Fix hidden edge-case testdata"],
+  ["提交校正", "Submit Correction"],
+  ["校正中…", "Submitting…"],
+  ["最近故障记录", "Recent Faults"],
+  ["待判 / 异常", "Pending / Fault"],
+  ["测试点", "Testcases"],
+  ["提交 ID", "Submission ID"],
+  ["提交次数", "Attempts"],
+  ["提交语言", "Language"],
+  ["源码", "Source"],
+  ["模式", "Mode"],
+  ["题序", "Order"],
+  ["题数", "Problems"],
+  ["（按时）", "(On Time)"],
+  ["（补交）", "(Late)"],
+  ["（草稿）", "(Draft)"],
+
+  // Auth
+  ["账号 ID", "Account ID"],
+  ["请输入账号 ID", "Enter account ID"],
+  ["密码", "Password"],
+  ["请输入密码", "Enter password"],
+  ["前往登录", "Go to Sign In"],
+
+  // Common errors & banners
+  ["重新连接", "Reconnect"],
+  ["未能连接到 CodeNexus 后端服务，请确认 codenexus-web 已启动。", "Unable to reach CodeNexus backend. Ensure codenexus-web is running."],
+  ["未能连接到 CodeNexus 后端服务（/v2/browser/bootstrap 不可达），请通过 codenexus-web 启动。", "Unable to reach CodeNexus backend (/v2/browser/bootstrap unreachable). Launch via codenexus-web."],
+  ["网络连接失败，请检查服务是否可用", "Network error. Check whether the service is reachable."],
+  ["网络请求失败", "Network request failed"],
+  ["请求失败", "Request failed"],
+  ["请求超时，请稍后重试", "Request timed out. Please retry."],
+  ["未登录或会话已失效，请重新登录", "Not signed in or session expired. Please sign in again."],
+  ["权限不足或同源校验未通过", "Permission denied or same-origin check failed."],
+  ["目标资源不存在或当前无权访问", "Resource not found or access denied."],
+  ["当前路由不支持该请求方法", "HTTP method not allowed on this route."],
+  ["操作冲突，目标已存在或与原幂等请求不一致", "Conflict: resource already exists or idempotency key mismatch."],
+  ["请求体或源码体积超出限制", "Request body or source size exceeds limit."],
+  ["请求头 Content-Type 必须为 application/json", "Content-Type header must be application/json."],
+  ["请求参数无效，请检查输入内容", "Invalid request parameters. Please check your input."],
+  ["当前语言或提交配置不可用", "Selected language or submission configuration is unavailable."],
+  ["所选编程语言当前未开放提交", "Selected programming language is not enabled."],
+  ["当前评测环境未启用所选语言", "Selected language is not enabled in the judge environment."],
+  ["请求过于频繁或已有试跑正在执行，请稍后再试", "Too many requests or another sample run is active. Please wait."],
+  ["上游服务返回异常响应，请稍后重试", "Upstream service returned an invalid response."],
+  ["判题或数据服务暂不可用，请稍后重试", "Judge or database service is temporarily unavailable."],
+  ["作业已过截止时间，且不允许补交", "Assignment deadline has passed and late submissions are disabled."],
+  ["题目评测版本已变更，请刷新后重试", "Problem revision has changed. Refresh and retry."],
+  ["目标判题版本必须与原判题版本不同", "Target judge revision must differ from the current revision."],
+  ["目标判题版本必须与当前判题版本不同。", "Target judge revision must differ from the current revision."],
+  ["该幂等键已被其他参数占用，请更换或留空自动生成", "Idempotency key already used with different parameters."],
+  ["请求幂等键格式无效", "Invalid idempotency key format."],
+  ["正式比赛期间已禁用辅助提示", "Hints are disabled during official contests."],
+  ["竞赛期间不提供思路提示。", "Hints are disabled during contests."],
+  ["获取思路提示失败，请刷新重试。", "Failed to request hint. Please refresh and retry."],
+  ["需先在公开题库通过本题，方可发布题解（普通讨论不限）", "Solve this problem in public practice before posting an editorial (general discussions have no restriction)."],
+  ["未找到前置年级名册（请先初始化高一，再分班升入高二，或升入高三）", "Source grade roster not found (initialize Grade 10 first, then regroup to Grade 11, then promote to Grade 12)."],
+  ["班号格式不合法：高一请使用数字班号（如 1、2），高二/高三分班请使用字母+数字（如 A1、B1）", "Invalid class label: use numbers for Grade 10 (e.g. 1, 2) and A/B+number for Grades 11–12 (e.g. A1, B1)."],
+  ["年级流转不合法：分班重组适用于高一(10)→高二(11)，升年级指派适用于高二(11)→高三(12)", "Invalid grade transition: regroup applies to Grade 10→11; promote applies to Grade 11→12."],
+  ["学生或教师账号不存在、未启用或角色不匹配，且重组须包含原年级全部学生", "Account missing, disabled, or wrong role (regroup must include all students from the source grade)."],
+  ["存在重复的班号，请确保每个班级班号唯一", "Duplicate class labels found. Each class label must be unique."],
+  ["同一名册中存在重复的学生账号，请检查各班名单", "Duplicate student ID found within the roster."],
+  ["部分学生已存在于其他年级名册中，不能重复编入", "Some students are already enrolled in another grade roster."],
+  ["目标学年年级的名册已发布，不可重复覆盖", "Target year/grade roster is already published and cannot be overwritten."],
+  ["请通过分班重组（高一→高二）或升年级指派（高二→高三）完成升级", "Advance grades via Regroup (10→11) or Promote (11→12)."],
+  ["名册校验未通过，请确认学生集合完整且班号符合年级规范", "Roster validation failed. Check student coverage and class label rules."],
+  ["样例试跑服务（codenexus-samples）未启用，当前环境未运行 Docker 沙箱。", "Sample runner (codenexus-samples) is disabled in this environment."],
+  ["账号或密码错误，请检查后重试。", "Invalid account ID or password."],
+  ["已更新展示昵称", "Display name updated"],
+  ["已隐藏排名", "Hidden from leaderboard"],
+  ["已解除封榜，最终榜单已对外公布。", "Scoreboard unfrozen — final standings are now public."],
+  ["当前账号暂无任课班级。", "No teaching classes assigned to this account."],
+  ["请先填写目标提交编号。", "Please enter a target submission ID."],
+  ["请先填写知识点或题目构想。", "Please enter a topic or problem concept."],
+  ["请先填写题号。", "Please enter a problem code."],
+  ["请先粘贴 Markdown 题面。", "Please paste a Markdown statement first."],
+  ["请填写 API 密钥名称。", "Please enter an API key name."],
+  ["请填写作业标题。", "Please enter an assignment title."],
+  ["请填写公告或提问内容。", "Please enter announcement or question text."],
+  ["请填写历史 UOJ 实例标识。", "Please enter a legacy UOJ instance ID."],
+  ["请填写学校 ID。", "Please enter a school ID."],
+  ["请填写展示昵称。", "Please enter a display name."],
+  ["请填写左右两侧题号。", "Please enter both left and right problem codes."],
+  ["请填写标题和正文内容。", "Please enter both title and content."],
+  ["请填写比赛名称。", "Please enter a contest title."],
+  ["请填写账号 ID 与密码。", "Please enter account ID and password."],
+  ["请填写题单标识与名称。", "Please enter both list slug and name."],
+  ["请填写题号。", "Please enter a problem code."],
+  ["请填写题目标题。", "Please enter a problem title."],
+  ["请按样例输入输出格式编写程序。", "Write a program matching the sample I/O format."],
+  ["请输入提交编号。", "Please enter a submission ID."],
+  ["请至少勾选 1 道未超限的题目。", "Select at least one problem within the size limit."],
+  ["请至少选择 1 个权限范围。", "Select at least one permission scope."],
+  ["请至少选择 1 道题目。", "Select at least one problem."],
+  ["题号不能为空", "Problem code is required"],
+  ["未命名题目", "Untitled Problem"],
+  ["定时公开需填写有效时间（YYYY-MM-DD HH:MM）。", "Scheduled publish requires a valid time (YYYY-MM-DD HH:MM)."],
+  ["截止时间格式无效，请使用 YYYY-MM-DD HH:MM。", "Invalid deadline format. Use YYYY-MM-DD HH:MM."],
+  ["时间格式或顺序无效，请使用 YYYY-MM-DD HH:MM 并满足 开始 ≤ 封榜 ≤ 结束。", "Invalid time format or ordering (use YYYY-MM-DD HH:MM with start ≤ freeze ≤ end)."],
+  ["自定义 Checker 或交互模式需要填写 Python 源码。", "Custom Checker or Interactor mode requires Python source code."],
+  ["未识别到可配对的 .in / .out / .ans 测试点。", "No paired .in / .out / .ans testcases detected."],
+  ["测试文件解析失败。", "Failed to parse testcase files."],
+  ["解析文件失败。", "Failed to parse file."],
+  ["该学生尚未提交此作业。", "This student has not submitted this assignment yet."],
+  ["练习排名", "Practice Rank"],
+  ["比赛 Rating", "Contest Rating"],
+  ["公开练习积分与等级", "Practice Score & Level"],
+  ["比赛 Ranking（独立 Elo 结算）", "Contest Rating (Independent Elo)"],
+  ["比赛 Ranking 搜索", "Search contest ranking"],
+  ["峰值", "Peak"],
+  ["学年与班级", "Year & Class"],
+  ["尝试", "Attempts"],
+  ["只读查询（题库、榜单、班级、比赛、提交记录）", "Read-only queries (problems, rankings, classes, contests, submissions)"],
+  ["练习与个人操作（提交代码、试跑、收藏、题单、昵称）", "Practice & profile actions (submit code, run samples, bookmarks, lists, display name)"],
+  ["题目草稿与查重（创建/编辑草稿、测试点、参考解、相似度）", "Problem drafts & similarity (edit drafts, testcases, references, AST similarity)"],
+  ["题目发布与上下架（发布版本、切换公开/私有状态）", "Problem publishing (publish revisions, toggle public/private visibility)"],
+  ["竞赛管理（创建比赛、解榜触发 Elo 结算）", "Contest management (create contests, unfreeze standings to settle Elo)"],
+  ["教学与学籍管理（发布作业、Homework、分班与升学）", "Classroom & roster management (publish assignments/homework, regroup & promote rosters)"],
+  ["调用内置 AI（课堂教学分析、AI 出题、学生引导提示）", "Built-in assistant actions (classroom notes, draft assistant, guided hints)"],
+  ["高危运维重判与勘误（仍须账号已获站级/校级运维授权）", "Operations rejudge & corrections (requires site/school operator authorization)"],
+  ["# 在此编写 Python 3 代码", "# Write your Python 3 solution here"],
+]);
+
+// ─── Dynamic Pattern Rules (zh-CN -> en) ─────────────────────────────────
+const DYNAMIC_PATTERNS = [
+  [/^做题 \/ (.+)$/, (_, p) => `IDE / ${p}`],
+  [/^做题 (\S+)$/, (_, p) => `Solve ${p}`],
+  [/^竞赛 \/ (.+)$/, (_, c) => `Contest / ${c}`],
+  [/^竞赛 (\S+)$/, (_, c) => `Contest ${c}`],
+  [/^欢迎回来，(.+)$/, (_, u) => `Welcome back, ${u}`],
+  [/^公开练习 · (.+)$/, (_, lvl) => `Practice · ${ZH_TO_EN.get(lvl) || lvl}`],
+  [/^标准输入 #(\d+)$/, (_, n) => `Sample Input #${n}`],
+  [/^标准输出 #(\d+)$/, (_, n) => `Sample Output #${n}`],
+  [/^样例 (\d+)$/, (_, n) => `Sample ${n}`],
+  [/^导入已选 \((\d+)\)$/, (_, n) => `Import Selected (${n})`],
+  [/^(.+) 开赛$/, (_, t) => `Starts ${t}`],
+  [/^(.+) 结束$/, (_, t) => `Ends ${t}`],
+  [/^封榜 (.+)$/, (_, t) => `Freeze ${t}`],
+  [/^(待评定|入门|基础|进阶|提高|挑战|专精|竞赛精英|极难)\s*\+(\d+)$/, (_, d, pts) => `${ZH_TO_EN.get(d) || d} +${pts}`],
+  [/^(\d+) 题 · \+(\d+)$/, (_, n, pts) => `${n} AC · +${pts}`],
+  [/^(\d+) 行$/, (_, n) => `${n} ${n === "1" ? "line" : "lines"}`],
+  [/^(\d+)天 (\d+:\d+:\d+)$/, (_, d, t) => `${d}d ${t}`],
+  [/^剩余 (.+)$/, (_, r) => `${r.replace(/^(\d+)天 /, "$1d ")} left`],
+  [/^封榜中 · 剩余 (.+)$/, (_, r) => `Frozen · ${r.replace(/^(\d+)天 /, "$1d ")} left`],
+  [/^距开赛 (.+)$/, (_, r) => `Starts in ${r.replace(/^(\d+)天 /, "$1d ")}`],
+  [/^(\d{2}:\d{2}) 封榜$/, (_, t) => `Freeze ${t}`],
+  [/^(\d{4}) (\d+)年级 ([^班\s]+?)(?:班)?$/, (_, y, g, c) => `${y} Grade ${g} · Class ${c}`],
+  [/^班级 (.+)$/, (_, c) => `Class ${c}`],
+  [/^班级作业 ?(.*)$/, (_, a) => (a ? `Assignment ${a}` : "Assignment")],
+  [/^(ACM|IOI) (\S+) · ([A-Z]) 题$/, (_, f, c, l) => `${f} ${c} · Problem ${l}`],
+  [/^(\d+)\s*\/\s*(\d+)\s*分$/, (_, a, b) => `${a} / ${b} pts`],
+  [/^\/\s*(\d+)\s*分$/, (_, b) => `/ ${b} pts`],
+  [/^(\d+)\s*分$/, (_, a) => `${a} pts`],
+  [/^(.+) · (\d+) 分$/, (_, lvl, s) => `${ZH_TO_EN.get(lvl) || lvl} · ${s} pts`],
+  [/^已达最高等级「(.+)」$/, (_, lvl) => `Max level reached: ${ZH_TO_EN.get(lvl) || lvl}`],
+  [/^晋级 (.+?)(?: · 差 (\d+) 分)?$/, (_, lvl, rem) => (rem ? `Next: ${ZH_TO_EN.get(lvl) || lvl} · ${rem} pts to go` : `Next: ${ZH_TO_EN.get(lvl) || lvl}`)],
+  [/^用户 #(\d+)$/, (_, n) => `User #${n}`],
+  [/^选手 #(\d+)$/, (_, n) => `Competitor #${n}`],
+  [/^逐点评测记录 \((\d+)\)$/, (_, n) => `Testcase Breakdown (${n})`],
+  [/^我的题目 \((\d+)\)$/, (_, n) => `My Problems (${n})`],
+  [/^我的收藏 \((\d+)\)$/, (_, n) => `Bookmarks (${n})`],
+  [/^最近提交 \((\d+)\)$/, (_, n) => `Recent Submissions (${n})`],
+  [/^我的 API 密钥 \((\d+)\)$/, (_, n) => `My API Keys (${n})`],
+  [/^待导入清单 \((\d+)\)$/, (_, n) => `Import Queue (${n})`],
+  [/^赛题顺序 \((\d+)\)$/, (_, n) => `Problem Order (${n})`],
+  [/^选择题目 \((\d+)\)$/, (_, n) => `Select Problems (${n})`],
+  [/^该生作业提交历史 \((\d+)\)$/, (_, n) => `Student Assignment History (${n})`],
+  [/^复制参考解 \((\d+)\)$/, (_, n) => `Copy Reference (${n})`],
+  [/^API 调用审计日志（最近 (\d+) 条）$/, (_, n) => `API Audit Log (last ${n})`],
+  [/^回复（(.+?) · (公开|仅提问者可见)）：$/, (_, by, vis) => `Reply (${by} · ${vis === "公开" ? "Public" : "Private"}): `],
+  [/^新密钥「(.+)」已生成 — 请立即复制，关闭后将不再显示明文$/, (_, name) => `Key "${name}" created — copy it now; plaintext will not be shown again.`],
+  [/^已生成密钥「(.+)」，请及时妥善保存。$/, (_, name) => `API key "${name}" created. Store it securely.`],
+  [/^已吊销 API 密钥 (.+)。$/, (_, id) => `Revoked API key ${id}.`],
+  [/^已发布题目 (\S+) \((.+)\)。$/, (_, pid, rev) => `Published problem ${pid} (${rev}).`],
+  [/^已保存草稿 (\S+) \((.+)\)（未公开发布）。$/, (_, pid, rev) => `Saved draft ${pid} (${rev}) (unpublished).`],
+  [/^已更新 (\S+) \((.+)\) 可见性。$/, (_, pid, rev) => `Updated visibility for ${pid} (${rev}).`],
+  [/^已保存 (\S+) \((.+)\) 判题模式。$/, (_, pid, rev) => `Saved judge mode for ${pid} (${rev}).`],
+  [/^已保存 (\S+) \((.+)\) 的 (\d+) 份参考解。$/, (_, pid, rev, n) => `Saved ${n} reference solution(s) for ${pid} (${rev}).`],
+  [/^已读取 (\S+) \((.+)\) 的 (\d+) 份参考解。$/, (_, pid, rev, n) => `Loaded ${n} reference solution(s) for ${pid} (${rev}).`],
+  [/^已载入 (\S+) \((.+)\)。$/, (_, pid, rev) => `Loaded ${pid} (${rev}).`],
+  [/^已导出 (\S+) \((.+)\) JSON 题包。$/, (_, pid, rev) => `Exported ${pid} (${rev}) JSON package.`],
+  [/^已导出草稿 (\S+) JSON 文件。$/, (_, id) => `Exported draft ${id} JSON file.`],
+  [/^已自动分配标准题号 (\S+)。$/, (_, id) => `Assigned standard problem code ${id}.`],
+  [/^已将「(.+)」载入草稿编辑器。$/, (_, t) => `Loaded "${t}" into draft editor.`],
+  [/^已生成初稿「(.+)」（含 (\d+) 组隐藏测试点）并回填表单，校对后可保存或发布。$/, (_, t, n) => `Generated draft "${t}" (${n} hidden cases) and filled form. Review before saving.`],
+  [/^已加载 (\S+) (\d+) 学年 (\d+) 年级名册（(\d+) 个班级），已自动填充下方编辑行。$/, (_, s, y, g, n) => `Loaded ${s} ${y} Grade ${g} roster (${n} classes) and prefilled rows below.`],
+  [/^名册操作成功，已生成 (\d+) 学年 (\d+) 年级，共 (\d+) 个班级。$/, (_, y, g, n) => `Roster saved: ${y} Grade ${g} (${n} classes).`],
+  [/^分班重组将基于「(\d+) 学年 高一\(10\)」生成「(\d+) 学年 高二\(11\)」，班号须使用 A\/B 字母\+数字（如 A1、B1），并涵盖原年级全部学生。$/, (_, y1, y2) => `Regroup advances ${y1} Grade 10 to ${y2} Grade 11 using A/B class labels (e.g. A1, B1) covering every source student.`],
+  [/^升年级指派将基于「(\d+) 学年 高二\(11\)」生成「(\d+) 学年 高三\(12\)」，沿用原班号并指派新学年任课教师。$/, (_, y1, y2) => `Promote advances ${y1} Grade 11 to ${y2} Grade 12, keeping class labels with new instructor assignments.`],
+  [/^请求过于频繁，请在 (\d+) 秒后重试$/, (_, s) => `Rate limited. Retry in ${s}s.`],
+  [/^服务内部异常（HTTP (\d+)）$/, (_, c) => `Internal server error (HTTP ${c})`],
+  [/^请求失败（HTTP (\d+)）$/, (_, c) => `Request failed (HTTP ${c})`],
+  [/^已创建题单「(.+)」。$/, (_, t) => `Created list "${t}".`],
+  [/^已重命名为「(.+)」。$/, (_, t) => `Renamed to "${t}".`],
+  [/^已删除题单 (.+)。$/, (_, k) => `Deleted list ${k}.`],
+  [/^已将 (\S+) 加入题单。$/, (_, p) => `Added ${p} to list.`],
+  [/^已从题单移出 (\S+)。$/, (_, p) => `Removed ${p} from list.`],
+  [/^点击复制完整编号：(.+)$/, (_, id) => `Copy full ID: ${id}`],
+  [/^点击复制：(.+)$/, (_, id) => `Copy: ${id}`],
+  [/^导入完成：成功 (\d+) 题(.*)$/, (_, ok, rest) => `Import finished: ${ok} succeeded${rest ? " " + rest : ""}`],
+  [/^已加入 (\d+) 道待导入题目(.*)$/, (_, n, rest) => `Queued ${n} problem(s) for import${rest ? " " + rest : ""}`],
+  [/^已为 (\d+) 道待导入题目分配标准题号（(.+) ~ (.+)）。$/, (_, n, a, b) => `Assigned standard codes to ${n} queued problem(s) (${a}–${b}).`],
+  [/^重判状态：(.+)$/, (_, s) => `Rejudge status: ${ZH_TO_EN.get(s) || s}`],
+  [/^思路提示暂不可用（(.+)）。$/, (_, r) => `Hints unavailable (${r}).`],
+  [/^初稿生成失败（(.+)）。$/, (_, r) => `Draft generation failed (${r}).`],
+  [/^第 (\d+) 题$/, (_, n) => `Problem ${n}`],
+  [/^(\d+) 题$/, (_, n) => `${n} problems`],
+  [/^(\d+) 人$/, (_, n) => `${n} users`],
+  [/^(\d+) 场$/, (_, n) => `${n} contests`],
+  [/^共 (\d+) 题$/, (_, n) => `${n} problems`],
+  [/^共 (\d+) 条$/, (_, n) => `${n} entries`],
+  [/^共 (\d+) 人$/, (_, n) => `${n} users`],
+  [/^共 (\d+) 场$/, (_, n) => `${n} contests`],
+  [/^共 (\d+) 个班级$/, (_, n) => `${n} classes`],
+  [/^已选 (\d+) 题$/, (_, n) => `${n} selected`],
+  [/^已选 (\d+) 项$/, (_, n) => `${n} selected`],
+  [/^ · 差 (\d+) 分$/, (_, n) => ` · ${n} pts needed`],
+  [/^ · 教师$/, () => " · Instructor"],
+  [/^L([123]) 要点：$/, (_, l) => `L${l} Focus: `],
+  [/^识别 (\d+) 组样例$/, (_, n) => `${n} sample(s) detected`],
+  [/^新增 (\d+) 组隐藏测试点$/, (_, n) => `Added ${n} hidden testcase(s)`],
+  [/^孤立文件：(.+)$/, (_, f) => `Unpaired files: ${f}`],
+  [/^未配对孤立文件：(.+)$/, (_, f) => `Unpaired files: ${f}`],
+  [/^导入测试数据包 (.+)$/, (_, p) => `Import testdata ${p}`],
+];
+
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+// Fast translate string (no-op when locale is zh-CN)
+export function tr(input) {
+  if (currentLocale !== "en" || input == null) return String(input ?? "");
+  const raw = String(input);
+  if (!CJK_RE.test(raw)) return raw;
+
+  const lead = raw.match(/^\s*/)?.[0] || "";
+  const trail = raw.match(/\s*$/)?.[0] || "";
+  const core = raw.trim();
+  if (!core) return raw;
+
+  const exact = ZH_TO_EN.get(core);
+  if (exact !== undefined) return lead + exact + trail;
+
+  for (let i = 0; i < DYNAMIC_PATTERNS.length; i += 1) {
+    const [re, fn] = DYNAMIC_PATTERNS[i];
+    const m = core.match(re);
+    if (m) return lead + fn(...m) + trail;
+  }
+
+  // Compound strings joined by " · "
+  if (core.includes(" · ")) {
+    const parts = core.split(" · ");
+    let changed = false;
+    const translated = parts.map((p) => {
+      const t = tr(p);
+      if (t !== p) changed = true;
+      return t;
+    });
+    if (changed) return lead + translated.join(" · ") + trail;
+  }
+
+  // Standalone suffix / inline fragments
+  const fragMap = [
+    ["（草稿）", " (Draft)"],
+    ["（按时）", " (On Time)"],
+    ["（补交）", " (Late)"],
+    ["（封榜中）", " (Frozen)"],
+    ["人", " users"],
+    ["题", " problems"],
+    ["场", " contests"],
+    ["条）", " entries)"],
+    ["条", " entries"],
+    ["分 · AC", " pts · AC"],
+    ["分", " pts"],
+    ["个人成长 ·", "Growth ·"],
+    ["暂无 API 密钥调用记录。使用", "No API key audit entries yet. Use"],
+    ["调用接口或接入 MCP Server 后将自动记录在此。", "to call endpoints or connect an MCP server and requests will be logged here."],
+  ];
+  for (const [zh, en] of fragMap) {
+    if (core === zh) return lead + en + trail;
+  }
+
+  return raw;
+}
+
+const SKIP_SELECTOR = [
+  "script",
+  "style",
+  "code",
+  "pre",
+  "textarea",
+  ".statement-body",
+  ".cn-editor__code",
+  ".cn-editor__textarea",
+  ".sample-box pre",
+  ".diag-block",
+  ".disc-card__body",
+  ".inline-code-pill",
+  ".tag-chip",
+  "[data-no-i18n]",
+].join(",");
+
+// Translate all UI text nodes & common UI attributes inside a freshly rendered DOM subtree
+export function translateDomTree(root) {
+  if (currentLocale !== "en" || !root) return;
+
+  if (root.nodeType === 1) {
+    translateElementAttrs(root);
+  }
+
+  const walker = document.createTreeWalker(
+    root,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    null
+  );
+  let node = walker.nextNode();
+  while (node) {
+    if (node.nodeType === 1) {
+      const el = node;
+      if (!el.closest || !el.closest(SKIP_SELECTOR)) {
+        translateElementAttrs(el);
+      } else if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+        // Still translate placeholder / aria-label on inputs & textareas (never their values!)
+        translateInputAttrs(el);
+      }
+    } else if (node.nodeType === 3) {
+      const val = node.nodeValue;
+      if (val && CJK_RE.test(val)) {
+        const parent = node.parentElement;
+        if (!parent || !parent.closest(SKIP_SELECTOR)) {
+          const next = tr(val);
+          if (next !== val) node.nodeValue = next;
+        }
+      }
+    }
+    node = walker.nextNode();
+  }
+}
+
+function translateInputAttrs(el) {
+  for (const attr of ["placeholder", "aria-label", "title"]) {
+    const v = el.getAttribute(attr);
+    if (v && CJK_RE.test(v)) {
+      const next = tr(v);
+      if (next !== v) el.setAttribute(attr, next);
+    }
+  }
+}
+
+function translateElementAttrs(el) {
+  translateInputAttrs(el);
+}
+
+// Reversibly translate static shell elements in index.html (supports zh -> en -> zh without reload)
+export function syncStaticShellLocale() {
+  if (typeof document === "undefined") return;
+  document.documentElement.lang = currentLocale;
+  document.title = currentLocale === "en" ? "CodeNexus — Online Judge" : "CodeNexus";
+
+  const localeBtn = document.getElementById("locale-toggle");
+  if (localeBtn) {
+    localeBtn.textContent = currentLocale === "en" ? "中文" : "EN";
+    localeBtn.setAttribute(
+      "aria-label",
+      currentLocale === "en" ? "切换为简体中文" : "Switch to English"
+    );
+    localeBtn.title = currentLocale === "en" ? "切换界面语言：简体中文" : "Switch UI language to English";
+  }
+
+  const staticTargets = [
+    document.querySelector(".skip"),
+    document.querySelector(".sidebar"),
+    document.querySelector(".topbar"),
+    document.querySelector("#cmd-dialog"),
+  ].filter(Boolean);
+
+  for (const root of staticTargets) {
+    // Also handle root element's own attributes (e.g. aside[aria-label], dialog[aria-label])
+    if (root.nodeType === 1) {
+      for (const attr of ["placeholder", "aria-label", "title"]) {
+        const storeKey = `data-i18n-orig-${attr}`;
+        if (!root.hasAttribute(storeKey)) {
+          const cur = root.getAttribute(attr);
+          if (cur && CJK_RE.test(cur)) root.setAttribute(storeKey, cur);
+        }
+        const orig = root.getAttribute(storeKey);
+        if (orig) root.setAttribute(attr, currentLocale === "en" ? tr(orig) : orig);
+      }
+    }
+    const walker = document.createTreeWalker(
+      root,
+      NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      null
+    );
+    let node = walker.nextNode();
+    while (node) {
+      if (node.nodeType === 1) {
+        const el = node;
+        if (el.id === "locale-toggle" || el.id === "topbar-crumb" || el.closest("#sidebar-nav > *, #sidebar-foot > *")) {
+          node = walker.nextNode();
+          continue;
+        }
+        for (const attr of ["placeholder", "aria-label", "title"]) {
+          const storeKey = `data-i18n-orig-${attr}`;
+          if (!el.hasAttribute(storeKey)) {
+            const cur = el.getAttribute(attr);
+            if (cur && CJK_RE.test(cur)) el.setAttribute(storeKey, cur);
+          }
+          const orig = el.getAttribute(storeKey);
+          if (orig) {
+            el.setAttribute(attr, currentLocale === "en" ? tr(orig) : orig);
+          }
+        }
+      } else if (node.nodeType === 3) {
+        const parent = node.parentElement;
+        if (parent && (parent.id === "locale-toggle" || parent.id === "topbar-crumb" || parent.closest("#cmd-results"))) {
+          node = walker.nextNode();
+          continue;
+        }
+        if (parent && parent.childNodes.length === 1) {
+          if (!parent.hasAttribute("data-i18n-orig-text") && CJK_RE.test(node.nodeValue || "")) {
+            parent.setAttribute("data-i18n-orig-text", node.nodeValue);
+          }
+          const orig = parent.getAttribute("data-i18n-orig-text");
+          if (orig) {
+            node.nodeValue = currentLocale === "en" ? tr(orig) : orig;
+          }
+        }
+      }
+      node = walker.nextNode();
+    }
+  }
+}

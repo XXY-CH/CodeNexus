@@ -4369,6 +4369,15 @@ body.is-resizing-y * {
   font-weight: 400;
   opacity: 0.85;
 }
+.locale-toggle {
+  min-width: 40px;
+  padding: 0 9px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--color-ink-2);
+}
+
 .clar-stack,
 .disc-stack {
   display: flex;

@@ -1,6 +1,7 @@
 // CodeNexus V2 Web Application — 100% Live Backend Integration (Zero Mock Data, Chrome 109+ Safe)
 import * as API from "./api.js";
 import { mountCodeEditor } from "./ide-editor.js";
+import { isEnglish, toggleLocale, tr, translateDomTree, syncStaticShellLocale } from "./i18n.js";
 import {
   DIFFICULTIES,
   DIFF_ORDER,
@@ -803,7 +804,7 @@ function getCodeFor(problem, lang) {
   const editorLang = toEditorLang(lang);
   const key = `${problem.id}:${editorLang}`;
   if (state.codeDrafts[key] !== undefined) return state.codeDrafts[key];
-  return editorLang === "python" ? (problem.starterPython || "") : (problem.starterCpp || "");
+  return editorLang === "python" ? tr(problem.starterPython || "") : (problem.starterCpp || "");
 }
 
 function getIdeViewModel() {
@@ -2414,14 +2415,27 @@ function updateIdeInPlace() {
   const leftPane = document.getElementById("ide-left-pane");
   const editorBar = document.getElementById("ide-editor-bar");
   const judgeDrawer = document.getElementById("ide-judge-drawer");
-  if (ctxSlot) ctxSlot.innerHTML = renderIdeContextBannerHtml(state, vm);
-  if (leftPane) leftPane.innerHTML = renderIdeLeftPaneInner(state, vm);
-  if (editorBar) editorBar.innerHTML = renderIdeEditorBarInner(state, vm, viewCtx);
+  if (ctxSlot) {
+    ctxSlot.innerHTML = renderIdeContextBannerHtml(state, vm);
+    translateDomTree(ctxSlot);
+  }
+  if (leftPane) {
+    leftPane.innerHTML = renderIdeLeftPaneInner(state, vm);
+    translateDomTree(leftPane);
+  }
+  if (editorBar) {
+    editorBar.innerHTML = renderIdeEditorBarInner(state, vm, viewCtx);
+    translateDomTree(editorBar);
+  }
   if (judgeDrawer) {
     judgeDrawer.innerHTML = renderIdeJudgeDrawerInner(state, vm);
+    translateDomTree(judgeDrawer);
   }
   applyIdeSplitLayout();
   mountOrSyncIdeEditor();
+  if (ideEditor && typeof ideEditor.updateLocale === "function") {
+    ideEditor.updateLocale();
+  }
 }
 
 // ─── Shell Chrome, Sidebar & Account Popover ─────────────────────────────
@@ -2475,20 +2489,21 @@ function syncShellChrome() {
   if (toggleBtn) {
     const expanded = !state.sidebarCollapsed;
     toggleBtn.setAttribute("aria-expanded", String(expanded));
-    toggleBtn.setAttribute("aria-label", expanded ? "收起侧栏" : "展开侧栏");
-    toggleBtn.setAttribute("title", expanded ? "收起侧栏 (⌘B)" : "展开侧栏 (⌘B)");
+    toggleBtn.setAttribute("aria-label", tr(expanded ? "收起侧栏" : "展开侧栏"));
+    toggleBtn.setAttribute("title", tr(expanded ? "收起侧栏 (⌘B)" : "展开侧栏 (⌘B)"));
     toggleBtn.innerHTML = expanded ? ICONS.sidebarCollapse : ICONS.sidebarExpand;
   }
 
   const mode = document.documentElement.dataset.mode || "light";
   const themeBtn = document.getElementById("theme-toggle");
   if (themeBtn) {
-    const nextLabel = mode === "dark" ? "切换浅色主题" : "切换深色主题";
+    const nextLabel = tr(mode === "dark" ? "切换浅色主题" : "切换深色主题");
     themeBtn.setAttribute("aria-label", nextLabel);
     themeBtn.setAttribute("title", nextLabel);
     themeBtn.innerHTML = mode === "dark" ? ICONS.sun : ICONS.moon;
   }
 
+  syncStaticShellLocale();
   renderAccountPopover();
 }
 
@@ -2528,6 +2543,7 @@ function renderAccountPopover() {
       </div>
     `;
   }
+  translateDomTree(pop);
 }
 
 async function handleLiveLogout() {
@@ -2720,7 +2736,7 @@ function renderCommandList() {
     state.cmdActiveIndex = Math.max(0, cmdFlatItems.length - 1);
   }
   if (cmdFlatItems.length === 0) {
-    body.innerHTML = `<div class="cmd-dialog__empty">未找到匹配项</div>`;
+    body.innerHTML = `<div class="cmd-dialog__empty">${escapeHtml(tr("未找到匹配项"))}</div>`;
     return;
   }
 
@@ -2729,14 +2745,14 @@ function renderCommandList() {
     .map(
       (g) => `
       <div class="cmd-group">
-        <div class="cmd-group__label">${escapeHtml(g.label)}</div>
+        <div class="cmd-group__label">${escapeHtml(tr(g.label))}</div>
         ${g.items
           .map((item) => {
             const cur = idx++;
             return `
               <button class="cmd-item ${cur === state.cmdActiveIndex ? "is-active" : ""}" type="button" data-cmd-idx="${cur}">
-                <span class="cmd-item__title">${escapeHtml(item.title)}</span>
-                ${item.meta ? `<span class="cmd-item__meta">${escapeHtml(item.meta)}</span>` : ""}
+                <span class="cmd-item__title">${escapeHtml(tr(item.title))}</span>
+                ${item.meta ? `<span class="cmd-item__meta">${escapeHtml(tr(item.meta))}</span>` : ""}
                 ${item.kbd ? `<kbd class="kbd">${escapeHtml(item.kbd)}</kbd>` : ""}
               </button>
             `;
@@ -2945,7 +2961,9 @@ function render() {
     ops: "判题运维",
     auth: "账号登录",
   };
-  document.getElementById("topbar-crumb").textContent = crumbs[state.view] || "CodeNexus";
+  document.getElementById("topbar-crumb").textContent = tr(crumbs[state.view] || "CodeNexus");
+  translateDomTree(document.getElementById("sidebar-nav"));
+  translateDomTree(footEl);
 
   const prevActiveEl = document.activeElement;
   const preserveInputId =
@@ -2966,6 +2984,7 @@ function render() {
     } else {
       destroyIdeEditor();
       mainEl.innerHTML = renderIdeView(state, vm, viewCtx);
+      translateDomTree(mainEl);
       applyIdeSplitLayout();
       mountOrSyncIdeEditor();
     }
@@ -2984,6 +3003,7 @@ function render() {
     else if (state.view === "create-problem") mainEl.innerHTML = renderCreateProblemView(state, viewCtx);
     else if (state.view === "ops") mainEl.innerHTML = renderOpsView(state, viewCtx);
     else if (state.view === "auth") mainEl.innerHTML = renderAuthView(state);
+    translateDomTree(mainEl);
   }
 
   if (preserveInputId) {
@@ -2998,7 +3018,9 @@ function render() {
     }
   }
 
-  document.getElementById("drawer-root").innerHTML = renderInspectorDrawer(state);
+  const drawerRoot = document.getElementById("drawer-root");
+  drawerRoot.innerHTML = renderInspectorDrawer(state);
+  translateDomTree(drawerRoot);
   writeUrlState();
   tickContestCountdowns();
 }
@@ -3799,6 +3821,17 @@ document.addEventListener("click", (e) => {
     document.documentElement.dataset.mode = next;
     try { localStorage.setItem("codenexus-v2-mode", next); } catch {}
     syncShellChrome();
+  } else if (act === "toggle-locale") {
+    toggleLocale();
+    syncStaticShellLocale();
+    syncShellChrome();
+    if (ideEditor && typeof ideEditor.updateLocale === "function") {
+      ideEditor.updateLocale();
+    }
+    render();
+    if (document.getElementById("cmd-dialog")?.open) {
+      renderCommandList();
+    }
   } else if (act === "toggle-drawer") {
     state.drawerCollapsed = !state.drawerCollapsed;
     render();
@@ -5442,7 +5475,8 @@ function tickContestCountdowns() {
       const rem = formatCountdownDuration(ends - now);
       text = freeze && now >= freeze ? `封榜中 · 剩余 ${rem}` : `剩余 ${rem}`;
     }
-    if (el.textContent !== text) el.textContent = text;
+    const localized = tr(text);
+    if (el.textContent !== localized) el.textContent = localized;
   });
 }
 
@@ -5450,6 +5484,7 @@ let contestCountdownTimerId = null;
 
 // ─── Boot (Real Backend Only — Zero Mock Fallback) ───────────────────────
 async function boot() {
+  syncStaticShellLocale();
   if (!contestCountdownTimerId) {
     contestCountdownTimerId = window.setInterval(tickContestCountdowns, 1000);
   }

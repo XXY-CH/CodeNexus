@@ -1,4 +1,5 @@
 // CodeNexus V2 Zero-Dependency Engineering Code Editor (Python 3 & C++20)
+import { tr } from "./i18n.js";
 
 const PYTHON_KEYWORDS = new Set([
   "False", "None", "True", "and", "as", "assert", "async", "await",
@@ -647,16 +648,16 @@ export function mountCodeEditor(container, options = {}) {
       <div class="cn-editor__status-left">
         <span class="cn-editor__stat cn-editor__cursor">Ln 1, Col 1</span>
         <span class="cn-editor__sep" aria-hidden="true"></span>
-        <span class="cn-editor__stat cn-editor__lines">1 行</span>
+        <span class="cn-editor__stat cn-editor__lines">${escapeHtml(tr("1 行"))}</span>
         <span class="cn-editor__sep" aria-hidden="true"></span>
-        <span class="cn-editor__stat">4 空格</span>
+        <span class="cn-editor__stat cn-editor__indent">${escapeHtml(tr("4 空格"))}</span>
         <span class="cn-editor__sep" aria-hidden="true"></span>
         <span class="cn-editor__lang-badge">${escapeHtml(getLanguageLabel(currentLang))}</span>
       </div>
       <div class="cn-editor__status-right">
-        ${showSubmitHint ? `<span class="cn-editor__shortcut"><kbd class="cn-editor__kbd">⌘↵</kbd><span>提交</span></span>` : ""}
-        <button class="cn-editor__btn cn-editor__btn--copy" type="button" data-editor-action="copy">复制</button>
-        <button class="cn-editor__btn" type="button" data-editor-action="reset">重置</button>
+        ${showSubmitHint ? `<span class="cn-editor__shortcut"><kbd class="cn-editor__kbd">⌘↵</kbd><span class="cn-editor__submit-label">${escapeHtml(tr("提交"))}</span></span>` : ""}
+        <button class="cn-editor__btn cn-editor__btn--copy" type="button" data-editor-action="copy">${escapeHtml(tr("复制"))}</button>
+        <button class="cn-editor__btn cn-editor__btn--reset" type="button" data-editor-action="reset">${escapeHtml(tr("重置"))}</button>
       </div>
     </div>
   `;
@@ -672,6 +673,8 @@ export function mountCodeEditor(container, options = {}) {
   const textarea = root.querySelector(".cn-editor__textarea");
   const cursorStatEl = root.querySelector(".cn-editor__cursor");
   const linesStatEl = root.querySelector(".cn-editor__lines");
+  const indentStatEl = root.querySelector(".cn-editor__indent");
+  const submitLabelEl = root.querySelector(".cn-editor__submit-label");
   const langBadgeEl = root.querySelector(".cn-editor__lang-badge");
   const copyBtn = root.querySelector('[data-editor-action="copy"]');
   const resetBtn = root.querySelector('[data-editor-action="reset"]');
@@ -779,7 +782,7 @@ export function mountCodeEditor(container, options = {}) {
       lastHighlightedCode = normalized;
       lastHighlightedLang = currentLang;
       syncGutterLines(lineCount);
-      linesStatEl.textContent = `${lineCount} 行`;
+      linesStatEl.textContent = tr(`${lineCount} 行`);
     }
     updateCursorStatus({ skipBand: true, force: true });
     syncScrollImmediate();
@@ -932,12 +935,12 @@ export function mountCodeEditor(container, options = {}) {
     const text = textarea.value;
     const markCopied = () => {
       if (destroyed) return;
-      copyBtn.textContent = "已复制";
+      copyBtn.textContent = tr("已复制");
       copyBtn.classList.add("is-copied");
       if (copyTimer) window.clearTimeout(copyTimer);
       copyTimer = window.setTimeout(() => {
         if (destroyed) return;
-        copyBtn.textContent = "复制";
+        copyBtn.textContent = tr("复制");
         copyBtn.classList.remove("is-copied");
         copyTimer = null;
       }, 1500);
@@ -992,6 +995,17 @@ export function mountCodeEditor(container, options = {}) {
   const api = {
     isMountedIn(el) {
       return !destroyed && Boolean(el && el.contains(root));
+    },
+
+    updateLocale() {
+      if (destroyed) return;
+      const lineCount = countLines(textarea.value.replace(/\r\n?/g, "\n"));
+      linesStatEl.textContent = tr(`${lineCount} 行`);
+      if (indentStatEl) indentStatEl.textContent = tr("4 空格");
+      if (submitLabelEl) submitLabelEl.textContent = tr("提交");
+      copyBtn.textContent = copyBtn.classList.contains("is-copied") ? tr("已复制") : tr("复制");
+      resetBtn.textContent = tr("重置");
+      textarea.setAttribute("aria-label", tr(ariaLabel));
     },
 
     setLanguage(nextLang) {
