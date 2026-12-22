@@ -1,0 +1,150 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+  <img src="docs/assets/logo-light.svg" alt="CodeNexus" width="84" height="84">
+</picture>
+
+# CodeNexus
+
+面向自主刷题、学校班级教学与编程竞赛的开源在线评测平台（Online Judge）。
+
+[English](README.md) · **简体中文**
+
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/zh/ide-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshots/zh/ide-light.png">
+  <img src="docs/assets/screenshots/zh/ide-light.png" alt="CodeNexus 分栏代码 IDE" width="100%">
+</picture>
+
+</div>
+
+---
+
+## 概览
+
+CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root 的 Docker 判题与试跑沙箱（Python 3 / C++20）、高并发查分与同源网关，以及零构建 Web 前端组成；前端原生支持**中/英双语切换（`zh-CN` / `en`）**与浅/深双主题。
+
+### 核心能力
+
+- **题库检索与分级成长**：原子分配 `P/B/T/U` 标准题号并支持前缀/数字统一检索；按 8 档难度分级加分（首次公开 AC 计 `+1` 至 `+35` 分），提供标签筛选、收藏、个人题单、6 档成长等级与独立公开练习榜（自动排除教师与教务账号，支持展示昵称与隐藏上榜）。
+- **可拖拽分栏 IDE 与隔离自测**：左右/上下可调分栏布局并持久化偏好，零依赖双层语法高亮（Python 3 / C++20）、同步行号槽与 `⌘↵` 提交；通过独立 `codenexus-samples` 容器支持公开样例试跑与自定义 `stdin` 自测，返回真实 `ms` 耗时与 `KiB` 峰值内存、逐点明细（含 `跳过` 状态）及编译诊断；内置零依赖防 XSS 的 Markdown + LaTeX 数学渲染器与有界 `O(1)` LRU 缓存。
+- **ACM / IOI 竞赛与独立 Elo 排名**：锁定赛题版本、无重绘 1 秒实时倒计时、居中对齐的 `A / B / C` 逐题矩阵榜单、封榜冻结与组织者赛后解榜、赛中公告与答疑、按赛事隔离的「我的提交」、赛中自动隐藏逐点详情/提示/讨论，并仅对已结束且解榜的正式比赛独立结算 Elo Rating。
+- **班级教学与校级名册**：按学年与年级管理校级名册（高一数字班初始化、高一→高二 A/B 分班重组、高二→高三升年级指派教师）；支持单题与多题作业草稿/发布、按服务端接收时间区分按时与补交、CSV 成绩导出、侧滑源码核对抽屉与标签通过统计。
+- **教师出题、多格式导题与运维**：多版本题目草稿与公开发布/定时公开/私有权限控制，支持标准文本比对、Python Checker 与交互题 Interactor；纯前端导入 Hydro/UOJ `.zip`、FPS `.xml`、CodeNexus `.json`、Markdown 及 `.in/.out/.ans` 批量配对；Tree-sitter 参考解 AST 结构查重；运维中心提供实时 Python/C++ 队列健康条、提交诊断（含逐点耗时/内存）与单条/按范围批量重判。
+- **社区、受限 API 密钥与可选辅助**：脱敏全站公开评测记录（严格过滤源码、作业与赛中提交）、题目讨论与 AC 门槛题解；遵循最小权限原则的 `cn_ak_...` 受限 API 密钥与调用审计日志、官方 MCP Server（`mcp/codenexus-mcp`），以及默认克制、可按需开启的辅助能力（赛中禁用的 L1–L3 思路提示、默认折叠的辅助起草、班级教学参考）。
+- **高并发缓存与环境兼容**：热点读接口（`/v2/problems/{id}`、`/v2/judge/languages`、`/v2/submissions/recent`）内置并发有界 `RwLock` TTL 缓存，赛事榜单采用 `StandingsCache`，查分轮询由 `PollDispatcher` 合批，静态 `.js`/`.css` 启用 `Cache-Control`；前端兼容 Chrome 109+ 及非 HTTPS 校园局域网。
+
+---
+
+## 界面预览
+
+以下截图均在本地 5 服务真实 Docker 栈上以桌面全尺寸（`1440×900` @2x Retina）直接采集，点击可查看原图。
+
+### 分栏代码 IDE（浅色 / 深色）
+
+支持题面与代码区、评测抽屉自由拖拽比例，缓存化渲染 Markdown 与数学公式，真实沙箱输出样例与自定义输入的耗时、内存与差异对比。
+
+| 浅色主题 | 深色主题 |
+| :---: | :---: |
+| ![IDE 浅色模式](docs/assets/screenshots/zh/ide-light.png) | ![IDE 深色模式](docs/assets/screenshots/zh/ide-dark.png) |
+
+### 公开题库与全站评测记录
+
+支持 `P/B/T/U` 题号统一检索、难度/标签/进度筛选、`⌘K` 快速跳转与脱敏公开评测流。
+
+![公开题库](docs/assets/screenshots/zh/problems.png)
+
+![公开评测记录](docs/assets/screenshots/zh/submissions.png)
+
+### 竞赛矩阵榜单与双轨排行榜
+
+赛中实时倒计时、ACM/IOI `A / B / C` 逐题矩阵、赛中公告答疑，以及公开练习积分榜与比赛 Elo 榜单完全分离结算。
+
+![竞赛榜单](docs/assets/screenshots/zh/contest-scoreboard.png)
+
+![练习榜与比赛榜](docs/assets/screenshots/zh/leaderboard.png)
+
+### 班级作业核分与判题运维
+
+多题作业按人核分与 CSV 导出、校级学年分班升学、实时 Python/C++ 判题队列健康监控与逐点提交诊断。
+
+![班级作业核分](docs/assets/screenshots/zh/classroom.png)
+
+![判题运维中心](docs/assets/screenshots/zh/ops.png)
+
+---
+
+## 系统架构
+
+| 组件 | 路径 / 二进制 | 职责 |
+| --- | --- | --- |
+| Web 前端 | `prototype/` | 零构建同源单页应用（13 个视图），原生 `zh-CN` / `en` 国际化、浅/深双主题与 Markdown+LaTeX LRU 缓存 |
+| 同源网关 | `codenexus-web` | 托管静态资源（含 `Cache-Control`）、同源 Cookie 会话（`/v2/browser/*`）、Origin 校验及教学/竞赛/出题/社区/运维路由，反代查分服务 |
+| 查分与认证服务 | `codenexus-status` | Hyper 高并发服务，承接认证、带并发读缓存的公开题库、合批轮询（`PollDispatcher`）与公开交题 |
+| 判题 Worker | `codenexus-worker` | 基于 PostgreSQL 租约队列领取任务，在无网络、非 root Docker 容器中编译和评测 Python 3 / C++20 提交 |
+| 样例与自测服务 | `codenexus-samples` | 独立隔离容器执行器，承接 IDE 公开样例试跑与自定义 `stdin` 自测（`/v2/sample-runs`） |
+| 数据库初始化 | `codenexus-init` | 事务化初始化与升级 PostgreSQL 16 schema，以及开关 C++ 等判题语言配置 |
+| Rust 领域内核 | `src/` (`codenexus-core`) | 承载名册、作业、判题状态机、分级积分、Elo 评级、课堂聚合、Tree-sitter 查重与 UOJ 迁移的共享库 |
+| 官方 MCP Server | `mcp/codenexus-mcp/` | 基于受限 API 密钥（`cn_ak_...`）的 stdio Model Context Protocol 接入服务 |
+
+---
+
+## 快速开始
+
+### 1. 一键本地全栈联调
+
+需要稳定版 Rust、Python 3、运行中的 Docker 以及以下基础镜像：
+
+```sh
+docker pull postgres:16-alpine
+docker pull public.ecr.aws/docker/library/python:3.12-alpine
+cargo build --locked --release --bins
+python3 scripts/dev_web.py --port 8080
+```
+
+在浏览器打开 `http://127.0.0.1:8080`（可通过右上角 `EN / 中文` 按钮或 `?lang=en` 实时切换语言）。脚本会自动拉起临时 PostgreSQL 16、初始化 schema、预置示例公开题并启动全部核心服务；按 `Ctrl+C` 停止并清理临时数据。
+
+### 2. 独立部署各服务进程
+
+面向自建 PostgreSQL 16 部署时，配置 `CODENEXUS_DATABASE_URL` 并初始化 schema，再分别启动各服务（完整环境变量见 [HTTP 接入指南](docs/backend-api.md) 与 [后端集成说明](docs/backend-integration.md)）：
+
+```sh
+export CODENEXUS_DATABASE_URL="postgres://user:pass@127.0.0.1:5432/codenexus"
+target/release/codenexus-init --enable-cpp
+target/release/codenexus-status
+
+CODENEXUS_WEB_ORIGIN=http://127.0.0.1:8080 \
+  target/release/codenexus-web
+
+CODENEXUS_PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.12-alpine \
+CODENEXUS_CPP_IMAGE=public.ecr.aws/docker/library/gcc:14 \
+  target/release/codenexus-worker
+```
+
+---
+
+## 文档导航
+
+- **Web 与接口** — [前端说明](docs/frontend-guide.md) · [HTTP 接入指南](docs/backend-api.md) · [OpenAPI 3.1](docs/openapi.yaml) · [MCP 与外部工具接入](docs/ai-integration.md) · [MCP Server 说明](mcp/codenexus-mcp/README.md)
+- **领域规范** — [Core 内核文档](docs/core-overview.md) · [Core API 参考](docs/core-api.md) · [赛事规则](docs/contest-core.md) · [排行榜接口](docs/rankings.md) · [多题作业接口](docs/multi-assignments.md) · [Special Judge 与交互题](docs/special-judge.md) · [AST 查重接口](docs/similarity-api.md)
+- **运维与验收** — [判题运维手册](docs/judge-operations.md) · [判题配置与重判接口](docs/judge-admin-api.md) · [UOJ 历史迁移](docs/uoj-import.md) · [部署容量说明](docs/deployment-capacity.md) · [性能与压测验收](docs/practice-acceptance.md)
+
+---
+
+## 测试与验收
+
+```sh
+# Rust 单元测试（领域规则、解析器、AST 查重、安全不变量）
+cargo test --locked
+
+# 端到端 Web HTTP 验收（需本地 PostgreSQL 与 Docker 镜像）
+python3 scripts/verify_web.py
+python3 scripts/verify_web_phase2.py
+python3 scripts/verify_web_phase3.py
+python3 scripts/verify_web_phase4.py
+python3 scripts/verify_core.py
+```
