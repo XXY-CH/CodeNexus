@@ -55,7 +55,10 @@ impl Store {
         Ok(rows.iter().map(decode_row).collect())
     }
 
-    pub fn list_all_announcements(&mut self, operator: &Principal) -> Result<Vec<SiteAnnouncement>> {
+    pub fn list_all_announcements(
+        &mut self,
+        operator: &Principal,
+    ) -> Result<Vec<SiteAnnouncement>> {
         let mut tx = self.client.transaction()?;
         require_site_operator(&mut tx, operator)?;
         let rows = tx.query(

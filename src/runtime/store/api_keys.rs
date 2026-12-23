@@ -103,8 +103,8 @@ impl Store {
         if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
             return Err(ApiKeyError::InvalidName.into());
         }
-        let scopes = normalize_scopes(owner.role(), requested_scopes)
-            .map_err(ApiKeyError::InvalidScopes)?;
+        let scopes =
+            normalize_scopes(owner.role(), requested_scopes).map_err(ApiKeyError::InvalidScopes)?;
         if let Some(days) = expires_in_days {
             if !(1..=MAX_API_KEY_TTL_DAYS).contains(&days) {
                 return Err(ApiKeyError::InvalidTtl.into());
@@ -277,7 +277,9 @@ impl Store {
             .into_iter()
             .filter(|s| s.allowed_for(role))
             .collect();
-        Ok(Some(Principal::from_api_key(account_id, role, key_id, scopes)))
+        Ok(Some(Principal::from_api_key(
+            account_id, role, key_id, scopes,
+        )))
     }
 
     pub fn record_api_key_audit(

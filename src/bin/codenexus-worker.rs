@@ -186,7 +186,8 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
 fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBool) -> Result<()> {
     let mut start_idx: usize = 0;
     let mut idle_delay = MIN_IDLE_DELAY;
-    let mut active_queues: Vec<(Language, &str)> = vec![(Language::Python3, images.python.as_str())];
+    let mut active_queues: Vec<(Language, &str)> =
+        vec![(Language::Python3, images.python.as_str())];
     if let Some(img) = images.cpp.as_deref() {
         active_queues.push((Language::Cpp, img));
     }

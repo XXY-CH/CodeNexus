@@ -221,7 +221,10 @@ impl Store {
                 for _ in 0..definition.problems.len() {
                     let mut random = [0; 16];
                     OsRng.try_fill_bytes(&mut random)?;
-                    ids.push(format!("homework-question-{}", URL_SAFE_NO_PAD.encode(random)));
+                    ids.push(format!(
+                        "homework-question-{}",
+                        URL_SAFE_NO_PAD.encode(random)
+                    ));
                 }
                 let inserted = tx.execute(
                     "INSERT INTO public.codenexus_v2_assignments

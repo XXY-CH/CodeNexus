@@ -100,7 +100,10 @@ impl fmt::Debug for AiChatClient {
         f.debug_struct("AiChatClient")
             .field("endpoint", &self.endpoint.as_str())
             .field("model", &self.model)
-            .field("authorization", &self.authorization.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("timeout", &self.timeout)
             .field("is_local", &self.is_local)
             .finish()
@@ -394,8 +397,8 @@ pub fn parse_and_validate_problem_draft(
     raw_json: &str,
     requested_difficulty: Difficulty,
 ) -> Result<GeneratedProblemDraft, ProviderError> {
-    let parsed: RawGeneratedDraft =
-        serde_json::from_str(extract_json_block(raw_json)).map_err(|_| ProviderError::InvalidResponse)?;
+    let parsed: RawGeneratedDraft = serde_json::from_str(extract_json_block(raw_json))
+        .map_err(|_| ProviderError::InvalidResponse)?;
     let title = parsed.title.trim().to_owned();
     let statement = parsed.statement.trim().to_owned();
     if title.is_empty()
@@ -427,7 +430,10 @@ pub fn parse_and_validate_problem_draft(
         time_ms: limits.time_ms.clamp(200, 10_000),
         memory_mib: limits.memory_mib.clamp(64, 1024),
     };
-    let clean_cases = |cases: Vec<DraftCase>, prefix: &str, max_len: usize| -> Result<Vec<DraftCase>, ProviderError> {
+    let clean_cases = |cases: Vec<DraftCase>,
+                       prefix: &str,
+                       max_len: usize|
+     -> Result<Vec<DraftCase>, ProviderError> {
         let mut out = Vec::new();
         for (idx, c) in cases.into_iter().take(max_len).enumerate() {
             if c.input.contains('\0')
@@ -437,7 +443,10 @@ pub fn parse_and_validate_problem_draft(
             {
                 return Err(ProviderError::InvalidResponse);
             }
-            let id = if c.id.trim().is_empty() || c.id.len() > 64 || c.id.chars().any(char::is_control) {
+            let id = if c.id.trim().is_empty()
+                || c.id.len() > 64
+                || c.id.chars().any(char::is_control)
+            {
                 format!("{prefix}-{}", idx + 1)
             } else {
                 c.id.trim().to_owned()
@@ -455,14 +464,13 @@ pub fn parse_and_validate_problem_draft(
     if samples.is_empty() || hidden_cases.is_empty() {
         return Err(ProviderError::InvalidResponse);
     }
-    let solution_language = parsed
-        .solution_language
-        .as_deref()
-        .and_then(|l| match l.trim().to_ascii_lowercase().as_str() {
+    let solution_language = parsed.solution_language.as_deref().and_then(|l| {
+        match l.trim().to_ascii_lowercase().as_str() {
             "python" | "python3" | "py" => Some("python3".to_owned()),
             "cpp" | "c++" => Some("cpp".to_owned()),
             _ => None,
-        });
+        }
+    });
     let reference_solution = parsed.reference_solution.and_then(|code| {
         let trimmed = code.trim();
         if trimmed.is_empty() || trimmed.len() > 16 * 1024 || trimmed.contains('\0') {
@@ -545,8 +553,8 @@ pub fn parse_and_validate_student_hint(
     raw_json: &str,
     level: u8,
 ) -> Result<StudentHintResponse, ProviderError> {
-    let parsed: RawStudentHint =
-        serde_json::from_str(extract_json_block(raw_json)).map_err(|_| ProviderError::InvalidResponse)?;
+    let parsed: RawStudentHint = serde_json::from_str(extract_json_block(raw_json))
+        .map_err(|_| ProviderError::InvalidResponse)?;
     let summary = parsed.summary.trim().to_owned();
     let hints: Vec<String> = parsed
         .hints
@@ -563,7 +571,8 @@ pub fn parse_and_validate_student_hint(
         .take(4)
         .collect();
     let next_step = parsed.next_step.trim().to_owned();
-    if summary.is_empty() || hints.is_empty() || summary.contains('\0') || next_step.contains('\0') {
+    if summary.is_empty() || hints.is_empty() || summary.contains('\0') || next_step.contains('\0')
+    {
         return Err(ProviderError::InvalidResponse);
     }
     Ok(StudentHintResponse {
@@ -614,8 +623,16 @@ mod tests {
         let t = Duration::from_secs(5);
         assert!(AiChatClient::new("http://169.254.169.254/latest", "m", None, t).is_err());
         assert!(AiChatClient::new("https://10.0.0.1/v1/chat/completions", "m", None, t).is_err());
-        assert!(AiChatClient::new("http://api.openai.com/v1/chat/completions", "m", None, t).is_err());
-        assert!(AiChatClient::new("http://127.0.0.1:18099/v1/chat/completions", "local-model", None, t).is_ok());
+        assert!(
+            AiChatClient::new("http://api.openai.com/v1/chat/completions", "m", None, t).is_err()
+        );
+        assert!(AiChatClient::new(
+            "http://127.0.0.1:18099/v1/chat/completions",
+            "local-model",
+            None,
+            t
+        )
+        .is_ok());
     }
 
     #[test]

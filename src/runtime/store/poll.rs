@@ -114,7 +114,7 @@ impl Store {
         client.batch_execute(
             "SET statement_timeout = '5s';
              SET idle_in_transaction_session_timeout = '30s';
-             SET lock_timeout = '10s';"
+             SET lock_timeout = '10s';",
         )?;
         Ok(Self::from_client(client))
     }

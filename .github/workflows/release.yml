@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run version label (no release published unless pushed as a v* tag)"
+        required: false
+        default: "dev-snapshot"
+
+permissions:
+  contents: read
+
+jobs:
+  build-artifacts:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_suffix: linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_suffix: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} \
+            --bin codenexus-init \
+            --bin codenexus-status \
+            --bin codenexus-web \
+            --bin codenexus-worker \
+            --bin codenexus-samples
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME:-${{ inputs.tag || 'snapshot' }}}"
+          PKG="codenexus-${VERSION}-${{ matrix.asset_suffix }}"
+          mkdir -p "dist/${PKG}/bin"
+          for bin in codenexus-init codenexus-status codenexus-web codenexus-worker codenexus-samples; do
+            cp "target/${{ matrix.target }}/release/${bin}" "dist/${PKG}/bin/"
+          done
+          cp -R prototype "dist/${PKG}/prototype"
+          cp -R mcp "dist/${PKG}/mcp"
+          mkdir -p "dist/${PKG}/docs"
+          cp docs/openapi.yaml "dist/${PKG}/docs/openapi.yaml"
+          cp README.md README.zh-CN.md "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_suffix }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-artifacts]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS and prepare release notes
+        run: |
+          cat dist/*.sha256 | sort > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+          if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then
+            cp "docs/releases/${GITHUB_REF_NAME}.md" dist/RELEASE_NOTES.md
+          else
+            printf '# CodeNexus %s\n\nSee full commit changelog below.\n' "${GITHUB_REF_NAME}" > dist/RELEASE_NOTES.md
+          fi
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: CodeNexus ${{ github.ref_name }}
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

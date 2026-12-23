@@ -517,7 +517,10 @@ mod tests {
 
         let value = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
         headers.append(header::AUTHORIZATION, value.clone());
-        assert_eq!(extract_bearer(&headers), BearerHeader::Valid(token.as_str()));
+        assert_eq!(
+            extract_bearer(&headers),
+            BearerHeader::Valid(token.as_str())
+        );
 
         headers.append(header::AUTHORIZATION, value);
         assert_eq!(extract_bearer(&headers), BearerHeader::Invalid);

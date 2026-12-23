@@ -4,9 +4,9 @@ use super::{
     JavaProgram, Result, RunResult, RustProgram, TestCase, BATCH_STDOUT_LIMIT, DOCKER_TIMEOUT,
     OUTPUT_LIMIT, RUN_FSIZE_LIMIT,
 };
-use base64::{engine::general_purpose::STANDARD, Engine};
 use crate::runtime::store::JudgeFault;
 use crate::runtime::RuntimeError;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::time::Instant;
 
 pub enum LearnerProgram<'a> {

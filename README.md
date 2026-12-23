@@ -141,6 +141,9 @@ CODENEXUS_CPP_IMAGE=public.ecr.aws/docker/library/gcc:14 \
 # Rust unit tests (domain rules, parsers, AST similarity, security invariants)
 cargo test --locked
 
+# Static & smoke gates (JS syntax, Safari 15.4 compat, OpenAPI $ref, MCP stdio, README links)
+python3 scripts/check_static_gates.py
+
 # End-to-end HTTP integration suites (requires local PostgreSQL & Docker images)
 python3 scripts/verify_web.py
 python3 scripts/verify_web_phase2.py
@@ -149,3 +152,5 @@ python3 scripts/verify_web_phase4.py
 python3 scripts/verify_k1_k6.py
 python3 scripts/verify_core.py
 ```
+
+GitHub Actions workflows in `.github/workflows/` enforce these checks automatically on `push` / `pull_request` (`ci.yml`), run weekly RustSec dependency audits (`security.yml`), and package cross-platform release tarballs on `v*.*.*` tags (`release.yml`).

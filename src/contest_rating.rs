@@ -33,13 +33,41 @@ pub struct ContestTier {
 
 pub fn contest_tier(rating: i32) -> ContestTier {
     match rating {
-        ..1200 => ContestTier { name: "新手", color: Color::Gray, min_rating: 0 },
-        1200..1400 => ContestTier { name: "见习", color: Color::Green, min_rating: 1200 },
-        1400..1600 => ContestTier { name: "专精", color: Color::Blue, min_rating: 1400 },
-        1600..1900 => ContestTier { name: "专家", color: Color::Blue, min_rating: 1600 },
-        1900..2100 => ContestTier { name: "候选大师", color: Color::Purple, min_rating: 1900 },
-        2100..2400 => ContestTier { name: "大师", color: Color::Orange, min_rating: 2100 },
-        _ => ContestTier { name: "特级大师", color: Color::Red, min_rating: 2400 },
+        ..1200 => ContestTier {
+            name: "新手",
+            color: Color::Gray,
+            min_rating: 0,
+        },
+        1200..1400 => ContestTier {
+            name: "见习",
+            color: Color::Green,
+            min_rating: 1200,
+        },
+        1400..1600 => ContestTier {
+            name: "专精",
+            color: Color::Blue,
+            min_rating: 1400,
+        },
+        1600..1900 => ContestTier {
+            name: "专家",
+            color: Color::Blue,
+            min_rating: 1600,
+        },
+        1900..2100 => ContestTier {
+            name: "候选大师",
+            color: Color::Purple,
+            min_rating: 1900,
+        },
+        2100..2400 => ContestTier {
+            name: "大师",
+            color: Color::Orange,
+            min_rating: 2100,
+        },
+        _ => ContestTier {
+            name: "特级大师",
+            color: Color::Red,
+            min_rating: 2400,
+        },
     }
 }
 
@@ -104,7 +132,10 @@ pub fn calculate_contest_ratings(participants: &[RatingParticipant]) -> Vec<Rati
         }
     }
 
-    let ratings: Vec<f64> = participants.iter().map(|p| f64::from(p.old_rating)).collect();
+    let ratings: Vec<f64> = participants
+        .iter()
+        .map(|p| f64::from(p.old_rating))
+        .collect();
     let mut raw_deltas = vec![0.0_f64; n];
     let mut performances = vec![INITIAL_RATING; n];
 
@@ -131,7 +162,9 @@ pub fn calculate_contest_ratings(participants: &[RatingParticipant]) -> Vec<Rati
             .cmp(&participants[a].old_rating)
             .then_with(|| participants[a].account_id.cmp(&participants[b].account_id))
     });
-    let top_count = (4 * n).min(((n as f64).sqrt().round() as usize).max(1)).min(n);
+    let top_count = (4 * n)
+        .min(((n as f64).sqrt().round() as usize).max(1))
+        .min(n);
     if n >= 4 && top_count < n {
         let top_sum: f64 = by_rating[..top_count]
             .iter()

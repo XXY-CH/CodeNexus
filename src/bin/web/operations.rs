@@ -71,7 +71,10 @@ pub(super) fn router() -> Router<WebState> {
             "/v2/ops/announcements",
             get(list_announcements).post(create_announcement),
         )
-        .route("/v2/ops/announcements/{id}", delete(deactivate_announcement))
+        .route(
+            "/v2/ops/announcements/{id}",
+            delete(deactivate_announcement),
+        )
         .route("/v2/ops/submissions/{id}", get(handle))
         .route("/v2/ops/submissions/{id}/rejudge", post(handle))
         .route("/v2/ops/corrections", post(correct))
@@ -186,7 +189,8 @@ fn parse_scope_query(uri: &axum::http::Uri) -> std::result::Result<ScopeQuery, S
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let Query(query) = Query::<ScopeQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Query(query) =
+        Query::<ScopeQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
     query.validate()?;
     Ok(query)
 }

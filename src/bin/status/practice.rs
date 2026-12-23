@@ -257,7 +257,11 @@ pub(super) struct PracticeService {
 
 impl PracticeService {
     pub(super) fn new(
-        url: &str, practice_workers: usize, practice_queue: usize, auth_workers: usize, auth_queue: usize,
+        url: &str,
+        practice_workers: usize,
+        practice_queue: usize,
+        auth_workers: usize,
+        auth_queue: usize,
     ) -> Result<Self> {
         Ok(Self {
             practice: Self::start_pool(url, "practice-http", practice_workers, practice_queue)?,
@@ -334,19 +338,21 @@ impl PracticeService {
             Action::Catalog { filter, .. } => !filter.personal(),
             _ => false,
         };
-        if !codenexus_core::api_keys::is_valid_bearer_token(token) && !(public && token.is_empty()) {
+        if !(codenexus_core::api_keys::is_valid_bearer_token(token) || (public && token.is_empty()))
+        {
             return (StatusCode::UNAUTHORIZED, Bytes::new());
         }
         // Serve hot read-mostly public payloads from a bounded concurrent RwLock TTL cache
         // so bursty traffic (e.g. contest/class start) avoids hammering PostgreSQL.
-        let cache_key = if token.is_empty() || matches!(&read, Action::Problem(_) | Action::Languages) {
-            match &read {
-                Action::Problem(id) => Some(id.to_ascii_lowercase()),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let cache_key =
+            if token.is_empty() || matches!(&read, Action::Problem(_) | Action::Languages) {
+                match &read {
+                    Action::Problem(id) => Some(id.to_ascii_lowercase()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
         let is_languages = matches!(&read, Action::Languages);
         if token.is_empty() {
             if is_languages {
@@ -395,7 +401,9 @@ impl PracticeService {
                                 && !guard.problems.contains_key(&key)
                             {
                                 let now = Instant::now();
-                                guard.problems.retain(|_, (at, _)| now.duration_since(*at) < PROBLEM_CACHE_TTL);
+                                guard.problems.retain(|_, (at, _)| {
+                                    now.duration_since(*at) < PROBLEM_CACHE_TTL
+                                });
                                 if guard.problems.len() >= PROBLEM_CACHE_MAX {
                                     if let Some(oldest) = guard
                                         .problems
@@ -407,7 +415,9 @@ impl PracticeService {
                                     }
                                 }
                             }
-                            guard.problems.insert(key, (Instant::now(), response.1.clone()));
+                            guard
+                                .problems
+                                .insert(key, (Instant::now(), response.1.clone()));
                         }
                     }
                 }

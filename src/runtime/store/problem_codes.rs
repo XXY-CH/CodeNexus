@@ -140,9 +140,18 @@ mod tests {
 
     #[test]
     fn parses_case_insensitive_prefix_aliases() {
-        assert_eq!(serde_json::from_str::<ProblemPrefix>("\"p\"").unwrap(), ProblemPrefix::P);
-        assert_eq!(serde_json::from_str::<ProblemPrefix>("\"T\"").unwrap(), ProblemPrefix::T);
-        assert_eq!(serde_json::from_str::<ProblemPrefix>("\"u\"").unwrap(), ProblemPrefix::U);
+        assert_eq!(
+            serde_json::from_str::<ProblemPrefix>("\"p\"").unwrap(),
+            ProblemPrefix::P
+        );
+        assert_eq!(
+            serde_json::from_str::<ProblemPrefix>("\"T\"").unwrap(),
+            ProblemPrefix::T
+        );
+        assert_eq!(
+            serde_json::from_str::<ProblemPrefix>("\"u\"").unwrap(),
+            ProblemPrefix::U
+        );
         assert!(serde_json::from_str::<ProblemPrefix>("\"X\"").is_err());
     }
 }

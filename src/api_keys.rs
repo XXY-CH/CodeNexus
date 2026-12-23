@@ -180,7 +180,10 @@ pub fn normalize_scopes(role: Role, requested: &[ApiScope]) -> Result<BTreeSet<A
     let mut set = BTreeSet::new();
     for &scope in requested {
         if !scope.allowed_for(role) {
-            return Err(format!("scope '{}' is not permitted for this role", scope.as_str()));
+            return Err(format!(
+                "scope '{}' is not permitted for this role",
+                scope.as_str()
+            ));
         }
         set.insert(scope);
     }
@@ -329,8 +332,10 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
     }
 
     // Personal practice, sample runs, favorites, lists, ranking preferences
-    if matches!(path, "/v2/practice/submissions" | "/v2/sample-runs" | "/v2/me/ranking-preferences")
-        || path.starts_with("/v2/me/favorites")
+    if matches!(
+        path,
+        "/v2/practice/submissions" | "/v2/sample-runs" | "/v2/me/ranking-preferences"
+    ) || path.starts_with("/v2/me/favorites")
         || path.starts_with("/v2/me/problem-lists")
     {
         return if method == "GET" {
@@ -364,7 +369,9 @@ mod tests {
         assert!(is_valid_bearer_token(valid_43));
 
         assert!(!is_valid_api_key("cn_ak_short"));
-        assert!(!is_valid_api_key(&format!("{API_KEY_PREFIX}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!")));
+        assert!(!is_valid_api_key(&format!(
+            "{API_KEY_PREFIX}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!"
+        )));
     }
 
     #[test]
@@ -372,7 +379,11 @@ mod tests {
         assert!(normalize_scopes(Role::Student, &[ApiScope::Read, ApiScope::AiInvoke]).is_ok());
         assert!(normalize_scopes(Role::Student, &[ApiScope::ProblemsDraft]).is_err());
         assert!(normalize_scopes(Role::Student, &[ApiScope::OpsManage]).is_err());
-        assert!(normalize_scopes(Role::Teacher, &[ApiScope::ProblemsDraft, ApiScope::OpsManage]).is_ok());
+        assert!(normalize_scopes(
+            Role::Teacher,
+            &[ApiScope::ProblemsDraft, ApiScope::OpsManage]
+        )
+        .is_ok());
         assert!(normalize_scopes(Role::Teacher, &[]).is_err());
     }
 

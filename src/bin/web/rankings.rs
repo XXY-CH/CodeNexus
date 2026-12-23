@@ -39,10 +39,7 @@ async fn practice_rankings(
     request: Request,
 ) -> HttpResult<impl IntoResponse> {
     let uri = request.uri();
-    if uri
-        .query()
-        .is_some_and(|raw| !teaching::valid_escapes(raw))
-    {
+    if uri.query().is_some_and(|raw| !teaching::valid_escapes(raw)) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let Query(page) = Query::<Page>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -63,10 +60,7 @@ async fn contest_rankings(
     request: Request,
 ) -> HttpResult<impl IntoResponse> {
     let uri = request.uri();
-    if uri
-        .query()
-        .is_some_and(|raw| !teaching::valid_escapes(raw))
-    {
+    if uri.query().is_some_and(|raw| !teaching::valid_escapes(raw)) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let Query(page) = Query::<Page>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;

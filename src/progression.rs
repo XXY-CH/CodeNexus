@@ -14,7 +14,9 @@ pub enum Color {
     DarkGray,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Difficulty {
     Unrated,
@@ -69,9 +71,7 @@ impl Difficulty {
     }
 }
 
-pub fn practice_score_from_counts(
-    counts: &std::collections::BTreeMap<Difficulty, i64>,
-) -> u64 {
+pub fn practice_score_from_counts(counts: &std::collections::BTreeMap<Difficulty, i64>) -> u64 {
     counts
         .iter()
         .map(|(&difficulty, &count)| {

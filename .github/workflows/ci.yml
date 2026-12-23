@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main, v2]
+  pull_request:
+    branches: [main, v2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  static-gates:
+    name: Static Gates (JS / Safari 15.4 / OpenAPI / MCP / Docs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Run deterministic static & smoke gates
+        run: python3 scripts/check_static_gates.py
+
+  rust-quality:
+    name: Rust Format, Clippy & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy on all targets
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --lib --locked
+
+      - name: Verify release binaries compile
+        run: cargo check --release --bins --locked
+
+  e2e-docker:
+    name: E2E HTTP & 5-Language Docker Suites
+    needs: [static-gates, rust-quality]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CODENEXUS_POSTGRES_IMAGE: public.ecr.aws/docker/library/postgres:16-alpine
+      CODENEXUS_PYTHON_IMAGE: public.ecr.aws/docker/library/python:3.12-alpine
+      CODENEXUS_CPP_TAG: public.ecr.aws/docker/library/gcc:14
+      CODENEXUS_GO_IMAGE: public.ecr.aws/docker/library/golang:alpine
+      CODENEXUS_JAVA_IMAGE: public.ecr.aws/docker/library/eclipse-temurin:21-jdk-alpine
+      CODENEXUS_RUST_IMAGE: public.ecr.aws/docker/library/rust:alpine
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release binaries
+        run: cargo build --release --bins --locked
+
+      - name: Pull isolated runtime Docker images (ECR Public)
+        run: |
+          for img in \
+            "$CODENEXUS_POSTGRES_IMAGE" \
+            "$CODENEXUS_PYTHON_IMAGE" \
+            "$CODENEXUS_CPP_TAG" \
+            "$CODENEXUS_GO_IMAGE" \
+            "$CODENEXUS_JAVA_IMAGE" \
+            "$CODENEXUS_RUST_IMAGE"; do
+            docker pull "$img"
+          done
+          docker tag "$CODENEXUS_POSTGRES_IMAGE" postgres:16-alpine
+
+      - name: Run verify_web (Phase 1)
+        run: python3 scripts/verify_web.py
+
+      - name: Run verify_web_phase2 (Samples, C++, Collections)
+        run: python3 scripts/verify_web_phase2.py
+
+      - name: Run verify_web_phase3 (Authoring, Rosters, Classroom)
+        run: python3 scripts/verify_web_phase3.py
+
+      - name: Run verify_web_phase4 (Contests, Scoring, Analysis)
+        run: python3 scripts/verify_web_phase4.py
+
+      - name: Run verify_k1_k6 (K1-K6 & 5-Language Docker Gate)
+        run: python3 scripts/verify_k1_k6.py

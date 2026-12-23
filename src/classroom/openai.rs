@@ -104,7 +104,10 @@ fn is_forbidden_remote_domain(domain: &str) -> bool {
         || lower.ends_with(".internal")
 }
 
-fn build_client(timeout: Duration, pinned: Option<(&str, &[SocketAddr])>) -> Result<Client, ProviderError> {
+fn build_client(
+    timeout: Duration,
+    pinned: Option<(&str, &[SocketAddr])>,
+) -> Result<Client, ProviderError> {
     let mut builder = Client::builder()
         .timeout(timeout)
         .redirect(redirect::Policy::none())
@@ -211,11 +214,7 @@ impl OpenAiProvider {
                 .collect(),
             None => return Err(ProviderError::InvalidConfiguration),
         };
-        if addrs.is_empty()
-            || addrs
-                .iter()
-                .any(|addr| is_forbidden_remote_ip(addr.ip()))
-        {
+        if addrs.is_empty() || addrs.iter().any(|addr| is_forbidden_remote_ip(addr.ip())) {
             return Err(ProviderError::InvalidConfiguration);
         }
         Ok(Some(build_client(self.timeout, Some((host, &addrs)))?))
@@ -457,10 +456,14 @@ mod tests {
         assert!(is_forbidden_remote_ip("10.1.2.3".parse().unwrap()));
         assert!(is_forbidden_remote_ip("100.127.255.254".parse().unwrap()));
         assert!(is_forbidden_remote_ip("::ffff:10.0.0.1".parse().unwrap()));
-        assert!(is_forbidden_remote_ip("64:ff9b::169.254.169.254".parse().unwrap()));
+        assert!(is_forbidden_remote_ip(
+            "64:ff9b::169.254.169.254".parse().unwrap()
+        ));
         assert!(is_forbidden_remote_ip("fd12:3456::1".parse().unwrap()));
         assert!(is_forbidden_remote_ip("fe80::1".parse().unwrap()));
         assert!(!is_forbidden_remote_ip("8.8.8.8".parse().unwrap()));
-        assert!(!is_forbidden_remote_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_forbidden_remote_ip(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
     }
 }

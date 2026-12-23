@@ -71,7 +71,6 @@ mod homework;
 mod standings;
 mod teaching;
 mod virtual_contests;
-pub use virtual_contests::{VirtualContestError, VirtualContestSession};
 pub use contest::{
     AcmProblemStanding, ContestDefinition, ContestEligibility, ContestError, ContestFormat,
     ContestInfo, ContestListing, ContestOptions, ContestProblem, ContestProblemVersion,
@@ -82,6 +81,7 @@ pub use teaching::{
     AssignmentDefinition, AssignmentDetail, AssignmentGrade, AssignmentPage,
     AssignmentPublishError, AssignmentReport, AssignmentSubmissionSource, LearnerAssignmentReport,
 };
+pub use virtual_contests::{VirtualContestError, VirtualContestSession};
 
 pub const MAX_TEST_CASES: usize = 256;
 pub const MAX_CASE_BYTES: usize = 1024 * 1024;
@@ -239,7 +239,8 @@ const CLAIM_CPP_SQL: &str = "WITH next_task AS (
  WHERE task.submission_id = next_task.submission_id
  RETURNING task.submission_id, task.attempt";
 
-const CLAIM_DETAIL_SQL: &str = "SELECT submission.source, version.problem_id, version.revision, version.case_count,
+const CLAIM_DETAIL_SQL: &str =
+    "SELECT submission.source, version.problem_id, version.revision, version.case_count,
         version.time_limit_ms, version.memory_limit_mib, version.subtasks,
         version.checker_source, version.interactor_source
  FROM public.codenexus_v2_submissions AS submission
@@ -251,15 +252,19 @@ const CLAIM_DETAIL_SQL: &str = "SELECT submission.source, version.problem_id, ve
 const CLAIM_CASE_SQL: &str = "SELECT payload FROM public.codenexus_v2_judge_cases
  WHERE problem_id = $1 AND revision = $2 AND case_index = $3";
 
-const FINISH_LOCK_PYTHON_SQL: &str = "SELECT attempt, result, partial_score FROM public.codenexus_v2_tasks
+const FINISH_LOCK_PYTHON_SQL: &str =
+    "SELECT attempt, result, partial_score FROM public.codenexus_v2_tasks
  WHERE submission_id = $1 FOR UPDATE";
-const FINISH_LOCK_CPP_SQL: &str = "SELECT attempt, result, partial_score FROM public.codenexus_v2_cpp_tasks
+const FINISH_LOCK_CPP_SQL: &str =
+    "SELECT attempt, result, partial_score FROM public.codenexus_v2_cpp_tasks
  WHERE submission_id = $1 FOR UPDATE";
 
-const FINISH_UPDATE_PYTHON_SQL: &str = "UPDATE public.codenexus_v2_tasks SET result = $3, lease_until = NULL, partial_score=$4
+const FINISH_UPDATE_PYTHON_SQL: &str =
+    "UPDATE public.codenexus_v2_tasks SET result = $3, lease_until = NULL, partial_score=$4
  WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
    AND lease_until > clock_timestamp()";
-const FINISH_UPDATE_CPP_SQL: &str = "UPDATE public.codenexus_v2_cpp_tasks SET result = $3, lease_until = NULL, partial_score=$4
+const FINISH_UPDATE_CPP_SQL: &str =
+    "UPDATE public.codenexus_v2_cpp_tasks SET result = $3, lease_until = NULL, partial_score=$4
  WHERE submission_id = $1 AND attempt = $2 AND result IS NULL
    AND lease_until > clock_timestamp()";
 
@@ -445,8 +450,10 @@ pub(super) fn parse_database_config(
 }
 
 pub(super) fn connect_client(url: &str, default_connect_timeout: Duration) -> Result<Client> {
-    let allow_insecure_remote =
-        std::env::var("CODENEXUS_ALLOW_INSECURE_REMOTE_DB").ok().as_deref() == Some("1");
+    let allow_insecure_remote = std::env::var("CODENEXUS_ALLOW_INSECURE_REMOTE_DB")
+        .ok()
+        .as_deref()
+        == Some("1");
     let config = parse_database_config(url, default_connect_timeout, allow_insecure_remote)?;
     config
         .connect(NoTls)
@@ -462,11 +469,7 @@ impl Store {
         }
     }
 
-    pub(super) fn prepare_cached(
-        &mut self,
-        key: StmtKey,
-        sql: &'static str,
-    ) -> Result<Statement> {
+    pub(super) fn prepare_cached(&mut self, key: StmtKey, sql: &'static str) -> Result<Statement> {
         let index = key as usize;
         if let Some(statement) = &self.statements[index] {
             return Ok(statement.clone());
@@ -481,7 +484,7 @@ impl Store {
         client.batch_execute(
             "SET statement_timeout = '60s';
              SET idle_in_transaction_session_timeout = '60s';
-             SET lock_timeout = '30s';"
+             SET lock_timeout = '30s';",
         )?;
         Ok(Self::from_client(client))
     }
@@ -617,10 +620,18 @@ impl Store {
     pub fn set_language_enabled(&mut self, language: Language, enabled: bool) -> Result<()> {
         let sql = match language {
             Language::Python3 => return Ok(()),
-            Language::Cpp => "UPDATE public.codenexus_v2_judge_languages SET cpp_enabled=$1 WHERE singleton",
-            Language::Java => "UPDATE public.codenexus_v2_judge_languages SET java_enabled=$1 WHERE singleton",
-            Language::Rust => "UPDATE public.codenexus_v2_judge_languages SET rust_enabled=$1 WHERE singleton",
-            Language::Go => "UPDATE public.codenexus_v2_judge_languages SET go_enabled=$1 WHERE singleton",
+            Language::Cpp => {
+                "UPDATE public.codenexus_v2_judge_languages SET cpp_enabled=$1 WHERE singleton"
+            }
+            Language::Java => {
+                "UPDATE public.codenexus_v2_judge_languages SET java_enabled=$1 WHERE singleton"
+            }
+            Language::Rust => {
+                "UPDATE public.codenexus_v2_judge_languages SET rust_enabled=$1 WHERE singleton"
+            }
+            Language::Go => {
+                "UPDATE public.codenexus_v2_judge_languages SET go_enabled=$1 WHERE singleton"
+            }
         };
         self.client.execute(sql, &[&enabled])?;
         Ok(())
@@ -667,7 +678,9 @@ impl Store {
         if inserted == 1 {
             let insert_task_sql = match language {
                 Language::Python3 => INSERT_PYTHON_TASK_SQL,
-                Language::Cpp | Language::Java | Language::Rust | Language::Go => INSERT_CPP_TASK_SQL,
+                Language::Cpp | Language::Java | Language::Rust | Language::Go => {
+                    INSERT_CPP_TASK_SQL
+                }
             };
             transaction.execute(insert_task_sql, &[&submission.id()])?;
         } else {
@@ -1022,7 +1035,9 @@ mod tests {
             "password authentication failed for user postgres"
         );
         assert_eq!(
-            redact_database_url("postgres://127.0.0.1:5432/codenexus?password=qsecret&sslmode=disable"),
+            redact_database_url(
+                "postgres://127.0.0.1:5432/codenexus?password=qsecret&sslmode=disable"
+            ),
             "postgres://127.0.0.1:5432/codenexus?password=[redacted]&sslmode=disable"
         );
         assert_eq!(
@@ -1060,13 +1075,10 @@ mod tests {
         assert!(!err.contains("supersecret"));
 
         // Remote plaintext host without explicit opt-in fails closed.
-        let err = parse_database_config(
-            "postgres://u:supersecret@10.0.0.42:5432/oj",
-            timeout,
-            false,
-        )
-        .unwrap_err()
-        .to_string();
+        let err =
+            parse_database_config("postgres://u:supersecret@10.0.0.42:5432/oj", timeout, false)
+                .unwrap_err()
+                .to_string();
         assert!(err.contains("non-loopback"));
         assert!(!err.contains("supersecret"));
 
@@ -1077,12 +1089,7 @@ mod tests {
             false
         )
         .is_ok());
-        assert!(parse_database_config(
-            "postgres://u:p@10.0.0.42:5432/oj",
-            timeout,
-            true
-        )
-        .is_ok());
+        assert!(parse_database_config("postgres://u:p@10.0.0.42:5432/oj", timeout, true).is_ok());
 
         // Malformed URL never leaks credentials in its error.
         let err = parse_database_config("postgres://u:my_secret_pw@:badport", timeout, false)
@@ -1095,15 +1102,27 @@ mod tests {
     fn escapes_sql_like_wildcards_literally() {
         assert_eq!(discovery::escape_like_literal(""), "");
         assert_eq!(discovery::escape_like_literal("plain"), "plain");
-        assert_eq!(discovery::escape_like_literal("100%_a\\b"), "100\\%\\_a\\\\b");
-        assert_eq!(discovery::escape_like_literal("%%%___"), "\\%\\%\\%\\_\\_\\_");
-        assert_eq!(discovery::escape_like_literal("算法_100%\\测试"), "算法\\_100\\%\\\\测试");
+        assert_eq!(
+            discovery::escape_like_literal("100%_a\\b"),
+            "100\\%\\_a\\\\b"
+        );
+        assert_eq!(
+            discovery::escape_like_literal("%%%___"),
+            "\\%\\%\\%\\_\\_\\_"
+        );
+        assert_eq!(
+            discovery::escape_like_literal("算法_100%\\测试"),
+            "算法\\_100\\%\\\\测试"
+        );
     }
 
     #[test]
     fn statement_cache_keys_fit_within_slot_table() {
         assert!((StmtKey::PersonalContestRatingHistory as usize) < StmtKey::COUNT);
-        assert_eq!(StmtKey::PersonalContestRatingHistory as usize + 1, StmtKey::COUNT);
+        assert_eq!(
+            StmtKey::PersonalContestRatingHistory as usize + 1,
+            StmtKey::COUNT
+        );
     }
 
     #[test]

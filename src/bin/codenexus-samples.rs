@@ -28,7 +28,6 @@ use codenexus_core::{
     },
 };
 use rand_core::{OsRng, RngCore};
-use tracing::error;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -36,6 +35,7 @@ use tokio::{
     task,
     time::timeout,
 };
+use tracing::error;
 
 const BODY_LIMIT: usize = 400 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -157,9 +157,7 @@ impl Scope {
 }
 
 fn identifier(value: &str) -> bool {
-    value.len() <= MAX_ID_BYTES
-        && !value.trim().is_empty()
-        && !value.chars().any(char::is_control)
+    value.len() <= MAX_ID_BYTES && !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
 struct Execution {

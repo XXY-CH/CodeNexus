@@ -247,13 +247,16 @@ pub(super) async fn parse_body<T: DeserializeOwned>(
     state: &WebState,
     request: Request,
 ) -> HttpResult<Json<T>> {
-    tokio::time::timeout(Duration::from_secs(10), Json::<T>::from_request(request, state))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|error| match error.status() {
-            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-            status => status,
-        })
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        Json::<T>::from_request(request, state),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|error| match error.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    })
 }
 
 #[derive(Deserialize)]
@@ -555,9 +558,7 @@ fn needs_csv_formula_prefix(cell: &str, quoted: bool) -> bool {
     {
         return false;
     }
-    cell.trim_start()
-        .starts_with(['=', '+', '-', '@', '|'])
-        || cell.starts_with(['\t', '\r', '\n'])
+    cell.trim_start().starts_with(['=', '+', '-', '@', '|']) || cell.starts_with(['\t', '\r', '\n'])
 }
 
 #[cfg(test)]

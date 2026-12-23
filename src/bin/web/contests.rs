@@ -217,14 +217,17 @@ async fn serve(
 }
 
 async fn body<T: DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
-    tokio::time::timeout(Duration::from_secs(10), Json::<T>::from_request(request, state))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map(|Json(value)| value)
-        .map_err(|error| match error.status() {
-            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-            status => status,
-        })
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        Json::<T>::from_request(request, state),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map(|Json(value)| value)
+    .map_err(|error| match error.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    })
 }
 
 #[derive(Deserialize)]
@@ -513,7 +516,9 @@ impl Action {
                     };
                     return Ok(status.into_response());
                 }
-                if let Some(ve) = error.downcast_ref::<codenexus_core::runtime::store::VirtualContestError>() {
+                if let Some(ve) =
+                    error.downcast_ref::<codenexus_core::runtime::store::VirtualContestError>()
+                {
                     use codenexus_core::runtime::store::VirtualContestError;
                     let status = match ve {
                         VirtualContestError::NotFound => StatusCode::NOT_FOUND,
@@ -613,7 +618,11 @@ impl ContestAction {
                     }
                 };
                 let mut out = String::from("\u{FEFF}Rank,User,");
-                out.push_str(if is_ioi { "Score,BasisPoints" } else { "Solved,Penalty" });
+                out.push_str(if is_ioi {
+                    "Score,BasisPoints"
+                } else {
+                    "Solved,Penalty"
+                });
                 for (i, p) in probs.iter().enumerate() {
                     let letter = char::from(b'A' + (i as u8 % 26));
                     out.push(',');
@@ -667,10 +676,7 @@ impl ContestAction {
                 }
                 (
                     [
-                        (
-                            axum::http::header::CONTENT_TYPE,
-                            "text/csv; charset=utf-8",
-                        ),
+                        (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
                         (
                             axum::http::header::CONTENT_DISPOSITION,
                             "attachment; filename=\"contest-scoreboard.csv\"",

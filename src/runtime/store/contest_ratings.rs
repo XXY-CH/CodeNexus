@@ -134,7 +134,10 @@ impl Store {
             return Ok(());
         }
 
-        tx.execute("DELETE FROM public.codenexus_v2_contest_rating_history", &[])?;
+        tx.execute(
+            "DELETE FROM public.codenexus_v2_contest_rating_history",
+            &[],
+        )?;
         tx.execute("DELETE FROM public.codenexus_v2_contest_ratings", &[])?;
         tx.execute("DELETE FROM public.codenexus_v2_contest_rating_runs", &[])?;
 
@@ -285,9 +288,7 @@ impl Store {
         self.sync_contest_ratings()?;
         let summary_stmt =
             self.prepare_cached(StmtKey::PersonalContestRating, PERSONAL_CONTEST_RATING_SQL)?;
-        let summary = self
-            .client
-            .query_opt(&summary_stmt, &[&viewer.id()])?;
+        let summary = self.client.query_opt(&summary_stmt, &[&viewer.id()])?;
 
         let history_stmt = self.prepare_cached(
             StmtKey::PersonalContestRatingHistory,

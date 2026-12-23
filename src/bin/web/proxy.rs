@@ -165,12 +165,14 @@ impl Proxy {
                 parts.headers.insert(INTERNAL_CLIENT_IP_HEADER, client_ip);
             }
         }
-        let forward_body =
-            if parts.method == Method::GET || parts.method == Method::HEAD || body.is_end_stream() {
-                Body::empty()
-            } else {
-                Body::new(StreamBody { body, _slot: None })
-            };
+        let forward_body = if parts.method == Method::GET
+            || parts.method == Method::HEAD
+            || body.is_end_stream()
+        {
+            Body::empty()
+        } else {
+            Body::new(StreamBody { body, _slot: None })
+        };
         let request = Request::from_parts(parts, forward_body);
         let response =
             match tokio::time::timeout(Duration::from_secs(45), pool.client.request(request)).await
@@ -334,9 +336,7 @@ fn strip_hop_headers(headers: &mut HeaderMap, is_request: bool) {
                 !is_request
                     || !matches!(
                         *name,
-                        header::AUTHORIZATION
-                            | header::CONTENT_TYPE
-                            | header::CONTENT_LENGTH
+                        header::AUTHORIZATION | header::CONTENT_TYPE | header::CONTENT_LENGTH
                     ) && *name != INTERNAL_AUTH_HEADER_NAME
             })
             .collect();

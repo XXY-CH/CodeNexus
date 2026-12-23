@@ -5,7 +5,9 @@ use std::{
 };
 
 use axum::{
-    extract::{rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    extract::{
+        rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+    },
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -105,7 +107,8 @@ async fn recent_submissions(
     if !valid_escapes(uri.path()) || uri.query().is_some_and(|q| !valid_escapes(q)) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let Query(query) = Query::<RecentQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Query(query) =
+        Query::<RecentQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
     if let Some(pid) = &query.problem_id {
         if !valid_id(pid, 256) {
@@ -174,13 +177,15 @@ async fn list_discussions(
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     state
         .browser
-        .dispatch(move |store| match store.list_discussions(&problem_id, limit) {
-            Ok(posts) => Ok(Json(json!({ "posts": posts })).into_response()),
-            Err(err) => match err.downcast_ref::<CommunityError>() {
-                Some(ce) => Ok(community_error_response(ce)),
-                None => Err(err),
+        .dispatch(
+            move |store| match store.list_discussions(&problem_id, limit) {
+                Ok(posts) => Ok(Json(json!({ "posts": posts })).into_response()),
+                Err(err) => match err.downcast_ref::<CommunityError>() {
+                    Some(ce) => Ok(community_error_response(ce)),
+                    None => Err(err),
+                },
             },
-        })
+        )
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -214,7 +219,13 @@ async fn create_discussion(
     state
         .browser
         .dispatch_authenticated(&token, move |store, actor| {
-            match store.create_discussion(actor, &problem_id, &input.kind, &input.title, &input.body) {
+            match store.create_discussion(
+                actor,
+                &problem_id,
+                &input.kind,
+                &input.title,
+                &input.body,
+            ) {
                 Ok(post) => Ok((StatusCode::CREATED, Json(post)).into_response()),
                 Err(err) => match err.downcast_ref::<CommunityError>() {
                     Some(ce) => Ok(community_error_response(ce)),

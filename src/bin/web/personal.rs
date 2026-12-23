@@ -363,7 +363,8 @@ impl Action {
                     Ok(()) => StatusCode::NO_CONTENT.into_response(),
                     Err(PasswordChangeError::WrongCurrentPassword) => {
                         let mut resp = StatusCode::FORBIDDEN.into_response();
-                        resp.extensions_mut().insert(ErrorCode("wrong_current_password"));
+                        resp.extensions_mut()
+                            .insert(ErrorCode("wrong_current_password"));
                         resp
                     }
                     Err(PasswordChangeError::InvalidPassword) => {

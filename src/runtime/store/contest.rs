@@ -265,7 +265,9 @@ impl Store {
             return Err(ContestError::Conflict("contest registration is unavailable").into());
         }
         let stmt = self.prepare_cached(StmtKey::RegisterContest, REGISTER_CONTEST_SQL)?;
-        let inserted = self.client.execute(&stmt, &[&contest_id, &principal.id()])?;
+        let inserted = self
+            .client
+            .execute(&stmt, &[&contest_id, &principal.id()])?;
         if inserted == 1 {
             return Ok(());
         }

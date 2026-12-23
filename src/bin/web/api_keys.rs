@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use axum::{
-    extract::{rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    extract::{
+        rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+    },
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -49,13 +51,15 @@ pub(super) fn router() -> Router<WebState> {
         .route_layer(middleware::from_fn(browser::no_store))
 }
 
-async fn list_keys(State(state): State<WebState>, request: Request) -> Result<Response, StatusCode> {
+async fn list_keys(
+    State(state): State<WebState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
     if request.uri().query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let token =
-        browser::authenticated_token(request.headers(), &state.origin, request.method())?
-            .to_owned();
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
     state
         .browser
         .dispatch_authenticated(&token, |store, actor| {
@@ -70,13 +74,15 @@ async fn list_keys(State(state): State<WebState>, request: Request) -> Result<Re
         .await
 }
 
-async fn create_key(State(state): State<WebState>, request: Request) -> Result<Response, StatusCode> {
+async fn create_key(
+    State(state): State<WebState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
     if request.uri().query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let token =
-        browser::authenticated_token(request.headers(), &state.origin, request.method())?
-            .to_owned();
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
     if token.starts_with(API_KEY_PREFIX) {
         return Ok((
             StatusCode::FORBIDDEN,
@@ -87,13 +93,16 @@ async fn create_key(State(state): State<WebState>, request: Request) -> Result<R
         )
             .into_response());
     }
-    let Json(input) = timeout(BODY_TIMEOUT, Json::<CreateKeyInput>::from_request(request, &state))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|err| match err.status() {
-            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-            status => status,
-        })?;
+    let Json(input) = timeout(
+        BODY_TIMEOUT,
+        Json::<CreateKeyInput>::from_request(request, &state),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|err| match err.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    })?;
     state
         .browser
         .dispatch_authenticated(&token, move |store, actor| {
@@ -139,9 +148,8 @@ async fn revoke_key(
     if key_id.trim().is_empty() || key_id.len() > 64 || key_id.chars().any(char::is_control) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let token =
-        browser::authenticated_token(request.headers(), &state.origin, request.method())?
-            .to_owned();
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
     if token.starts_with(API_KEY_PREFIX) {
         return Ok((
             StatusCode::FORBIDDEN,
@@ -172,10 +180,12 @@ async fn revoke_key(
     Ok(response)
 }
 
-async fn list_audit(State(state): State<WebState>, request: Request) -> Result<Response, StatusCode> {
-    let token =
-        browser::authenticated_token(request.headers(), &state.origin, request.method())?
-            .to_owned();
+async fn list_audit(
+    State(state): State<WebState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
     let Query(query) =
         Query::<AuditQuery>::try_from_uri(request.uri()).map_err(|_| StatusCode::BAD_REQUEST)?;
     if let Some(ref key_id) = query.key_id {
@@ -222,7 +232,10 @@ pub(super) async fn enforce_api_key_scope(
     if !is_valid_api_key(&token) {
         return (
             StatusCode::UNAUTHORIZED,
-            [(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"))],
+            [(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            )],
             Json(json!({ "error": "unauthorized", "message": "无效的 API 密钥格式" })),
         )
             .into_response();
@@ -237,22 +250,23 @@ pub(super) async fn enforce_api_key_scope(
     }
 
     let auth_token = token.clone();
-    let principal = match state
-        .browser
-        .dispatch(move |store| store.authenticate_api_key(&auth_token))
-        .await
-    {
-        Ok(Some(principal)) => principal,
-        Ok(None) => {
-            return (
+    let principal =
+        match state
+            .browser
+            .dispatch(move |store| store.authenticate_api_key(&auth_token))
+            .await
+        {
+            Ok(Some(principal)) => principal,
+            Ok(None) => {
+                return (
                 StatusCode::UNAUTHORIZED,
                 [(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"))],
                 Json(json!({ "error": "unauthorized", "message": "API 密钥无效、已过期或已吊销" })),
             )
                 .into_response();
-        }
-        Err(status) => return status.into_response(),
-    };
+            }
+            Err(status) => return status.into_response(),
+        };
 
     let key_id = principal.api_key_id().unwrap_or_default().to_owned();
     let account_id = principal.id().to_owned();
@@ -267,7 +281,7 @@ pub(super) async fn enforce_api_key_scope(
                     store.record_api_key_audit(&k, &a, &m, &p, "session_only", 403)
                 })
                 .await;
-            return (
+            (
                 StatusCode::FORBIDDEN,
                 [(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"))],
                 Json(json!({
@@ -275,7 +289,7 @@ pub(super) async fn enforce_api_key_scope(
                     "message": "该接口仅允许交互式登录会话操作，API 密钥不可执行会话或密钥管理写操作",
                 })),
             )
-                .into_response();
+                .into_response()
         }
         ApiRoutePolicy::Require(scope) => {
             if !principal.allows(scope) {
@@ -287,7 +301,10 @@ pub(super) async fn enforce_api_key_scope(
                     .await;
                 return (
                     StatusCode::FORBIDDEN,
-                    [(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"))],
+                    [(
+                        header::CACHE_CONTROL,
+                        header::HeaderValue::from_static("no-store"),
+                    )],
                     Json(json!({
                         "error": "insufficient_scope",
                         "required_scope": scope_name,

@@ -31,6 +31,11 @@ fn formal(
     let source = match language {
         Language::Python3 => "print(42)\n",
         Language::Cpp => "#include <iostream>\nint main() { std::cout << 42; }\n",
+        Language::Java => {
+            "class Main { public static void main(String[] a) { System.out.println(42); } }\n"
+        }
+        Language::Rust => "fn main() { println!(\"42\"); }\n",
+        Language::Go => "package main\nimport \"fmt\"\nfunc main() { fmt.Println(42) }\n",
     };
     submit(
         principal,

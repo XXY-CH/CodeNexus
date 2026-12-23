@@ -35,8 +35,8 @@ fn main() -> Result<()> {
     }
     let database_url = std::env::var("CODENEXUS_DATABASE_URL")
         .map_err(|_| "CODENEXUS_DATABASE_URL environment variable is required")?;
-    let mut store = Store::connect(&database_url)
-        .map_err(|err| redact_database_url(&err.to_string()))?;
+    let mut store =
+        Store::connect(&database_url).map_err(|err| redact_database_url(&err.to_string()))?;
     store.init()?;
     for (lang, enabled) in toggles {
         store.set_language_enabled(lang, enabled)?;

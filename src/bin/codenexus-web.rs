@@ -432,7 +432,9 @@ fn is_lan_host(host: Option<Host<&str>>) -> bool {
         }
         Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         Some(Host::Ipv6(ip)) => {
-            ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80
+            ip.is_loopback()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
         }
         None => false,
     }
@@ -545,8 +547,8 @@ async fn main() -> Result<()> {
             peers,
         ),
     });
-    let internal_auth = optional_setting("CODENEXUS_INTERNAL_AUTH_TOKEN")?
-        .filter(|value| !value.is_empty());
+    let internal_auth =
+        optional_setting("CODENEXUS_INTERNAL_AUTH_TOKEN")?.filter(|value| !value.is_empty());
     if let Some(token) = &internal_auth {
         validate_secret_token("CODENEXUS_INTERNAL_AUTH_TOKEN", token)?;
     }

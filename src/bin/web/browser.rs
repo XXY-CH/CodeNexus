@@ -272,10 +272,7 @@ impl BrowserService {
                 .spawn(move || {
                     let mut connection = None;
                     loop {
-                        let job = receive
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner())
-                            .recv();
+                        let job = receive.lock().unwrap_or_else(|err| err.into_inner()).recv();
                         let Ok(job) = job else { break };
                         job(&mut connection, &url);
                     }

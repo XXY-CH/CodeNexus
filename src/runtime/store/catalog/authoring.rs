@@ -10,6 +10,8 @@ use crate::runtime::{Result, Subtask, TestCase};
 
 pub mod problem_similarity;
 
+pub(crate) type ScopedProblemWithJudge = (ProblemDetail, Option<String>, Option<String>);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProblemPublication {
     Scoped,
@@ -562,7 +564,7 @@ impl Store {
         principal: &Principal,
         scope: &SubmissionContext,
         problem: &str,
-    ) -> Result<Option<(ProblemDetail, Option<String>, Option<String>)>> {
+    ) -> Result<Option<ScopedProblemWithJudge>> {
         if problem.is_empty() || problem.contains('\0') {
             return Ok(None);
         }

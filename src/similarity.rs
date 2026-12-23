@@ -284,7 +284,15 @@ fn scan<'source>(
     if is_identifier(node) {
         symbol_id(symbols, &source[node.byte_range()]);
     }
-    scan_children(node, source, depth, visited, symbols, local_scratch, profile)
+    scan_children(
+        node,
+        source,
+        depth,
+        visited,
+        symbols,
+        local_scratch,
+        profile,
+    )
 }
 
 fn scan_children<'source>(

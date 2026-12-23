@@ -2,7 +2,9 @@ use serde::Serialize;
 
 use super::{Principal, Result, Store};
 use crate::identity::Role;
-use crate::similarity::{compare_problems, Language as SimLanguage, ReferenceSolution, SimilarityStatus};
+use crate::similarity::{
+    compare_problems, Language as SimLanguage, ReferenceSolution, SimilarityStatus,
+};
 
 const MAX_SCAN_STUDENTS: i64 = 60;
 const MAX_REPORT_PAIRS: usize = 50;

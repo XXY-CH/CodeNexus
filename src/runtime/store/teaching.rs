@@ -10,27 +10,32 @@ use crate::roster::{ClassLabel, RosterSnapshot};
 
 mod reporting;
 
-const MY_ASSIGNMENTS_STUDENT_SQL: &str = "SELECT class_id, assignment_id, problem_id, revision, deadline
+const MY_ASSIGNMENTS_STUDENT_SQL: &str =
+    "SELECT class_id, assignment_id, problem_id, revision, deadline
  FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY(students)
    AND homework_id IS NULL
    AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
  ORDER BY assignment_id COLLATE \"C\" LIMIT $4";
 
-const MY_ASSIGNMENTS_TEACHER_SQL: &str = "SELECT class_id, assignment_id, problem_id, revision, deadline
+const MY_ASSIGNMENTS_TEACHER_SQL: &str =
+    "SELECT class_id, assignment_id, problem_id, revision, deadline
  FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY(teachers)
    AND homework_id IS NULL
    AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
  ORDER BY assignment_id COLLATE \"C\" LIMIT $4";
 
-const ASSIGNMENT_DETAIL_STUDENT_SQL: &str = "SELECT class_id, assignment_id, problem_id, revision, deadline
+const ASSIGNMENT_DETAIL_STUDENT_SQL: &str =
+    "SELECT class_id, assignment_id, problem_id, revision, deadline
  FROM public.codenexus_v2_assignments WHERE class_id = $1 AND assignment_id = $2
    AND $3 = ANY(students)";
 
-const ASSIGNMENT_DETAIL_TEACHER_SQL: &str = "SELECT class_id, assignment_id, problem_id, revision, deadline
+const ASSIGNMENT_DETAIL_TEACHER_SQL: &str =
+    "SELECT class_id, assignment_id, problem_id, revision, deadline
  FROM public.codenexus_v2_assignments WHERE class_id = $1 AND assignment_id = $2
    AND $3 = ANY(teachers)";
 
-const ASSIGNMENT_SUBMISSION_HISTORY_SQL: &str = "SELECT s.id, s.received_at, s.problem_id, s.revision, s.language,
+const ASSIGNMENT_SUBMISSION_HISTORY_SQL: &str =
+    "SELECT s.id, s.received_at, s.problem_id, s.revision, s.language,
         'assignment'::text,
         CASE WHEN s.id IS NULL THEN NULL
              WHEN s.result IS NOT NULL THEN 'finished'

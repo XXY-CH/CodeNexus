@@ -111,9 +111,10 @@ pub(crate) fn execute_judged_sample(
                 }
             },
         };
-        let program = compiled
-            .as_ref()
-            .map_or_else(|| LearnerProgram::Python(job.source()), CompiledProgram::as_learner);
+        let program = compiled.as_ref().map_or_else(
+            || LearnerProgram::Python(job.source()),
+            CompiledProgram::as_learner,
+        );
         let start = Instant::now();
         let result = judge_interactive_case(image, program, &case, limits, python_image, source)
             .map_err(|(_, error)| error)?;

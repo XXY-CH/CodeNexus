@@ -141,6 +141,9 @@ CODENEXUS_CPP_IMAGE=public.ecr.aws/docker/library/gcc:14 \
 # Rust 单元测试（领域规则、解析器、AST 查重、安全不变量）
 cargo test --locked
 
+# 静态与冒烟门禁（JS 语法、Safari 15.4 兼容、OpenAPI $ref、MCP stdio、README 链接）
+python3 scripts/check_static_gates.py
+
 # 端到端 Web HTTP 验收（需本地 PostgreSQL 与 Docker 镜像）
 python3 scripts/verify_web.py
 python3 scripts/verify_web_phase2.py
@@ -149,3 +152,5 @@ python3 scripts/verify_web_phase4.py
 python3 scripts/verify_k1_k6.py
 python3 scripts/verify_core.py
 ```
+
+`.github/workflows/` 已配置自动化 GitHub Actions：每次 `push` / `pull_request` 自动运行静态门禁、`rustfmt`/`clippy`、单元测试及 5 语言 Docker 端到端套件（`ci.yml`），每周执行 RustSec 依赖漏洞审计（`security.yml`），并在 `v*.*.*` 标签自动打包发布双平台构建产物（`release.yml`）。

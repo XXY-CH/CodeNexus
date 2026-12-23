@@ -272,8 +272,8 @@ impl Store {
         let Some(row) = submission else {
             return Ok(RejudgeOutcome::NotFound);
         };
-        let language = Language::from_id(row.get::<_, &str>(0))
-            .ok_or("unknown submission language")?;
+        let language =
+            Language::from_id(row.get::<_, &str>(0)).ok_or("unknown submission language")?;
         let (lock_sql, reset_sql) = match language {
             Language::Python3 => (REJUDGE_LOCK_PYTHON_SQL, REJUDGE_RESET_PYTHON_SQL),
             Language::Cpp | Language::Java | Language::Rust | Language::Go => {

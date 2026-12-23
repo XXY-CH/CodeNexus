@@ -141,13 +141,9 @@ impl StandingsCache {
 
     fn insert(&mut self, version: Version, board: Arc<ContestScoreboard>) {
         let frozen = version.cutoff_us.is_some();
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|(key, existing)| {
-                existing.contest_id == board.contest_id && (key.cutoff_us.is_some() == frozen)
-            })
-        {
+        if let Some(pos) = self.entries.iter().position(|(key, existing)| {
+            existing.contest_id == board.contest_id && (key.cutoff_us.is_some() == frozen)
+        }) {
             self.entries.remove(pos);
         } else if self.entries.len() >= MAX_CACHED_SCOREBOARDS {
             self.entries.pop();

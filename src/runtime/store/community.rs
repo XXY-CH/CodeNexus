@@ -413,7 +413,8 @@ impl Store {
             public_solved += cnt;
             solved_by_difficulty.insert(d, cnt);
         }
-        let score_u64 = crate::progression::practice_score_from_difficulty_keys(&solved_by_difficulty);
+        let score_u64 =
+            crate::progression::practice_score_from_difficulty_keys(&solved_by_difficulty);
         let lvl_idx = match score_u64 {
             0..20 => 1,
             20..100 => 2,

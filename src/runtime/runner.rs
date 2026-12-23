@@ -588,14 +588,16 @@ pub fn compile_cpp_with_diagnostic(
     image: &str,
     source: &str,
 ) -> Result<std::result::Result<CppProgram, (RunResult, Option<CompilationDiagnostic>)>> {
-    Ok(compile_cpp_output(image, source)?.map_err(|(result, stderr)| {
-        let diagnostic = if result == RunResult::CompilationError {
-            diagnostics::from_stderr(&stderr)
-        } else {
-            None
-        };
-        (result, diagnostic)
-    }))
+    Ok(
+        compile_cpp_output(image, source)?.map_err(|(result, stderr)| {
+            let diagnostic = if result == RunResult::CompilationError {
+                diagnostics::from_stderr(&stderr)
+            } else {
+                None
+            };
+            (result, diagnostic)
+        }),
+    )
 }
 
 type CompileOutcome = std::result::Result<CppProgram, (RunResult, Vec<u8>)>;
@@ -697,14 +699,16 @@ pub fn compile_for_language_with_diagnostic(
     language: crate::ide::Language,
     source: &str,
 ) -> Result<std::result::Result<CompiledProgram, (RunResult, Option<CompilationDiagnostic>)>> {
-    Ok(compile_for_language_output(image, language, source)?.map_err(|(result, stderr)| {
-        let diagnostic = if result == RunResult::CompilationError {
-            diagnostics::from_stderr(&stderr)
-        } else {
-            None
-        };
-        (result, diagnostic)
-    }))
+    Ok(
+        compile_for_language_output(image, language, source)?.map_err(|(result, stderr)| {
+            let diagnostic = if result == RunResult::CompilationError {
+                diagnostics::from_stderr(&stderr)
+            } else {
+                None
+            };
+            (result, diagnostic)
+        }),
+    )
 }
 
 pub(super) fn compile_for_language_output(
@@ -764,13 +768,15 @@ pub(super) fn compile_for_language_output(
     }
 }
 
+type CompiledArtifactResult = std::result::Result<Vec<u8>, (RunResult, Vec<u8>)>;
+
 fn compile_shell_artifact(
     run: &mut Command,
     name: &str,
     source: &str,
     limit: usize,
     label: &str,
-) -> Result<std::result::Result<Vec<u8>, (RunResult, Vec<u8>)>> {
+) -> Result<CompiledArtifactResult> {
     match run_container(
         run,
         name,
@@ -782,7 +788,9 @@ fn compile_shell_artifact(
             Some(0) if !artifact.is_empty() => Ok(Ok(artifact)),
             Some(43) => Ok(Err((RunResult::CompilationError, stderr))),
             Some(124) => Ok(Err((RunResult::TimeLimitExceeded, Vec::new()))),
-            _ => Err(io::Error::other(format!("Docker could not compile the {label} submission")).into()),
+            _ => Err(
+                io::Error::other(format!("Docker could not compile the {label} submission")).into(),
+            ),
         },
         CommandResult::Overflow => Ok(Err((
             RunResult::CompilationError,
@@ -1099,7 +1107,10 @@ mod tests {
 
         assert!(validate_cpp_image(&format!("sha256:{digest}")).is_ok());
         assert!(validate_cpp_image(&format!("gcc@sha256:{digest}")).is_ok());
-        assert!(validate_cpp_image(&format!("public.ecr.aws/docker/library/gcc@sha256:{digest}")).is_ok());
+        assert!(validate_cpp_image(&format!(
+            "public.ecr.aws/docker/library/gcc@sha256:{digest}"
+        ))
+        .is_ok());
         // Reject unpinned, flag-like, or empty-repo digest references.
         assert!(validate_cpp_image("gcc:14").is_err());
         assert!(validate_cpp_image(&format!("@sha256:{digest}")).is_err());
@@ -1132,7 +1143,10 @@ mod tests {
         ] {
             assert!(script.contains("timeout "), "{name} missing timeout cap");
             assert!(script.contains("exit 43"), "{name} missing CE exit code 43");
-            assert!(script.contains("exit 124"), "{name} missing TLE exit code 124");
+            assert!(
+                script.contains("exit 124"),
+                "{name} missing TLE exit code 124"
+            );
         }
         assert!(GO_COMPILE.contains("CGO_ENABLED=0"));
         assert!(JAVA_COMPILE.contains("javac"));

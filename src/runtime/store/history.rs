@@ -149,7 +149,10 @@ pub(super) fn decode_history_rows(rows: Vec<postgres::Row>, limit: u16) -> Resul
             revision: row.get(3),
             language: row.get(4),
             context: row.get(5),
-            contest_id: row.try_get::<_, Option<String>>("contest_id").ok().flatten(),
+            contest_id: row
+                .try_get::<_, Option<String>>("contest_id")
+                .ok()
+                .flatten(),
             state: row.get(6),
             result,
             score_basis_points: row

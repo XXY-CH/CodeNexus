@@ -30,10 +30,14 @@ function escapeHtml(raw) {
     .replace(/'/g, "&#39;");
 }
 
+const MAX_MATH_DEPTH = 24;
+const MAX_MATH_LEN = 8192;
+
 function safeLinkUrl(raw) {
   const s = String(raw || "").trim();
-  if (!s) return null;
-  if (s.startsWith("#") || s.startsWith("/")) return s;
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return null;
+  if (s.startsWith("#")) return s;
+  if (s.startsWith("/") && !s.startsWith("//")) return s;
   if (/^https?:\/\//i.test(s)) return s;
   return null;
 }
@@ -86,12 +90,12 @@ function readBraceGroup(src, startIdx) {
   return { content: src.slice(startIdx + 1), next: src.length };
 }
 
-function readScriptAtom(src, idx) {
+function readScriptAtom(src, idx, depth = 0) {
   while (idx < src.length && src[idx] === " ") idx += 1;
   if (idx >= src.length) return { html: "", next: idx };
   if (src[idx] === "{") {
     const grp = readBraceGroup(src, idx);
-    return { html: renderMathInner(grp.content), next: grp.next };
+    return { html: renderMathInner(grp.content, depth + 1), next: grp.next };
   }
   if (src[idx] === "\\") {
     let end = idx + 1;
@@ -104,8 +108,11 @@ function readScriptAtom(src, idx) {
   return { html: escapeHtml(src[idx]), next: idx + 1 };
 }
 
-function renderMathInner(tex) {
+function renderMathInner(tex, depth = 0) {
   const s = String(tex ?? "");
+  if (depth >= MAX_MATH_DEPTH || s.length > MAX_MATH_LEN) {
+    return escapeHtml(s);
+  }
   let out = "";
   let i = 0;
   while (i < s.length) {
@@ -139,7 +146,7 @@ function renderMathInner(tex) {
           while (pos2 < s.length && s[pos2] === " ") pos2 += 1;
           const den = readBraceGroup(s, pos2);
           if (den) {
-            out += `<span class="cn-frac"><span class="cn-frac__num">${renderMathInner(num.content)}</span><span class="cn-frac__den">${renderMathInner(den.content)}</span></span>`;
+            out += `<span class="cn-frac"><span class="cn-frac__num">${renderMathInner(num.content, depth + 1)}</span><span class="cn-frac__den">${renderMathInner(den.content, depth + 1)}</span></span>`;
             i = den.next;
             continue;
           }
@@ -152,14 +159,14 @@ function renderMathInner(tex) {
         if (s[pos] === "[") {
           const close = s.indexOf("]", pos + 1);
           if (close !== -1) {
-            rootHtml = `<sup class="cn-sqrt-idx">${renderMathInner(s.slice(pos + 1, close))}</sup>`;
+            rootHtml = `<sup class="cn-sqrt-idx">${renderMathInner(s.slice(pos + 1, close), depth + 1)}</sup>`;
             pos = close + 1;
           }
         }
         while (pos < s.length && s[pos] === " ") pos += 1;
         const body = readBraceGroup(s, pos);
         if (body) {
-          out += `${rootHtml}<span class="cn-sqrt">√<span class="cn-sqrt__body">${renderMathInner(body.content)}</span></span>`;
+          out += `${rootHtml}<span class="cn-sqrt">√<span class="cn-sqrt__body">${renderMathInner(body.content, depth + 1)}</span></span>`;
           i = body.next;
           continue;
         }
@@ -179,7 +186,7 @@ function renderMathInner(tex) {
         while (pos < s.length && s[pos] === " ") pos += 1;
         const grp = readBraceGroup(s, pos);
         if (grp) {
-          out += `<strong class="cn-math-rm">${renderMathInner(grp.content)}</strong>`;
+          out += `<strong class="cn-math-rm">${renderMathInner(grp.content, depth + 1)}</strong>`;
           i = grp.next;
           continue;
         }
@@ -203,7 +210,7 @@ function renderMathInner(tex) {
         while (pos < s.length && s[pos] === " ") pos += 1;
         const grp = readBraceGroup(s, pos);
         if (grp) {
-          out += ` <span class="cn-math-rm">(mod ${renderMathInner(grp.content)})</span>`;
+          out += ` <span class="cn-math-rm">(mod ${renderMathInner(grp.content, depth + 1)})</span>`;
           i = grp.next;
           continue;
         }
@@ -222,14 +229,14 @@ function renderMathInner(tex) {
       continue;
     }
     if (ch === "^" || ch === "_") {
-      const atom = readScriptAtom(s, i + 1);
+      const atom = readScriptAtom(s, i + 1, depth);
       out += ch === "^" ? `<sup>${atom.html}</sup>` : `<sub>${atom.html}</sub>`;
       i = atom.next;
       continue;
     }
     if (ch === "{") {
       const grp = readBraceGroup(s, i);
-      out += renderMathInner(grp.content);
+      out += renderMathInner(grp.content, depth + 1);
       i = grp.next;
       continue;
     }
@@ -243,6 +250,35 @@ function renderMathInner(tex) {
       continue;
     }
     out += escapeHtml(ch);
+    i += 1;
+  }
+  return out;
+}
+
+function replaceInlineMath(str, replacer) {
+  let out = "";
+  let i = 0;
+  const n = str.length;
+  while (i < n) {
+    if (str[i] === "$" && str[i - 1] !== "$" && str[i + 1] !== "$" && i + 1 < n && !/\s/.test(str[i + 1])) {
+      let j = i + 1;
+      let found = -1;
+      while (j < n && str[j] !== "\n") {
+        if (str[j] === "$") {
+          if (str[j + 1] !== "$" && j > i + 1 && !/\s/.test(str[j - 1])) {
+            found = j;
+          }
+          break;
+        }
+        j += 1;
+      }
+      if (found !== -1) {
+        out += replacer(str.slice(i + 1, found).trim());
+        i = found + 1;
+        continue;
+      }
+    }
+    out += str[i];
     i += 1;
   }
   return out;
@@ -311,9 +347,9 @@ function renderInline(raw) {
     stash(`<span class="cn-math">${renderMathInner(tex.trim())}</span>`),
   );
 
-  // 5) Inline math $...$ (avoid matching currency like "$100 and $200" with spaces next to $)
-  s = s.replace(/(?<!\$)\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)/g, (_, tex) =>
-    stash(`<span class="cn-math">${renderMathInner(tex.trim())}</span>`),
+  // 5) Inline math $...$ (linear-time, lookbehind-free for Safari 15.4+ compatibility)
+  s = replaceInlineMath(s, (tex) =>
+    stash(`<span class="cn-math">${renderMathInner(tex)}</span>`),
   );
 
   // 6) Escape remaining raw text strictly before Markdown inline syntax

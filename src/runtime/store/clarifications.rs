@@ -110,9 +110,7 @@ impl Store {
         {
             return Err(ClarificationError::InvalidInput.into());
         }
-        let clean_problem = problem_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let clean_problem = problem_id.map(str::trim).filter(|s| !s.is_empty());
         if clean_problem.is_some_and(|p| p.len() > 256 || p.contains('\0')) {
             return Err(ClarificationError::InvalidInput.into());
         }

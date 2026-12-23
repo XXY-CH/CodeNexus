@@ -144,13 +144,15 @@ pub(super) fn router() -> Router<WebState> {
         .route_layer(middleware::from_fn(browser::no_store))
 }
 
-async fn ai_status(State(state): State<WebState>, request: Request) -> Result<Response, StatusCode> {
+async fn ai_status(
+    State(state): State<WebState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
     if request.uri().query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let token =
-        browser::authenticated_token(request.headers(), &state.origin, request.method())?
-            .to_owned();
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
     let status = state.ai.status_json();
     state
         .browser
@@ -175,17 +177,18 @@ async fn teacher_problem_draft(
     if request.uri().query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let token =
-        browser::authenticated_token(request.headers(), &state.origin, request.method())?
-            .to_owned();
-    let Json(input) =
-        timeout(BODY_TIMEOUT, Json::<ProblemDraftRequest>::from_request(request, &state))
-            .await
-            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-            .map_err(|err| match err.status() {
-                StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-                status => status,
-            })?;
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let Json(input) = timeout(
+        BODY_TIMEOUT,
+        Json::<ProblemDraftRequest>::from_request(request, &state),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|err| match err.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    })?;
     if input.topic.trim().is_empty()
         || input.topic.chars().count() > 300
         || input.topic.contains('\0')
@@ -297,16 +300,18 @@ async fn student_hint(
     if request.uri().query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let token =
-        browser::authenticated_token(request.headers(), &state.origin, request.method())?
-            .to_owned();
-    let Json(input) = timeout(BODY_TIMEOUT, Json::<HintRequest>::from_request(request, &state))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|err| match err.status() {
-            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-            status => status,
-        })?;
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let Json(input) = timeout(
+        BODY_TIMEOUT,
+        Json::<HintRequest>::from_request(request, &state),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|err| match err.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    })?;
 
     // HARD ANTI-CHEAT GATE: AI hints are strictly forbidden in contests.
     if input.context.eq_ignore_ascii_case("contest") {
@@ -349,7 +354,8 @@ async fn student_hint(
                 let (Some(class_id), Some(assignment_id)) = (cid, aid) else {
                     return Ok(Err(StatusCode::BAD_REQUEST));
                 };
-                let Some(assign) = store.assignment_detail(actor, &class_id, &assignment_id)? else {
+                let Some(assign) = store.assignment_detail(actor, &class_id, &assignment_id)?
+                else {
                     return Ok(Err(StatusCode::NOT_FOUND));
                 };
                 let ctx = SubmissionContext::ClassAssignment {
