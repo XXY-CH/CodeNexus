@@ -1304,7 +1304,7 @@ dialog.cmd-dialog::backdrop {
 }
 .lb-ladder__row {
   display: grid;
-  grid-template-columns: 3px 42px 38px minmax(0, 1fr) 28px;
+  grid-template-columns: 3px 56px 42px minmax(0, 1fr) 26px;
   align-items: center;
   gap: var(--space-xs);
   width: 100%;
@@ -1319,6 +1319,9 @@ dialog.cmd-dialog::backdrop {
   text-align: left;
   cursor: pointer;
   transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out);
+}
+html[lang="en"] .lb-ladder__row {
+  grid-template-columns: 3px 104px 44px minmax(0, 1fr) 24px;
 }
 .lb-ladder__row:hover {
   background: var(--color-paper-2);
@@ -2400,7 +2403,7 @@ body.is-resizing-y * {
 
 .ide-editor-mount {
   flex: 1;
-  min-height: 200px;
+  min-height: 100px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -4604,8 +4607,8 @@ body.is-resizing-y * {
 }
 
 .subtask-stack {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: 10px;
   margin-top: var(--space-sm);
 }

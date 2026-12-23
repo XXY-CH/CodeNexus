@@ -99,7 +99,7 @@ impl Store {
         let mut languages = Vec::new();
         let mut sources = Vec::new();
         for (token, r) in requests {
-            let valid = matches!(r.language.as_str(), "cpp" | "python3")
+            let valid = crate::ide::Language::from_id(r.language.as_str()).is_some()
                 && super::practice::valid_input(
                     &r.problem_id,
                     &r.revision,

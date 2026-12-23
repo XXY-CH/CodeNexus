@@ -67,7 +67,8 @@ def samples_fixture(database_url, address, token, *, python_image=None):
 def verify_samples(api, sample_address, alice, bob, sql):
     api("POST", SAMPLES, 401, payload=SAMPLE)
     api("POST", SAMPLES, 403, cookie=alice, payload=SAMPLE, headers={"Origin": "https://other.invalid"})
-    api("POST", SAMPLES, 400, cookie=alice, payload=SAMPLE | {"language": "rust"})
+    api("POST", SAMPLES, 400, cookie=alice, payload=SAMPLE | {"language": "unknown_lang"})
+    api("POST", SAMPLES, 422, cookie=alice, payload=SAMPLE | {"language": "rust"})
     api("POST", SAMPLES, 400, cookie=alice, payload=SAMPLE | {"scope": {"kind": "invalid"}})
     api("POST", SAMPLES, 413, cookie=alice, payload=SAMPLE | {"source": "a" * 65_537})
     for fields in ({"sample_id": "hidden"}, {"revision": "stale"}, {"problem_id": "missing"}):

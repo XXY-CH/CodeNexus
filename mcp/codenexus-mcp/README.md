@@ -26,8 +26,8 @@
 若暂未生成 API 密钥，也可改传 `CODENEXUS_USERNAME` 与 `CODENEXUS_PASSWORD`（自动调用 `POST /v2/sessions` 并在 401 时刷新令牌）。建议生产环境优先使用受限 API 密钥，所有调用将自动写入 `codenexus_v2_api_key_audit`。
 
 ## 核心工具与安全护栏
-- **只读查询 (`read`)**：`oj_health`、`oj_list_problems`、`oj_get_problem`、`oj_list_rankings`、`oj_my_profile`、`oj_list_teacher_problems`、`oj_get_problem_draft`、`oj_list_contests`、`oj_get_contest_scoreboard`、`oj_list_classes`、`oj_list_assignments`、`oj_list_api_keys_and_audit`
+- **只读查询 (`read`)**：`oj_health`、`oj_list_problems`、`oj_get_problem`、`oj_list_rankings`、`oj_my_profile`、`oj_get_user_profile`、`oj_list_announcements`、`oj_list_teacher_problems`、`oj_get_problem_draft`、`oj_list_contests`、`oj_get_contest_scoreboard`、`oj_list_classes`、`oj_list_assignments`、`oj_list_api_keys_and_audit`
 - **命题与查重 (`problems:draft` / `problems:publish`)**：`oj_allocate_problem_ids`（原子分配 `P/B/T/U` 标准题号）、`oj_save_problem_draft`（省略 `problem_id` 自动分配）、`oj_set_draft_judge_mode`、`oj_publish_problem`、`oj_set_problem_publication`、`oj_replace_reference_solutions`、`oj_check_problem_similarity`
-- **竞赛与教学 (`contests:manage` / `teaching:manage`)**：`oj_create_contest`、`oj_unfreeze_contest`（须 `confirm: true`）、`oj_publish_assignment`、`oj_get_assignment_report`、`oj_manage_roster`（`regroup`/`promote` 须 `confirm: true`）
+- **竞赛与教学 (`contests:manage` / `teaching:manage`)**：`oj_create_contest`、`oj_unfreeze_contest`（须 `confirm: true`）、`oj_publish_assignment`、`oj_get_assignment_report`、`oj_manage_roster`（`regroup`/`promote` 须 `confirm: true`）、`oj_scan_student_plagiarism`（作业/赛题学生两两 AST 查重）
 - **内置 AI (`ai:invoke`)**：`oj_ai_generate_problem_draft`、`oj_ai_student_hint`（竞赛场景服务端硬禁止）
-- **练习与高危运维 (`practice:write` / `ops:manage`)**：`oj_submit_practice`、`oj_ops_submission`（`rejudge`/`correction` 须 `confirm: true` 且仍需数据库运维授权）
+- **练习与高危运维 (`practice:write` / `ops:manage`)**：`oj_submit_practice`、`oj_start_virtual_contest`、`oj_ops_submission`（`rejudge`/`correction` 须 `confirm: true`）、`oj_ops_announcements`（发布/下线全站公告须 `confirm: true`）、`oj_list_ops_accounts`（只读账号目录；账号改密/启停/角色变更强制仅限交互式会话）

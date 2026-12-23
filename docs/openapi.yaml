@@ -2073,7 +2073,7 @@ paths:
                 extra_requirements: { type: string, maxLength: 600 }
       responses:
         '200': { description: AI generation outcome (ok with draft, disabled, or failed) }
-        '403': { description: Teacher role and ai:invoke scope required }
+        '403': { description: 'Teacher role and ai:invoke scope required' }
   /v2/ai/hint:
     post:
       operationId: requestStudentAiHint
@@ -2095,14 +2095,292 @@ paths:
                 class_id: { type: string }
                 assignment_id: { type: string }
                 level: { type: integer, minimum: 1, maximum: 3, default: 1 }
-                language: { type: string, enum: [python3, cpp] }
+                language: { $ref: '#/components/schemas/Language' }
                 code_excerpt: { type: string, maxLength: 4096 }
                 diagnostic: { type: string, maxLength: 2048 }
                 question: { type: string, maxLength: 500 }
       responses:
         '200': { description: Socratic hint payload or disabled/failed status }
-        '403': { description: Contests forbid AI hints (contest_ai_disabled) or missing ai:invoke scope }
+        '403': { description: 'Contests forbid AI hints (contest_ai_disabled) or missing ai:invoke scope' }
         '404': { description: Problem not found }
+  /v2/me/password:
+    post:
+      operationId: changeMyPassword
+      summary: Change the signed-in user's password and revoke other active sessions (interactive session only)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string, minLength: 1 }
+                new_password: { type: string, minLength: 8, maxLength: 1024 }
+      responses:
+        '204': { description: Password updated and other sessions revoked }
+        '400': { description: Invalid password }
+        '403': { description: Incorrect current password (wrong_current_password) or API keys cannot change passwords }
+  /v2/me/activity:
+    get:
+      operationId: getMyActivityHeatmap
+      summary: Get the authenticated user's 182-day public practice activity heatmap
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      responses:
+        '200':
+          description: Daily submission and acceptance counts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [days]
+                properties:
+                  days:
+                    type: array
+                    items: { $ref: '#/components/schemas/ActivityDay' }
+  /v2/users/{user_id}/profile:
+    get:
+      operationId: getPublicUserProfile
+      summary: Get a sanitized public user profile with practice score, Elo rating, heatmap, and recent public submissions
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Public user profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicUserProfile' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/announcements:
+    get:
+      operationId: listActiveAnnouncements
+      summary: List active site-wide announcements (cached 5s)
+      responses:
+        '200':
+          description: Active site announcements
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [announcements]
+                properties:
+                  announcements:
+                    type: array
+                    items: { $ref: '#/components/schemas/SiteAnnouncement' }
+  /v2/contests/{contest_id}/scoreboard.csv:
+    get:
+      operationId: exportContestScoreboardCsv
+      summary: 'Export the contest scoreboard as formula-safe UTF-8 CSV (with BOM and [FB] markers)'
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - $ref: '#/components/parameters/ContestId'
+      responses:
+        '200':
+          description: CSV scoreboard attachment
+          content:
+            text/csv:
+              schema: { type: string }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/contests/{contest_id}/virtual:
+    get:
+      operationId: getVirtualContestSession
+      summary: Retrieve the caller's personal virtual contest session for a finished contest
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - $ref: '#/components/parameters/ContestId'
+      responses:
+        '200':
+          description: Current virtual contest session (or null if none started)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session]
+                properties:
+                  session:
+                    oneOf:
+                      - $ref: '#/components/schemas/VirtualContestSession'
+                      - type: 'null'
+  /v2/contests/{contest_id}/virtual/start:
+    post:
+      operationId: startVirtualContestSession
+      summary: Start or restart a personal virtual contest timer on a finished contest (strictly unofficial)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - $ref: '#/components/parameters/ContestId'
+      responses:
+        '201':
+          description: Virtual session created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session]
+                properties:
+                  session: { $ref: '#/components/schemas/VirtualContestSession' }
+        '403': { description: Student role required }
+        '409': { description: Contest has not ended yet }
+  /v2/teacher/plagiarism/scan:
+    post:
+      operationId: scanStudentPlagiarism
+      summary: Run pairwise Tree-sitter AST plagiarism comparison across up to 60 students in an assignment or contest
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [scope, problem_id]
+              properties:
+                scope: { type: string, enum: [assignment, contest] }
+                class_id: { type: string }
+                assignment_id: { type: string }
+                contest_id: { type: string }
+                problem_id: { type: string }
+                min_coverage: { type: number, minimum: 0, maximum: 1, default: 0.65 }
+      responses:
+        '200':
+          description: Sorted suspicious student pairs with source excerpts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlagiarismScanReport' }
+        '403': { description: 'Teacher role and teaching:manage scope required' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/ops/accounts:
+    get:
+      operationId: listOpsAccounts
+      summary: List accounts for site operators (no password hashes exposed)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: Managed accounts list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accounts]
+                properties:
+                  accounts:
+                    type: array
+                    items: { $ref: '#/components/schemas/ManagedAccount' }
+        '403': { description: Site operator privileges required }
+  /v2/ops/accounts/{account_id}:
+    post:
+      operationId: updateOpsAccount
+      summary: Enable/disable an account, switch student/teacher role, or reset password (interactive site-operator session only)
+      security:
+        - BrowserSession: []
+      parameters:
+        - name: account_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled: { type: boolean }
+                role: { type: string, enum: [student, teacher] }
+                reset_password: { type: string, minLength: 8, maxLength: 1024 }
+      responses:
+        '200':
+          description: Updated account metadata
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedAccount' }
+        '400': { description: Invalid input or cannot_modify_self }
+        '403': { description: Interactive site operator session required }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/ops/announcements:
+    get:
+      operationId: listOpsAnnouncements
+      summary: List all site announcements (active and inactive) for site operators
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      responses:
+        '200':
+          description: All announcements
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [announcements]
+                properties:
+                  announcements:
+                    type: array
+                    items: { $ref: '#/components/schemas/SiteAnnouncement' }
+    post:
+      operationId: createOpsAnnouncement
+      summary: Publish a site-wide announcement banner
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [title, body]
+              properties:
+                title: { type: string, minLength: 1, maxLength: 160 }
+                body: { type: string, minLength: 1, maxLength: 2000 }
+                severity: { type: string, enum: [info, warning, maintenance], default: info }
+      responses:
+        '201':
+          description: Announcement created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SiteAnnouncement' }
+  /v2/ops/announcements/{id}:
+    delete:
+      operationId: deactivateOpsAnnouncement
+      summary: Deactivate an active site-wide announcement
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '204': { description: Announcement deactivated }
+        '404': { $ref: '#/components/responses/NotFound' }
 components:
   securitySchemes:
     BrowserSession:
@@ -3143,7 +3421,7 @@ components:
           items: { enum: [practice, classroom, authoring, contests] }
     Language:
       type: string
-      enum: [python3, cpp]
+      enum: [python3, cpp, java, rust, go]
     PracticeInput:
       type: object
       additionalProperties: false
@@ -3162,7 +3440,7 @@ components:
       enum: [gray, green, blue, purple, orange, red, yellow, dark_gray]
     CatalogEntry:
       type: object
-      required: [problem_id, revision, title, difficulty, color, tags]
+      required: [problem_id, revision, title, difficulty, color, tags, submission_count, accepted_count]
       properties:
         problem_id: { type: string }
         revision: { type: string }
@@ -3170,6 +3448,8 @@ components:
         difficulty: { $ref: '#/components/schemas/Difficulty' }
         color: { $ref: '#/components/schemas/Color' }
         tags: { type: array, items: { type: string } }
+        submission_count: { type: integer, format: int64, minimum: 0 }
+        accepted_count: { type: integer, format: int64, minimum: 0 }
     CatalogPage:
       type: object
       required: [problems, next]
@@ -3273,3 +3553,91 @@ components:
         contests_rated: { type: integer, minimum: 0 }
         contest_last_delta: { type: [integer, 'null'] }
         contest_tier: { type: [string, 'null'] }
+    ActivityDay:
+      type: object
+      required: [date, submissions, accepted]
+      properties:
+        date: { type: string, description: UTC YYYY-MM-DD }
+        submissions: { type: integer, format: int64, minimum: 0 }
+        accepted: { type: integer, format: int64, minimum: 0 }
+    PublicUserProfile:
+      type: object
+      required: [user_id, display_name, role, practice_score, level, level_name, public_solved, solved_by_difficulty, contests_rated, activity_days, recent_submissions]
+      properties:
+        user_id: { type: string }
+        display_name: { type: string }
+        role: { type: string, enum: [student, teacher] }
+        practice_score: { type: integer, format: int64, minimum: 0 }
+        level: { type: integer, minimum: 1, maximum: 6 }
+        level_name: { type: string }
+        public_solved: { type: integer, format: int64, minimum: 0 }
+        solved_by_difficulty:
+          type: object
+          additionalProperties: { type: integer, format: int64, minimum: 0 }
+        contest_rating: { type: [integer, 'null'] }
+        contest_max_rating: { type: [integer, 'null'] }
+        contests_rated: { type: integer, minimum: 0 }
+        contest_tier: { type: [string, 'null'] }
+        activity_days:
+          type: array
+          items: { $ref: '#/components/schemas/ActivityDay' }
+        recent_submissions:
+          type: array
+          items: { type: object }
+    SiteAnnouncement:
+      type: object
+      required: [id, title, body, severity, active, created_by, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        title: { type: string }
+        body: { type: string }
+        severity: { type: string, enum: [info, warning, maintenance] }
+        active: { type: boolean }
+        created_by: { type: string }
+        created_at: { type: integer, format: int64 }
+    ManagedAccount:
+      type: object
+      required: [id, role, enabled, active_sessions]
+      properties:
+        id: { type: string }
+        role: { type: string, enum: [student, teacher] }
+        enabled: { type: boolean }
+        active_sessions: { type: integer, format: int64, minimum: 0 }
+    VirtualContestSession:
+      type: object
+      required: [contest_id, learner_id, started_at, ends_at, active, solved, penalty_minutes, problem_results]
+      properties:
+        contest_id: { type: string }
+        learner_id: { type: string }
+        started_at: { type: integer, format: int64 }
+        ends_at: { type: integer, format: int64 }
+        active: { type: boolean }
+        solved: { type: integer, format: int64 }
+        penalty_minutes: { type: integer, format: int64 }
+        virtual_rank: { type: [integer, 'null'], format: int64 }
+        problem_results: { type: object }
+    PlagiarismScanReport:
+      type: object
+      required: [problem_id, submissions_scanned, pairs_compared, pairs]
+      properties:
+        problem_id: { type: string }
+        submissions_scanned: { type: integer, minimum: 0 }
+        pairs_compared: { type: integer, minimum: 0 }
+        pairs:
+          type: array
+          items:
+            type: object
+            required: [left_learner, left_submission_id, right_learner, right_submission_id, language, status, ordered_coverage, linked_coverage, shared_fragments, linked_fragments, left_excerpt, right_excerpt]
+            properties:
+              left_learner: { type: string }
+              left_submission_id: { type: string }
+              right_learner: { type: string }
+              right_submission_id: { type: string }
+              language: { type: string, enum: [python3, cpp] }
+              status: { type: string }
+              ordered_coverage: { type: number }
+              linked_coverage: { type: number }
+              shared_fragments: { type: integer }
+              linked_fragments: { type: integer }
+              left_excerpt: { type: string }
+              right_excerpt: { type: string }

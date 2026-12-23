@@ -127,7 +127,7 @@ impl Store {
                             s.learner_id, s.id, s.language, s.source
                      FROM public.codenexus_v2_submissions s
                      JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
-                     WHERE s.contest_id = $1 AND s.problem_id = $2
+                     WHERE s.contest_id = $1 AND s.contest_official AND s.problem_id = $2
                        AND s.language IN ('python3', 'cpp')
                      ORDER BY s.learner_id, (t.result = '\"accepted\"'::jsonb) DESC, s.received_at DESC, s.id DESC
                      LIMIT $3",

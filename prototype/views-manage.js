@@ -2399,11 +2399,11 @@ export function renderOpsView(state, ctx) {
           <div class="form-section__card">
             ${renderApiBanner(ops.lookupError)}
             <div class="form-grid">
-              <div class="form-field form-field--full">
+              <div class="form-field">
                 <label for="ops-sub-id">提交编号</label>
                 <input id="ops-sub-id" class="field-input" type="text" value="${escapeHtml(ops.lookupId)}" placeholder="输入 submission_id（校管可查询本校作业提交）">
               </div>
-              <div class="form-field form-field--full">
+              <div class="form-field">
                 <label for="ops-school-id">学校 ID（校管选填）</label>
                 <input id="ops-school-id" class="field-input" type="text" value="${escapeHtml(ops.schoolId)}" placeholder="留空按站点运维查询">
               </div>

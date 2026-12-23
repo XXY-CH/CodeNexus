@@ -373,7 +373,7 @@ impl CompiledProgram {
 
 const RUST_COMPILE: &str = r#"
 cat > /tmp/submission.rs || exit 125
-timeout 10 rustc -O --edition 2021 /tmp/submission.rs -o /tmp/submission >&2
+timeout 15 rustc -O --edition 2021 /tmp/submission.rs -o /tmp/submission >&2
 status=$?
 case "$status" in
     0) cat /tmp/submission || exit 125 ;;
@@ -387,7 +387,7 @@ const GO_COMPILE: &str = r#"
 mkdir -p /tmp/src /tmp/gocache /tmp/gopath || exit 125
 cat > /tmp/src/main.go || exit 125
 printf 'module submission\ngo 1.21\n' > /tmp/src/go.mod || exit 125
-cd /tmp/src && HOME=/tmp GOCACHE=/tmp/gocache GOPATH=/tmp/gopath CGO_ENABLED=0 timeout 10 go build -o /tmp/submission . >&2
+cd /tmp/src && HOME=/tmp GOCACHE=/tmp/gocache GOPATH=/tmp/gopath GOMAXPROCS=1 CGO_ENABLED=0 timeout 15 go build -p 1 -o /tmp/submission . >&2
 status=$?
 case "$status" in
     0) cat /tmp/submission || exit 125 ;;
@@ -400,10 +400,10 @@ esac
 const JAVA_COMPILE: &str = r#"
 mkdir -p /tmp/jbuild || exit 125
 cat > /tmp/jbuild/Main.java || exit 125
-timeout 10 javac -J-Xmx256m -encoding UTF-8 -d /tmp/jbuild /tmp/jbuild/Main.java >&2
+timeout 15 javac -J-Xmx256m -J-XX:+UseSerialGC -J-XX:ActiveProcessorCount=1 -J-XX:CICompilerCount=2 -encoding UTF-8 -d /tmp/jbuild /tmp/jbuild/Main.java >&2
 status=$?
 case "$status" in
-    0) (cd /tmp/jbuild && jar cf /tmp/submission.jar *.class) && cat /tmp/submission.jar || exit 125 ;;
+    0) (cd /tmp/jbuild && jar -J-Xmx128m -J-XX:+UseSerialGC -J-XX:ActiveProcessorCount=1 cf /tmp/submission.jar *.class) && cat /tmp/submission.jar || exit 125 ;;
     124|137) exit 124 ;;
     125|126|127) exit 125 ;;
     *) exit 43 ;;
@@ -411,7 +411,18 @@ esac
 "#;
 
 const ELF_RUN: &str = r#"
-dd of=/tmp/submission bs="$1" count=1 status=none || exit 125
+rem="$1"
+: > /tmp/submission || exit 125
+while [ "$rem" -gt 0 ]; do
+    n="$rem"
+    [ "$n" -gt 65536 ] && n=65536
+    dd bs="$n" count=1 >> /tmp/submission 2>/dev/null || exit 125
+    got=$(wc -c < /tmp/submission)
+    [ "$got" -eq "$1" ] && break
+    newrem=$(( $1 - got ))
+    [ "$newrem" -eq "$rem" ] && exit 125
+    rem="$newrem"
+done
 test "$(wc -c < /tmp/submission)" -eq "$1" || exit 125
 chmod 500 /tmp/submission || exit 125
 if test -x /usr/bin/python3; then
@@ -422,28 +433,61 @@ if [ "$3" = interactive ]; then
 fi
 timeout "$2" /bin/sh -c '/tmp/submission || exit 42'
 status=$?
-if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then exit 44; fi
-case "$status" in
-    0|42|124) exit "$status" ;;
-    137) exit 124 ;;
-    *) exit 125 ;;
-esac
+if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
+    out_status=44
+else
+    case "$status" in
+        0|42|124) out_status="$status" ;;
+        137) out_status=124 ;;
+        *) exit 125 ;;
+    esac
+fi
+if test -r /sys/fs/cgroup/memory.peak; then
+    peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)
+    case "$peak" in
+        ''|*[!0-9]*) ;;
+        *) printf '\nCODENEXUS_PEAK_BYTES=%s\n' "$peak" >&2; exit $((out_status + 90)) ;;
+    esac
+fi
+exit "$out_status"
 "#;
 
 const JAVA_RUN: &str = r#"
-dd of=/tmp/submission.jar bs="$1" count=1 status=none || exit 125
+rem="$1"
+: > /tmp/submission.jar || exit 125
+while [ "$rem" -gt 0 ]; do
+    n="$rem"
+    [ "$n" -gt 65536 ] && n=65536
+    dd bs="$n" count=1 >> /tmp/submission.jar 2>/dev/null || exit 125
+    got=$(wc -c < /tmp/submission.jar)
+    [ "$got" -eq "$1" ] && break
+    newrem=$(( $1 - got ))
+    [ "$newrem" -eq "$rem" ] && exit 125
+    rem="$newrem"
+done
 test "$(wc -c < /tmp/submission.jar)" -eq "$1" || exit 125
 if [ "$3" = interactive ]; then
     printf R && read -r -t 10 -n 1 marker && [ "$marker" = G ] || exit 125
 fi
-timeout "$2" java -Xms16m -Xmx"$4"m -XX:+UseSerialGC -cp /tmp/submission.jar Main
+timeout "$2" java -Xms16m -Xmx"$4"m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -XX:CICompilerCount=2 -cp /tmp/submission.jar Main
 status=$?
-if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then exit 44; fi
-case "$status" in
-    0) exit 0 ;;
-    124|137) exit 124 ;;
-    *) exit 42 ;;
-esac
+if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
+    out_status=44
+else
+    case "$status" in
+        0) out_status=0 ;;
+        124|137) out_status=124 ;;
+        *) out_status=42 ;;
+    esac
+fi
+if test -r /sys/fs/cgroup/memory.peak; then
+    peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)
+    case "$peak" in
+        ''|*[!0-9]*) ;;
+        *) printf '\nCODENEXUS_PEAK_BYTES=%s\n' "$peak" >&2; exit $((out_status + 90)) ;;
+    esac
+fi
+exit "$out_status"
 "#;
 
 fn learner_exit(code: Option<i32>) -> (Option<i32>, bool) {
@@ -677,6 +721,8 @@ pub(super) fn compile_for_language_output(
             let (mut run, name) = docker_container(&[
                 "--memory=1024m",
                 "--memory-swap=1024m",
+                "--pids-limit=64",
+                "--ulimit=nofile=256:256",
                 COMPILE_FSIZE_LIMIT,
                 "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=128m",
                 "--entrypoint=/bin/sh",
@@ -690,6 +736,8 @@ pub(super) fn compile_for_language_output(
             let (mut run, name) = docker_container(&[
                 "--memory=1024m",
                 "--memory-swap=1024m",
+                "--pids-limit=64",
+                "--ulimit=nofile=256:256",
                 COMPILE_FSIZE_LIMIT,
                 "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=128m",
                 "--entrypoint=/bin/sh",
@@ -704,6 +752,7 @@ pub(super) fn compile_for_language_output(
                 "--memory=512m",
                 "--memory-swap=512m",
                 "--pids-limit=64",
+                "--ulimit=nofile=256:256",
                 COMPILE_FSIZE_LIMIT,
                 "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m",
                 "--entrypoint=/bin/sh",
@@ -727,7 +776,7 @@ fn compile_shell_artifact(
         name,
         source.as_bytes().to_vec(),
         limit,
-        Duration::from_secs(15),
+        Duration::from_secs(20),
     )? {
         CommandResult::Exited(status, artifact, stderr) => match status.code() {
             Some(0) if !artifact.is_empty() => Ok(Ok(artifact)),
@@ -791,6 +840,7 @@ fn java_command(
         &format!("--memory={container_mib}m"),
         &format!("--memory-swap={container_mib}m"),
         "--pids-limit=64",
+        "--ulimit=nofile=256:256",
         RUN_FSIZE_LIMIT,
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
         "--entrypoint=/bin/sh",

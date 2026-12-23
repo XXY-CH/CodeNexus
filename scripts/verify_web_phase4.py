@@ -141,7 +141,20 @@ def verify_contests(api, database_url, sql):
     assert not acm_live["frozen"]
     row = acm_live["rows"][0]
     penalty = (accepted[acm]["received_at_us"] // 1_000_000 - definition["starts_at"]) // 60
-    assert row == {"learner_id": LEARNER, "rank": 1, "solved": 1, "penalty_minutes": penalty + 20}, row
+    assert row == {
+        "learner_id": LEARNER,
+        "rank": 1,
+        "solved": 1,
+        "penalty_minutes": penalty + 20,
+        "problem_results": {
+            PROBLEM: {
+                "solved": True,
+                "wrong_attempts": 1,
+                "solve_minutes": penalty,
+                "first_blood": True,
+            }
+        },
+    }, row
     ioi_live = api("GET", ioi + "/scoreboard", actor=AUTHOR)
     assert ioi_live["rows"][0]["total_basis_points"] == 10000
     api("POST", acm + "/unfreeze", 409, actor=AUTHOR)

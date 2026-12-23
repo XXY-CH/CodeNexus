@@ -245,7 +245,15 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
         };
     }
 
-    // High-privilege ops routes
+    // High-privilege ops routes: account mutation (role/disable/password reset) is SessionOnly
+    // so a leaked ops API key cannot hijack or escalate user accounts.
+    if path.starts_with("/v2/ops/accounts/") {
+        return if method == "GET" {
+            ApiRoutePolicy::Require(ApiScope::OpsManage)
+        } else {
+            ApiRoutePolicy::SessionOnly
+        };
+    }
     if path.starts_with("/v2/ops/") {
         return ApiRoutePolicy::Require(ApiScope::OpsManage);
     }
@@ -421,6 +429,59 @@ mod tests {
         assert_eq!(
             required_scope_for_route("GET", "/v2/rankings/contests"),
             ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        // K1–K6 route policies
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/me/password"),
+            ApiRoutePolicy::SessionOnly
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/me/activity"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/users/alice/profile"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/announcements"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/contests/c1/scoreboard.csv"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/contests/c1/virtual"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/virtual/start"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/teacher/plagiarism/scan"),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/ops/accounts"),
+            ApiRoutePolicy::Require(ApiScope::OpsManage)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/ops/accounts/alice"),
+            ApiRoutePolicy::SessionOnly
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/ops/announcements"),
+            ApiRoutePolicy::Require(ApiScope::OpsManage)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/ops/announcements"),
+            ApiRoutePolicy::Require(ApiScope::OpsManage)
+        );
+        assert_eq!(
+            required_scope_for_route("DELETE", "/v2/ops/announcements/1"),
+            ApiRoutePolicy::Require(ApiScope::OpsManage)
         );
     }
 }

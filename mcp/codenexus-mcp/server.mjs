@@ -717,6 +717,106 @@ const TOOLS = [
     },
   },
   {
+    name: "oj_get_user_profile",
+    description: "Fetch a sanitized public user profile (practice score, level, Elo rating, 26-week activity heatmap, and recent public submissions).",
+    inputSchema: {
+      type: "object",
+      required: ["user_id"],
+      properties: { user_id: { type: "string" } },
+      additionalProperties: false,
+    },
+    handler: async ({ user_id }) => (await ojRequest("GET", `/v2/users/${enc(user_id)}/profile`)).data,
+  },
+  {
+    name: "oj_list_announcements",
+    description: "List active site-wide announcement banners.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    handler: async () => (await ojRequest("GET", "/v2/announcements")).data,
+  },
+  {
+    name: "oj_start_virtual_contest",
+    description: "Start or inspect a personal virtual contest session on a finished contest (strictly unofficial, requires practice:write for start).",
+    inputSchema: {
+      type: "object",
+      required: ["contest_id"],
+      properties: {
+        contest_id: { type: "string" },
+        action: { type: "string", enum: ["get", "start"], default: "get" },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ contest_id, action = "get" }) => {
+      if (action === "start") {
+        return (await ojRequest("POST", `/v2/contests/${enc(contest_id)}/virtual/start`)).data;
+      }
+      return (await ojRequest("GET", `/v2/contests/${enc(contest_id)}/virtual`)).data;
+    },
+  },
+  {
+    name: "oj_scan_student_plagiarism",
+    description: "Run pairwise Tree-sitter AST plagiarism comparison across students in a teacher's assignment or organizer's contest (requires teaching:manage).",
+    inputSchema: {
+      type: "object",
+      required: ["scope", "problem_id"],
+      properties: {
+        scope: { type: "string", enum: ["assignment", "contest"] },
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        contest_id: { type: "string" },
+        problem_id: { type: "string" },
+        min_coverage: { type: "number", minimum: 0, maximum: 1, default: 0.65 },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => (await ojRequest("POST", "/v2/teacher/plagiarism/scan", { body: args })).data,
+  },
+  {
+    name: "oj_ops_announcements",
+    description: "List, publish, or deactivate site-wide announcements (requires ops:manage and site operator role; publish/deactivate require confirm=true).",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["list", "create", "deactivate"] },
+        id: { type: "integer", minimum: 1 },
+        title: { type: "string" },
+        body: { type: "string" },
+        severity: { type: "string", enum: ["info", "warning", "maintenance"], default: "info" },
+        confirm: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      if (args.action === "list") {
+        return (await ojRequest("GET", "/v2/ops/announcements")).data;
+      }
+      requireConfirm(args, `oj_ops_announcements:${args.action}`);
+      if (args.action === "create") {
+        return (
+          await ojRequest("POST", "/v2/ops/announcements", {
+            body: { title: args.title, body: args.body, severity: args.severity || "info" },
+          })
+        ).data;
+      }
+      if (!args.id) throw new Error("id is required for deactivate");
+      return (await ojRequest("DELETE", `/v2/ops/announcements/${enc(args.id)}`)).data;
+    },
+  },
+  {
+    name: "oj_list_ops_accounts",
+    description: "Read-only site-operator account directory lookup (requires ops:manage; account mutations remain interactive session-only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        q: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ q, limit = 50 }) =>
+      (await ojRequest("GET", `/v2/ops/accounts${buildQuery({ q, limit })}`)).data,
+  },
+  {
     name: "oj_list_api_keys_and_audit",
     description: "Inspect caller's scoped API keys (metadata only) and recent API key audit trail (requires read scope).",
     inputSchema: {

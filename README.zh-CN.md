@@ -146,5 +146,6 @@ python3 scripts/verify_web.py
 python3 scripts/verify_web_phase2.py
 python3 scripts/verify_web_phase3.py
 python3 scripts/verify_web_phase4.py
+python3 scripts/verify_k1_k6.py
 python3 scripts/verify_core.py
 ```

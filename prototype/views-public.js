@@ -1129,7 +1129,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
         ${diagText ? `<pre class="diag-block">${escapeHtml(diagText)}</pre>` : ""}
         ${
           liveGroups.length > 1
-            ? liveGroups
+            ? `<div class="subtask-stack">${liveGroups
                 .map((grp, gi) => {
                   const gIdx = grp.group_index ?? gi;
                   const gCases = liveCases.filter((tc) => (tc.group_index ?? gi) === gIdx);
@@ -1171,7 +1171,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
                     </div>
                   `;
                 })
-                .join("")
+                .join("")}</div>`
             : liveCases.length > 0
             ? `
           <div class="testcase-grid">
@@ -1283,7 +1283,7 @@ export function renderLeaderboardView(state, ctx) {
   const tabSwitcherHtml = `
     <div class="tablist" role="tablist" aria-label="排行榜切换">
       <button class="tab" type="button" role="tab" aria-selected="${lbTab === "practice"}" data-lb-tab="practice">公开练习榜</button>
-      <button class="tab" type="button" role="tab" aria-selected="${lbTab === "contests"}" data-lb-tab="contests">比赛 Ranking</button>
+      <button class="tab" type="button" role="tab" aria-selected="${lbTab === "contests"}" data-lb-tab="contests">比赛积分榜</button>
     </div>
   `;
 
@@ -1313,7 +1313,7 @@ export function renderLeaderboardView(state, ctx) {
     const contestRankBarHtml =
       viewer.canSubmit && !viewer.isTeacher
         ? `
-        <div class="rank-bar" aria-label="我的比赛 Ranking 设置">
+        <div class="rank-bar" aria-label="我的比赛积分榜设置">
           <div class="rank-bar__self">
             <span class="rank-bar__pos">${myRow >= 0 ? `我的名次 #${players[myRow].rank}` : viewer.contestsRated > 0 ? "已定级（未公开）" : "未定级"}</span>
             ${
@@ -1332,7 +1332,7 @@ export function renderLeaderboardView(state, ctx) {
       <header class="page-head">
         <div class="page-head__title">
           <h1>排名</h1>
-          <p class="page-head__sub">比赛 Ranking 按已结束且解榜的正式比赛独立结算（Elo Rating），与公开练习积分相互隔离</p>
+          <p class="page-head__sub">比赛积分榜按已结束且解榜的正式比赛独立结算（Elo Rating），与公开练习积分相互隔离</p>
         </div>
         <div class="page-head__actions">
           <button class="btn btn--primary" type="button" data-nav="contests">进入竞赛</button>
@@ -1359,7 +1359,7 @@ export function renderLeaderboardView(state, ctx) {
         ).join("")}
       </div>
 
-      <div class="toolbar" role="search" aria-label="比赛 Ranking 搜索">
+      <div class="toolbar" role="search" aria-label="比赛积分榜搜索">
         <label class="visually-hidden" for="lb-search">搜索选手昵称</label>
         <input id="lb-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.lbSearch)}" placeholder="搜索展示昵称">
         ${state.lbSearch.trim() || state.lbContestTier !== "all" ? `<button class="btn btn--quiet btn--sm" type="button" data-action="reset-contest-lb">重置筛选</button>` : ""}
@@ -1377,7 +1377,7 @@ export function renderLeaderboardView(state, ctx) {
             ${
               filtered.length === 0
                 ? renderStatePanel({
-                    title: players.length === 0 ? "暂无比赛 Ranking 记录" : "无匹配选手",
+                    title: players.length === 0 ? "暂无比赛积分榜记录" : "无匹配选手",
                     description: players.length === 0 ? "已结束且解榜的正式比赛（至少 2 人参赛）将自动结算 Elo Rating。" : "请调整搜索词或段位筛选。",
                     actionsHtml: players.length > 0 ? `<button class="btn" type="button" data-action="reset-contest-lb">清空筛选</button>` : "",
                   })
@@ -1541,7 +1541,7 @@ export function renderLeaderboardView(state, ctx) {
     <header class="page-head">
       <div class="page-head__title">
         <h1>排名</h1>
-        <p class="page-head__sub">公开练习榜按各难度加分累加积分排名，比赛 Ranking 独立结算</p>
+        <p class="page-head__sub">公开练习榜按各难度加分累加积分排名，比赛积分榜独立结算</p>
       </div>
       <div class="page-head__actions">
         <button class="btn btn--primary" type="button" data-nav="problems">去刷题</button>
@@ -2408,10 +2408,10 @@ export function renderProfileView(state, ctx) {
         </div>
       </section>
 
-      <section aria-label="比赛 Ranking" style="margin-bottom: var(--space-lg);">
+      <section aria-label="比赛积分榜" style="margin-bottom: var(--space-lg);">
         <div class="tray">
           <div class="tray__head">
-            <h2 class="tray__title">比赛 Ranking（独立 Elo 结算）${contestTierInfo ? ` <span class="user-level ctier--${contestTierInfo.tier}"><span class="user-level__name">${escapeHtml(contestTierInfo.name)}</span></span>` : ""}</h2>
+            <h2 class="tray__title">比赛积分榜（独立 Elo 结算）${contestTierInfo ? ` <span class="user-level ctier--${contestTierInfo.tier}"><span class="user-level__name">${escapeHtml(contestTierInfo.name)}</span></span>` : ""}</h2>
             <button class="btn btn--quiet btn--sm" type="button" data-open-contest-ranking="1">查看比赛总榜</button>
           </div>
           <div class="tray__card">
