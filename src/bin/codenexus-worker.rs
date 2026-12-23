@@ -7,6 +7,7 @@ use codenexus_core::runtime::{
     Result, RunResult, Subtask, TestCase,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::{env, thread, time::Duration};
 use tracing::error;
 
@@ -284,7 +285,10 @@ fn main() -> Result<()> {
     if mode == Mode::CheckLanguages {
         return check_languages(&mut first, &images);
     }
-    let stop = AtomicBool::new(false);
+    let stop = Arc::new(AtomicBool::new(false));
+    if mode == Mode::Serve {
+        install_signal_handler(Arc::clone(&stop));
+    }
     if mode == Mode::Once || count == 1 {
         return process_queue(first, &images, mode, &stop);
     }
@@ -292,19 +296,25 @@ fn main() -> Result<()> {
     for _ in 1..count {
         connections.push(Store::connect(&url)?);
     }
-    run_pool(connections, &images, mode)
+    run_pool(connections, &images, mode, stop)
+}
+
+fn install_signal_handler(stop: Arc<AtomicBool>) {
+    let _ = thread::Builder::new()
+        .name("worker-signal".into())
+        .spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(codenexus_core::runtime::shutdown_signal());
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
 }
 
 fn check_languages(store: &mut Store, images: &Images) -> Result<()> {
     let languages = store.enabled_judge_languages()?;
-    let cpp =
-        if languages.contains(&"cpp") {
-            Some(images.cpp.as_deref().ok_or(
-                "C++ is enabled for submissions but this worker has no CODENEXUS_CPP_IMAGE",
-            )?)
-        } else {
-            None
-        };
     let case = TestCase {
         input: String::new(),
         expected: "42".into(),
@@ -314,29 +324,76 @@ fn check_languages(store: &mut Store, images: &Images) -> Result<()> {
     {
         return Err("the Python worker image did not pass the judge probe".into());
     }
-    if let Some(image) = cpp {
-        let compiled = runner::compile_cpp(
-            image,
+    let probes: &[(&str, Language, Option<&str>, &str, &str)] = &[
+        (
+            "cpp",
+            Language::Cpp,
+            images.cpp.as_deref(),
+            "CODENEXUS_CPP_IMAGE",
             "#include <iostream>\nint main() { std::cout << 42; }",
-        )?
-        .map_err(|_| "the C++ worker image could not compile the judge probe")?;
-        if runner::evaluate_cpp_case(image, &compiled, &case)? != RunResult::Accepted {
-            return Err("the C++ worker image did not pass the judge probe".into());
+        ),
+        (
+            "java",
+            Language::Java,
+            images.java.as_deref(),
+            "CODENEXUS_JAVA_IMAGE",
+            "class Main { public static void main(String[] a) { System.out.println(42); } }",
+        ),
+        (
+            "rust",
+            Language::Rust,
+            images.rust.as_deref(),
+            "CODENEXUS_RUST_IMAGE",
+            "fn main() { println!(\"42\"); }",
+        ),
+        (
+            "go",
+            Language::Go,
+            images.go.as_deref(),
+            "CODENEXUS_GO_IMAGE",
+            "package main\nimport \"fmt\"\nfunc main() { fmt.Println(42) }",
+        ),
+    ];
+    for &(id, lang, img_opt, env_var, src) in probes {
+        if !languages.contains(&id) {
+            continue;
+        }
+        let image = img_opt.ok_or_else(|| {
+            format!("{id} is enabled for submissions but this worker has no {env_var}")
+        })?;
+        let compiled = runner::compile_for_language_with_diagnostic(image, lang, src)?
+            .map_err(|_| format!("the {id} worker image could not compile the judge probe"))?;
+        let mut metrics = runner::CaseMetrics::default();
+        let verdict = runner::judge_case_measured(
+            image,
+            compiled.as_learner(),
+            &case,
+            runner::ExecutionLimits::default(),
+            None,
+            &mut metrics,
+        )
+        .map_err(|(_, err)| err)?;
+        if verdict != RunResult::Accepted {
+            return Err(format!("the {id} worker image did not pass the judge probe").into());
         }
     }
     println!("{}", languages.join(","));
     Ok(())
 }
 
-fn run_pool(connections: Vec<Store>, images: &Images, mode: Mode) -> Result<()> {
-    let stop = AtomicBool::new(false);
+fn run_pool(
+    connections: Vec<Store>,
+    images: &Images,
+    mode: Mode,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
     thread::scope(|scope| {
         let mut workers = Vec::with_capacity(connections.len());
         for store in connections {
-            let stop = &stop;
+            let stop = Arc::clone(&stop);
             workers.push(scope.spawn(move || {
-                let _shutdown = ShutdownOnExit { mode, stop };
-                process_queue(store, images, mode, stop)
+                let _shutdown = ShutdownOnExit { mode, stop: &stop };
+                process_queue(store, images, mode, &stop)
             }));
         }
         for worker in workers {

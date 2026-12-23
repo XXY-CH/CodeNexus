@@ -1,0 +1,5 @@
+target/
+.git/
+docs/assets/screenshots/
+*.log
+.DS_Store

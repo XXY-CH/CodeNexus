@@ -335,6 +335,27 @@ impl Store {
         Ok(())
     }
 
+    pub fn is_problem_in_active_contest(&mut self, problem_id: &str) -> Result<bool> {
+        if problem_id.is_empty() || problem_id.contains('\0') {
+            return Ok(false);
+        }
+        let active: bool = self
+            .client
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM public.codenexus_v2_contest_problems cp
+                     JOIN public.codenexus_v2_contests c ON c.contest_id = cp.contest_id
+                     WHERE cp.problem_id = $1
+                       AND floor(extract(epoch FROM statement_timestamp()))::bigint
+                           BETWEEN c.starts_at AND c.ends_at
+                 )",
+                &[&problem_id],
+            )?
+            .get(0);
+        Ok(active)
+    }
+
     pub fn unfreeze_contest(&mut self, principal: &Principal, contest_id: &str) -> Result<()> {
         if principal.role() != Role::Teacher {
             return Err("only the contest organizer can unfreeze the scoreboard".into());

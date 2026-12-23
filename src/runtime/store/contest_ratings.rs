@@ -127,7 +127,15 @@ impl Store {
         }
 
         let mut tx = self.client.transaction()?;
-        tx.query_one("SELECT pg_advisory_xact_lock(1129207347::bigint)", &[])?;
+        let locked: bool = tx
+            .query_one("SELECT pg_try_advisory_xact_lock(1129207347::bigint)", &[])?
+            .get(0);
+        if !locked {
+            // Another request is actively recomputing ratings; serve the current committed snapshot
+            // immediately instead of stalling read callers behind the advisory lock.
+            tx.rollback()?;
+            return Ok(());
+        }
         let still_stale: bool = tx.query_one(CONTEST_RATINGS_STALE_SQL, &[])?.get(0);
         if !still_stale {
             tx.commit()?;

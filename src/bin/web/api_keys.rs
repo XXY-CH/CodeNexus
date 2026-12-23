@@ -160,24 +160,24 @@ async fn revoke_key(
         )
             .into_response());
     }
-    let response = state
+    let (status, actor_id) = state
         .browser
         .dispatch_authenticated(&token, move |store, actor| {
             if actor.is_api_key() {
-                return Ok(StatusCode::FORBIDDEN.into_response());
+                return Ok((StatusCode::FORBIDDEN, None));
             }
             let revoked = store.revoke_api_key(actor, &key_id)?;
             Ok(if revoked {
-                StatusCode::NO_CONTENT.into_response()
+                (StatusCode::NO_CONTENT, Some(actor.id().to_owned()))
             } else {
-                StatusCode::NOT_FOUND.into_response()
+                (StatusCode::NOT_FOUND, None)
             })
         })
         .await?;
-    if response.status() == StatusCode::NO_CONTENT {
-        state.browser.invalidate_cached_sessions();
+    if let Some(id) = actor_id {
+        state.browser.invalidate_account_sessions(&id);
     }
-    Ok(response)
+    Ok(status.into_response())
 }
 
 async fn list_audit(
@@ -317,19 +317,21 @@ pub(super) async fn enforce_api_key_scope(
             let response = next.run(request).await;
             let status_code = response.status().as_u16();
             let scope_name = scope.as_str().to_owned();
-            let _ = state
-                .browser
-                .dispatch(move |store| {
-                    store.record_api_key_audit(
-                        &key_id,
-                        &account_id,
-                        &method,
-                        &path,
-                        &scope_name,
-                        status_code,
-                    )
-                })
-                .await;
+            let browser = state.browser.clone();
+            tokio::spawn(async move {
+                let _ = browser
+                    .dispatch(move |store| {
+                        store.record_api_key_audit(
+                            &key_id,
+                            &account_id,
+                            &method,
+                            &path,
+                            &scope_name,
+                            status_code,
+                        )
+                    })
+                    .await;
+            });
             response
         }
     }

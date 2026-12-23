@@ -310,13 +310,36 @@ def verify_all():
             v_after = api_call(req, origin, "GET", "/v2/contests/k-past/virtual", 200, cookie=bob_ck)["session"]
             assert v_after["solved"] == 1 and v_after["virtual_rank"] == 1, v_after
 
-            # ── K4: Pairwise AST Plagiarism Scan ──
+            # ── K4: Pairwise AST Plagiarism Scan (incl. total_students & truncated metadata) ──
             plag = api_call(
                 req, origin, "POST", "/v2/teacher/plagiarism/scan", 200, bearer=ops_key,
                 payload={"scope": "contest", "contest_id": "k-past", "problem_id": "P1001", "min_coverage": 0.65},
             )
-            assert plag["submissions_scanned"] == 2 and len(plag["pairs"]) == 1, plag
-            assert plag["pairs"][0]["ordered_coverage"] >= 0.75, plag
+            assert plag["submissions_scanned"] == 2 and plag["total_students"] == 2 and plag["truncated"] is False, plag
+            assert len(plag["pairs"]) == 1 and plag["pairs"][0]["ordered_coverage"] >= 0.75, plag
+
+            # ── M5/M6: Real-time SSE stream, Prometheus /metrics & active-contest AI anti-cheat gate ──
+            sse_body = api_call(req, origin, "GET", f"/v2/submissions/{v_sub['submission_id']}/stream", 200, cookie=bob_ck)
+            assert "event: status" in sse_body and '"finished"' in sse_body and "event: done" in sse_body, sse_body
+
+            metrics_body = api_call(req, origin, "GET", "/metrics", 200)
+            assert "codenexus_web_requests_total" in metrics_body and "codenexus_active_sessions" in metrics_body, metrics_body
+
+            sql(
+                f"""
+                INSERT INTO public.codenexus_v2_contests
+                  (contest_id, title, organizer_id, starts_at, ends_at, freeze_at, unfrozen, format, spectator_scoreboard)
+                VALUES
+                  ('k-live', 'Live Contest AI Block', 'k-ops', {now - 600}, {now + 3600}, NULL, false, 'ACM', true);
+                INSERT INTO public.codenexus_v2_contest_problems (contest_id, problem_id, revision) VALUES
+                  ('k-live', 'P1001', 'v1');
+                """
+            )
+            # Learner attempting context="public" for a problem in a live contest MUST receive 403 contest_ai_disabled
+            api_call(
+                req, origin, "POST", "/v2/ai/hint", 403, cookie=alice_ck,
+                payload={"problem_id": "P1001", "context": "public", "level": 1},
+            )
 
     print("verify_k1_k6: ALL PASSED", flush=True)
 

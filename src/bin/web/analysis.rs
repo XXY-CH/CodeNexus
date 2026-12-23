@@ -36,13 +36,13 @@ pub(super) struct ModelConfig {
 
 impl Model {
     pub(super) fn from_env() -> Self {
-        let endpoint = env::var("CODENEXUS_WEB_ANALYSIS_ENDPOINT")
-            .or_else(|_| env::var("CODENEXUS_AI_ENDPOINT"));
+        let endpoint = env::var("CODENEXUS_AI_ENDPOINT")
+            .or_else(|_| env::var("CODENEXUS_WEB_ANALYSIS_ENDPOINT"));
         let model =
-            env::var("CODENEXUS_WEB_ANALYSIS_MODEL").or_else(|_| env::var("CODENEXUS_AI_MODEL"));
-        let api_key = match env::var("CODENEXUS_WEB_ANALYSIS_API_KEY") {
+            env::var("CODENEXUS_AI_MODEL").or_else(|_| env::var("CODENEXUS_WEB_ANALYSIS_MODEL"));
+        let api_key = match env::var("CODENEXUS_AI_API_KEY") {
             Ok(value) => Some(value),
-            Err(env::VarError::NotPresent) => match env::var("CODENEXUS_AI_API_KEY") {
+            Err(env::VarError::NotPresent) => match env::var("CODENEXUS_WEB_ANALYSIS_API_KEY") {
                 Ok(value) => Some(value),
                 Err(env::VarError::NotPresent) => None,
                 Err(env::VarError::NotUnicode(_)) => return Self::Invalid,

@@ -475,6 +475,10 @@ mod tests {
             ApiRoutePolicy::Require(ApiScope::TeachingManage)
         );
         assert_eq!(
+            required_scope_for_route("GET", "/v2/submissions/sub-1/stream"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
             required_scope_for_route("GET", "/v2/ops/accounts"),
             ApiRoutePolicy::Require(ApiScope::OpsManage)
         );

@@ -51,6 +51,17 @@ impl JudgeFault {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PrometheusSnapshot {
+    pub queued_python: i64,
+    pub running_python: i64,
+    pub queued_compiled: i64,
+    pub running_compiled: i64,
+    pub finished_last_hour: i64,
+    pub system_errors_last_hour: i64,
+    pub active_sessions: i64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct JudgeFaultRecord {
     pub attempt: i64,
@@ -245,6 +256,34 @@ impl Store {
             finished_last_hour: row.get(4),
             system_errors_last_hour: row.get(5),
             enabled_languages,
+        })
+    }
+
+    /// Lightweight read-only queue & session telemetry snapshot for Prometheus `/metrics`.
+    pub fn prometheus_snapshot(&mut self) -> Result<PrometheusSnapshot> {
+        let row = self.client.query_one(
+            "SELECT
+                (SELECT count(*) FROM public.codenexus_v2_tasks WHERE result IS NULL AND (lease_until IS NULL OR lease_until <= statement_timestamp())),
+                (SELECT count(*) FROM public.codenexus_v2_tasks WHERE result IS NULL AND lease_until > statement_timestamp()),
+                (SELECT count(*) FROM public.codenexus_v2_cpp_tasks WHERE result IS NULL AND (lease_until IS NULL OR lease_until <= statement_timestamp())),
+                (SELECT count(*) FROM public.codenexus_v2_cpp_tasks WHERE result IS NULL AND lease_until > statement_timestamp()),
+                (SELECT count(*) FROM public.codenexus_v2_submissions s
+                 JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                 WHERE t.result IS NOT NULL AND s.received_at >= floor(extract(epoch FROM statement_timestamp()))::bigint - 3600),
+                (SELECT count(*) FROM public.codenexus_v2_submissions s
+                 JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                 WHERE t.result = '\"system_error\"'::jsonb AND s.received_at >= floor(extract(epoch FROM statement_timestamp()))::bigint - 3600),
+                (SELECT count(*) FROM public.codenexus_v2_sessions WHERE expires_at > statement_timestamp())",
+            &[],
+        )?;
+        Ok(PrometheusSnapshot {
+            queued_python: row.get(0),
+            running_python: row.get(1),
+            queued_compiled: row.get(2),
+            running_compiled: row.get(3),
+            finished_last_hour: row.get(4),
+            system_errors_last_hour: row.get(5),
+            active_sessions: row.get(6),
         })
     }
 

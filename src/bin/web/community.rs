@@ -38,6 +38,12 @@ static USER_PROFILE_CACHE: LazyLock<RwLock<HashMap<String, (Instant, serde_json:
 static ANNOUNCEMENTS_CACHE: LazyLock<RwLock<Option<(Instant, serde_json::Value)>>> =
     LazyLock::new(|| RwLock::new(None));
 
+pub(super) fn invalidate_announcements_cache() {
+    if let Ok(mut guard) = ANNOUNCEMENTS_CACHE.write() {
+        *guard = None;
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecentQuery {
@@ -115,15 +121,7 @@ async fn recent_submissions(
             return Err(StatusCode::BAD_REQUEST);
         }
     }
-    let cache_key = format!(
-        "{}:{}",
-        query
-            .problem_id
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase(),
-        limit
-    );
+    let cache_key = format!("{}:{}", query.problem_id.as_deref().unwrap_or(""), limit);
     if let Ok(guard) = RECENT_FEED_CACHE.read() {
         if let Some((at, payload)) = guard.get(&cache_key) {
             if at.elapsed() < FEED_CACHE_TTL {

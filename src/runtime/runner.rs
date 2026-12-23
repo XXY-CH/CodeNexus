@@ -373,7 +373,7 @@ impl CompiledProgram {
 
 const RUST_COMPILE: &str = r#"
 cat > /tmp/submission.rs || exit 125
-timeout 15 rustc -O --edition 2021 /tmp/submission.rs -o /tmp/submission >&2
+timeout -s KILL 15 rustc -O -C debuginfo=0 --edition 2021 /tmp/submission.rs -o /tmp/submission >&2
 status=$?
 case "$status" in
     0) cat /tmp/submission || exit 125 ;;
@@ -387,7 +387,7 @@ const GO_COMPILE: &str = r#"
 mkdir -p /tmp/src /tmp/gocache /tmp/gopath || exit 125
 cat > /tmp/src/main.go || exit 125
 printf 'module submission\ngo 1.21\n' > /tmp/src/go.mod || exit 125
-cd /tmp/src && HOME=/tmp GOCACHE=/tmp/gocache GOPATH=/tmp/gopath GOMAXPROCS=1 CGO_ENABLED=0 timeout 15 go build -p 1 -o /tmp/submission . >&2
+cd /tmp/src && HOME=/tmp GOCACHE=/tmp/gocache GOPATH=/tmp/gopath GOMAXPROCS=1 CGO_ENABLED=0 timeout -s KILL 15 go build -p 1 -o /tmp/submission . >&2
 status=$?
 case "$status" in
     0) cat /tmp/submission || exit 125 ;;
@@ -400,7 +400,7 @@ esac
 const JAVA_COMPILE: &str = r#"
 mkdir -p /tmp/jbuild || exit 125
 cat > /tmp/jbuild/Main.java || exit 125
-timeout 15 javac -J-Xmx256m -J-XX:+UseSerialGC -J-XX:ActiveProcessorCount=1 -J-XX:CICompilerCount=2 -encoding UTF-8 -d /tmp/jbuild /tmp/jbuild/Main.java >&2
+timeout -s KILL 15 javac -J-Xmx256m -J-XX:+UseSerialGC -J-XX:ActiveProcessorCount=1 -J-XX:CICompilerCount=2 -encoding UTF-8 -d /tmp/jbuild /tmp/jbuild/Main.java >&2
 status=$?
 case "$status" in
     0) (cd /tmp/jbuild && jar -J-Xmx128m -J-XX:+UseSerialGC -J-XX:ActiveProcessorCount=1 cf /tmp/submission.jar *.class) && cat /tmp/submission.jar || exit 125 ;;
@@ -411,18 +411,7 @@ esac
 "#;
 
 const ELF_RUN: &str = r#"
-rem="$1"
-: > /tmp/submission || exit 125
-while [ "$rem" -gt 0 ]; do
-    n="$rem"
-    [ "$n" -gt 65536 ] && n=65536
-    dd bs="$n" count=1 >> /tmp/submission 2>/dev/null || exit 125
-    got=$(wc -c < /tmp/submission)
-    [ "$got" -eq "$1" ] && break
-    newrem=$(( $1 - got ))
-    [ "$newrem" -eq "$rem" ] && exit 125
-    rem="$newrem"
-done
+dd of=/tmp/submission bs="$1" count=1 iflag=fullblock 2>/dev/null || exit 125
 test "$(wc -c < /tmp/submission)" -eq "$1" || exit 125
 chmod 500 /tmp/submission || exit 125
 if test -x /usr/bin/python3; then
@@ -431,7 +420,7 @@ fi
 if [ "$3" = interactive ]; then
     printf R && read -r -t 10 -n 1 marker && [ "$marker" = G ] || exit 125
 fi
-timeout "$2" /bin/sh -c '/tmp/submission || exit 42'
+timeout -s KILL "$2" /bin/sh -c '/tmp/submission || exit 42'
 status=$?
 if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
     out_status=44
@@ -453,23 +442,12 @@ exit "$out_status"
 "#;
 
 const JAVA_RUN: &str = r#"
-rem="$1"
-: > /tmp/submission.jar || exit 125
-while [ "$rem" -gt 0 ]; do
-    n="$rem"
-    [ "$n" -gt 65536 ] && n=65536
-    dd bs="$n" count=1 >> /tmp/submission.jar 2>/dev/null || exit 125
-    got=$(wc -c < /tmp/submission.jar)
-    [ "$got" -eq "$1" ] && break
-    newrem=$(( $1 - got ))
-    [ "$newrem" -eq "$rem" ] && exit 125
-    rem="$newrem"
-done
+dd of=/tmp/submission.jar bs="$1" count=1 iflag=fullblock 2>/dev/null || exit 125
 test "$(wc -c < /tmp/submission.jar)" -eq "$1" || exit 125
 if [ "$3" = interactive ]; then
     printf R && read -r -t 10 -n 1 marker && [ "$marker" = G ] || exit 125
 fi
-timeout "$2" java -Xms16m -Xmx"$4"m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -XX:CICompilerCount=2 -cp /tmp/submission.jar Main
+timeout -s KILL "$2" java -Xms16m -Xmx"$4"m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -XX:CICompilerCount=2 -cp /tmp/submission.jar Main
 status=$?
 if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
     out_status=44
@@ -533,6 +511,8 @@ esac
 "#;
 
 /// Reject malformed, empty, or flag-like Docker image references before passing them to `docker run`.
+/// When `CODENEXUS_REQUIRE_IMAGE_DIGEST=1` is enabled, enforces immutable `@sha256:` / `sha256:` pinning
+/// uniformly across all judge languages.
 pub fn validate_docker_image(image: &str) -> Result<()> {
     if image.is_empty()
         || image.len() > 256
@@ -543,11 +523,16 @@ pub fn validate_docker_image(image: &str) -> Result<()> {
     {
         return Err("Docker image reference must be a valid non-flag image name or digest".into());
     }
+    if std::env::var("CODENEXUS_REQUIRE_IMAGE_DIGEST")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return validate_pinned_digest(image);
+    }
     Ok(())
 }
 
-pub fn validate_cpp_image(image: &str) -> Result<()> {
-    validate_docker_image(image)?;
+fn validate_pinned_digest(image: &str) -> Result<()> {
     let digest = if let Some(digest) = image.strip_prefix("sha256:") {
         Some(digest)
     } else if let Some((repo, digest)) = image.rsplit_once("@sha256:") {
@@ -569,11 +554,14 @@ pub fn validate_cpp_image(image: &str) -> Result<()> {
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     }) {
-        return Err(
-            "CODENEXUS_CPP_IMAGE must be a digest-pinned Docker reference or image ID".into(),
-        );
+        return Err("Docker image must be a digest-pinned Docker reference or image ID".into());
     }
     Ok(())
+}
+
+pub fn validate_cpp_image(image: &str) -> Result<()> {
+    validate_docker_image(image)?;
+    validate_pinned_digest(image)
 }
 
 pub fn compile_cpp(
@@ -607,6 +595,8 @@ fn compile_cpp_output(image: &str, source: &str) -> Result<CompileOutcome> {
     let (mut run, name) = docker_container(&[
         "--memory=512m",
         "--memory-swap=512m",
+        "--pids-limit=64",
+        "--ulimit=nofile=256:256",
         COMPILE_FSIZE_LIMIT,
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
         "--entrypoint=/bin/bash",
@@ -617,7 +607,7 @@ fn compile_cpp_output(image: &str, source: &str) -> Result<CompileOutcome> {
         &name,
         source.as_bytes().to_vec(),
         CPP_ARTIFACT_LIMIT,
-        DOCKER_TIMEOUT,
+        Duration::from_secs(15),
     )? {
         CommandResult::Exited(status, artifact, stderr) => match status.code() {
             Some(0) if !artifact.is_empty() => Ok(Ok(CppProgram(artifact))),
@@ -810,11 +800,16 @@ fn elf_command(
     extra_stdin_bytes: usize,
 ) -> Result<(Command, String, Vec<u8>)> {
     validate_docker_image(image)?;
+    // Account for the binary stored in /tmp tmpfs so large Go/Rust artifacts do not
+    // cause false pre-main OOM kills on low memory_mib limits.
+    let artifact_mib = binary.len().div_ceil(1024 * 1024) as u32;
+    let container_mib = limits.memory_mib.saturating_add(artifact_mib);
+    let tmpfs_mib = artifact_mib.saturating_add(16).max(32);
     let (mut run, name) = docker_container(&[
-        &format!("--memory={}m", limits.memory_mib),
-        &format!("--memory-swap={}m", limits.memory_mib),
+        &format!("--memory={container_mib}m"),
+        &format!("--memory-swap={container_mib}m"),
         RUN_FSIZE_LIMIT,
-        "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=32m",
+        &format!("--tmpfs=/tmp:rw,exec,nosuid,nodev,size={tmpfs_mib}m"),
         "--entrypoint=/bin/sh",
     ])?;
     run.args([
@@ -842,7 +837,7 @@ fn java_command(
     extra_stdin_bytes: usize,
 ) -> Result<(Command, String, Vec<u8>)> {
     validate_docker_image(image)?;
-    let heap_mib = limits.memory_mib.saturating_sub(32).max(32);
+    let heap_mib = limits.memory_mib.saturating_sub(48).max(32);
     let container_mib = limits.memory_mib.max(96);
     let (mut run, name) = docker_container(&[
         &format!("--memory={container_mib}m"),
@@ -967,10 +962,20 @@ fn run_container(
 }
 
 fn output_matches(actual: &[u8], expected: &str) -> bool {
+    fn normalize(s: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = s
+            .lines()
+            .map(|line| line.trim_end_matches([' ', '\t']))
+            .collect();
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        lines
+    }
     let Ok(actual) = std::str::from_utf8(actual) else {
         return false;
     };
-    actual.lines().eq(expected.lines())
+    normalize(actual) == normalize(expected)
 }
 
 enum CommandResult {
@@ -999,21 +1004,19 @@ fn run_command(
             let _ = pipe.write_all(&bytes);
         });
     }
-    let overflow = Arc::new(AtomicBool::new(false));
+    let stdout_overflow = Arc::new(AtomicBool::new(false));
     let stdout = read_bounded(
         child.stdout.take().unwrap(),
         stdout_limit,
-        Arc::clone(&overflow),
+        Arc::clone(&stdout_overflow),
     );
-    let stderr = read_bounded(
-        child.stderr.take().unwrap(),
-        OUTPUT_LIMIT,
-        Arc::clone(&overflow),
-    );
+    // Cap stderr independently while preserving the trailing bytes (e.g. CODENEXUS_PEAK_BYTES=)
+    // so noisy learner stderr never falsely triggers stdout OutputLimitExceeded.
+    let stderr = read_stderr_capped(child.stderr.take().unwrap(), OUTPUT_LIMIT);
     let deadline = Instant::now() + timeout;
     let mut poll_ms = 1u64;
     loop {
-        if overflow.load(Ordering::Acquire) {
+        if stdout_overflow.load(Ordering::Acquire) {
             let _ = child.kill();
             child.wait()?;
             return Ok(CommandResult::Overflow);
@@ -1025,7 +1028,7 @@ fn run_command(
             let stderr = stderr
                 .join()
                 .map_err(|_| io::Error::other("stderr reader panicked"))??;
-            if overflow.load(Ordering::Acquire) {
+            if stdout_overflow.load(Ordering::Acquire) {
                 return Ok(CommandResult::Overflow);
             }
             return Ok(CommandResult::Exited(status, stdout, stderr));
@@ -1038,6 +1041,48 @@ fn run_command(
         thread::sleep(Duration::from_millis(poll_ms));
         poll_ms = (poll_ms + 1).min(5);
     }
+}
+
+fn read_stderr_capped(
+    mut pipe: impl Read + Send + 'static,
+    limit: usize,
+) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    const TAIL_RESERVE: usize = 128;
+    thread::spawn(move || {
+        let mut head = Vec::new();
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut truncated = false;
+        loop {
+            let n = pipe.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            if !truncated {
+                let avail = limit.saturating_sub(head.len());
+                if chunk.len() <= avail {
+                    head.extend_from_slice(chunk);
+                } else {
+                    head.extend_from_slice(&chunk[..avail]);
+                    truncated = true;
+                }
+            }
+            if truncated {
+                tail.extend_from_slice(chunk);
+                if tail.len() > TAIL_RESERVE {
+                    let drop_n = tail.len() - TAIL_RESERVE;
+                    tail.drain(..drop_n);
+                }
+            }
+        }
+        if truncated {
+            let keep = limit.saturating_sub(tail.len());
+            head.truncate(keep);
+            head.extend_from_slice(&tail);
+        }
+        Ok(head)
+    })
 }
 
 fn read_bounded(
@@ -1058,6 +1103,13 @@ fn read_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_matches_normalizes_trailing_spaces_and_blank_lines() {
+        assert!(output_matches(b"1 2  \r\n3\t\n\n", "1 2\n3\n"));
+        assert!(!output_matches(b"1  2\n", "1 2\n"));
+        assert!(!output_matches(b" 1 2\n", "1 2\n"));
+    }
 
     #[test]
     fn docker_sandbox_enforces_isolation_and_resource_hardening_flags() {

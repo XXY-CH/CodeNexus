@@ -216,7 +216,14 @@ impl SessionCache {
         if entries.len() >= SESSION_CACHE_MAX_ENTRIES {
             entries.retain(|_, entry| entry.expires_at > now);
             if entries.len() >= SESSION_CACHE_MAX_ENTRIES {
-                entries.clear();
+                // Evict the oldest 25% of entries to avoid a full-cache thundering herd.
+                let mut by_exp: Vec<([u8; 32], Instant)> =
+                    entries.iter().map(|(k, v)| (*k, v.expires_at)).collect();
+                by_exp.sort_unstable_by_key(|(_, exp)| *exp);
+                let evict_count = (SESSION_CACHE_MAX_ENTRIES / 4).max(1);
+                for (k, _) in by_exp.into_iter().take(evict_count) {
+                    entries.remove(&k);
+                }
             }
         }
         entries.insert(
@@ -234,6 +241,13 @@ impl SessionCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
+    }
+
+    fn invalidate_account(&self, account_id: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| entry.principal.id() != account_id);
     }
 
     fn clear_all(&self) {
@@ -301,8 +315,12 @@ impl BrowserService {
                     None => Store::connect_for_reads(url)
                         .and_then(|store| action(connection.insert(store))),
                 };
-                if result.is_err() {
-                    *connection = None;
+                if let Err(ref err) = result {
+                    // Only discard the pooled Postgres connection (and its cached prepared
+                    // statements) on transport/database errors, not domain/validation errors.
+                    if err.is::<postgres::Error>() || err.is::<std::io::Error>() {
+                        *connection = None;
+                    }
                 }
                 let _ = reply.send(result);
             }))
@@ -313,6 +331,13 @@ impl BrowserService {
         }
     }
 
+    pub(super) fn invalidate_account_sessions(&self, account_id: &str) {
+        if let Some(cache) = &self.session_cache {
+            cache.invalidate_account(account_id);
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn invalidate_cached_sessions(&self) {
         if let Some(cache) = &self.session_cache {
             cache.clear_all();

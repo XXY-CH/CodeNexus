@@ -51,45 +51,16 @@ def check_frontend_compat_and_markdown() -> None:
                     f"{path.relative_to(ROOT)}:{lineno}: {stripped}"
                 )
 
-    smoke_js = r"""
-import { renderMarkdownCached, getMarkdownCacheStats, clearMarkdownCache } from './prototype/markdown.js';
-clearMarkdownCache();
-const math = renderMarkdownCached('Compute $a + b$ and $10^9$ safely.');
-if (!math.includes('cn-math') || !math.includes('<sup>9</sup>')) {
-  throw new Error('Inline math failed: ' + math);
-}
-const math2 = renderMarkdownCached('Compute $a + b$ and $10^9$ safely.');
-if (math2 !== math || getMarkdownCacheStats().hits < 1) {
-  throw new Error('Markdown LRU cache did not record hit');
-}
-const currency = renderMarkdownCached('Price is $100 and $200 today.');
-if (currency.includes('cn-math')) {
-  throw new Error('Currency misparsed as math: ' + currency);
-}
-const evil = renderMarkdownCached('[click](//evil.example/phish) [js](javascript:alert(1)) [ok](https://example.com)');
-if (evil.includes('//evil.example') || evil.includes('javascript:')) {
-  throw new Error('Unsafe link leaked: ' + evil);
-}
-if (!evil.includes('https://example.com') || !evil.includes('noopener noreferrer')) {
-  throw new Error('Safe external link broken: ' + evil);
-}
-const deep = '$' + '{'.repeat(200) + 'x' + '}'.repeat(200) + '$';
-const deepOut = renderMarkdownCached(deep);
-if (!deepOut || !deepOut.includes('x')) {
-  throw new Error('Deep math nesting failed');
-}
-console.log('MARKDOWN_SMOKE_OK');
-"""
     res = subprocess.run(
-        ["node", "--input-type=module", "-e", smoke_js],
+        ["node", str(ROOT / "scripts" / "test_frontend_units.mjs")],
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=20,
     )
-    if res.returncode != 0 or "MARKDOWN_SMOKE_OK" not in res.stdout:
-        raise AssertionError(f"markdown.js smoke test failed:\n{res.stdout}\n{res.stderr}")
-    print("[PASS] Safari 15.4 regex gate & markdown.js security/math smoke test")
+    if res.returncode != 0 or "FRONTEND_UNIT_TESTS_OK" not in res.stdout:
+        raise AssertionError(f"Frontend unit tests failed:\n{res.stdout}\n{res.stderr}")
+    print("[PASS] Safari 15.4 regex gate & frontend unit tests (markdown, i18n, api cacheEpoch/timeout)")
 
 
 def check_python_syntax() -> None:
@@ -149,6 +120,24 @@ def check_openapi() -> None:
 
     walk(doc)
     assert not missing_refs, f"Unresolved OpenAPI $ref(s): {sorted(set(missing_refs))}"
+
+    # Verify key live backend routes are present in OpenAPI (hard parity gate)
+    required_paths = [
+        "/v2/submissions/recent",
+        "/v2/submissions/{submission_id}/stream",
+        "/v2/problems/{problem_id}/discussions",
+        "/v2/problems/{problem_id}/discussions/{post_id}",
+        "/v2/classes/{class_id}/homework/{homework_id}/report.csv",
+        "/v2/contests/{contest_id}/clarifications",
+        "/v2/contests/{contest_id}/clarifications/{clarification_id}/reply",
+        "/v2/ops/status",
+        "/v2/ops/accounts",
+        "/v2/ops/accounts/{account_id}",
+        "/v2/ops/announcements",
+        "/v2/teacher/plagiarism/scan",
+    ]
+    missing_paths = [p for p in required_paths if p not in paths]
+    assert not missing_paths, f"Missing required OpenAPI path(s): {missing_paths}"
     print(f"[PASS] OpenAPI spec valid (paths={len(paths)}, schemas={len(schemas)}, refs=OK)")
 
 
@@ -158,8 +147,9 @@ def check_mcp_server() -> None:
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
+        None,  # Must return JSON-RPC -32600 instead of crashing
     ]
-    payload = "".join(json.dumps(r) + "\n" for r in reqs)
+    payload = "".join(json.dumps(r) + "\n" for r in reqs) + "{malformed-json\n"
     env = os.environ | {"CODENEXUS_BASE_URL": "http://127.0.0.1:1"}
     res = subprocess.run(
         ["node", str(server)],
@@ -172,14 +162,16 @@ def check_mcp_server() -> None:
     if res.returncode != 0:
         raise AssertionError(f"MCP server exited {res.returncode}:\n{res.stderr}")
     msgs = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
-    by_id = {m.get("id"): m for m in msgs}
+    by_id = {m.get("id"): m for m in msgs if m.get("id") is not None}
+    err_codes = {m.get("error", {}).get("code") for m in msgs if "error" in m}
     assert 1 in by_id and "result" in by_id[1], f"MCP initialize failed: {msgs}"
+    assert -32600 in err_codes and -32700 in err_codes, f"MCP malformed frame handling failed: {msgs}"
     tools = by_id.get(2, {}).get("result", {}).get("tools", [])
     resources = by_id.get(3, {}).get("result", {}).get("resources", [])
-    assert len(tools) >= 20, f"Expected >=20 MCP tools, got {len(tools)}"
+    assert len(tools) >= 35, f"Expected >=35 MCP tools, got {len(tools)}"
     assert all(t.get("name") and isinstance(t.get("inputSchema"), dict) for t in tools)
     assert len(resources) >= 2, f"Expected >=2 MCP resources, got {len(resources)}"
-    print(f"[PASS] MCP server stdio JSON-RPC smoke test ({len(tools)} tools, {len(resources)} resources)")
+    print(f"[PASS] MCP server stdio JSON-RPC smoke & fuzz test ({len(tools)} tools, {len(resources)} resources)")
 
 
 def check_readme_links() -> None:

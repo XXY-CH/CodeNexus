@@ -55,6 +55,8 @@ mod problem_similarity;
 mod proxy;
 #[path = "web/rankings.rs"]
 mod rankings;
+#[path = "web/realtime.rs"]
+mod realtime;
 #[path = "web/rosters.rs"]
 mod rosters;
 #[path = "web/teaching.rs"]
@@ -295,7 +297,11 @@ async fn legacy_or_static(State(state): State<WebState>, mut request: Request) -
         let Ok(response) = static_files.try_call(Request::new(Body::empty())).await else {
             return empty(StatusCode::INTERNAL_SERVER_ERROR);
         };
-        return response.map(Body::new);
+        let mut response = response.map(Body::new);
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return response;
     }
     let mut response = response.map(Body::new);
     if response.status() == StatusCode::OK {
@@ -352,6 +358,7 @@ async fn admit(
     mut request: Request,
     next: Next,
 ) -> Response {
+    realtime::record_http_request();
     let path = request.uri().path();
     let api_path = path == "/healthz" || path == "/v2" || path.starts_with("/v2/");
     let Some(ip) = limits.client_ip(request.headers(), peer.ip()) else {
@@ -569,6 +576,7 @@ async fn main() -> Result<()> {
     let samples = sample_proxy()?;
     let mut router = personal::router()
         .merge(rankings::router())
+        .merge(realtime::router())
         .merge(api_keys::router())
         .merge(ai::router())
         .merge(community::router())
@@ -600,6 +608,7 @@ async fn main() -> Result<()> {
             static_files: files,
         }),
     };
+    let purge_browser = web_state.browser.clone();
     let router = router
         .layer(middleware::from_fn(api_errors::format_response))
         .merge(browser::router())
@@ -610,11 +619,34 @@ async fn main() -> Result<()> {
         ))
         .layer(middleware::from_fn_with_state(limits, admit))
         .with_state(web_state);
+    // Periodically purge expired sessions so `codenexus_v2_sessions` never grows unboundedly.
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(600));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            match purge_browser
+                .dispatch(|store| store.purge_expired_sessions())
+                .await
+            {
+                Ok(purged) if purged > 0 => {
+                    tracing::info!(purged, "purged expired sessions");
+                }
+                Ok(_) => {}
+                Err(status) => {
+                    tracing::warn!(%status, "periodic session purge skipped");
+                }
+            }
+        }
+    });
+
     let listener = NoDelayListener(TcpListener::bind(bind).await?);
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<PeerAddr>(),
     )
+    .with_graceful_shutdown(codenexus_core::runtime::shutdown_signal())
     .await?;
     Ok(())
 }

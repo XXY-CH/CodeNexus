@@ -999,11 +999,12 @@ export function mountCodeEditor(container, options = {}) {
     const trimmedBefore = beforeCursor.trimEnd();
     const afterChar = val[end] || "";
 
+    const isCStyle = currentLang === "cpp" || currentLang === "java" || currentLang === "rust" || currentLang === "go";
     const shouldIndentMore =
       (currentLang === "python" && trimmedBefore.endsWith(":")) ||
-      (currentLang === "cpp" && trimmedBefore.endsWith("{"));
+      (isCStyle && trimmedBefore.endsWith("{"));
 
-    if (currentLang === "cpp" && trimmedBefore.endsWith("{") && afterChar === "}") {
+    if (isCStyle && trimmedBefore.endsWith("{") && afterChar === "}") {
       const insertion = `\n${baseIndent}    \n${baseIndent}`;
       const next = val.slice(0, start) + insertion + val.slice(end);
       const caretPos = start + 1 + baseIndent.length + 4;
@@ -1017,6 +1018,10 @@ export function mountCodeEditor(container, options = {}) {
     applyEdit(next, start + insertion.length);
   }
 
+  // WCAG 2.1.2 no-keyboard-trap: press Escape then Tab (or Ctrl+M to toggle) to move focus out.
+  let escapeTabOnce = false;
+  let tabMovesFocus = false;
+
   function onTextareaKeyDown(e) {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
@@ -1026,13 +1031,29 @@ export function mountCodeEditor(container, options = {}) {
       return;
     }
 
+    if (e.key === "Escape") {
+      escapeTabOnce = true;
+      return;
+    }
+
+    if (e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "m" || e.key === "M")) {
+      e.preventDefault();
+      tabMovesFocus = !tabMovesFocus;
+      return;
+    }
+
     if (textarea.readOnly) return;
 
     if (e.key === "Tab") {
+      if (escapeTabOnce || tabMovesFocus) {
+        escapeTabOnce = false;
+        return;
+      }
       e.preventDefault();
       handleTab(e.shiftKey);
       return;
     }
+    escapeTabOnce = false;
 
     if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
       e.preventDefault();

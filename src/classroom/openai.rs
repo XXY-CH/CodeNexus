@@ -81,8 +81,10 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         // Link-Local (fe80::/10) and deprecated Site-Local (fec0::/10)
         || (segments[0] & 0xffc0) == 0xfe80
         || (segments[0] & 0xffc0) == 0xfec0
-        // Documentation (2001:db8::/32)
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        // Documentation (2001:db8::/32), Teredo (2001::/32), 6to4 (2002::/16), RFC 8215 NAT64 (64:ff9b:1::/48)
+        || (segments[0] == 0x2001 && (segments[1] == 0x0db8 || segments[1] == 0x0000))
+        || segments[0] == 0x2002
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
 }
 
 pub(crate) fn is_forbidden_remote_ip(ip: IpAddr) -> bool {

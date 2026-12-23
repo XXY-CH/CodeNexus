@@ -170,20 +170,37 @@ async fn serve(
             Action::ChangePassword(token.clone(), input)
         }
     };
-    state
+    let is_password_change = matches!(action, Action::ChangePassword(_, _));
+    let (resp, changed_actor) = state
         .browser
-        .dispatch_authenticated(&token, move |store, viewer| action.run(store, viewer))
-        .await
+        .dispatch_authenticated(&token, move |store, viewer| {
+            let resp = action.run(store, viewer)?;
+            let evict_id = if is_password_change && resp.status() == StatusCode::NO_CONTENT {
+                Some(viewer.id().to_owned())
+            } else {
+                None
+            };
+            Ok((resp, evict_id))
+        })
+        .await?;
+    if let Some(id) = changed_actor {
+        state.browser.invalidate_account_sessions(&id);
+    }
+    Ok(resp)
 }
 
 async fn body<T: serde::de::DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
-    Json::<T>::from_request(request, state)
-        .await
-        .map(|Json(value)| value)
-        .map_err(|error| match error.status() {
-            StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-            status => status,
-        })
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Json::<T>::from_request(request, state),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map(|Json(value)| value)
+    .map_err(|error| match error.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    })
 }
 
 pub(super) fn valid_escapes(value: &str) -> bool {

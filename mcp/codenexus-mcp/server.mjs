@@ -25,7 +25,11 @@ const USERNAME = (process.env.CODENEXUS_USERNAME || "").trim();
 const PASSWORD = process.env.CODENEXUS_PASSWORD || "";
 const REQUEST_TIMEOUT_MS = Math.max(2000, Number(process.env.CODENEXUS_TIMEOUT_MS) || 35000);
 
+const ALL_LANGUAGES = ["python3", "cpp", "java", "rust", "go"];
+const MAX_STDIO_BUFFER_BYTES = 4 * 1024 * 1024;
+
 let cachedSessionToken = "";
+let inFlightLogin = null;
 
 function enc(segment) {
   return encodeURIComponent(String(segment));
@@ -46,23 +50,32 @@ async function getBearerToken({ forceRefresh = false } = {}) {
   if (API_KEY) return API_KEY;
   if (cachedSessionToken && !forceRefresh) return cachedSessionToken;
   if (!USERNAME || !PASSWORD) return "";
+  if (inFlightLogin) return inFlightLogin;
 
-  const res = await fetch(`${BASE_URL}/v2/sessions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({ id: USERNAME, password: PASSWORD }),
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`CodeNexus login failed (${res.status}): ${text || res.statusText}`);
+  inFlightLogin = (async () => {
+    const res = await fetch(`${BASE_URL}/v2/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ id: USERNAME, password: PASSWORD }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`CodeNexus login failed (${res.status}): ${text || res.statusText}`);
+    }
+    const data = await res.json();
+    if (!data?.token) {
+      throw new Error("CodeNexus login response did not include a token");
+    }
+    cachedSessionToken = data.token;
+    return cachedSessionToken;
+  })();
+
+  try {
+    return await inFlightLogin;
+  } finally {
+    inFlightLogin = null;
   }
-  const data = await res.json();
-  if (!data?.token) {
-    throw new Error("CodeNexus login response did not include a token");
-  }
-  cachedSessionToken = data.token;
-  return cachedSessionToken;
 }
 
 async function ojRequest(method, apiPath, { body, headers = {}, auth = true, retryAuth = true } = {}) {
@@ -279,7 +292,18 @@ const TOOLS = [
             properties: { id: { type: "string" }, input: { type: "string" }, expected: { type: "string" } },
           },
         },
-        subtasks: { type: "array", items: { type: "object" } },
+        subtasks: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["case_count", "score_basis_points"],
+            properties: {
+              case_count: { type: "integer", minimum: 1 },
+              score_basis_points: { type: "integer", minimum: 1, maximum: 10000 },
+            },
+            additionalProperties: false,
+          },
+        },
       },
       additionalProperties: false,
     },
@@ -372,7 +396,7 @@ const TOOLS = [
             type: "object",
             required: ["language", "source"],
             properties: {
-              language: { type: "string", enum: ["python3", "cpp"] },
+              language: { type: "string", enum: ALL_LANGUAGES },
               source: { type: "string" },
             },
           },
@@ -442,7 +466,7 @@ const TOOLS = [
         class_id: { type: "string" },
         assignment_id: { type: "string" },
         level: { type: "integer", minimum: 1, maximum: 3, default: 1 },
-        language: { type: "string", enum: ["python3", "cpp"] },
+        language: { type: "string", enum: ALL_LANGUAGES },
         code_excerpt: { type: "string" },
         diagnostic: { type: "string" },
         question: { type: "string" },
@@ -614,10 +638,10 @@ const TOOLS = [
     handler: async (args) => {
       const base = `/v2/schools/${enc(args.school_id)}/rosters/${enc(args.academic_year)}/${enc(args.grade)}`;
       if (args.action === "read") return (await ojRequest("GET", base)).data;
+      requireConfirm(args, `oj_manage_roster:${args.action}`);
       if (args.action === "initialize") {
         return (await ojRequest("POST", base, { body: { classes: args.classes || [] } })).data;
       }
-      requireConfirm(args, `oj_manage_roster:${args.action}`);
       if (args.action === "regroup") {
         return (await ojRequest("POST", `${base}/regroup`, { body: { classes: args.classes || [] } })).data;
       }
@@ -633,7 +657,7 @@ const TOOLS = [
         action: { type: "string", enum: ["submit", "status"], default: "submit" },
         problem_id: { type: "string" },
         revision: { type: "string" },
-        language: { type: "string", enum: ["python3", "cpp"] },
+        language: { type: "string", enum: ALL_LANGUAGES },
         source: { type: "string" },
         request_id: { type: "string" },
         submission_id: { type: "string", description: "Required when action='status'." },
@@ -643,14 +667,25 @@ const TOOLS = [
     handler: async (args) => {
       if (args.action === "status") {
         if (!args.submission_id) throw new Error("submission_id is required for action='status'");
-        const status = (await ojRequest("GET", `/v2/submissions/${enc(args.submission_id)}/status`)).data;
+        const id = enc(args.submission_id);
+        const status = (await ojRequest("GET", `/v2/submissions/${id}/status`)).data;
         let details = null;
-        try {
-          details = (await ojRequest("GET", `/v2/submissions/${enc(args.submission_id)}/details`)).data;
-        } catch {
-          // Details only available once finished
+        let diagnostic = null;
+        if (status?.state === "finished") {
+          try {
+            details = (await ojRequest("GET", `/v2/submissions/${id}/details`)).data;
+          } catch (err) {
+            if (!/\(404\)|\(409\)/.test(String(err?.message || ""))) throw err;
+          }
+          if (status?.result === "compilation_error") {
+            try {
+              diagnostic = (await ojRequest("GET", `/v2/submissions/${id}/compilation-diagnostic`)).data;
+            } catch (err) {
+              if (!/\(404\)/.test(String(err?.message || ""))) throw err;
+            }
+          }
         }
-        return { status, details };
+        return { status, details, diagnostic };
       }
       const reqId = args.request_id || `mcp-${crypto.randomBytes(8).toString("hex")}`;
       return (
@@ -792,9 +827,14 @@ const TOOLS = [
       }
       requireConfirm(args, `oj_ops_announcements:${args.action}`);
       if (args.action === "create") {
+        const title = String(args.title || "").trim();
+        const body = String(args.body || "").trim();
+        if (!title || !body) {
+          throw new Error("Both non-empty title and body are required for action='create'");
+        }
         return (
           await ojRequest("POST", "/v2/ops/announcements", {
-            body: { title: args.title, body: args.body, severity: args.severity || "info" },
+            body: { title, body, severity: args.severity || "info" },
           })
         ).data;
       }
@@ -815,6 +855,92 @@ const TOOLS = [
     },
     handler: async ({ q, limit = 50 }) =>
       (await ojRequest("GET", `/v2/ops/accounts${buildQuery({ q, limit })}`)).data,
+  },
+  {
+    name: "oj_list_recent_submissions",
+    description: "List recent public practice submissions (sanitized, no source code).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        problem_id: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 30 },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ problem_id, limit = 30 } = {}) =>
+      (await ojRequest("GET", `/v2/submissions/recent${buildQuery({ problem_id, limit })}`, { auth: false })).data,
+  },
+  {
+    name: "oj_problem_discussions",
+    description: "List or publish discussion/editorial posts on a public problem.",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id"],
+      properties: {
+        action: { type: "string", enum: ["list", "create"], default: "list" },
+        problem_id: { type: "string" },
+        title: { type: "string" },
+        body: { type: "string" },
+        kind: { type: "string", enum: ["discussion", "editorial"], default: "discussion" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 50 },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const base = `/v2/problems/${enc(args.problem_id)}/discussions`;
+      if ((args.action || "list") === "list") {
+        return (await ojRequest("GET", `${base}${buildQuery({ limit: args.limit || 50 })}`)).data;
+      }
+      if (!String(args.title || "").trim() || !String(args.body || "").trim()) {
+        throw new Error("title and body are required for action='create'");
+      }
+      return (
+        await ojRequest("POST", base, {
+          body: { title: args.title, body: args.body, kind: args.kind || "discussion" },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_contest_clarifications",
+    description: "List, submit, or reply to contest clarifications.",
+    inputSchema: {
+      type: "object",
+      required: ["contest_id"],
+      properties: {
+        action: { type: "string", enum: ["list", "ask", "reply"], default: "list" },
+        contest_id: { type: "string" },
+        problem_id: { type: "string" },
+        question: { type: "string" },
+        clarification_id: { type: "integer", minimum: 1 },
+        answer: { type: "string" },
+        is_public: { type: "boolean", default: false },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const base = `/v2/contests/${enc(args.contest_id)}/clarifications`;
+      const action = args.action || "list";
+      if (action === "list") return (await ojRequest("GET", base)).data;
+      if (action === "ask") {
+        if (!String(args.question || "").trim()) throw new Error("question is required");
+        return (await ojRequest("POST", base, { body: { problem_id: args.problem_id || null, question: args.question } })).data;
+      }
+      if (!args.clarification_id || !String(args.answer || "").trim()) {
+        throw new Error("clarification_id and answer are required for action='reply'");
+      }
+      return (
+        await ojRequest("POST", `${base}/${enc(args.clarification_id)}/reply`, {
+          body: { answer: args.answer, is_public: Boolean(args.is_public) },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_ops_status",
+    description: "Inspect live judge queue depths, enabled languages, and system error telemetry (requires ops:manage).",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    handler: async () => (await ojRequest("GET", "/v2/ops/status")).data,
   },
   {
     name: "oj_list_api_keys_and_audit",
@@ -870,8 +996,26 @@ function sendMessage(msg) {
 }
 
 async function handleRequest(msg) {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+    sendMessage({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid Request: expected JSON object" },
+    });
+    return;
+  }
   const { id, method, params = {} } = msg;
   const hasId = id !== undefined && id !== null;
+  if (typeof method !== "string" || !method) {
+    if (hasId) {
+      sendMessage({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32600, message: "Invalid Request: method must be a non-empty string" },
+      });
+    }
+    return;
+  }
 
   if (method === "notifications/initialized" || method === "notifications/cancelled") {
     return;
@@ -985,7 +1129,9 @@ async function handleRequest(msg) {
         }
         return;
       }
-      const text = fs.existsSync(res.filePath) ? fs.readFileSync(res.filePath, "utf8") : "";
+      const text = fs.existsSync(res.filePath)
+        ? fs.readFileSync(res.filePath, "utf8")
+        : `Resource file not bundled in standalone package (${res.uri}). Clone the CodeNexus repository to inspect ${path.basename(res.filePath)}.`;
       if (hasId) {
         sendMessage({
           jsonrpc: "2.0",
@@ -1015,8 +1161,31 @@ async function handleRequest(msg) {
 }
 
 let buffer = Buffer.alloc(0);
+let dispatchChain = Promise.resolve();
+
+function enqueueJson(raw) {
+  dispatchChain = dispatchChain
+    .then(async () => {
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: String(err.message) } });
+        return;
+      }
+      await handleRequest(parsed);
+    })
+    .catch((err) => {
+      sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32603, message: String(err?.message || err) } });
+    });
+}
 
 function drainBuffer() {
+  if (buffer.length > MAX_STDIO_BUFFER_BYTES) {
+    buffer = Buffer.alloc(0);
+    sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request frame exceeded 4 MiB limit" } });
+    return;
+  }
   while (buffer.length > 0) {
     // Strip leading whitespace/newlines
     let start = 0;
@@ -1027,7 +1196,8 @@ function drainBuffer() {
     if (buffer.length === 0) break;
 
     // Detect Content-Length header vs newline-delimited JSON
-    if (buffer[0] !== 0x7b /* '{' */) {
+    const startsWithHeader = buffer.subarray(0, 15).toString("ascii").toLowerCase().startsWith("content-length:");
+    if (startsWithHeader) {
       const headerEnd = buffer.indexOf("\r\n\r\n");
       if (headerEnd === -1) break;
       const headerText = buffer.subarray(0, headerEnd).toString("ascii");
@@ -1037,27 +1207,24 @@ function drainBuffer() {
         continue;
       }
       const len = Number(match[1]);
+      if (!Number.isFinite(len) || len < 0 || len > MAX_STDIO_BUFFER_BYTES) {
+        buffer = buffer.subarray(headerEnd + 4);
+        sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Content-Length" } });
+        continue;
+      }
       const bodyStart = headerEnd + 4;
       if (buffer.length < bodyStart + len) break;
       useContentLengthFraming = true;
       const raw = buffer.subarray(bodyStart, bodyStart + len).toString("utf8");
       buffer = buffer.subarray(bodyStart + len);
-      try {
-        handleRequest(JSON.parse(raw));
-      } catch (err) {
-        sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: String(err.message) } });
-      }
+      enqueueJson(raw);
     } else {
       const nl = buffer.indexOf(0x0a);
       if (nl === -1) break;
       const raw = buffer.subarray(0, nl).toString("utf8").trim();
       buffer = buffer.subarray(nl + 1);
       if (!raw) continue;
-      try {
-        handleRequest(JSON.parse(raw));
-      } catch (err) {
-        sendMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: String(err.message) } });
-      }
+      enqueueJson(raw);
     }
   }
 }

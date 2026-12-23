@@ -503,12 +503,39 @@ impl Store {
         let mut tx = self.client.transaction()?;
         let ok = tx
             .query_opt(
-                "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                "SELECT 1
+                 FROM public.codenexus_v2_site_operators o
+                 JOIN public.codenexus_v2_accounts a ON a.id = o.teacher_id
+                 WHERE o.teacher_id = $1 AND a.role = 'teacher' AND a.enabled
+                 FOR SHARE OF a",
                 &[&operator.id()],
             )?
             .is_some();
         if !ok {
             return Err(OperationError::Forbidden.into());
+        }
+        // Prevent disabling or demoting the last remaining enabled site operator.
+        if enabled == Some(false) || role == Some(Role::Student) {
+            let is_target_operator = tx
+                .query_opt(
+                    "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                    &[&target_id],
+                )?
+                .is_some();
+            if is_target_operator {
+                let other_ops: i64 = tx
+                    .query_one(
+                        "SELECT count(*)
+                         FROM public.codenexus_v2_site_operators o
+                         JOIN public.codenexus_v2_accounts a ON a.id = o.teacher_id
+                         WHERE o.teacher_id <> $1 AND a.role = 'teacher' AND a.enabled",
+                        &[&target_id],
+                    )?
+                    .get(0);
+                if other_ops == 0 {
+                    return Err(OperationError::InvalidInput("cannot_remove_last_operator").into());
+                }
+            }
         }
         let Some(row) = tx.query_opt(
             "UPDATE public.codenexus_v2_accounts

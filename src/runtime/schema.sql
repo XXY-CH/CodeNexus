@@ -283,3 +283,7 @@ CREATE INDEX IF NOT EXISTS codenexus_v2_public_catalog_difficulty
 
 CREATE INDEX IF NOT EXISTS codenexus_v2_public_catalog_tags
     ON public.codenexus_v2_public_catalog USING gin (tags);
+
+-- Supports 1-hour operational health & Prometheus metrics rollups without full table scans.
+CREATE INDEX IF NOT EXISTS codenexus_v2_submissions_received_at_idx
+    ON public.codenexus_v2_submissions (received_at DESC);

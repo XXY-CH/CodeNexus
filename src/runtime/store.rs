@@ -47,10 +47,14 @@ pub use legacy_history::{LegacyHistoryPage, LegacyReceipt};
 mod operations;
 pub use operations::{
     CorrectionContext, CorrectionOutcome, CorrectionRequest, JudgeFault, JudgeFaultRecord,
-    OperationError, OperationScope, OperationalHealth, OperationalSubmission, RejudgeOutcome,
+    OperationError, OperationScope, OperationalHealth, OperationalSubmission, PrometheusSnapshot,
+    RejudgeOutcome,
 };
 mod plagiarism;
-pub use plagiarism::{PlagiarismPair, PlagiarismScanReport, PlagiarismScope};
+pub use plagiarism::{
+    compute_plagiarism_report, PlagiarismPair, PlagiarismScanReport, PlagiarismScope,
+    PlagiarismSnapshotSet,
+};
 mod poll;
 mod practice;
 mod practice_batch;

@@ -410,7 +410,8 @@ async fn update_account(
         Some("teacher") => Some(Role::Teacher),
         Some(_) => return Err(StatusCode::BAD_REQUEST),
     };
-    state
+    let target_id = account_id.clone();
+    let resp = state
         .browser
         .dispatch_authenticated(&token, move |store, actor| {
             let result = store
@@ -424,7 +425,12 @@ async fn update_account(
                 .map(|acct| Json(acct).into_response());
             operation_response(result)
         })
-        .await
+        .await?;
+    if resp.status().is_success() {
+        state.browser.invalidate_account_sessions(&target_id);
+        tracing::info!(target = %target_id, "site operator updated managed account");
+    }
+    Ok(resp)
 }
 
 async fn list_announcements(
@@ -451,7 +457,7 @@ async fn create_announcement(
     let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
         .to_owned();
     let input = body::<CreateAnnouncementInput>(request, &state).await?;
-    state
+    let resp = state
         .browser
         .dispatch_authenticated(&token, move |store, actor| {
             let result = store
@@ -459,7 +465,11 @@ async fn create_announcement(
                 .map(|ann| (StatusCode::CREATED, Json(ann)).into_response());
             operation_response(result)
         })
-        .await
+        .await?;
+    if resp.status() == StatusCode::CREATED {
+        super::community::invalidate_announcements_cache();
+    }
+    Ok(resp)
 }
 
 async fn deactivate_announcement(
@@ -473,7 +483,7 @@ async fn deactivate_announcement(
     if id <= 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    state
+    let resp = state
         .browser
         .dispatch_authenticated(&token, move |store, actor| {
             let result = store.deactivate_announcement(actor, id).map(|ok| {
@@ -485,5 +495,9 @@ async fn deactivate_announcement(
             });
             operation_response(result)
         })
-        .await
+        .await?;
+    if resp.status() == StatusCode::NO_CONTENT {
+        super::community::invalidate_announcements_cache();
+    }
+    Ok(resp)
 }

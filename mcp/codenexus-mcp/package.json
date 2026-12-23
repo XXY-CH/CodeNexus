@@ -3,6 +3,10 @@
   "version": "2.0.0",
   "description": "Official zero-dependency MCP server for CodeNexus OJ advanced operations",
   "type": "module",
+  "files": [
+    "server.mjs",
+    "README.md"
+  ],
   "bin": {
     "codenexus-mcp": "./server.mjs"
   },

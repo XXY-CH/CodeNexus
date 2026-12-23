@@ -286,6 +286,7 @@ impl PracticeService {
                 .spawn(move || {
                     let mut connection = None;
                     let mut pending = None;
+                    let mut reconnect_backoff_ms = 100u64;
                     loop {
                         let mut jobs = if let Some(deferred) = pending.take() {
                             vec![deferred]
@@ -309,7 +310,24 @@ impl PracticeService {
                             continue;
                         }
                         if connection.is_none() {
-                            connection = Store::connect_for_reads(&url).ok();
+                            match Store::connect_for_reads(&url) {
+                                Ok(store) => {
+                                    connection = Some(store);
+                                    reconnect_backoff_ms = 100;
+                                }
+                                Err(err) => {
+                                    tracing::error!(error = %err, "practice DB worker failed to connect");
+                                    for job in jobs {
+                                        let _ = job.reply.send(Err(std::io::Error::other(
+                                            "database connection unavailable",
+                                        )
+                                        .into()));
+                                    }
+                                    thread::sleep(Duration::from_millis(reconnect_backoff_ms));
+                                    reconnect_backoff_ms = (reconnect_backoff_ms * 2).min(2000);
+                                    continue;
+                                }
+                            }
                         }
                         let Some(store) = connection.as_mut() else {
                             continue;
@@ -344,16 +362,15 @@ impl PracticeService {
         }
         // Serve hot read-mostly public payloads from a bounded concurrent RwLock TTL cache
         // so bursty traffic (e.g. contest/class start) avoids hammering PostgreSQL.
-        let cache_key =
-            if token.is_empty() || matches!(&read, Action::Problem(_) | Action::Languages) {
-                match &read {
-                    Action::Problem(id) => Some(id.to_ascii_lowercase()),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-        let is_languages = matches!(&read, Action::Languages);
+        let cache_key = if token.is_empty() {
+            match &read {
+                Action::Problem(id) => Some(id.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let is_languages = token.is_empty() && matches!(&read, Action::Languages);
         if token.is_empty() {
             if is_languages {
                 if let Ok(guard) = self.cache.read() {

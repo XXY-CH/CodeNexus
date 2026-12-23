@@ -7,10 +7,12 @@ const DEFAULT_POLL_MAX_INTERVAL_MS = 2400;
 const DEFAULT_POLL_BACKOFF_FACTOR = 1.45;
 const DEFAULT_POLL_MAX_ATTEMPTS = 60;
 const DEFAULT_READ_CACHE_TTL_MS = 4000;
+const DEFAULT_FETCH_TIMEOUT_MS = 25000;
 const MAX_READ_CACHE_ENTRIES = 128;
 
 const UNCACHEABLE_GET_PATTERNS = [
   /\/status(?:$|\?)/,
+  /\/stream(?:$|\?)/,
   /\/sample-runs\//,
   /^\/healthz(?:$|\?)/,
   /^\/v2\/browser\/bootstrap(?:$|\?)/,
@@ -18,6 +20,7 @@ const UNCACHEABLE_GET_PATTERNS = [
 
 const getCache = new Map();
 const inFlightGets = new Map();
+let cacheEpoch = 0;
 
 function isCacheableGetPath(path) {
   return !UNCACHEABLE_GET_PATTERNS.some((re) => re.test(path));
@@ -46,6 +49,7 @@ function cloneCachedValue(value) {
  * Must be called on authentication state changes (login/logout/account switch).
  */
 export function clearApiCache() {
+  cacheEpoch += 1;
   getCache.clear();
   inFlightGets.clear();
 }
@@ -312,7 +316,7 @@ export function createRequestId() {
  * @param {{ method?: string, json?: unknown, headers?: Record<string, string>, signal?: AbortSignal, cache?: boolean, cacheTtlMs?: number }} [options]
  * @returns {Promise<any>}
  */
-export async function api(path, { method = "GET", json, headers = {}, signal, cache = true, cacheTtlMs = DEFAULT_READ_CACHE_TTL_MS } = {}) {
+export async function api(path, { method = "GET", json, headers = {}, signal, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, cache = true, cacheTtlMs = DEFAULT_READ_CACHE_TTL_MS } = {}) {
   const normalizedMethod = String(method || "GET").toUpperCase();
   const safePath = String(path ?? "");
   if (!safePath.startsWith("/") || safePath.startsWith("//") || /[\x00-\x1f\x7f]/.test(safePath)) {
@@ -325,9 +329,13 @@ export async function api(path, { method = "GET", json, headers = {}, signal, ca
 
   const isMutation = normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
   if (isMutation) {
+    // Bump cacheEpoch & clear inFlightGets so pre-mutation GETs settling late cannot re-poison cache.
+    cacheEpoch += 1;
     getCache.clear();
+    inFlightGets.clear();
   }
 
+  const requestEpoch = cacheEpoch;
   const canCache = normalizedMethod === "GET" && cache !== false && !signal && Object.keys(headers).length === 0 && isCacheableGetPath(safePath);
   if (canCache) {
     const cached = getCache.get(safePath);
@@ -348,6 +356,22 @@ export async function api(path, { method = "GET", json, headers = {}, signal, ca
       ...(json === undefined ? {} : { "Content-Type": "application/json" }),
       ...headers,
     };
+    const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+    const ctrl = effectiveTimeout && typeof AbortController === "function" ? new AbortController() : null;
+    let timedOut = false;
+    let timerId = null;
+    const onParentAbort = () => ctrl?.abort(signal?.reason);
+    if (ctrl) {
+      if (signal?.aborted) {
+        ctrl.abort(signal.reason);
+      } else if (signal) {
+        signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+      timerId = setTimeout(() => {
+        timedOut = true;
+        ctrl.abort();
+      }, effectiveTimeout);
+    }
     let response;
     try {
       response = await fetch(safePath, {
@@ -355,9 +379,17 @@ export async function api(path, { method = "GET", json, headers = {}, signal, ca
         credentials: "same-origin",
         headers: reqHeaders,
         body: json === undefined ? undefined : JSON.stringify(json),
-        signal,
+        signal: ctrl ? ctrl.signal : signal,
       });
     } catch (err) {
+      if (timedOut) {
+        throw new ApiError({
+          status: 408,
+          code: "request_timeout",
+          userMessage: "请求超时，请检查网络或稍后重试",
+          cause: err,
+        });
+      }
       if (isAbortError(err)) throw err;
       throw new ApiError({
         status: 0,
@@ -367,6 +399,9 @@ export async function api(path, { method = "GET", json, headers = {}, signal, ca
         body: "",
         cause: err,
       });
+    } finally {
+      if (timerId !== null) clearTimeout(timerId);
+      if (ctrl && signal) signal.removeEventListener("abort", onParentAbort);
     }
 
     if (!response.ok) {
@@ -394,7 +429,7 @@ export async function api(path, { method = "GET", json, headers = {}, signal, ca
 
   const promise = execute()
     .then((result) => {
-      if (cacheTtlMs > 0) {
+      if (cacheTtlMs > 0 && requestEpoch === cacheEpoch) {
         if (getCache.size >= MAX_READ_CACHE_ENTRIES) {
           const oldestKey = getCache.keys().next().value;
           if (oldestKey !== undefined) getCache.delete(oldestKey);
@@ -853,12 +888,11 @@ function waitUntilVisible(signal) {
 }
 
 /**
- * Poll GET /v2/submissions/{id}/status until state === "finished" (or maxAttempts reached).
- * Uses adaptive exponential backoff and pauses automatically while the tab is hidden
- * (Page Visibility API) so background tabs do not hammer the server.
- * Calls onTick(status, attemptIndex) on every tick and returns the final status.
+ * Stream submission status via Server-Sent Events (GET /v2/submissions/{id}/stream) when supported,
+ * automatically falling back to adaptive exponential-backoff HTTP polling (with Page Visibility pause).
+ * Returns the final status object (with `_pollTimedOut: true` if maxAttempts exhausted before finish).
  * @param {string} id
- * @param {{ onTick?: (status: any, attempt: number) => void, intervalMs?: number, maxIntervalMs?: number, backoff?: boolean, maxAttempts?: number, signal?: AbortSignal }} [options]
+ * @param {{ onTick?: (status: any, attempt: number) => void, intervalMs?: number, maxIntervalMs?: number, backoff?: boolean, maxAttempts?: number, signal?: AbortSignal, useSse?: boolean }} [options]
  */
 export async function pollSubmission(
   id,
@@ -869,8 +903,51 @@ export async function pollSubmission(
     backoff = true,
     maxAttempts = DEFAULT_POLL_MAX_ATTEMPTS,
     signal,
+    useSse = true,
   } = {},
 ) {
+  if (useSse && typeof globalThis.EventSource === "function") {
+    const sseResult = await new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      let settled = false;
+      let tickCount = 0;
+      const es = new globalThis.EventSource(`/v2/submissions/${encodeSegment(id)}/stream`, {
+        withCredentials: true,
+      });
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        es.close();
+        if (signal) signal.removeEventListener("abort", onAbort);
+        fn(val);
+      };
+      const onAbort = () =>
+        finish(reject, signal?.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+      es.addEventListener("status", (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          tickCount += 1;
+          if (typeof onTick === "function") onTick(data, tickCount);
+          if (data?.state === "finished") {
+            finish(resolve, data);
+          }
+        } catch {
+          // Ignore malformed event frames; fallback triggers on error.
+        }
+      });
+      es.addEventListener("done", () => finish(resolve, null));
+      es.onerror = () => finish(resolve, null);
+    });
+    if (sseResult && sseResult.state === "finished") {
+      return sseResult;
+    }
+  }
+
   let latest = null;
   const totalAttempts = Math.max(1, maxAttempts);
   let currentDelay = Math.max(100, Number(intervalMs) || DEFAULT_POLL_INTERVAL_MS);
@@ -894,7 +971,7 @@ export async function pollSubmission(
       }
     }
   }
-  return latest;
+  return latest ? { ...latest, _pollTimedOut: true } : { state: "queued", _pollTimedOut: true };
 }
 
 // ============================================================================

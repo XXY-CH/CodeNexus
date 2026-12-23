@@ -205,7 +205,7 @@ fn default_min_cov() -> f64 {
 async fn scan_plagiarism(State(state): State<WebState>, request: Request) -> HttpResult<Response> {
     use codenexus_core::runtime::store::PlagiarismScope;
     let token = authoring::token(&state, &request)?.to_owned();
-    let _permit = COMPARISONS
+    let permit = COMPARISONS
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let input: PlagiarismScanInput = timeout(BODY_TIMEOUT, authoring::body(&state, request))
@@ -238,18 +238,25 @@ async fn scan_plagiarism(State(state): State<WebState>, request: Request) -> Htt
         }
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    authoring::teacher(&state, &token, move |store, teacher| {
-        Ok(
-            match store.scan_student_plagiarism(
-                teacher,
-                &scope,
-                &input.problem_id,
-                input.min_coverage,
-            )? {
-                Some(report) => Json(report).into_response(),
-                None => StatusCode::NOT_FOUND.into_response(),
-            },
-        )
+    let pid = input.problem_id.clone();
+    let snapshots = state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            if actor.role() != Role::Teacher {
+                return Ok(Err(StatusCode::FORBIDDEN));
+            }
+            Ok(Ok(store.load_plagiarism_snapshots(actor, &scope, &pid)?))
+        })
+        .await??;
+    let Some(snapshots) = snapshots else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    let min_cov = input.min_coverage;
+    let report = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        codenexus_core::runtime::store::compute_plagiarism_report(snapshots, min_cov)
     })
     .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(report).into_response())
 }

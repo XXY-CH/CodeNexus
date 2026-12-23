@@ -367,6 +367,17 @@ const ZH_TO_EN = new Map([
   ["涨跌", "Delta"],
   ["表现分", "Perf"],
   ["已结算场次", "Rated Contests"],
+  ["复制", "Copy"],
+  ["已复制", "Copied"],
+  ["评测仍在排队中，请稍后刷新查看最新结果", "Submission is still queued; refresh shortly for final verdict."],
+  ["请求超时，请检查网络或稍后重试", "Request timed out. Check your connection and try again."],
+  ["未找到前置年级名册（请先初始化高一，再分班升入高二，或升入高三）", "Previous grade roster not found (initialize Grade 10 first before regrouping/promoting)."],
+  ["需先在公开题库通过本题，方可发布题解（普通讨论不限）", "Solve this problem in public practice first to publish an editorial (regular discussions are open)."],
+  ["当前评测环境未启用所选语言", "The selected language is not enabled on this judge."],
+  ["当前密码不正确，请重试", "Current password is incorrect. Please try again."],
+  ["新密码长度须在 8 到 128 个字符之间", "New password must be between 8 and 128 characters."],
+  ["不能禁用或降级当前登录的运维账号", "Cannot disable or demote the currently signed-in operator account."],
+  ["请填写有效的公告标题、正文与级别", "Please provide a valid announcement title, body, and severity."],
   ["我的公开排名设置", "My Practice Ranking Settings"],
   ["我的比赛 Ranking 设置", "My Contest Rating Settings"],
   ["我的比赛积分榜设置", "My Contest Rating Settings"],
@@ -1385,7 +1396,7 @@ export function syncStaticShellLocale() {
         }
       } else if (node.nodeType === 3) {
         const parent = node.parentElement;
-        if (parent && (parent.id === "locale-toggle" || parent.id === "topbar-crumb" || parent.closest("#cmd-results"))) {
+        if (parent && (parent.id === "locale-toggle" || parent.id === "topbar-crumb" || parent.closest("#cmd-body"))) {
           node = walker.nextNode();
           continue;
         }

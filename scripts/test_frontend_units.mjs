@@ -1,0 +1,104 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency deterministic unit tests for CodeNexus frontend ES modules.
+ * Executed automatically by `scripts/check_static_gates.py` and GitHub Actions CI.
+ */
+
+import assert from "node:assert/strict";
+import { renderMarkdownCached, getMarkdownCacheStats, clearMarkdownCache } from "../prototype/markdown.js";
+import { setLocale, tr } from "../prototype/i18n.js";
+import {
+  api,
+  clearApiCache,
+  createRequestId,
+  mapApiErrorMessage,
+  sanitizeUrl,
+} from "../prototype/api.js";
+
+// 1. Markdown + LaTeX math, LRU caching, XSS/URL sanitization & recursion DoS guard
+clearMarkdownCache();
+const math = renderMarkdownCached("Compute $a + b$ and $10^9$ safely.");
+assert.ok(math.includes("cn-math") && math.includes("<sup>9</sup>"), `Inline math failed: ${math}`);
+assert.equal(renderMarkdownCached("Compute $a + b$ and $10^9$ safely."), math);
+assert.ok(getMarkdownCacheStats().hits >= 1, "Expected LRU cache hit");
+
+const currency = renderMarkdownCached("Price is $100 and $200 today.");
+assert.ok(!currency.includes("cn-math"), `Currency misparsed as math: ${currency}`);
+
+const evilLinks = renderMarkdownCached("[a](//evil.example/x) [b](javascript:alert(1)) [c](https://example.com)");
+assert.ok(!evilLinks.includes("//evil.example"), "Protocol-relative link must be stripped");
+assert.ok(!evilLinks.includes("javascript:"), "javascript: link must be stripped");
+assert.ok(evilLinks.includes('https://example.com') && evilLinks.includes('rel="noopener noreferrer"'));
+
+const deepNested = "$" + "{".repeat(200) + "x" + "}".repeat(200) + "$";
+const deepOut = renderMarkdownCached(deepNested);
+assert.ok(deepOut.includes("x"), "Deep math nesting must degrade safely without RangeError");
+
+// 2. i18n dictionary & dynamic translation rules
+setLocale("en");
+assert.equal(tr("我的排名 #2"), "My Rank #2");
+assert.equal(tr("我的名次 #1"), "My Rank #1");
+assert.equal(tr("比赛积分榜"), "Contest Rating");
+assert.equal(tr("已复制"), "Copied");
+assert.equal(tr("正式比赛期间已禁用辅助提示"), "Hints are disabled during official contests.");
+assert.equal(tr("当前密码不正确，请重试"), "Current password is incorrect. Please try again.");
+assert.equal(tr("Rating 1580 · 3 场"), "Rating 1580 · 3 contests");
+setLocale("zh-CN");
+assert.equal(tr("我的排名 #2"), "我的排名 #2");
+
+// 3. API client URL sanitization, request ID format, error mapping, cacheEpoch & timeout
+assert.equal(sanitizeUrl("//evil.example"), "#");
+assert.equal(sanitizeUrl("javascript:alert(1)"), "#");
+assert.equal(sanitizeUrl("/v2/problems"), "/v2/problems");
+assert.equal(sanitizeUrl("#view=home"), "#view=home");
+assert.match(createRequestId(), /^[A-Za-z0-9._-]{1,128}$/);
+assert.ok(mapApiErrorMessage(403, "contest_ai_disabled").includes("比赛"));
+assert.ok(mapApiErrorMessage(403, "wrong_current_password").includes("密码"));
+
+// Test cacheEpoch race: a pre-mutation GET settling after a POST must NOT poison getCache
+const origFetch = globalThis.fetch;
+try {
+  clearApiCache();
+  let resolveSlowGet;
+  let getCalls = 0;
+  globalThis.fetch = (url, opts = {}) => {
+    if (opts.method === "POST") {
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    }
+    getCalls += 1;
+    const callNo = getCalls;
+    if (callNo === 1) {
+      return new Promise((resolve) => {
+        resolveSlowGet = () =>
+          resolve(new Response(JSON.stringify({ version: "stale" }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      });
+    }
+    return Promise.resolve(new Response(JSON.stringify({ version: "fresh" }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  };
+
+  const pStale = api("/v2/problems");
+  await api("/v2/me/favorites/P1001", { method: "POST" });
+  resolveSlowGet();
+  assert.deepEqual(await pStale, { version: "stale" });
+  const fresh = await api("/v2/problems");
+  assert.deepEqual(fresh, { version: "fresh" }, "Stale pre-mutation GET must not poison cache");
+
+  // Test default fetch timeout via AbortController
+  globalThis.fetch = (_url, opts = {}) =>
+    new Promise((_resolve, reject) => {
+      opts.signal?.addEventListener("abort", () => {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    });
+  await assert.rejects(
+    () => api("/v2/problems?slow=1", { cache: false, timeoutMs: 25 }),
+    (err) => err && err.status === 408 && err.code === "request_timeout",
+  );
+} finally {
+  globalThis.fetch = origFetch;
+  clearApiCache();
+}
+
+console.log("FRONTEND_UNIT_TESTS_OK");

@@ -499,7 +499,17 @@ async fn main() -> Result<()> {
             Ok::<(), std::io::Error>(())
         });
     }
-    listeners.join_next().await.ok_or("no listeners")???;
+    tokio::select! {
+        _ = codenexus_core::runtime::shutdown_signal() => {
+            listeners.abort_all();
+        }
+        res = listeners.join_next() => {
+            if let Some(err) = res {
+                err??;
+            }
+        }
+    }
+    pool.close();
     Ok(())
 }
 

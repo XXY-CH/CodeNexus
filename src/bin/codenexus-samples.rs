@@ -575,6 +575,7 @@ async fn main() -> Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(codenexus_core::runtime::shutdown_signal())
     .await?;
     Ok(())
 }

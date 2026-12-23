@@ -2,6 +2,8 @@
 import * as API from "./api.js";
 import { mountCodeEditor } from "./ide-editor.js";
 import { isEnglish, toggleLocale, tr, translateDomTree, syncStaticShellLocale } from "./i18n.js";
+import { clearMarkdownCache } from "./markdown.js";
+import { captureFocusSnapshot, restoreFocusSnapshot, activateModalFocusTrap } from "./focus-trap.js";
 import {
   DIFFICULTIES,
   DIFF_ORDER,
@@ -924,6 +926,7 @@ function clearLiveUserCaches() {
     liveProblemsController = null;
   }
   API.clearApiCache();
+  clearMarkdownCache();
   destroyIdeEditor();
 
   state.live.profile = null;
@@ -1996,6 +1999,7 @@ async function runLiveSubmission() {
     ];
     render();
 
+    const submittedProblemId = state.problemId;
     abortActivePoll();
     activePollController = typeof AbortController === "function" ? new AbortController() : null;
     const finalStatus = await API.pollSubmission(subId, {
@@ -2013,6 +2017,18 @@ async function runLiveSubmission() {
       },
     });
     activePollController = null;
+
+    if (!finalStatus || finalStatus.state !== "finished" || finalStatus._pollTimedOut) {
+      const pendingVerdict = finalStatus?.state === "running" ? "RUNNING" : "QUEUED";
+      state.live.activeSubmission = {
+        ...state.live.activeSubmission,
+        state: finalStatus?.state || "queued",
+        verdict: pendingVerdict,
+        note: "评测仍在排队中，请稍后刷新查看最新结果",
+        error: null,
+      };
+      return;
+    }
 
     const finalVerdict = API.mapBackendVerdict(finalStatus.result, finalStatus.score_basis_points);
     const activeContestObj = state.ideContext === "contest" ? getContest(state.activeContestId) : null;
@@ -2050,7 +2066,7 @@ async function runLiveSubmission() {
       API.getMyProfile().then((p) => { state.live.profile = p; }).catch(() => {}),
       loadLiveRankings({ append: false, silent: true }),
     ]).then(() => {
-      if (state.view === "ide") updateIdeInPlace();
+      if (state.view === "ide" && state.problemId === submittedProblemId) updateIdeInPlace();
     });
   } catch (err) {
     if (err?.name === "AbortError") return;
@@ -2894,14 +2910,19 @@ function renderCommandList() {
 }
 
 let cmdClosedAt = 0;
+let lastCmdTrigger = null;
+let releaseDrawerTrap = null;
+let lastDrawerOpenKey = "";
 
 function openCommandPalette() {
   if (Date.now() - cmdClosedAt < 180) return;
   const dialog = document.getElementById("cmd-dialog");
   if (!dialog) return;
+  lastCmdTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   if (document.activeElement && typeof document.activeElement.blur === "function") {
     try { document.activeElement.blur(); } catch {}
   }
+
   state.personaPopoverOpen = false;
   syncShellChrome();
   state.cmdQuery = "";
@@ -2917,9 +2938,10 @@ function closeCommandPalette() {
   cmdClosedAt = Date.now();
   const dialog = document.getElementById("cmd-dialog");
   if (dialog && dialog.open) dialog.close();
-  const mainEl = document.getElementById("app-main");
-  if (mainEl && typeof mainEl.focus === "function") {
-    try { mainEl.focus({ preventScroll: true }); } catch {}
+  const target = (lastCmdTrigger && lastCmdTrigger.isConnected) ? lastCmdTrigger : document.getElementById("app-main");
+  lastCmdTrigger = null;
+  if (target && typeof target.focus === "function") {
+    try { target.focus({ preventScroll: true }); } catch {}
   }
 }
 
@@ -2938,10 +2960,10 @@ function copySampleText(btn, which) {
   const sample = Array.isArray(problem.samples) ? problem.samples[idx] : null;
   const text = kind === "out" ? (sample?.expected ?? "") : (sample?.input ?? "");
   const markCopied = () => {
-    btn.textContent = "已复制";
+    btn.textContent = tr("已复制");
     clearTimeout(btn._copyTimer);
     btn._copyTimer = setTimeout(() => {
-      if (btn.isConnected) btn.textContent = "复制";
+      if (btn.isConnected) btn.textContent = tr("复制");
     }, 1500);
   };
   copyTextSafe(text).then(markCopied).catch(markCopied);
@@ -2951,6 +2973,10 @@ function renderSiteAnnouncements() {
   const el = document.getElementById("site-announcements");
   if (!el) return;
   const visible = (state.live.announcements || []).filter((a) => a.active && !state.dismissedAnnIds.has(a.id));
+  const localeTag = isEnglish() ? "en" : "zh";
+  const renderKey = `${localeTag}:${visible.map((a) => `${a.id}:${a.severity}:${a.title}:${a.body}`).join("|")}`;
+  if (el.dataset.renderKey === renderKey) return;
+  el.dataset.renderKey = renderKey;
   if (visible.length === 0) {
     el.hidden = true;
     el.innerHTML = "";
@@ -2965,12 +2991,12 @@ function renderSiteAnnouncements() {
         ? "site-ann site-ann--maintenance"
         : "site-ann";
       return `
-        <div class="${cls}" role="status">
+        <div class="${cls}">
           <div class="site-ann__content">
             <span class="site-ann__title">${escapeHtml(a.title)}</span>
             <span class="site-ann__body">${escapeHtml(a.body)}</span>
           </div>
-          <button class="btn btn--quiet btn--sm" type="button" data-dismiss-ann="${a.id}" aria-label="关闭公告">✕</button>
+          <button class="btn btn--quiet btn--sm" type="button" data-dismiss-ann="${escapeHtml(a.id)}" aria-label="关闭公告">✕</button>
         </div>
       `;
     })
@@ -3127,15 +3153,8 @@ function render() {
   translateDomTree(document.getElementById("sidebar-nav"));
   translateDomTree(footEl);
 
-  const prevActiveEl = document.activeElement;
-  const preserveInputId =
-    prevActiveEl && (prevActiveEl.id === "problem-search" || prevActiveEl.id === "lb-search")
-      ? prevActiveEl.id
-      : null;
-  const prevSelStart = preserveInputId ? prevActiveEl.selectionStart : null;
-  const prevSelEnd = preserveInputId ? prevActiveEl.selectionEnd : null;
-
   const mainEl = document.getElementById("app-main");
+  const focusSnap = captureFocusSnapshot(mainEl);
   mainEl.classList.toggle("is-ide", state.view === "ide");
 
   if (state.view === "ide") {
@@ -3169,21 +3188,30 @@ function render() {
     translateDomTree(mainEl);
   }
 
-  if (preserveInputId) {
-    const restored = document.getElementById(preserveInputId);
-    if (restored) {
-      restored.focus();
-      try {
-        if (prevSelStart !== null && prevSelEnd !== null) {
-          restored.setSelectionRange(prevSelStart, prevSelEnd);
-        }
-      } catch {}
-    }
-  }
+  restoreFocusSnapshot(focusSnap);
 
   const drawerRoot = document.getElementById("drawer-root");
+  const drawerKey = state.drawer?.open ? `${state.drawer.studentId || ""}:${state.drawer.assignmentId || ""}` : "";
   drawerRoot.innerHTML = renderInspectorDrawer(state);
   translateDomTree(drawerRoot);
+  if (drawerKey && drawerKey !== lastDrawerOpenKey) {
+    if (releaseDrawerTrap) releaseDrawerTrap();
+    const dlg = drawerRoot.querySelector('[role="dialog"]');
+    releaseDrawerTrap = dlg
+      ? activateModalFocusTrap(dlg, {
+          onEscape: () => {
+            state.drawer.open = false;
+            render();
+          },
+        })
+      : null;
+  } else if (!drawerKey && lastDrawerOpenKey) {
+    if (releaseDrawerTrap) {
+      releaseDrawerTrap();
+      releaseDrawerTrap = null;
+    }
+  }
+  lastDrawerOpenKey = drawerKey;
   writeUrlState();
   tickContestCountdowns();
 }

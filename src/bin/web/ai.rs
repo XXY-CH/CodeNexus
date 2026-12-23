@@ -1,4 +1,9 @@
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    env,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, Request, State},
@@ -31,6 +36,43 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 
 static DRAFT_JOBS: Semaphore = Semaphore::const_new(2);
 static HINT_JOBS: Semaphore = Semaphore::const_new(4);
+
+const AI_RATE_WINDOW: Duration = Duration::from_secs(60);
+const AI_RATE_LIMIT_PER_USER: usize = 8;
+const AI_RATE_MAX_ACCOUNTS: usize = 4096;
+
+fn allow_ai_user_request(account_id: &str) -> bool {
+    static BUCKETS: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
+    let map = BUCKETS.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= AI_RATE_MAX_ACCOUNTS && !guard.contains_key(account_id) {
+        guard.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|&t| now.duration_since(t) >= AI_RATE_WINDOW)
+            {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        if guard.len() >= AI_RATE_MAX_ACCOUNTS {
+            return false;
+        }
+    }
+    let queue = guard.entry(account_id.to_owned()).or_default();
+    while queue
+        .front()
+        .is_some_and(|&t| now.duration_since(t) >= AI_RATE_WINDOW)
+    {
+        queue.pop_front();
+    }
+    if queue.len() >= AI_RATE_LIMIT_PER_USER {
+        return false;
+    }
+    queue.push_back(now);
+    true
+}
 
 #[derive(Clone)]
 pub(super) enum AiProviderConfig {
@@ -200,19 +242,19 @@ async fn teacher_problem_draft(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Verify teacher role before acquiring AI concurrency slot.
-    let role_check = state
+    // Verify teacher role and enforce per-user AI rate limit before acquiring AI concurrency slot.
+    let teacher_id = state
         .browser
         .dispatch_authenticated(&token, |_, actor| {
             Ok(if actor.role() == Role::Teacher {
-                StatusCode::OK
+                Ok(actor.id().to_owned())
             } else {
-                StatusCode::FORBIDDEN
+                Err(StatusCode::FORBIDDEN)
             })
         })
-        .await?;
-    if role_check != StatusCode::OK {
-        return Err(role_check);
+        .await??;
+    if !allow_ai_user_request(&teacher_id) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
     }
 
     let config = match &state.ai {
@@ -347,16 +389,16 @@ async fn student_hint(
     let cid = input.class_id.clone();
     let aid = input.assignment_id.clone();
 
-    let problem = state
+    let (actor_id, problem) = match state
         .browser
         .dispatch_authenticated(&token, move |store, actor| {
             let detail = if ctx_kind == "assignment" {
                 let (Some(class_id), Some(assignment_id)) = (cid, aid) else {
-                    return Ok(Err(StatusCode::BAD_REQUEST));
+                    return Ok(Err((StatusCode::BAD_REQUEST, None)));
                 };
                 let Some(assign) = store.assignment_detail(actor, &class_id, &assignment_id)?
                 else {
-                    return Ok(Err(StatusCode::NOT_FOUND));
+                    return Ok(Err((StatusCode::NOT_FOUND, None)));
                 };
                 let ctx = SubmissionContext::ClassAssignment {
                     class_id,
@@ -366,9 +408,30 @@ async fn student_hint(
             } else {
                 store.public_problem(&pid)?
             };
-            Ok(detail.ok_or(StatusCode::NOT_FOUND))
+            let Some(detail) = detail else {
+                return Ok(Err((StatusCode::NOT_FOUND, None)));
+            };
+            // HARD ANTI-CHEAT GATE: block learners from bypassing contest AI bans via context="public".
+            if actor.role() != Role::Teacher
+                && store.is_problem_in_active_contest(&detail.entry.problem_id)?
+            {
+                return Ok(Err((StatusCode::FORBIDDEN, Some("contest_ai_disabled"))));
+            }
+            Ok(Ok((actor.id().to_owned(), detail)))
         })
-        .await??;
+        .await?
+    {
+        Ok(pair) => pair,
+        Err((status, Some(code))) => {
+            let mut response = status.into_response();
+            response.extensions_mut().insert(ErrorCode(code));
+            return Ok(response);
+        }
+        Err((status, None)) => return Err(status),
+    };
+    if !allow_ai_user_request(&actor_id) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
 
     let config = match &state.ai {
         AiProviderConfig::Disabled => {

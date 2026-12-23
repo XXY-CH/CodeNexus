@@ -38,7 +38,7 @@ Return ONLY a single JSON object (no extra commentary) with exact keys:
   \"limits\": { \"time_ms\": 1000, \"memory_mib\": 256 },
   \"samples\": [ { \"id\": \"sample-1\", \"input\": \"...\\n\", \"expected\": \"...\\n\" } ],
   \"hidden_cases\": [ { \"id\": \"case-1\", \"input\": \"...\\n\", \"expected\": \"...\\n\" } ],
-  \"solution_language\": \"python3\" or \"cpp\",
+  \"solution_language\": \"python3|cpp|java|rust|go\",
   \"reference_solution\": \"完整可运行参考解源码\"
 }
 Ensure every sample and hidden test case has deterministic input and exact expected output matching the problem statement and reference_solution.";
@@ -428,7 +428,7 @@ pub fn parse_and_validate_problem_draft(
     });
     let limits = DraftLimits {
         time_ms: limits.time_ms.clamp(200, 10_000),
-        memory_mib: limits.memory_mib.clamp(64, 1024),
+        memory_mib: limits.memory_mib.clamp(16, 512),
     };
     let clean_cases = |cases: Vec<DraftCase>,
                        prefix: &str,
@@ -468,6 +468,9 @@ pub fn parse_and_validate_problem_draft(
         match l.trim().to_ascii_lowercase().as_str() {
             "python" | "python3" | "py" => Some("python3".to_owned()),
             "cpp" | "c++" => Some("cpp".to_owned()),
+            "java" => Some("java".to_owned()),
+            "rust" | "rs" => Some("rust".to_owned()),
+            "go" | "golang" => Some("go".to_owned()),
             _ => None,
         }
     });

@@ -1,0 +1,89 @@
+# CodeNexus V2 Full-Stack Local / Self-Hosted Production Deployment
+# Usage:
+#   docker compose up -d --build
+#   Open http://127.0.0.1:8080
+
+services:
+  postgres:
+    image: public.ecr.aws/docker/library/postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: codenexus
+      POSTGRES_PASSWORD: ${CODENEXUS_DB_PASSWORD:-codenexus_change_me}
+      POSTGRES_DB: codenexus
+    volumes:
+      - codenexus_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codenexus -d codenexus"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  init:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CODENEXUS_DATABASE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:-codenexus_change_me}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
+    command: ["codenexus-init", "--enable-cpp", "--enable-go", "--enable-java", "--enable-rust"]
+    restart: "no"
+
+  status:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      CODENEXUS_DATABASE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:-codenexus_change_me}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
+      CODENEXUS_STATUS_BIND: 127.0.0.1:8081
+    network_mode: "service:web"
+    command: ["codenexus-status"]
+
+  web:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    ports:
+      - "${CODENEXUS_PORT:-8080}:8080"
+    environment:
+      CODENEXUS_DATABASE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:-codenexus_change_me}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
+      CODENEXUS_WEB_BIND: 0.0.0.0:8080
+      CODENEXUS_WEB_UPSTREAM: 127.0.0.1:8081
+      CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:8080}
+      CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
+      CODENEXUS_WEB_STATIC_DIR: /app/prototype
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    command: ["codenexus-web"]
+
+  worker:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      CODENEXUS_DATABASE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:-codenexus_change_me}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
+      CODENEXUS_WORKERS: ${CODENEXUS_WORKERS:-2}
+      CODENEXUS_PYTHON_IMAGE: ${CODENEXUS_PYTHON_IMAGE:-public.ecr.aws/docker/library/python:3.12-alpine}
+      CODENEXUS_CPP_IMAGE: ${CODENEXUS_CPP_IMAGE:-}
+      CODENEXUS_GO_IMAGE: ${CODENEXUS_GO_IMAGE:-public.ecr.aws/docker/library/golang:alpine}
+      CODENEXUS_JAVA_IMAGE: ${CODENEXUS_JAVA_IMAGE:-public.ecr.aws/docker/library/eclipse-temurin:21-jdk-alpine}
+      CODENEXUS_RUST_IMAGE: ${CODENEXUS_RUST_IMAGE:-public.ecr.aws/docker/library/rust:alpine}
+    command: ["codenexus-worker"]
+
+volumes:
+  codenexus_pgdata:
