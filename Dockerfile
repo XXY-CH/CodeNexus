@@ -27,6 +27,7 @@ COPY --from=builder /build/target/release/codenexus-worker /usr/local/bin/
 COPY --from=builder /build/target/release/codenexus-samples /usr/local/bin/
 
 COPY prototype /app/prototype
+COPY LICENSE /app/LICENSE
 COPY mcp /app/mcp
 COPY docs/openapi.yaml /app/docs/openapi.yaml
 

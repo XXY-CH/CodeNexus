@@ -135,6 +135,10 @@ CODENEXUS_CPP_IMAGE=public.ecr.aws/docker/library/gcc:14 \
 
 ---
 
+## 许可证
+
+CodeNexus 原创代码采用 [Apache License 2.0](LICENSE)。第三方依赖和导入的题目等内容保留各自的授权条款。
+
 ## 测试与验收
 
 ```sh
