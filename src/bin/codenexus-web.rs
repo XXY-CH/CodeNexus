@@ -45,6 +45,8 @@ mod community;
 mod contests;
 #[path = "web/homework.rs"]
 mod homework;
+#[path = "web/intelligence.rs"]
+mod intelligence;
 #[path = "web/legacy.rs"]
 mod legacy;
 #[path = "web/operations.rs"]
@@ -588,6 +590,7 @@ async fn main() -> Result<()> {
         .merge(ai::router())
         .merge(community::router())
         .merge(collaboration::router())
+        .merge(intelligence::router())
         .merge(homework::router())
         .merge(problem_similarity::router())
         .merge(authoring::router())

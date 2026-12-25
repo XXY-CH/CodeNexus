@@ -1495,6 +1495,116 @@ const TOOLS = [
     },
   },
   {
+    name: "oj_error_clusters",
+    description: "Cluster failing student submissions by verdict, first failing case, normalized compiler signature, and AST similarity for a class assignment or contest problem (E2).",
+    inputSchema: {
+      type: "object",
+      required: ["scope_kind"],
+      properties: {
+        scope_kind: { type: "string", enum: ["assignment", "contest"] },
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        contest_id: { type: "string" },
+        problem_id: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      if (args.scope_kind === "contest") {
+        if (!args.contest_id || !args.problem_id) throw new Error("contest_id and problem_id are required");
+        return (await ojRequest("GET", `/v2/contests/${enc(args.contest_id)}/problems/${enc(args.problem_id)}/error-clusters`)).data;
+      }
+      if (!args.class_id || !args.assignment_id) throw new Error("class_id and assignment_id are required");
+      return (await ojRequest("GET", `/v2/classes/${enc(args.class_id)}/assignments/${enc(args.assignment_id)}/error-clusters`)).data;
+    },
+  },
+  {
+    name: "oj_generate_review_kit",
+    description: "Generate a structured Markdown classroom or contest review-kit lesson sheet from E2 error clusters and reference solutions (with optional AI polish) (E1).",
+    inputSchema: {
+      type: "object",
+      required: ["scope_kind"],
+      properties: {
+        scope_kind: { type: "string", enum: ["assignment", "contest"] },
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        contest_id: { type: "string" },
+        problem_id: { type: "string" },
+        use_ai: { type: "boolean", default: false },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const body = { use_ai: Boolean(args.use_ai) };
+      if (args.scope_kind === "contest") {
+        if (!args.contest_id || !args.problem_id) throw new Error("contest_id and problem_id are required");
+        return (await ojRequest("POST", `/v2/contests/${enc(args.contest_id)}/problems/${enc(args.problem_id)}/review-kit`, { body })).data;
+      }
+      if (!args.class_id || !args.assignment_id) throw new Error("class_id and assignment_id are required");
+      return (await ojRequest("POST", `/v2/classes/${enc(args.class_id)}/assignments/${enc(args.assignment_id)}/review-kit`, { body })).data;
+    },
+  },
+  {
+    name: "oj_recommend_next_problems",
+    description: "Recommend Top-K unsolved problems targeting the caller's weakest knowledge tags, wrong book, and stretch difficulty (E3).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 20, default: 5 },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => (await ojRequest("GET", `/v2/me/recommendations${buildQuery(args)}`)).data,
+  },
+  {
+    name: "oj_problem_variants",
+    description: "Find deterministic same-topic variant problems in the catalog or (for teachers) generate AI variant drafts saved for review (E4).",
+    inputSchema: {
+      type: "object",
+      required: ["problem_id"],
+      properties: {
+        problem_id: { type: "string" },
+        mode: { type: "string", enum: ["catalog", "teacher_generate"], default: "catalog" },
+        limit: { type: "integer", minimum: 1, maximum: 12, default: 5 },
+        count: { type: "integer", minimum: 1, maximum: 3, default: 1 },
+        target_difficulty: { type: "string" },
+        generate_ai_draft: { type: "boolean", default: false },
+        save_as_draft: { type: "boolean", default: true },
+        extra_requirements: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      if (args.mode === "teacher_generate") {
+        return (
+          await ojRequest("POST", `/v2/teacher/problems/${enc(args.problem_id)}/variants`, {
+            body: {
+              count: args.count ?? 1,
+              target_difficulty: args.target_difficulty,
+              generate_ai_draft: Boolean(args.generate_ai_draft),
+              save_as_draft: args.save_as_draft !== false,
+              extra_requirements: args.extra_requirements,
+            },
+          })
+        ).data;
+      }
+      return (await ojRequest("GET", `/v2/problems/${enc(args.problem_id)}/variants${buildQuery({ limit: args.limit })}`)).data;
+    },
+  },
+  {
+    name: "oj_growth_portfolio",
+    description: "Read a student's long-term programming growth portfolio (full metrics for self/instructor, sanitized public view for others) (E5).",
+    inputSchema: {
+      type: "object",
+      required: ["user_id"],
+      properties: {
+        user_id: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async ({ user_id }) => (await ojRequest("GET", `/v2/users/${enc(user_id)}/growth-portfolio`)).data,
+  },
+  {
     name: "oj_ops_status",
     description: "Inspect live judge queue depths, enabled languages, and system error telemetry (requires ops:manage).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },

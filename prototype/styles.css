@@ -5447,6 +5447,53 @@ body.is-resizing-y * {
   white-space: pre;
 }
 
+/* ─── Phase E: Error Clusters, Review Kit, Recommendations, Variants & Growth Portfolio ─── */
+.rec-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: var(--space-sm);
+}
+.rec-card {
+  padding: 12px 14px;
+  background: var(--color-paper);
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-card);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rec-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.rec-card__reason {
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+  line-height: 1.5;
+}
+.review-kit-doc {
+  padding: 18px 20px;
+  background: var(--color-paper);
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-card);
+  margin-top: var(--space-sm);
+}
+.portfolio-chart-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.portfolio-chart {
+  width: 100%;
+  min-width: 340px;
+  height: 190px;
+  display: block;
+}
+.portfolio-print-only {
+  display: none;
+}
+
 @media print {
   .sidebar,
   .topbar,
@@ -5458,9 +5505,16 @@ body.is-resizing-y * {
   #drawer-root,
   #cmd-dialog,
   .fav-btn,
+  .tablist,
+  .page-head__actions,
   [data-action="print-statement"],
+  [data-action="print-portfolio"],
+  [data-action="print-review-kit"],
   [data-copy-sample] {
     display: none !important;
+  }
+  .portfolio-print-only {
+    display: block !important;
   }
   .app-shell,
   .main-col,

@@ -122,6 +122,7 @@ const state = {
   personaPopoverOpen: false,
   cmdQuery: "",
   cmdActiveIndex: 0,
+  reviewKitUseAi: false,
 
   // Real backend state (no mock arrays)
   live: {
@@ -258,6 +259,23 @@ const state = {
     teacherProblems: [],
     teacherLoading: false,
     revisionsByProblem: {},
+    errorClusters: null,
+    errorClustersBusy: false,
+    errorClustersError: null,
+    reviewKit: null,
+    reviewKitBusy: false,
+    reviewKitNotice: "",
+    recommendations: null,
+    problemVariants: null,
+    problemVariantsBusy: false,
+    problemVariantsError: null,
+    teacherVariants: null,
+    teacherVariantsBusy: false,
+    teacherVariantsError: null,
+    teacherVariantsNotice: "",
+    growthPortfolio: null,
+    growthPortfolioLoading: false,
+    growthPortfolioError: null,
     authorNotice: "",
     authorError: null,
     authorBusy: false,
@@ -1193,6 +1211,46 @@ async function loadLiveMastery() {
   }
 }
 
+async function loadLiveRecommendations({ silent = false } = {}) {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    state.live.recommendations = await API.getMyRecommendations({ limit: 5 });
+    if (!silent) render();
+  } catch {
+    // ignore recommendations fetch failures
+  }
+}
+
+async function loadLiveProblemVariants(problemId) {
+  if (!state.live.backendOnline || !state.live.viewer || !problemId) return;
+  state.live.problemVariantsBusy = true;
+  state.live.problemVariantsError = null;
+  render();
+  try {
+    state.live.problemVariants = await API.getProblemVariants(problemId, { limit: 5 });
+  } catch (err) {
+    state.live.problemVariantsError = formatApiErr(err);
+  } finally {
+    state.live.problemVariantsBusy = false;
+    render();
+  }
+}
+
+async function loadLiveGrowthPortfolio(userId) {
+  if (!state.live.backendOnline || !state.live.viewer || !userId) return;
+  state.live.growthPortfolioLoading = true;
+  state.live.growthPortfolioError = null;
+  render();
+  try {
+    state.live.growthPortfolio = await API.getUserGrowthPortfolio(userId);
+  } catch (err) {
+    state.live.growthPortfolioError = formatApiErr(err);
+  } finally {
+    state.live.growthPortfolioLoading = false;
+    render();
+  }
+}
+
 async function loadLiveNotifications() {
   if (!state.live.backendOnline || !state.live.viewer) return;
   try {
@@ -1509,6 +1567,23 @@ function clearLiveUserCaches() {
   state.live.contestRoomError = null;
   state.live.teacherProblems = [];
   state.live.revisionsByProblem = {};
+  state.live.errorClusters = null;
+  state.live.errorClustersBusy = false;
+  state.live.errorClustersError = null;
+  state.live.reviewKit = null;
+  state.live.reviewKitBusy = false;
+  state.live.reviewKitNotice = "";
+  state.live.recommendations = null;
+  state.live.problemVariants = null;
+  state.live.problemVariantsBusy = false;
+  state.live.problemVariantsError = null;
+  state.live.teacherVariants = null;
+  state.live.teacherVariantsBusy = false;
+  state.live.teacherVariantsError = null;
+  state.live.teacherVariantsNotice = "";
+  state.live.growthPortfolio = null;
+  state.live.growthPortfolioLoading = false;
+  state.live.growthPortfolioError = null;
   state.live.authorNotice = "";
   state.live.authorError = null;
   state.live.sampleRunResult = null;
@@ -1698,6 +1773,9 @@ async function loadLiveProblems({ append = false, silent = false } = {}) {
       state.live.catalogDiffCounts = counts;
       state.live.catalogTotal = state.live.problems.length;
       state.live.knownTags = Array.from(tagSet);
+    }
+    if (!append && state.live.viewer) {
+      loadLiveRecommendations({ silent });
     }
   } catch (err) {
     if (err?.name === "AbortError") return;
@@ -2072,6 +2150,8 @@ async function loadLiveSelectedAssignmentData(classId, itemId) {
   state.live.assignmentAnalysis = null;
   state.live.assignmentWorkflow = null;
   state.live.assignmentWorkflowAid = "";
+  state.live.errorClustersError = null;
+  state.live.reviewKitNotice = "";
   state.workflowError = null;
   state.workflowNotice = "";
   state.appealForm.error = null;
@@ -2351,18 +2431,22 @@ async function loadLivePublicUser(userId = state.publicUserId) {
   state.live.publicUserError = null;
   state.live.publicUser = null;
   state.live.publicUserFollow = null;
+  state.live.growthPortfolioLoading = Boolean(state.live.viewer);
   render();
   try {
-    const [profileRes, followRes] = await Promise.all([
+    const [profileRes, followRes, portfolioRes] = await Promise.all([
       API.getPublicUserProfile(userId),
       API.getFollowStatus(userId).catch(() => null),
+      state.live.viewer ? API.getUserGrowthPortfolio(userId).catch(() => null) : Promise.resolve(null),
     ]);
     state.live.publicUser = profileRes;
     state.live.publicUserFollow = followRes;
+    if (portfolioRes) state.live.growthPortfolio = portfolioRes;
   } catch (err) {
     state.live.publicUserError = formatApiErr(err);
   } finally {
     state.live.publicUserLoading = false;
+    state.live.growthPortfolioLoading = false;
     render();
   }
 }
@@ -2520,6 +2604,7 @@ async function loadLiveDataForCurrentView() {
       loadLiveWrongBook(state.wrongBookFilter || "all"),
       loadLiveCodeTemplates(),
       loadLiveMastery(),
+      state.profileTab === "portfolio" ? loadLiveGrowthPortfolio(state.live.viewer.id) : Promise.resolve(),
       state.profileTab === "api-keys" ? loadLiveApiKeyAudit({ silent: true }) : Promise.resolve(),
     ]);
     render();
@@ -2871,6 +2956,24 @@ async function inspectLiveSubmission(subId) {
 }
 
 // ─── Problem Import & Export ─────────────────────────────────────────────
+function triggerTextDownload(filename, text, mimeType = "text/markdown;charset=utf-8") {
+  try {
+    const safeName = String(filename || "export.md")
+      .replace(/[/\\:*?"<>|\x00-\x1f\x7f]+/g, "-")
+      .replace(/^\.+/, "")
+      .slice(0, 128) || "export.md";
+    const blob = new Blob([text], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {}
+}
+
 function triggerJsonDownload(filename, jsonString) {
   try {
     const safeName = String(filename || "export.json")
@@ -4427,6 +4530,7 @@ document.addEventListener("click", (e) => {
     if (state.profileTab === "wrong-book") loadLiveWrongBook(state.wrongBookFilter || "all").then(() => render());
     if (state.profileTab === "templates") loadLiveCodeTemplates().then(() => render());
     if (state.profileTab === "overview") loadLiveMastery().then(() => render());
+    if (state.profileTab === "portfolio" && state.live.viewer) loadLiveGrowthPortfolio(state.live.viewer.id);
     if (state.profileTab === "lists") loadLiveProblemLists();
     if (state.profileTab === "api-keys") {
       loadLiveApiKeys();
@@ -6093,6 +6197,117 @@ document.addEventListener("click", (e) => {
     triggerJsonDownload(`${f.id.trim() || "draft"}-${f.revision || "v1"}.codenexus.json`, json);
     state.live.authorNotice = `已导出草稿 ${f.id.trim() || "draft"} JSON 文件。`;
     render();
+  } else if (act === "load-error-clusters") {
+    const classId = actionEl.dataset.classId || "";
+    const assignmentId = actionEl.dataset.assignmentId || "";
+    if (!classId || !assignmentId) return;
+    state.live.errorClustersBusy = true;
+    state.live.errorClustersError = null;
+    state.live.reviewKitNotice = "";
+    render();
+    API.getAssignmentErrorClusters(classId, assignmentId)
+      .then((res) => {
+        state.live.errorClusters = { ...res, _key: `${classId}:${assignmentId}` };
+      })
+      .catch((err) => {
+        state.live.errorClustersError = formatApiErr(err);
+      })
+      .finally(() => {
+        state.live.errorClustersBusy = false;
+        render();
+      });
+  } else if (act === "generate-review-kit") {
+    const classId = actionEl.dataset.classId || "";
+    const assignmentId = actionEl.dataset.assignmentId || "";
+    if (!classId || !assignmentId) return;
+    state.live.reviewKitBusy = true;
+    state.live.errorClustersError = null;
+    state.live.reviewKitNotice = "";
+    render();
+    API.generateAssignmentReviewKit(classId, assignmentId, { use_ai: Boolean(state.reviewKitUseAi) })
+      .then((res) => {
+        const key = `${classId}:${assignmentId}`;
+        state.live.reviewKit = { ...res, _key: key };
+        state.live.errorClusters = {
+          scope_kind: res.scope_kind,
+          scope_label: res.scope_label,
+          problem_id: res.problem_id,
+          problem_title: res.problem_title,
+          summary: res.summary,
+          clusters: res.clusters || [],
+          _key: key,
+        };
+        state.live.reviewKitNotice = res.ai_enhanced
+          ? `已生成 AI 润色讲评教案（${res.ai_model || "AI"}）。`
+          : "已生成结构化 Markdown 讲评教案。";
+      })
+      .catch((err) => {
+        state.live.errorClustersError = formatApiErr(err);
+      })
+      .finally(() => {
+        state.live.reviewKitBusy = false;
+        render();
+      });
+  } else if (act === "copy-review-kit") {
+    const md = state.live.reviewKit?.markdown || "";
+    if (!md) return;
+    copyTextSafe(md).then((ok) => {
+      if (ok) {
+        state.live.reviewKitNotice = "已复制教案 Markdown。";
+      } else {
+        state.live.errorClustersError = { message: "剪贴板不可用，请使用下载 .md 功能。", requestId: null };
+      }
+      render();
+    });
+  } else if (act === "download-review-kit") {
+    const rk = state.live.reviewKit;
+    if (!rk?.markdown) return;
+    triggerTextDownload(`review-kit-${rk.problem_id || "lesson"}.md`, rk.markdown, "text/markdown;charset=utf-8");
+    state.live.reviewKitNotice = "已导出讲评教案 Markdown 文件。";
+    render();
+  } else if (act === "print-review-kit" || act === "print-portfolio") {
+    window.print();
+  } else if (act === "refresh-recommendations") {
+    loadLiveRecommendations();
+  } else if (act === "load-problem-variants") {
+    const pid = actionEl.dataset.problemId || state.problemId;
+    if (pid) loadLiveProblemVariants(pid);
+  } else if (act === "teacher-variants-catalog" || act === "teacher-variants-ai") {
+    const pid = actionEl.dataset.problemId || "";
+    if (!pid) return;
+    const generateAi = act === "teacher-variants-ai";
+    state.live.teacherVariantsBusy = true;
+    state.live.teacherVariantsError = null;
+    state.live.teacherVariantsNotice = "";
+    render();
+    API.generateTeacherProblemVariants(pid, {
+      count: 1,
+      generate_ai_draft: generateAi,
+      save_as_draft: true,
+    })
+      .then((res) => {
+        state.live.teacherVariants = res;
+        if (!generateAi) {
+          state.live.teacherVariantsNotice = `已匹配 ${(res.catalog_variants || []).length} 道同知识点题库变式。`;
+        } else if (res.ai_status === "disabled") {
+          state.live.teacherVariantsNotice = "未配置外部 AI 接口，已返回同知识点题库变式列表。";
+        } else if (res.ai_status === "ok") {
+          const saved = (res.generated_drafts || []).filter((d) => d.saved_to_drafts).length;
+          state.live.teacherVariantsNotice = saved > 0
+            ? `已生成并保存 ${saved} 道未发布变式草稿，可点击「载入」审核编辑。`
+            : "已生成变式题预览。";
+          if (saved > 0) loadLiveTeacherProblems();
+        } else {
+          state.live.teacherVariantsNotice = `变式生成状态：${res.ai_status || "ok"}（已返回题库变式）。`;
+        }
+      })
+      .catch((err) => {
+        state.live.teacherVariantsError = formatApiErr(err);
+      })
+      .finally(() => {
+        state.live.teacherVariantsBusy = false;
+        render();
+      });
   }
 });
 
@@ -6298,6 +6513,7 @@ document.addEventListener("change", (e) => {
     return;
   }
   if (id === "ide-tpl-default") { state.ideTemplateDefault = e.target.checked; return; }
+  if (id === "rk-use-ai") { state.reviewKitUseAi = e.target.checked; return; }
   if (id === "tpl-lang") { state.templateForm.language = e.target.value; return; }
   if (id === "tpl-default") { state.templateForm.isDefault = e.target.checked; return; }
   if (e.target.dataset.diffSelect) {

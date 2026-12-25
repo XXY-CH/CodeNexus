@@ -200,7 +200,7 @@ pub fn compute_tag_mastery_score(
 impl Store {
     // ── B1: Automatic Wrong Book & Review Plan ──────────────────────────────
 
-    fn sync_wrong_book_from_submissions(&mut self, account_id: &str) -> Result<i64> {
+    pub(super) fn sync_wrong_book_from_submissions(&mut self, account_id: &str) -> Result<i64> {
         let mut tx = self.client.transaction()?;
         let now_row = tx.query_one(
             "SELECT floor(extract(epoch FROM statement_timestamp()))::bigint",
@@ -859,6 +859,13 @@ impl Store {
     // ── B5: Knowledge Tag Mastery Graph ─────────────────────────────────────
 
     pub fn knowledge_mastery(&mut self, actor: &Principal) -> Result<MasteryReport> {
+        self.knowledge_mastery_for_account(actor.id())
+    }
+
+    pub(super) fn knowledge_mastery_for_account(
+        &mut self,
+        account_id: &str,
+    ) -> Result<MasteryReport> {
         let now: i64 = self
             .client
             .query_one(
@@ -895,7 +902,7 @@ impl Store {
              FROM public.codenexus_v2_visible_catalog c
              LEFT JOIN stats st ON st.problem_id = c.problem_id
              LEFT JOIN legacy lg ON lg.problem_id = c.problem_id",
-            &[&actor.id()],
+            &[&account_id],
         )?;
 
         #[derive(Default)]

@@ -241,7 +241,7 @@ fn tokenize_c_family_structure(src: &str) -> Vec<String> {
     tokens
 }
 
-fn compare_token_shingles(
+pub(super) fn compare_token_shingles(
     left_src: &str,
     right_src: &str,
 ) -> Option<(SimilarityStatus, f64, usize)> {

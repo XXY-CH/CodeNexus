@@ -41,7 +41,7 @@ const AI_RATE_WINDOW: Duration = Duration::from_secs(60);
 const AI_RATE_LIMIT_PER_USER: usize = 8;
 const AI_RATE_MAX_ACCOUNTS: usize = 4096;
 
-fn allow_ai_user_request(account_id: &str) -> bool {
+pub(super) fn allow_ai_user_request(account_id: &str) -> bool {
     static BUCKETS: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
     let map = BUCKETS.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();

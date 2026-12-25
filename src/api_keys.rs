@@ -274,6 +274,7 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
             || path.ends_with("/draft")
             || path.ends_with("/draft/judge")
             || path.ends_with("/reference-solutions")
+            || path.ends_with("/variants")
         {
             return ApiRoutePolicy::Require(ApiScope::ProblemsDraft);
         }
@@ -300,6 +301,7 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
         if path == "/v2/contests"
             || path.ends_with("/unfreeze")
             || path.ends_with("/rejudge")
+            || path.ends_with("/review-kit")
             || path.ends_with("/reply")
             || (path.contains("/appeals/") && path.ends_with("/resolve"))
         {
@@ -487,6 +489,38 @@ mod tests {
         assert_eq!(
             required_scope_for_route("POST", "/v2/contests/c1/appeals/1/resolve"),
             ApiRoutePolicy::Require(ApiScope::ContestsManage)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/classes/c1/assignments/a1/error-clusters"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/classes/c1/assignments/a1/review-kit"),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/contests/c1/problems/p1/error-clusters"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/problems/p1/review-kit"),
+            ApiRoutePolicy::Require(ApiScope::ContestsManage)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/me/recommendations"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/problems/P1001/variants"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/teacher/problems/P1001/variants"),
+            ApiRoutePolicy::Require(ApiScope::ProblemsDraft)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/users/alice/growth-portfolio"),
+            ApiRoutePolicy::Require(ApiScope::Read)
         );
         assert_eq!(
             required_scope_for_route("POST", "/v2/ops/submissions/s1/rejudge"),

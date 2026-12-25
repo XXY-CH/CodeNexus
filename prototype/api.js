@@ -1825,6 +1825,79 @@ export function resolveContestAppeal(contestId, appealId, { decision, ruling_not
   });
 }
 
+// ============================================================================
+// Phase E: Error Clustering (E2), Review Kit (E1), Recommendations (E3),
+// Same-Topic Variants (E4), and Long-Term Growth Portfolio (E5)
+// ============================================================================
+
+export function getAssignmentErrorClusters(classId, assignmentId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/error-clusters`, {
+    signal: opts.signal,
+  });
+}
+
+export function generateAssignmentReviewKit(classId, assignmentId, { use_ai = false } = {}, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/review-kit`, {
+    method: "POST",
+    json: { use_ai: Boolean(use_ai) },
+    timeoutMs: opts.timeoutMs ?? (use_ai ? 35000 : undefined),
+    signal: opts.signal,
+  });
+}
+
+export function getContestErrorClusters(contestId, problemId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/problems/${seg(problemId)}/error-clusters`, {
+    signal: opts.signal,
+  });
+}
+
+export function generateContestReviewKit(contestId, problemId, { use_ai = false } = {}, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/problems/${seg(problemId)}/review-kit`, {
+    method: "POST",
+    json: { use_ai: Boolean(use_ai) },
+    timeoutMs: opts.timeoutMs ?? (use_ai ? 35000 : undefined),
+    signal: opts.signal,
+  });
+}
+
+export function getMyRecommendations(params = {}, opts = {}) {
+  return api(withQuery("/v2/me/recommendations", { limit: params.limit }), {
+    signal: opts.signal,
+  });
+}
+
+export function getProblemVariants(problemId, params = {}, opts = {}) {
+  return api(withQuery(`/v2/problems/${seg(problemId)}/variants`, { limit: params.limit }), {
+    signal: opts.signal,
+  });
+}
+
+export function generateTeacherProblemVariants(
+  problemId,
+  { count = 1, target_difficulty, generate_ai_draft = false, save_as_draft = true, extra_requirements } = {},
+  opts = {},
+) {
+  const body = {
+    count,
+    generate_ai_draft: Boolean(generate_ai_draft),
+    save_as_draft: Boolean(save_as_draft),
+  };
+  if (target_difficulty) body.target_difficulty = target_difficulty;
+  if (extra_requirements) body.extra_requirements = extra_requirements;
+  return api(`/v2/teacher/problems/${seg(problemId)}/variants`, {
+    method: "POST",
+    json: body,
+    timeoutMs: opts.timeoutMs ?? (generate_ai_draft ? Math.max(45000, Number(count || 1) * 35000) : undefined),
+    signal: opts.signal,
+  });
+}
+
+export function getUserGrowthPortfolio(userId, opts = {}) {
+  return api(`/v2/users/${seg(userId)}/growth-portfolio`, {
+    signal: opts.signal,
+  });
+}
+
 export function listContestClarifications(contestId, opts = {}) {
   return api(`/v2/contests/${seg(contestId)}/clarifications`, { signal: opts.signal });
 }

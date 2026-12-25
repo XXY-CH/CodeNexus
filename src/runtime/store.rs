@@ -52,6 +52,15 @@ mod discovery;
 pub use discovery::{CatalogFilter, PracticeProgress};
 mod enqueue_batch;
 mod history;
+mod intelligence;
+pub use intelligence::{
+    compute_error_clusters, normalize_compiler_signature, render_deterministic_review_kit_markdown,
+    ClassroomGrowthSummary, ErrorCluster, ErrorClusterReport, ErrorClusterSnapshotSet,
+    ErrorClusterSummary, FailingStudentSnapshot, GrowthPortfolio, IntelligenceError,
+    LanguageUsageItem, MasteryPortfolioSummary, MonthlyGrowthPoint, PortfolioMetrics,
+    PortfolioProfile, ProblemRecommendation, ProblemVariantItem, ProblemVariantsResponse,
+    RecommendationsResponse, ReviewKitResponse, SourceProblemContext,
+};
 mod judge_details;
 pub use judge_details::{CaseState, JudgeAttemptDetails, JudgeCaseRecord, JudgeGroupRecord};
 mod legacy_history;

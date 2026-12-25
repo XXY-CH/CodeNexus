@@ -801,6 +801,46 @@ export function renderProblemsView(state, ctx) {
 
     ${renderOfflineBanner(state) || renderApiBanner(state.live.problemsError || state.live.globalError)}
 
+    ${
+      viewer.canSubmit && state.live.recommendations && (state.live.recommendations.recommendations || []).length > 0
+        ? `
+      <section class="tray" style="margin-bottom: var(--space-md);" aria-label="为你推荐（基于知识漏洞与错题）">
+        <div class="tray__head">
+          <div>
+            <h2 class="tray__title">为你推荐（基于知识漏洞与错题）</h2>
+            <p class="page-head__sub">舒适区：${escapeHtml((DIFFICULTIES[state.live.recommendations.comfort_difficulty] || DIFFICULTIES.basic).label)} → 推荐进阶：${escapeHtml((DIFFICULTIES[state.live.recommendations.stretch_difficulty] || DIFFICULTIES.intermediate).label)}</p>
+          </div>
+          <button class="btn btn--quiet btn--sm" type="button" data-action="refresh-recommendations">刷新推荐</button>
+        </div>
+        <div class="tray__card">
+          <div class="rec-grid">
+            ${state.live.recommendations.recommendations
+              .map(
+                (r) => `
+              <article class="rec-card">
+                <div class="rec-card__head">
+                  <button class="problem-link" type="button" data-open-problem="${escapeHtml(r.problem_id)}" data-context="public">
+                    <span class="cell-code">${escapeHtml(r.problem_id)}</span>
+                  </button>
+                  ${renderDifficultyBadge(r.difficulty)}
+                </div>
+                <strong style="font-size: var(--text-sm);">${escapeHtml(r.title)}</strong>
+                <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center;">
+                  <span class="inline-code-pill">${escapeHtml(r.target_tag)} · 掌握度 ${r.target_tag_score}%</span>
+                  ${r.in_wrong_book ? `<span class="rule-badge verdict--partial">错题本关联</span>` : ""}
+                </div>
+                <div class="rec-card__reason">${escapeHtml(r.reason)}</div>
+              </article>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
+      </section>
+    `
+        : ""
+    }
+
     <div class="diff-strip" role="group" aria-label="按难度筛选">
       <button class="diff-chip" type="button" data-diff-chip="all" aria-pressed="${state.difficulty === "all"}">
         <span class="diff-chip__bar" aria-hidden="true"></span>
@@ -1094,6 +1134,51 @@ export function renderIdeLeftPaneInner(state, vm) {
                   .join("")
           }
         </div>
+
+        ${
+          state.ideContext === "public" && viewer.canSubmit && problem
+            ? (() => {
+                const pv = state.live.problemVariants && state.live.problemVariants.source_problem_id === problem.id
+                  ? state.live.problemVariants
+                  : null;
+                return `
+              <div class="statement-section" aria-label="举一反三 · 同知识点变式训练">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: var(--space-xs);">
+                  <h2 style="margin: 0;">举一反三 · 同知识点变式训练</h2>
+                  <button class="btn btn--quiet btn--sm" type="button" data-action="load-problem-variants" data-problem-id="${escapeHtml(problem.id)}" ${state.live.problemVariantsBusy ? "disabled" : ""}>${state.live.problemVariantsBusy ? "加载中…" : "查看同知识点变式"}</button>
+                </div>
+                ${state.live.problemVariantsError ? renderApiBanner(state.live.problemVariantsError, "error") : ""}
+                ${
+                  pv
+                    ? (pv.variants || []).length === 0
+                      ? `<p class="page-head__sub">暂无同知识点变式题。</p>`
+                      : `
+                    <div class="rec-grid">
+                      ${pv.variants
+                        .map(
+                          (v) => `
+                        <article class="rec-card">
+                          <div class="rec-card__head">
+                            <button class="problem-link" type="button" data-open-problem="${escapeHtml(v.problem_id)}" data-context="public">
+                              <span class="cell-code">${escapeHtml(v.problem_id)}</span>
+                            </button>
+                            ${renderDifficultyBadge(v.difficulty)}
+                          </div>
+                          <strong style="font-size: var(--text-sm);">${escapeHtml(v.title)}${v.solved ? " ✓" : ""}</strong>
+                          <div class="rec-card__reason">${escapeHtml(v.reason)}</div>
+                        </article>
+                      `
+                        )
+                        .join("")}
+                    </div>
+                  `
+                    : `<p class="page-head__sub">点击「查看同知识点变式」获取同专题与邻近难度的强化练习题。</p>`
+                }
+              </div>
+            `;
+              })()
+            : ""
+        }
       `
           : activeTab === "discussions" && allowDiscussions
           ? `
@@ -2293,6 +2378,192 @@ export function renderAuthView(state) {
   `;
 }
 
+function renderGrowthPortfolioHtml(portfolio, loading, error = null) {
+  if (loading && !portfolio) {
+    return `<section class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></section>`;
+  }
+  if (!portfolio) {
+    if (error) {
+      return `${renderApiBanner(error, "error")}${renderStatePanel({ title: "编程能力长期成长档案", description: "加载成长档案失败，请稍后重试。" })}`;
+    }
+    return renderStatePanel({ title: "编程能力长期成长档案", description: "正在加载成长档案…" });
+  }
+  const prof = portfolio.profile || {};
+  const m = portfolio.metrics || {};
+  const trend = portfolio.monthly_trend || [];
+  const langs = portfolio.languages || [];
+  const mastery = portfolio.mastery || {};
+  const cls = portfolio.classroom || null;
+  const maxSolved = Math.max(1, ...trend.map((p) => Number(p.newly_solved) || 0));
+  const eloPoints = trend.filter((p) => p.contest_rating_end != null);
+  const minElo = eloPoints.length ? Math.min(...eloPoints.map((p) => p.contest_rating_end)) - 50 : 1200;
+  const maxElo = eloPoints.length ? Math.max(...eloPoints.map((p) => p.contest_rating_end)) + 50 : 1800;
+  const eloSpan = Math.max(100, maxElo - minElo);
+
+  const svgW = Math.max(360, trend.length * 56 + 40);
+  const svgH = 180;
+  const padL = 24;
+  const padB = 28;
+  const plotH = svgH - padB - 20;
+  const barStep = trend.length > 0 ? (svgW - padL * 2) / trend.length : 40;
+  const barW = Math.max(12, Math.min(28, barStep * 0.52));
+
+  const barsSvg = trend
+    .map((pt, idx) => {
+      const cx = padL + idx * barStep + barStep / 2;
+      const h = Math.round(((Number(pt.newly_solved) || 0) / maxSolved) * plotH);
+      const y = 20 + plotH - h;
+      return `
+        <g>
+          <rect x="${(cx - barW / 2).toFixed(1)}" y="${y}" width="${barW.toFixed(1)}" height="${Math.max(2, h)}" rx="4" fill="var(--color-accent)" opacity="0.72"></rect>
+          <text x="${cx.toFixed(1)}" y="${y - 4}" text-anchor="middle" font-size="10" fill="var(--color-ink-2)">${pt.newly_solved || 0}</text>
+          <text x="${cx.toFixed(1)}" y="${svgH - 8}" text-anchor="middle" font-size="10" fill="var(--color-muted)">${escapeHtml(String(pt.month || "").slice(2))}</text>
+        </g>
+      `;
+    })
+    .join("");
+
+  const eloLinePts = trend
+    .map((pt, idx) => {
+      if (pt.contest_rating_end == null) return null;
+      const cx = padL + idx * barStep + barStep / 2;
+      const y = 20 + plotH - ((pt.contest_rating_end - minElo) / eloSpan) * plotH;
+      return `${cx.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .filter(Boolean)
+    .join(" ");
+
+  const maxLangSubs = Math.max(1, ...langs.map((l) => l.submissions || 0));
+
+  return `
+    <div class="clar-stack">
+      <div class="toolbar" style="justify-content: space-between;">
+        <div style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <h2 style="margin: 0;">编程能力长期成长档案</h2>
+          <span class="rule-badge ${portfolio.visibility === "full" ? "verdict--ac" : "verdict--none"}">${portfolio.visibility === "full" ? "完整版（本人/教师可见）" : "脱敏公开版"}</span>
+        </div>
+        <button class="btn btn--sm" type="button" data-action="print-portfolio">打印 / 导出 PDF 档案</button>
+      </div>
+
+      <div class="stat-strip">
+        <div class="stat-cell">
+          <span class="stat-cell__label">练习积分</span>
+          <span class="stat-cell__value">${prof.practice_score ?? 0}</span>
+          <span class="page-head__sub">${escapeHtml(prof.level_name || "")} · ${prof.public_solved ?? 0} AC</span>
+        </div>
+        <div class="stat-cell">
+          <span class="stat-cell__label">比赛 Rating</span>
+          <span class="stat-cell__value">${prof.contest_rating != null ? prof.contest_rating : "—"}</span>
+          <span class="page-head__sub">${prof.contest_tier ? escapeHtml(prof.contest_tier) : "未定级"} · ${prof.contests_rated ?? 0} 场</span>
+        </div>
+        <div class="stat-cell">
+          <span class="stat-cell__label">首次通过率 (First-Try AC)</span>
+          <span class="stat-cell__value">${((m.first_try_ac_rate_bp || 0) / 100).toFixed(1)}%</span>
+          <span class="page-head__sub">${m.first_try_solved_count ?? 0} / ${m.solved_with_attempts_count ?? 0} 题</span>
+        </div>
+        <div class="stat-cell">
+          <span class="stat-cell__label">近 180 天活跃天数</span>
+          <span class="stat-cell__value">${m.active_days_180 ?? 0}</span>
+          <span class="page-head__sub">错题已掌握 ${m.wrong_book_mastered ?? 0}</span>
+        </div>
+      </div>
+
+      <section class="tray">
+        <div class="tray__head"><h3 class="tray__title">月度刷题与 Elo 趋势</h3></div>
+        <div class="tray__card">
+          <div class="portfolio-chart-wrap">
+            <svg class="portfolio-chart" viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="月度刷题与 Elo 趋势">
+              ${barsSvg}
+              ${eloLinePts ? `<polyline fill="none" stroke="#16a34a" stroke-width="2.2" points="${eloLinePts}"></polyline>` : ""}
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <div class="profile-band">
+        <section class="tray">
+          <div class="tray__head"><h3 class="tray__title">常用编程语言分布</h3></div>
+          <div class="tray__card">
+            ${
+              langs.length === 0
+                ? `<p class="page-head__sub">暂无公开提交记录。</p>`
+                : `
+              <div class="diff-bars">
+                ${langs
+                  .map(
+                    (l) => `
+                  <div class="diff-bar-row">
+                    <span class="inline-code-pill">${escapeHtml(formatLangLabel(l.language))}</span>
+                    <div class="diff-bar-row__track">
+                      <div class="diff-bar-row__fill" style="width: ${Math.round((l.submissions / maxLangSubs) * 100)}%; background: var(--color-accent);"></div>
+                    </div>
+                    <span class="num cell-code diff-bar-row__val">${l.accepted} AC / ${l.submissions}</span>
+                  </div>
+                `
+                  )
+                  .join("")}
+              </div>
+            `
+            }
+          </div>
+        </section>
+
+        <section class="tray">
+          <div class="tray__head"><h3 class="tray__title">优势知识点 / 重点攻坚知识点</h3></div>
+          <div class="tray__card">
+            <div style="display: flex; flex-direction: column; gap: 10px;">
+              <div>
+                <div class="page-head__sub" style="margin-bottom: 4px;">优势知识点</div>
+                <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+                  ${(mastery.strongest_tags || []).length === 0 ? `<span class="page-head__sub">—</span>` : (mastery.strongest_tags || []).map((t) => `<span class="rule-badge verdict--ac">${escapeHtml(t.tag)} ${t.score}%</span>`).join("")}
+                </div>
+              </div>
+              <div>
+                <div class="page-head__sub" style="margin-bottom: 4px;">重点攻坚知识点</div>
+                <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+                  ${(mastery.focus_tags || []).length === 0 ? `<span class="page-head__sub">—</span>` : (mastery.focus_tags || []).map((t) => `<span class="rule-badge verdict--partial">${escapeHtml(t.tag)} ${t.score}%</span>`).join("")}
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      ${
+        cls
+          ? `
+        <section class="tray">
+          <div class="tray__head"><h3 class="tray__title">课堂作业与订正闭环</h3></div>
+          <div class="tray__card">
+            <div class="stat-strip">
+              <div class="stat-cell">
+                <span class="stat-cell__label">按时提交率</span>
+                <span class="stat-cell__value">${((cls.on_time_rate_bp || 0) / 100).toFixed(1)}%</span>
+                <span class="page-head__sub">${cls.on_time_assignments} / ${cls.total_assignments}</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-cell__label">作业均分</span>
+                <span class="stat-cell__value">${((cls.avg_score_bp || 0) / 100).toFixed(1)}</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-cell__label">订正闭环率</span>
+                <span class="stat-cell__value">${((cls.revision_closure_rate_bp || 0) / 100).toFixed(1)}%</span>
+                <span class="page-head__sub">${cls.revisions_approved} / ${cls.revisions_requested}</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-cell__label">收到教师批注</span>
+                <span class="stat-cell__value">${cls.annotations_received ?? 0}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      `
+          : ""
+      }
+    </div>
+  `;
+}
+
 // ─── View 10: Learner Profile ────────────────────────────────────────────
 export function renderProfileView(state, ctx) {
   const viewer = ctx.getViewer();
@@ -2359,6 +2630,7 @@ export function renderProfileView(state, ctx) {
 
     <div class="tablist" role="tablist" aria-label="个人主页视图">
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "overview"}" data-profile-tab="overview">概览与收藏</button>
+      <button class="tab" type="button" role="tab" aria-selected="${pTab === "portfolio"}" data-profile-tab="portfolio">成长档案</button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "wrong-book"}" data-profile-tab="wrong-book">错题本${(state.live.wrongBook?.due_count || 0) > 0 ? `<span class="tab__count">${state.live.wrongBook.due_count}</span>` : ""}</button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "templates"}" data-profile-tab="templates">代码模板 <span class="tab__count">${(state.live.codeTemplates || []).length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "lists"}" data-profile-tab="lists">我的题单 <span class="tab__count">${lists.length}</span></button>
@@ -2368,7 +2640,15 @@ export function renderProfileView(state, ctx) {
     </div>
 
     ${
-      pTab === "wrong-book"
+      pTab === "portfolio"
+        ? renderGrowthPortfolioHtml(
+            state.live.growthPortfolio && state.live.growthPortfolio.profile?.account_id === viewer.handle
+              ? state.live.growthPortfolio
+              : null,
+            state.live.growthPortfolioLoading,
+            state.live.growthPortfolioError
+          )
+        : pTab === "wrong-book"
         ? renderWrongBookTabHtml(state)
         : pTab === "templates"
         ? renderTemplatesTabHtml(state)
@@ -3147,6 +3427,12 @@ export function renderPublicUserView(state, ctx) {
         </div>
       </div>
     </section>
+
+    ${
+      viewer.canSubmit && state.live.growthPortfolio && state.live.growthPortfolio.profile?.account_id === user.user_id
+        ? `<section style="margin-bottom: var(--space-md);">${renderGrowthPortfolioHtml(state.live.growthPortfolio, state.live.growthPortfolioLoading)}</section>`
+        : ""
+    }
 
     <section aria-label="近期公开提交">
       <h2 style="margin-bottom: var(--space-sm);">近期公开提交 (${subs.length})</h2>

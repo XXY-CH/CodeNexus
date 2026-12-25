@@ -1,6 +1,7 @@
 // Contests, Classroom, Authoring, Ops & Inspector Views (100% Real Backend Data)
 import * as API from "./api.js";
 import { computeReplaySnapshot, formatReplayClock } from "./contest-replay.js";
+import { renderMarkdownCached } from "./markdown.js";
 import {
   DIFFICULTIES,
   ICONS,
@@ -1720,6 +1721,86 @@ export function renderCreateProblemView(state, ctx) {
               </tbody>
             </table>
           </div>
+
+          ${
+            selectedPid
+              ? (() => {
+                  const tv = state.live.teacherVariants && state.live.teacherVariants.source_problem_id === selectedPid
+                    ? state.live.teacherVariants
+                    : null;
+                  return `
+                <section class="tray" style="margin-top: var(--space-md);" aria-label="同知识点变式生成">
+                  <div class="tray__head">
+                    <div>
+                      <h2 class="tray__title">同知识点变式生成</h2>
+                      <p class="page-head__sub">基于原题匹配题库同知识点变式，配置 AI 时可一键生成未发布变式草稿供审核。</p>
+                    </div>
+                    <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+                      <button class="btn btn--sm" type="button" data-action="teacher-variants-catalog" data-problem-id="${escapeHtml(selectedPid)}" ${state.live.teacherVariantsBusy ? "disabled" : ""}>检索变式题</button>
+                      <button class="btn btn--primary btn--sm" type="button" data-action="teacher-variants-ai" data-problem-id="${escapeHtml(selectedPid)}" ${state.live.teacherVariantsBusy ? "disabled" : ""}>${state.live.teacherVariantsBusy ? "生成中…" : "AI 生成变式草稿"}</button>
+                    </div>
+                  </div>
+                  <div class="tray__card">
+                    ${state.live.teacherVariantsError ? renderApiBanner(state.live.teacherVariantsError, "error") : ""}
+                    ${state.live.teacherVariantsNotice ? renderApiBanner(state.live.teacherVariantsNotice, "ok") : ""}
+                    ${
+                      tv
+                        ? `
+                      ${
+                        (tv.generated_drafts || []).length > 0
+                          ? `
+                        <div class="clar-stack" style="margin-bottom: var(--space-sm);">
+                          ${tv.generated_drafts
+                            .map(
+                              (gd) => `
+                            <article class="clar-card clar-card--ann">
+                              <div class="clar-card__head">
+                                <div>
+                                  <span class="rule-badge verdict--ac">${gd.saved_to_drafts ? "已保存草稿" : "草稿预览"}</span>
+                                  <code class="inline-code-pill">${escapeHtml(gd.problem_id)}</code>
+                                  <strong>${escapeHtml(gd.draft?.title || gd.problem_id)}</strong>
+                                </div>
+                                ${gd.saved_to_drafts ? `<button class="btn btn--sm" type="button" data-load-author-rev="v1" data-author-pid="${escapeHtml(gd.problem_id)}" data-is-published="0">载入</button>` : ""}
+                              </div>
+                            </article>
+                          `
+                            )
+                            .join("")}
+                        </div>
+                      `
+                          : ""
+                      }
+                      ${
+                        (tv.catalog_variants || []).length === 0
+                          ? `<p class="page-head__sub">暂无同知识点变式题。</p>`
+                          : `
+                        <div class="rec-grid">
+                          ${tv.catalog_variants
+                            .map(
+                              (v) => `
+                            <article class="rec-card">
+                              <div class="rec-card__head">
+                                <span class="cell-code">${escapeHtml(v.problem_id)}</span>
+                                ${renderDifficultyBadge(v.difficulty)}
+                              </div>
+                              <strong>${escapeHtml(v.title)}</strong>
+                              <div class="rec-card__reason">${escapeHtml(v.reason)}</div>
+                            </article>
+                          `
+                            )
+                            .join("")}
+                        </div>
+                      `
+                      }
+                    `
+                        : `<p class="page-head__sub">点击「检索变式题」查看同专题题库变式，或点击「AI 生成变式草稿」直接起草新题。</p>`
+                    }
+                  </div>
+                </section>
+              `;
+                })()
+              : ""
+          }
         </section>
       </div>
     `
@@ -2943,7 +3024,86 @@ export function renderClassroomView(state, ctx) {
         const plagPid = activeItem.kind === "homework"
           ? (activeItem.problems?.[qIdx]?.problem_id || plagAssignId)
           : activeItem.problemId;
-        return renderPlagiarismPanelHtml(state, {
+        const ecReport = state.live.errorClusters && state.live.errorClusters._key === `${cls.class_id}:${plagAssignId}`
+          ? state.live.errorClusters
+          : null;
+        const rkData = state.live.reviewKit && state.live.reviewKit._key === `${cls.class_id}:${plagAssignId}`
+          ? state.live.reviewKit
+          : null;
+        const aiReady = Boolean(state.live.aiStatus?.configured);
+        const reviewKitSection = `
+          <section class="tray" style="margin-top: var(--space-md);" aria-label="错误聚类与自动讲评教案">
+            <div class="tray__head">
+              <div>
+                <h2 class="tray__title">错误聚类与自动讲评教案</h2>
+                <p class="page-head__sub">按首个失败测试点、判定类型、规范化编译签名与 AST 结构相似度自动聚类学生高频错因，一键生成结构化 Markdown 讲评教案。</p>
+              </div>
+              <div style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                ${
+                  aiReady
+                    ? `<label class="check-row" style="font-size: var(--text-xs);"><input id="rk-use-ai" type="checkbox" ${state.reviewKitUseAi ? "checked" : ""}><span>AI 润色讲评要点</span></label>`
+                    : ""
+                }
+                <button class="btn btn--sm" type="button" data-action="load-error-clusters" data-class-id="${escapeHtml(cls.class_id)}" data-assignment-id="${escapeHtml(plagAssignId)}" ${state.live.errorClustersBusy ? "disabled" : ""}>${state.live.errorClustersBusy ? "分析中…" : "分析高频错因"}</button>
+                <button class="btn btn--primary btn--sm" type="button" data-action="generate-review-kit" data-class-id="${escapeHtml(cls.class_id)}" data-assignment-id="${escapeHtml(plagAssignId)}" ${state.live.reviewKitBusy ? "disabled" : ""}>${state.live.reviewKitBusy ? "生成教案中…" : "生成讲评教案"}</button>
+              </div>
+            </div>
+            <div class="tray__card">
+              ${state.live.errorClustersError ? renderApiBanner(state.live.errorClustersError, "error") : ""}
+              ${state.live.reviewKitNotice ? renderApiBanner(state.live.reviewKitNotice, "ok") : ""}
+              ${
+                ecReport && (ecReport.clusters || []).length > 0
+                  ? `
+                <div class="clar-stack">
+                  ${ecReport.clusters
+                    .map(
+                      (cl) => `
+                    <article class="clar-card">
+                      <div class="clar-card__head">
+                        <div style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+                          <span class="rule-badge verdict--wa">${escapeHtml(cl.cluster_id)}</span>
+                          <strong>${escapeHtml(cl.label)}</strong>
+                          <span class="inline-code-pill">共 ${cl.student_count} 人 · 占 ${(cl.student_ratio_bp / 100).toFixed(1)}%</span>
+                          <span class="inline-code-pill">${escapeHtml(formatLangLabel(cl.language))}</span>
+                        </div>
+                      </div>
+                      <div class="page-head__sub">${escapeHtml(cl.diagnosis_hint)}</div>
+                      ${
+                        cl.anonymized_excerpt
+                          ? `<details><summary class="page-head__sub" style="cursor: pointer;">脱敏典型片段</summary><pre class="hack-code-pre">${escapeHtml(cl.anonymized_excerpt)}</pre></details>`
+                          : ""
+                      }
+                    </article>
+                  `
+                    )
+                    .join("")}
+                </div>
+              `
+                  : `<p class="page-head__sub">暂无高频错误聚类（当前无未通过提交或尚未分析）。</p>`
+              }
+              ${
+                rkData
+                  ? `
+                <div style="margin-top: var(--space-md);">
+                  <div class="toolbar" style="justify-content: space-between; margin-bottom: var(--space-xs);">
+                    <span class="rule-badge ${rkData.ai_enhanced ? "verdict--ac" : "verdict--none"}">${rkData.ai_enhanced ? `AI 增强 (${escapeHtml(rkData.ai_model || "")})` : "确定性模板生成"}</span>
+                    <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+                      <button class="btn btn--sm" type="button" data-action="copy-review-kit">复制 Markdown</button>
+                      <button class="btn btn--sm" type="button" data-action="download-review-kit">下载 .md</button>
+                      <button class="btn btn--sm" type="button" data-action="print-review-kit">打印教案</button>
+                    </div>
+                  </div>
+                  <div class="review-kit-doc statement-body">
+                    ${renderMarkdownCached(rkData.markdown || "")}
+                  </div>
+                </div>
+              `
+                  : ""
+              }
+            </div>
+          </section>
+        `;
+        return reviewKitSection + renderPlagiarismPanelHtml(state, {
           scopeKind: "assignment",
           classId: cls.class_id,
           assignmentId: plagAssignId,

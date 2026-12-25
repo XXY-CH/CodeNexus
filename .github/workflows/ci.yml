@@ -129,3 +129,6 @@ jobs:
 
       - name: Run verify_phase_d (Phase D Advanced Contests D1-D5)
         run: python3 scripts/verify_phase_d.py
+
+      - name: Run verify_phase_e (Phase E Intelligent Teaching & Growth E1-E5)
+        run: python3 scripts/verify_phase_e.py

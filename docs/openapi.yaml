@@ -1547,6 +1547,189 @@ paths:
         '403': { $ref: '#/components/responses/GatewayForbidden' }
         '404': { $ref: '#/components/responses/GatewayNotFound' }
         '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}/error-clusters:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
+    get:
+      operationId: getAssignmentErrorClusters
+      description: Deterministically clusters failing student submissions by verdict, first failing case, normalized compiler signature, and AST/structural similarity (E2).
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Error cluster report.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorClusterReport' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/classes/{class}/assignments/{assignment}/review-kit:
+    parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
+    post:
+      operationId: generateAssignmentReviewKit
+      description: Generates a structured Markdown classroom review lesson kit from E2 error clusters, pass rates, and reference solution, with optional AI polish (E1).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                use_ai: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Structured Markdown review kit.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewKitResponse' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/problems/{problem_id}/error-clusters:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }, { $ref: '#/components/parameters/ContestProblemId' }]
+    get:
+      operationId: getContestErrorClusters
+      description: Deterministically clusters failing contest submissions for a problem as the organizer (E2).
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Error cluster report.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorClusterReport' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/problems/{problem_id}/review-kit:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }, { $ref: '#/components/parameters/ContestProblemId' }]
+    post:
+      operationId: generateContestReviewKit
+      description: Generates a structured Markdown contest review kit for a problem as the organizer (E1).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                use_ai: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Structured Markdown review kit.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewKitResponse' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/me/recommendations:
+    get:
+      operationId: getMyRecommendations
+      description: Recommends Top-K unsolved public problems targeting the caller's weakest knowledge tags, wrong book, and +1 stretch difficulty (E3).
+      security: *requiredAuth
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 20, default: 5 }
+      responses:
+        '200':
+          description: Personalized problem recommendations.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecommendationsResponse' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/problems/{problem_id}/variants:
+    parameters: [{ $ref: '#/components/parameters/ContestProblemId' }]
+    get:
+      operationId: getProblemVariants
+      description: Finds deterministic same-topic, adjacent-difficulty variant problems in the public catalog (E4).
+      security: *requiredAuth
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 12, default: 5 }
+      responses:
+        '200':
+          description: Same-topic variant drills.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemVariantsResponse' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/teacher/problems/{problem_id}/variants:
+    parameters: [{ $ref: '#/components/parameters/ContestProblemId' }]
+    post:
+      operationId: generateTeacherProblemVariants
+      description: Matches deterministic catalog variants and optionally generates 1-3 AI problem variant drafts saved for teacher review (E4).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                count: { type: integer, minimum: 1, maximum: 3, default: 1 }
+                target_difficulty: { type: string }
+                generate_ai_draft: { type: boolean, default: false }
+                save_as_draft: { type: boolean, default: true }
+                extra_requirements: { type: [string, 'null'], maxLength: 500 }
+      responses:
+        '200':
+          description: Catalog variants and optional generated drafts.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TeacherVariantsResponse' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/users/{user_id}/growth-portfolio:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 128 }
+    get:
+      operationId: getUserGrowthPortfolio
+      description: Returns a student's long-term programming growth portfolio (full metrics for self/instructor, sanitized public view for others) (E5).
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Long-term growth portfolio.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GrowthPortfolio' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
   /v2/classes/{class}/assignments/{assignment}/analysis:
     parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
     get:
@@ -5867,3 +6050,124 @@ components:
         rejudge_triggered: { type: boolean }
         created_at: { type: integer, format: int64 }
         resolved_at: { type: [integer, 'null'], format: int64 }
+    ErrorClusterSummary:
+      type: object
+      required: [enrolled_count, submitted_count, accepted_count, failing_student_count, total_failing_submissions, pass_rate_bp, avg_score_bp]
+      properties:
+        enrolled_count: { type: integer, minimum: 0 }
+        submitted_count: { type: integer, minimum: 0 }
+        accepted_count: { type: integer, minimum: 0 }
+        failing_student_count: { type: integer, minimum: 0 }
+        total_failing_submissions: { type: integer, minimum: 0 }
+        pass_rate_bp: { type: integer, minimum: 0, maximum: 10000 }
+        avg_score_bp: { type: integer, minimum: 0, maximum: 10000 }
+    ErrorCluster:
+      type: object
+      required: [cluster_id, verdict, language, student_count, student_ratio_bp, ast_similarity_avg, label, diagnosis_hint, anonymized_excerpt, sample_submission_ids]
+      properties:
+        cluster_id: { type: string }
+        verdict: { type: string }
+        language: { type: string }
+        first_failing_case: { type: integer, minimum: 1 }
+        first_failing_group: { type: integer, minimum: 1 }
+        compiler_signature: { type: string }
+        student_count: { type: integer, minimum: 1 }
+        student_ratio_bp: { type: integer, minimum: 0, maximum: 10000 }
+        ast_similarity_avg: { type: number }
+        label: { type: string }
+        diagnosis_hint: { type: string }
+        anonymized_excerpt: { type: string }
+        sample_submission_ids: { type: array, items: { type: string } }
+    ErrorClusterReport:
+      type: object
+      required: [scope_kind, scope_label, problem_id, revision, problem_title, summary, clusters]
+      properties:
+        scope_kind: { type: string, enum: [assignment, contest] }
+        scope_label: { type: string }
+        problem_id: { type: string }
+        revision: { type: string }
+        problem_title: { type: string }
+        summary: { $ref: '#/components/schemas/ErrorClusterSummary' }
+        clusters: { type: array, items: { $ref: '#/components/schemas/ErrorCluster' } }
+    ReviewKitResponse:
+      type: object
+      required: [scope_kind, scope_label, problem_id, problem_title, generated_at, ai_enhanced, summary, clusters, follow_up_variants, markdown]
+      properties:
+        scope_kind: { type: string }
+        scope_label: { type: string }
+        problem_id: { type: string }
+        problem_title: { type: string }
+        generated_at: { type: integer, format: int64 }
+        ai_enhanced: { type: boolean }
+        ai_model: { type: string }
+        summary: { $ref: '#/components/schemas/ErrorClusterSummary' }
+        clusters: { type: array, items: { $ref: '#/components/schemas/ErrorCluster' } }
+        follow_up_variants: { type: array, items: { $ref: '#/components/schemas/ProblemVariantItem' } }
+        markdown: { type: string }
+    ProblemRecommendation:
+      type: object
+      required: [problem_id, title, difficulty, tags, pass_rate_bp, target_tag, target_tag_score, in_wrong_book, priority_score, reason]
+      properties:
+        problem_id: { type: string }
+        title: { type: string }
+        difficulty: { type: string }
+        tags: { type: array, items: { type: string } }
+        pass_rate_bp: { type: integer, minimum: 0, maximum: 10000 }
+        target_tag: { type: string }
+        target_tag_score: { type: integer, minimum: 0, maximum: 100 }
+        in_wrong_book: { type: boolean }
+        priority_score: { type: integer, minimum: 0, maximum: 100 }
+        reason: { type: string }
+    RecommendationsResponse:
+      type: object
+      required: [comfort_difficulty, stretch_difficulty, weak_tags, recommendations]
+      properties:
+        comfort_difficulty: { type: string }
+        stretch_difficulty: { type: string }
+        weak_tags: { type: array, items: { type: string } }
+        recommendations: { type: array, items: { $ref: '#/components/schemas/ProblemRecommendation' } }
+    ProblemVariantItem:
+      type: object
+      required: [problem_id, title, difficulty, tags, shared_tags, difficulty_delta, solved, reason]
+      properties:
+        problem_id: { type: string }
+        title: { type: string }
+        difficulty: { type: string }
+        tags: { type: array, items: { type: string } }
+        shared_tags: { type: array, items: { type: string } }
+        difficulty_delta: { type: integer }
+        solved: { type: boolean }
+        reason: { type: string }
+    ProblemVariantsResponse:
+      type: object
+      required: [source_problem_id, source_title, source_difficulty, source_tags, variants]
+      properties:
+        source_problem_id: { type: string }
+        source_title: { type: string }
+        source_difficulty: { type: string }
+        source_tags: { type: array, items: { type: string } }
+        variants: { type: array, items: { $ref: '#/components/schemas/ProblemVariantItem' } }
+    TeacherVariantsResponse:
+      type: object
+      required: [source_problem_id, source_title, source_difficulty, source_tags, catalog_variants, ai_status, generated_drafts]
+      properties:
+        source_problem_id: { type: string }
+        source_title: { type: string }
+        source_difficulty: { type: string }
+        source_tags: { type: array, items: { type: string } }
+        catalog_variants: { type: array, items: { $ref: '#/components/schemas/ProblemVariantItem' } }
+        ai_status: { type: string }
+        ai_model: { type: [string, 'null'] }
+        generated_drafts: { type: array, items: { type: object } }
+    GrowthPortfolio:
+      type: object
+      required: [visibility, generated_at, profile, metrics, languages, monthly_trend, mastery]
+      properties:
+        visibility: { type: string, enum: [full, public] }
+        generated_at: { type: integer, format: int64 }
+        profile: { type: object }
+        metrics: { type: object }
+        languages: { type: array, items: { type: object } }
+        monthly_trend: { type: array, items: { type: object } }
+        mastery: { type: object }
+        classroom: { type: object }
