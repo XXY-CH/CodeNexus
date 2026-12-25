@@ -1,6 +1,7 @@
 // Public & Learner Views (100% Real Backend Data, Concentric Rounded Geometry)
 import * as API from "./api.js";
 import { renderMarkdownCached } from "./markdown.js";
+import { buildSideBySideRows } from "./diff.js";
 import {
   DIFFICULTIES,
   DIFF_ORDER,
@@ -24,6 +25,383 @@ import {
   renderContestTier,
   renderStatePanel,
 } from "./data.js";
+
+function renderSubmissionDiffSectionHtml(state, subs, scopeTag) {
+  if (!Array.isArray(subs) || subs.length < 2) return "";
+  const sd = state.subDiff || {};
+  const isScope = sd.scope === scopeTag;
+  const defaultLeft = subs[1]?.id || "";
+  const defaultRight = subs[0]?.id || "";
+  const leftId = (isScope && sd.leftId && subs.some((s) => s.id === sd.leftId)) ? sd.leftId : defaultLeft;
+  const rightId = (isScope && sd.rightId && subs.some((s) => s.id === sd.rightId)) ? sd.rightId : defaultRight;
+  const mode = sd.mode === "split" ? "split" : "unified";
+  const result = isScope ? sd.result : null;
+
+  const formatSubOpt = (s) => {
+    const t = String(s.receivedAt || "").slice(5, 16);
+    return `${shortId(s.id, 8, 4)} · ${s.verdict || "—"} · ${t}`;
+  };
+
+  let bodyHtml = "";
+  if (result) {
+    if (result.added === 0 && result.removed === 0) {
+      bodyHtml = `<p class="page-head__sub" style="padding: 12px;">两次提交源码完全一致。</p>`;
+    } else if (mode === "split") {
+      const rows = buildSideBySideRows(result.ops);
+      bodyHtml = `
+        <div class="diff-scroll">
+          <table class="diff-table">
+            <tbody>
+              ${rows
+                .map(({ left, right }) => {
+                  const lCls = left ? (left.type === "del" ? "diff-line--del" : "") : "diff-line--empty";
+                  const rCls = right ? (right.type === "add" ? "diff-line--add" : "") : "diff-line--empty";
+                  return `
+                  <tr>
+                    <td class="diff-ln ${lCls}">${left?.oldLine ?? ""}</td>
+                    <td class="diff-mark ${lCls}">${left ? (left.type === "del" ? "-" : " ") : ""}</td>
+                    <td class="diff-code ${lCls}">${escapeHtml(left ? left.text : "")}</td>
+                    <td class="diff-ln diff-split-sep ${rCls}">${right?.newLine ?? ""}</td>
+                    <td class="diff-mark ${rCls}">${right ? (right.type === "add" ? "+" : " ") : ""}</td>
+                    <td class="diff-code ${rCls}">${escapeHtml(right ? right.text : "")}</td>
+                  </tr>
+                `;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="diff-scroll">
+          <table class="diff-table">
+            <tbody>
+              ${result.ops
+                .map((op) => {
+                  const cls = op.type === "add" ? "diff-line--add" : op.type === "del" ? "diff-line--del" : "";
+                  const mark = op.type === "add" ? "+" : op.type === "del" ? "-" : " ";
+                  return `
+                  <tr class="${cls}">
+                    <td class="diff-ln">${op.oldLine ?? ""}</td>
+                    <td class="diff-ln">${op.newLine ?? ""}</td>
+                    <td class="diff-mark">${mark}</td>
+                    <td class="diff-code">${escapeHtml(op.text)}</td>
+                  </tr>
+                `;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+  }
+
+  return `
+    <div class="diff-toolbar" role="region" aria-label="对比两次提交">
+      <select class="field-select" aria-label="旧版本" data-diff-select="left" data-diff-scope="${scopeTag}">
+        ${subs.map((s) => `<option value="${escapeHtml(s.id)}" ${s.id === leftId ? "selected" : ""}>${escapeHtml(formatSubOpt(s))}</option>`).join("")}
+      </select>
+      <span class="page-head__sub">→</span>
+      <select class="field-select" aria-label="新版本" data-diff-select="right" data-diff-scope="${scopeTag}">
+        ${subs.map((s) => `<option value="${escapeHtml(s.id)}" ${s.id === rightId ? "selected" : ""}>${escapeHtml(formatSubOpt(s))}</option>`).join("")}
+      </select>
+      <button class="btn btn--sm" type="button" data-action="run-sub-diff" data-diff-scope="${scopeTag}" data-default-left="${escapeHtml(leftId)}" data-default-right="${escapeHtml(rightId)}" ${sd.busy ? "disabled" : ""}>${sd.busy ? "对比中…" : "版本对比"}</button>
+    </div>
+    ${isScope && sd.error ? renderApiBanner(sd.error, "error") : ""}
+    ${
+      result
+        ? `
+      <div class="diff-panel">
+        <div class="diff-panel__inner">
+          <div class="diff-panel__head">
+            <div class="learner-cell-meta">
+              <span class="cell-code">${escapeHtml(shortId(sd.leftId, 8, 4))} → ${escapeHtml(shortId(sd.rightId, 8, 4))}</span>
+              <span class="diff-stat-add">+${result.added}</span>
+              <span class="diff-stat-del">-${result.removed}</span>
+            </div>
+            <div class="learner-cell-meta">
+              <button class="btn btn--quiet btn--sm" type="button" data-diff-mode="${mode === "unified" ? "split" : "unified"}">${mode === "unified" ? "并排视图" : "统一视图"}</button>
+              <button class="btn btn--quiet btn--sm" type="button" data-action="close-sub-diff">关闭对比</button>
+            </div>
+          </div>
+          ${bodyHtml}
+        </div>
+      </div>
+    `
+        : ""
+    }
+  `;
+}
+
+function renderKnowledgeMasteryHtml(state) {
+  const report = state.live.mastery;
+  const tags = Array.isArray(report?.tags) ? report.tags : [];
+  const practiced = tags.filter((t) => t.attempted_count > 0);
+  const displayTags = practiced.length > 0 ? practiced : tags.slice(0, 8);
+
+  if (displayTags.length === 0) {
+    return `<p class="page-head__sub">暂无公开题库提交记录，完成几道题后将自动生成能力图谱。</p>`;
+  }
+
+  const levelLabels = {
+    mastered: "精通",
+    proficient: "熟练",
+    developing: "巩固中",
+    weak: "薄弱",
+  };
+
+  // Pure SVG Radar Chart for top 3..8 tags
+  const radarItems = displayTags.slice(0, 8);
+  let radarSvg = "";
+  if (radarItems.length >= 3) {
+    const cx = 130;
+    const cy = 125;
+    const maxR = 84;
+    const n = radarItems.length;
+    const pointAt = (idx, ratio) => {
+      const angle = -Math.PI / 2 + (idx * 2 * Math.PI) / n;
+      return [cx + Math.cos(angle) * maxR * ratio, cy + Math.sin(angle) * maxR * ratio];
+    };
+    const rings = [0.25, 0.5, 0.75, 1.0].map((r) => {
+      const pts = radarItems.map((_, i) => pointAt(i, r).map((v) => v.toFixed(1)).join(",")).join(" ");
+      return `<polygon class="mastery-radar__grid" points="${pts}"/>`;
+    });
+    const axes = radarItems.map((_, i) => {
+      const [x, y] = pointAt(i, 1.0);
+      return `<line class="mastery-radar__axis" x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}"/>`;
+    });
+    const dataPts = radarItems
+      .map((item, i) => pointAt(i, Math.max(0.06, item.score / 100)).map((v) => v.toFixed(1)).join(","))
+      .join(" ");
+    const dots = radarItems.map((item, i) => {
+      const [x, y] = pointAt(i, Math.max(0.06, item.score / 100));
+      return `<circle class="mastery-radar__dot" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3"/>`;
+    });
+    const labels = radarItems.map((item, i) => {
+      const [x, y] = pointAt(i, 1.22);
+      const anchor = Math.abs(x - cx) < 10 ? "middle" : x < cx ? "end" : "start";
+      return `<text class="mastery-radar__label" x="${x.toFixed(1)}" y="${(y + 3).toFixed(1)}" text-anchor="${anchor}">${escapeHtml(item.tag)}</text>`;
+    });
+    radarSvg = `
+      <div class="mastery-radar-box">
+        <svg class="mastery-radar" viewBox="0 0 260 250" role="img" aria-label="知识点掌握度图谱">
+          ${rings.join("")}
+          ${axes.join("")}
+          <polygon class="mastery-radar__area" points="${dataPts}"/>
+          ${dots.join("")}
+          ${labels.join("")}
+        </svg>
+        <div class="learner-cell-meta">
+          <span class="page-head__sub">综合掌握度 <strong class="cell-code">${report?.overall_score ?? 0}%</strong></span>
+          <span class="page-head__sub">· 已掌握标签 <strong class="cell-code">${report?.mastered_tags ?? 0}</strong></span>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="mastery-grid">
+      ${radarSvg || `<div class="mastery-radar-box"><div class="stat-cell__value">${report?.overall_score ?? 0}%</div><div class="page-head__sub">综合掌握度</div></div>`}
+      <div class="mastery-bars">
+        ${displayTags
+          .slice(0, 12)
+          .map(
+            (t) => `
+          <div class="mastery-row">
+            <button class="mastery-tag-btn" type="button" data-jump-tag="${escapeHtml(t.tag)}" title="${escapeHtml(t.tag)}">${escapeHtml(t.tag)}</button>
+            <div class="mastery-bar-track" aria-hidden="true">
+              <div class="mastery-bar-fill mastery-bar-fill--${escapeHtml(t.level)}" style="width: ${Math.max(0, Math.min(100, t.score))}%;"></div>
+            </div>
+            <span class="cell-code" style="text-align: right;">${t.score}%</span>
+            <span class="mastery-row__meta page-head__sub" style="text-align: right;">${t.solved_count} / ${t.catalog_count} 题 · ${escapeHtml(levelLabels[t.level] || t.level)}</span>
+          </div>
+        `
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderWrongBookTabHtml(state) {
+  const wb = state.live.wrongBook || { total_active: 0, due_count: 0, mastered_count: 0, entries: [] };
+  const filter = state.wrongBookFilter || "all";
+  const entries = Array.isArray(wb.entries) ? wb.entries : [];
+
+  return `
+    ${renderApiBanner(state.live.wrongBookError)}
+    ${state.live.wrongBookNotice ? renderApiBanner(state.live.wrongBookNotice, "ok") : ""}
+    <div class="stat-strip" style="margin-bottom: var(--space-md);" aria-label="错题本概览">
+      <div class="stat-cell">
+        <span class="stat-cell__label">进行中</span>
+        <span class="stat-cell__value">${wb.total_active ?? 0}</span>
+      </div>
+      <div class="stat-cell">
+        <span class="stat-cell__label">今日待复习</span>
+        <span class="stat-cell__value">${wb.due_count ?? 0}</span>
+      </div>
+      <div class="stat-cell">
+        <span class="stat-cell__label">已掌握</span>
+        <span class="stat-cell__value">${wb.mastered_count ?? 0}</span>
+      </div>
+    </div>
+
+    <div class="filter-bar" style="margin-bottom: var(--space-md);">
+      ${[
+        ["all", "全部错题"],
+        ["due", "今日待复习"],
+        ["active", "复习中"],
+        ["mastered", "已掌握"],
+      ]
+        .map(
+          ([k, label]) =>
+            `<button class="diff-chip" type="button" aria-pressed="${filter === k}" data-wb-filter="${k}">${label}</button>`
+        )
+        .join("")}
+    </div>
+
+    ${
+      entries.length === 0
+        ? renderStatePanel({
+            title: "当前筛选下暂无错题记录。公开练习未通过的题目会自动收录于此。",
+            description: "在题库中练习遇到未通过的题目后，将自动进入错题本并生成 1d / 3d / 7d / 14d 间隔复习计划。",
+          })
+        : `
+      <div class="wb-list">
+        ${entries
+          .map((item) => {
+            const isMastered = Boolean(item.mastered_at);
+            const nextStr = item.next_review_at
+              ? API.formatUnixTime(item.next_review_at, { includeYear: false })
+              : "";
+            return `
+            <article class="wb-card">
+              <div class="wb-card__inner">
+                <div class="wb-card__head">
+                  <div class="learner-cell-meta">
+                    <a class="problem-link" href="${safeHref(`#view=ide&problem=${encodeURIComponent(item.problem_id)}`)}" data-open-problem="${escapeHtml(item.problem_id)}" data-context="public">
+                      <span class="cell-code">${escapeHtml(item.problem_id)}</span>
+                      <span class="problem-title-sub">${escapeHtml(item.title)}</span>
+                    </a>
+                    ${renderDifficultyBadge(item.difficulty)}
+                    <span class="wf-badge wf-badge--rejected">错 ${item.fail_count} 次</span>
+                    ${
+                      isMastered
+                        ? `<span class="wf-badge wf-badge--approved">已掌握</span>`
+                        : item.due_now
+                        ? `<span class="wf-badge wf-badge--appeal">待复习</span>`
+                        : `<span class="wf-badge wf-badge--ext">第 ${item.review_stage} 轮复习${nextStr ? ` · 下次复习 ${escapeHtml(nextStr)}` : ""}</span>`
+                    }
+                    ${item.solved_since_fail ? `<span class="wf-badge wf-badge--approved">已重做通过</span>` : ""}
+                  </div>
+                  <div class="learner-cell-meta">
+                    <button class="btn btn--primary btn--sm" type="button" data-open-problem="${escapeHtml(item.problem_id)}" data-context="public">去重做</button>
+                    ${
+                      !isMastered
+                        ? `
+                      <button class="btn btn--sm" type="button" data-wb-action="review" data-wb-pid="${escapeHtml(item.problem_id)}" ${state.live.wrongBookBusy ? "disabled" : ""}>完成本轮复习</button>
+                      <button class="btn btn--quiet btn--sm" type="button" data-wb-action="master" data-wb-pid="${escapeHtml(item.problem_id)}" ${state.live.wrongBookBusy ? "disabled" : ""}>标记已掌握</button>
+                    `
+                        : `<button class="btn btn--quiet btn--sm" type="button" data-wb-action="reopen" data-wb-pid="${escapeHtml(item.problem_id)}" ${state.live.wrongBookBusy ? "disabled" : ""}>重新加入复习</button>`
+                    }
+                    <button class="btn btn--quiet btn--sm" type="button" data-wb-delete="${escapeHtml(item.problem_id)}" ${state.live.wrongBookBusy ? "disabled" : ""}>移出错题本</button>
+                  </div>
+                </div>
+                <form class="wb-notes-form" data-wb-notes-form="${escapeHtml(item.problem_id)}" novalidate>
+                  <textarea class="field-input" name="notes" rows="2" placeholder="记录错因、边界条件或正确思路…">${escapeHtml(item.notes || "")}</textarea>
+                  <button class="btn btn--sm" type="submit" ${state.live.wrongBookBusy ? "disabled" : ""}>保存笔记</button>
+                </form>
+              </div>
+            </article>
+          `;
+          })
+          .join("")}
+      </div>
+    `
+    }
+  `;
+}
+
+function renderTemplatesTabHtml(state) {
+  const templates = Array.isArray(state.live.codeTemplates) ? state.live.codeTemplates : [];
+  const tf = state.templateForm || { id: null, language: "cpp", name: "", source: "", isDefault: false, busy: false, error: null, notice: "" };
+  const langs = ["python3", "cpp", "java", "rust", "go"];
+
+  return `
+    ${renderApiBanner(tf.error)}
+    ${tf.notice ? renderApiBanner(tf.notice, "ok") : ""}
+    <div class="split-panel-layout">
+      <section class="split-panel-side" aria-label="${tf.id ? "编辑代码模板" : "新建代码模板"}">
+        <div class="tray__head">
+          <h2 class="tray__title">${tf.id ? "编辑代码模板" : "新建代码模板"}</h2>
+          ${tf.id ? `<button class="btn btn--quiet btn--sm" type="button" data-action="reset-template-form">新建</button>` : ""}
+        </div>
+        <div class="split-panel-side__inner">
+          <form id="form-code-template" class="form-stack" novalidate>
+            <div class="form-field">
+              <label for="tpl-lang">编程语言</label>
+              <select id="tpl-lang" class="field-select" ${tf.id ? "disabled" : ""}>
+                ${langs.map((l) => `<option value="${l}" ${tf.language === l ? "selected" : ""}>${escapeHtml(formatLangLabel(l))}</option>`).join("")}
+              </select>
+            </div>
+            <div class="form-field">
+              <label for="tpl-name">模板名称</label>
+              <input id="tpl-name" class="field-input" type="text" value="${escapeHtml(tf.name)}" placeholder="输入模板名称（如 快读模板）" required>
+            </div>
+            <div class="form-field">
+              <label for="tpl-source">模板代码</label>
+              <textarea id="tpl-source" class="field-input cell-code" rows="8" placeholder="// ..." required>${escapeHtml(tf.source)}</textarea>
+            </div>
+            <label class="check-row">
+              <input id="tpl-default" type="checkbox" ${tf.isDefault ? "checked" : ""}>
+              <span>设为该语言默认模板</span>
+            </label>
+            <button class="btn btn--primary" type="submit" ${tf.busy ? "disabled" : ""}>${tf.busy ? "保存中…" : "保存模板"}</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="split-panel-main" aria-label="代码模板">
+        ${
+          templates.length === 0
+            ? renderStatePanel({
+                title: "暂无自定义代码模板，可在此新建或在做题 IDE 工具栏一键保存。",
+                description: "支持为 Python 3 / C++20 / Java 21 / Rust / Go 分别保存常用模板与默认模板。",
+              })
+            : `
+          <div class="wb-list">
+            ${templates
+              .map(
+                (t) => `
+              <article class="wb-card">
+                <div class="wb-card__inner">
+                  <div class="wb-card__head">
+                    <div class="learner-cell-meta">
+                      <strong>${escapeHtml(t.name)}</strong>
+                      <span class="tier-badge tier-badge--standard">${escapeHtml(formatLangLabel(t.language))}</span>
+                      ${t.is_default ? `<span class="wf-badge wf-badge--approved">默认模板</span>` : ""}
+                    </div>
+                    <div class="learner-cell-meta">
+                      <button class="btn btn--quiet btn--sm" type="button" data-edit-template="${t.id}">编辑</button>
+                      ${!t.is_default ? `<button class="btn btn--quiet btn--sm" type="button" data-default-template="${t.id}">设为默认</button>` : ""}
+                      <button class="btn btn--quiet btn--sm" type="button" data-delete-template="${t.id}">删除</button>
+                    </div>
+                  </div>
+                  <pre class="code-block" style="max-height: 140px;">${escapeHtml(t.source)}</pre>
+                </div>
+              </article>
+            `
+              )
+              .join("")}
+          </div>
+        `
+        }
+      </section>
+    </div>
+  `;
+}
 
 function renderOfflineBanner(state) {
   if (state.live.backendOnline !== false) return "";
@@ -848,6 +1226,7 @@ export function renderIdeLeftPaneInner(state, vm) {
         </div>
       `
           : `
+        ${renderSubmissionDiffSectionHtml(state, problemSubs, "ide")}
         <div class="table-wrap">
           <table class="data-table">
             <thead>
@@ -892,6 +1271,9 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
   const liveLangs = state.live.languages.length ? state.live.languages : ["python3", "cpp"];
   const samples = Array.isArray(problem?.samples) ? problem.samples : [];
   const activeSampleId = state.live.selectedSampleId || samples[0]?.id || "";
+  const langTemplates = (state.live.codeTemplates || []).filter((t) => t.language === apiLang);
+  const syncStatus = state.live.draftSyncStatus || "idle";
+  const conflict = state.live.cloudDraftConflict;
 
   return `
     <div class="editor-bar__left">
@@ -920,6 +1302,20 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
       }
 
       ${
+        viewer.canSubmit && problem
+          ? `
+        <select id="ide-template-select" class="editor-select" aria-label="代码模板">
+          <option value="">插入模板…</option>
+          ${langTemplates
+            .map((t) => `<option value="${t.id}">${escapeHtml(t.name)}${t.is_default ? " ★" : ""}</option>`)
+            .join("")}
+        </select>
+        <button class="btn btn--quiet btn--sm" type="button" data-action="toggle-ide-template-save">存为模板</button>
+      `
+          : ""
+      }
+
+      ${
         problem
           ? `
         <input id="ide-code-file" type="file" accept=".py,.cpp,.cc,.cxx,.c,.java,.rs,.go,.txt" hidden>
@@ -931,6 +1327,19 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
     </div>
 
     <div class="editor-bar__right">
+      ${
+        viewer.canSubmit && problem
+          ? conflict
+            ? `<button class="draft-sync-pill draft-sync-pill--conflict" type="button" data-action="restore-cloud-draft" title="云端有更新草稿">恢复云端草稿</button>`
+            : syncStatus === "synced"
+            ? `<span class="draft-sync-pill draft-sync-pill--synced" title="云端已同步">云端已同步</span>`
+            : syncStatus === "syncing"
+            ? `<span class="draft-sync-pill">同步中…</span>`
+            : syncStatus === "dirty"
+            ? `<span class="draft-sync-pill">本地草稿</span>`
+            : ""
+          : ""
+      }
       ${
         !viewer.canSubmit
           ? `<button class="btn btn--primary" type="button" data-nav="auth">登录</button>`
@@ -1235,6 +1644,23 @@ export function renderIdeView(state, vm, ctx) {
         <div class="ide-editor-card">
           <div class="editor-bar" id="ide-editor-bar">
             ${renderIdeEditorBarInner(state, vm, ctx)}
+          </div>
+          <div id="ide-template-bar-slot">
+            ${
+              state.ideTemplateSaveOpen && vm.viewer.canSubmit && vm.problem
+                ? `
+              <form id="form-ide-save-template" class="tpl-inline-bar" novalidate>
+                <input id="ide-tpl-name" class="field-input" type="text" value="${escapeHtml(state.ideTemplateName || "")}" placeholder="输入模板名称（如 快读模板）" required>
+                <label class="check-row">
+                  <input id="ide-tpl-default" type="checkbox" ${state.ideTemplateDefault ? "checked" : ""}>
+                  <span>设为该语言默认模板</span>
+                </label>
+                <button class="btn btn--primary btn--sm" type="submit">保存模板</button>
+                <button class="btn btn--quiet btn--sm" type="button" data-action="toggle-ide-template-save">取消</button>
+              </form>
+            `
+                : ""
+            }
           </div>
           <div class="ide-editor-mount" id="ide-editor-mount"></div>
         </div>
@@ -1915,6 +2341,8 @@ export function renderProfileView(state, ctx) {
 
     <div class="tablist" role="tablist" aria-label="个人主页视图">
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "overview"}" data-profile-tab="overview">概览与收藏</button>
+      <button class="tab" type="button" role="tab" aria-selected="${pTab === "wrong-book"}" data-profile-tab="wrong-book">错题本${(state.live.wrongBook?.due_count || 0) > 0 ? `<span class="tab__count">${state.live.wrongBook.due_count}</span>` : ""}</button>
+      <button class="tab" type="button" role="tab" aria-selected="${pTab === "templates"}" data-profile-tab="templates">代码模板 <span class="tab__count">${(state.live.codeTemplates || []).length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "lists"}" data-profile-tab="lists">我的题单 <span class="tab__count">${lists.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "legacy"}" data-profile-tab="legacy">历史提交 (UOJ)</button>
       <button class="tab" type="button" role="tab" aria-selected="${pTab === "api-keys"}" data-profile-tab="api-keys">API 密钥 <span class="tab__count">${(state.live.apiKeys || []).filter((k) => k.active).length}</span></button>
@@ -1922,7 +2350,11 @@ export function renderProfileView(state, ctx) {
     </div>
 
     ${
-      pTab === "lists"
+      pTab === "wrong-book"
+        ? renderWrongBookTabHtml(state)
+        : pTab === "templates"
+        ? renderTemplatesTabHtml(state)
+        : pTab === "lists"
         ? `
       ${renderApiBanner(state.live.listsError)}
       ${state.live.listsNotice ? renderApiBanner(state.live.listsNotice, "ok") : ""}
@@ -2482,6 +2914,15 @@ export function renderProfileView(state, ctx) {
         </div>
       </section>
 
+      <section aria-label="知识点掌握度图谱" style="margin-bottom: var(--space-lg);">
+        <div class="tray">
+          <div class="tray__head"><h2 class="tray__title">知识点掌握度图谱</h2></div>
+          <div class="tray__card">
+            ${renderKnowledgeMasteryHtml(state)}
+          </div>
+        </div>
+      </section>
+
       <section aria-label="我的收藏" style="margin-bottom: var(--space-lg);">
         <h2 style="margin-bottom: var(--space-sm);">我的收藏 (${favs.length})</h2>
         ${
@@ -2525,6 +2966,7 @@ export function renderProfileView(state, ctx) {
 
       <section aria-label="最近提交">
         <h2 style="margin-bottom: var(--space-sm);">最近提交 (${subs.length})</h2>
+        ${renderSubmissionDiffSectionHtml(state, subs, "profile")}
         ${
           subs.length === 0
             ? `<p class="page-head__sub">暂无提交记录。</p>`

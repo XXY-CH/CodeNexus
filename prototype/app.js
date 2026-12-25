@@ -1,6 +1,7 @@
 // CodeNexus V2 Web Application — 100% Live Backend Integration (Zero Mock Data, Chrome 109+ Safe)
 import * as API from "./api.js";
 import { mountCodeEditor } from "./ide-editor.js";
+import { computeLineDiff } from "./diff.js";
 import { isEnglish, toggleLocale, tr, translateDomTree, syncStaticShellLocale } from "./i18n.js";
 import { clearMarkdownCache } from "./markdown.js";
 import { captureFocusSnapshot, restoreFocusSnapshot, activateModalFocusTrap } from "./focus-trap.js";
@@ -204,6 +205,14 @@ const state = {
     classTiersBusy: false,
     classTiersNotice: "",
     classTiersError: null,
+    wrongBook: null,
+    wrongBookBusy: false,
+    wrongBookError: null,
+    wrongBookNotice: "",
+    codeTemplates: [],
+    mastery: null,
+    draftSyncStatus: "idle",
+    cloudDraftConflict: null,
     contests: [],
     contestsNext: null,
     contestsLoading: false,
@@ -442,6 +451,29 @@ const state = {
     busy: false,
     error: null,
     notice: "",
+  },
+  wrongBookFilter: "all",
+  ideTemplateSaveOpen: false,
+  ideTemplateName: "",
+  ideTemplateDefault: false,
+  templateForm: {
+    id: null,
+    language: "cpp",
+    name: "",
+    source: "",
+    isDefault: false,
+    busy: false,
+    error: null,
+    notice: "",
+  },
+  subDiff: {
+    scope: "",
+    leftId: "",
+    rightId: "",
+    mode: "unified",
+    busy: false,
+    error: null,
+    result: null,
   },
 
   // Create Contest Form
@@ -873,11 +905,260 @@ function getKnownTags() {
 
 function getStarterFor(problem, editorLang) {
   if (!problem) return "";
+  const apiLang = toApiLang(editorLang);
+  const userDefault = (state.live.codeTemplates || []).find(
+    (t) => t.language === apiLang && t.is_default
+  );
+  if (userDefault?.source) return userDefault.source;
   if (editorLang === "cpp") return problem.starterCpp || "";
   if (editorLang === "java") return problem.starterJava || "";
   if (editorLang === "rust") return problem.starterRust || "";
   if (editorLang === "go") return problem.starterGo || "";
   return tr(problem.starterPython || "");
+}
+
+const LOCAL_DRAFTS_STORAGE_KEY = "codenexus_v2_local_drafts_v1";
+let cloudDraftSyncTimer = null;
+
+function getCurrentDraftScopeKey() {
+  if (state.ideContext === "contest" && state.activeContestId) {
+    return `contest:${state.activeContestId}`;
+  }
+  if (state.ideContext === "assignment" && state.classroomId && state.activeAssignmentId) {
+    return `assignment:${state.classroomId}:${state.activeAssignmentId}`;
+  }
+  return "public";
+}
+
+function readLocalDraftRecord(scopeKey, problemId, apiLang) {
+  try {
+    const raw = localStorage.getItem(LOCAL_DRAFTS_STORAGE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw);
+    const rec = map?.[`${scopeKey}:${problemId}:${apiLang}`];
+    if (rec && typeof rec.source === "string") return rec;
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeLocalDraftRecord(scopeKey, problemId, apiLang, source) {
+  try {
+    const raw = localStorage.getItem(LOCAL_DRAFTS_STORAGE_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    const k = `${scopeKey}:${problemId}:${apiLang}`;
+    map[k] = { source: String(source), updatedAt: Math.floor(Date.now() / 1000) };
+    const entries = Object.entries(map);
+    if (entries.length > 80) {
+      entries.sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0));
+      const trimmed = Object.fromEntries(entries.slice(0, 80));
+      localStorage.setItem(LOCAL_DRAFTS_STORAGE_KEY, JSON.stringify(trimmed));
+    } else {
+      localStorage.setItem(LOCAL_DRAFTS_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function refreshIdeEditorBarOnly() {
+  const editorBar = document.getElementById("ide-editor-bar");
+  const tplSlot = document.getElementById("ide-template-bar-slot");
+  if (!editorBar && !tplSlot) return;
+  const vm = getIdeViewModel();
+  if (editorBar) {
+    editorBar.innerHTML = renderIdeEditorBarInner(state, vm, viewCtx);
+    translateDomTree(editorBar);
+  }
+  if (tplSlot) {
+    tplSlot.innerHTML = state.ideTemplateSaveOpen && vm.viewer.canSubmit && vm.problem
+      ? `
+        <form id="form-ide-save-template" class="tpl-inline-bar" novalidate>
+          <input id="ide-tpl-name" class="field-input" type="text" value="${escapeHtml(state.ideTemplateName || "")}" placeholder="输入模板名称（如 快读模板）" required>
+          <label class="check-row">
+            <input id="ide-tpl-default" type="checkbox" ${state.ideTemplateDefault ? "checked" : ""}>
+            <span>设为该语言默认模板</span>
+          </label>
+          <button class="btn btn--primary btn--sm" type="submit">保存模板</button>
+          <button class="btn btn--quiet btn--sm" type="button" data-action="toggle-ide-template-save">取消</button>
+        </form>
+      `
+      : "";
+    translateDomTree(tplSlot);
+  }
+}
+
+function scheduleCloudDraftSync(problemId, editorLang, source) {
+  const apiLang = toApiLang(editorLang);
+  const scopeKey = getCurrentDraftScopeKey();
+  writeLocalDraftRecord(scopeKey, problemId, apiLang, source);
+  state.live.cloudDraftConflict = null;
+  if (!state.live.backendOnline || !state.live.viewer) {
+    state.live.draftSyncStatus = "dirty";
+    return;
+  }
+  state.live.draftSyncStatus = "dirty";
+  refreshIdeEditorBarOnly();
+  if (cloudDraftSyncTimer) clearTimeout(cloudDraftSyncTimer);
+  cloudDraftSyncTimer = setTimeout(() => {
+    cloudDraftSyncTimer = null;
+    if (!state.live.backendOnline || !state.live.viewer) return;
+    state.live.draftSyncStatus = "syncing";
+    refreshIdeEditorBarOnly();
+    API.upsertCodeDraft({
+      scope_key: scopeKey,
+      problem_id: problemId,
+      language: apiLang,
+      source,
+    })
+      .then(() => {
+        state.live.draftSyncStatus = "synced";
+        refreshIdeEditorBarOnly();
+      })
+      .catch(() => {
+        state.live.draftSyncStatus = "dirty";
+        refreshIdeEditorBarOnly();
+      });
+  }, 2000);
+}
+
+async function loadCloudDraftForCurrentIde() {
+  const problem = getProblem(state.problemId);
+  if (!problem) return;
+  const editorLang = toEditorLang(state.language);
+  const apiLang = toApiLang(editorLang);
+  const scopeKey = getCurrentDraftScopeKey();
+  const key = `${problem.id}:${editorLang}`;
+  state.live.cloudDraftConflict = null;
+
+  // Hydrate from localStorage first if in-memory draft is empty
+  const localRec = readLocalDraftRecord(scopeKey, problem.id, apiLang);
+  if (state.codeDrafts[key] === undefined && localRec?.source !== undefined) {
+    state.codeDrafts[key] = localRec.source;
+    if (ideEditor && ideMountedKey === key) {
+      ideEditor.setValue(localRec.source);
+    }
+  }
+
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    const res = await API.listCodeDrafts({
+      scope_key: scopeKey,
+      problem_id: problem.id,
+      language: apiLang,
+    });
+    const cloud = res?.drafts?.[0];
+    if (!cloud) return;
+    if (state.problemId !== problem.id || toEditorLang(state.language) !== editorLang) return;
+    const currentVal = state.codeDrafts[key];
+    if (currentVal === undefined) {
+      state.codeDrafts[key] = cloud.source;
+      writeLocalDraftRecord(scopeKey, problem.id, apiLang, cloud.source);
+      state.live.draftSyncStatus = "synced";
+      if (ideEditor && ideMountedKey === key) {
+        ideEditor.setValue(cloud.source);
+      }
+      refreshIdeEditorBarOnly();
+    } else if (currentVal === cloud.source) {
+      state.live.draftSyncStatus = "synced";
+      refreshIdeEditorBarOnly();
+    } else if (!localRec || cloud.updated_at > (localRec.updatedAt || 0)) {
+      state.live.cloudDraftConflict = {
+        problemId: problem.id,
+        editorLang,
+        scopeKey,
+        apiLang,
+        source: cloud.source,
+        updatedAt: cloud.updated_at,
+      };
+      refreshIdeEditorBarOnly();
+    }
+  } catch {
+    // non-fatal cloud sync lookup error
+  }
+}
+
+async function loadLiveWrongBook(filter = state.wrongBookFilter || "all") {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    const res = await API.listWrongBook(filter);
+    state.live.wrongBook = res;
+    state.live.wrongBookError = null;
+  } catch (err) {
+    state.live.wrongBookError = formatApiErr(err);
+  }
+}
+
+async function loadLiveCodeTemplates() {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    const res = await API.listCodeTemplates();
+    state.live.codeTemplates = res?.templates || [];
+  } catch {
+    // ignore template fetch failures
+  }
+}
+
+async function loadLiveMastery() {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    state.live.mastery = await API.getKnowledgeMastery();
+  } catch {
+    // ignore mastery fetch failures
+  }
+}
+
+async function runSubmissionDiff(scope, leftId, rightId) {
+  if (!leftId || !rightId || leftId === rightId) {
+    state.subDiff = {
+      ...state.subDiff,
+      scope,
+      leftId,
+      rightId,
+      busy: false,
+      error: { message: "请选择两条不同的提交记录进行对比。", requestId: null },
+      result: null,
+    };
+    render();
+    return;
+  }
+  state.subDiff = {
+    ...state.subDiff,
+    scope,
+    leftId,
+    rightId,
+    busy: true,
+    error: null,
+  };
+  render();
+  try {
+    const [leftRes, rightRes] = await Promise.all([
+      API.getSubmissionSource(leftId),
+      API.getSubmissionSource(rightId),
+    ]);
+    const diff = computeLineDiff(leftRes?.source || "", rightRes?.source || "");
+    state.subDiff = {
+      ...state.subDiff,
+      scope,
+      leftId,
+      rightId,
+      busy: false,
+      error: null,
+      result: diff,
+    };
+  } catch (err) {
+    state.subDiff = {
+      ...state.subDiff,
+      scope,
+      leftId,
+      rightId,
+      busy: false,
+      error: formatApiErr(err),
+      result: null,
+    };
+  }
+  render();
 }
 
 function getCodeFor(problem, lang) {
@@ -1002,6 +1283,24 @@ function clearLiveUserCaches() {
   state.workflowNotice = "";
   state.workflowError = null;
   state.appealForm = { reason: "", busy: false, error: null, notice: "" };
+  state.live.wrongBook = null;
+  state.live.wrongBookBusy = false;
+  state.live.wrongBookError = null;
+  state.live.wrongBookNotice = "";
+  state.live.codeTemplates = [];
+  state.live.mastery = null;
+  state.live.draftSyncStatus = "idle";
+  state.live.cloudDraftConflict = null;
+  state.wrongBookFilter = "all";
+  state.ideTemplateSaveOpen = false;
+  state.ideTemplateName = "";
+  state.ideTemplateDefault = false;
+  state.templateForm = { id: null, language: "cpp", name: "", source: "", isDefault: false, busy: false, error: null, notice: "" };
+  state.subDiff = { scope: "", leftId: "", rightId: "", mode: "unified", busy: false, error: null, result: null };
+  if (cloudDraftSyncTimer) {
+    clearTimeout(cloudDraftSyncTimer);
+    cloudDraftSyncTimer = null;
+  }
   state.live.contests = [];
   state.live.contestsNext = null;
   state.live.contestDetail = null;
@@ -1871,8 +2170,10 @@ async function loadLiveDataForCurrentView() {
         ? loadLiveDiscussions(state.problemId, { silent: true })
         : Promise.resolve(),
       loadLiveAiStatus({ silent: true }),
+      loadLiveCodeTemplates(),
     ]);
     render();
+    loadCloudDraftForCurrentIde();
   } else if (state.view === "leaderboard") {
     await Promise.all([
       loadLiveRankings({ append: false }),
@@ -1922,6 +2223,9 @@ async function loadLiveDataForCurrentView() {
     await Promise.all([
       loadLiveProblemLists({ silent: true }),
       loadLiveApiKeys({ silent: true }),
+      loadLiveWrongBook(state.wrongBookFilter || "all"),
+      loadLiveCodeTemplates(),
+      loadLiveMastery(),
       state.profileTab === "api-keys" ? loadLiveApiKeyAudit({ silent: true }) : Promise.resolve(),
     ]);
     render();
@@ -2580,8 +2884,10 @@ function mountOrSyncIdeEditor() {
       onChange: (nextCode) => {
         const curProb = getProblem(state.problemId);
         if (!curProb) return;
-        state.codeDrafts[`${curProb.id}:${toEditorLang(state.language)}`] = nextCode;
+        const eLang = toEditorLang(state.language);
+        state.codeDrafts[`${curProb.id}:${eLang}`] = nextCode;
         state.live.pendingSubmit = null;
+        scheduleCloudDraftSync(curProb.id, eLang, nextCode);
       },
       onSubmit: () => {
         runLiveSubmission();
@@ -2685,6 +2991,23 @@ function updateIdeInPlace() {
   if (editorBar) {
     editorBar.innerHTML = renderIdeEditorBarInner(state, vm, viewCtx);
     translateDomTree(editorBar);
+  }
+  const tplSlot = document.getElementById("ide-template-bar-slot");
+  if (tplSlot) {
+    tplSlot.innerHTML = state.ideTemplateSaveOpen && vm.viewer.canSubmit && vm.problem
+      ? `
+        <form id="form-ide-save-template" class="tpl-inline-bar" novalidate>
+          <input id="ide-tpl-name" class="field-input" type="text" value="${escapeHtml(state.ideTemplateName || "")}" placeholder="输入模板名称（如 快读模板）" required>
+          <label class="check-row">
+            <input id="ide-tpl-default" type="checkbox" ${state.ideTemplateDefault ? "checked" : ""}>
+            <span>设为该语言默认模板</span>
+          </label>
+          <button class="btn btn--primary btn--sm" type="submit">保存模板</button>
+          <button class="btn btn--quiet btn--sm" type="button" data-action="toggle-ide-template-save">取消</button>
+        </form>
+      `
+      : "";
+    translateDomTree(tplSlot);
   }
   if (judgeDrawer) {
     judgeDrawer.innerHTML = renderIdeJudgeDrawerInner(state, vm);
@@ -3632,7 +3955,12 @@ document.addEventListener("click", (e) => {
     state.profileTab = profileTabBtn.dataset.profileTab;
     state.live.listsNotice = "";
     state.live.apiKeysNotice = "";
+    state.live.wrongBookNotice = "";
+    state.templateForm.notice = "";
     render();
+    if (state.profileTab === "wrong-book") loadLiveWrongBook(state.wrongBookFilter || "all").then(() => render());
+    if (state.profileTab === "templates") loadLiveCodeTemplates().then(() => render());
+    if (state.profileTab === "overview") loadLiveMastery().then(() => render());
     if (state.profileTab === "lists") loadLiveProblemLists();
     if (state.profileTab === "api-keys") {
       loadLiveApiKeys();
@@ -3641,6 +3969,129 @@ document.addEventListener("click", (e) => {
     if (state.profileTab === "legacy" && state.legacyInstance.trim()) {
       loadLiveLegacySubmissions({ append: false });
     }
+    return;
+  }
+
+  const jumpTagBtn = e.target.closest("[data-jump-tag]");
+  if (jumpTagBtn) {
+    state.tagFilter = jumpTagBtn.dataset.jumpTag || "all";
+    state.view = "problems";
+    writeUrlState();
+    render();
+    loadLiveProblems({ append: false });
+    return;
+  }
+
+  const wbFilterBtn = e.target.closest("[data-wb-filter]");
+  if (wbFilterBtn) {
+    state.wrongBookFilter = wbFilterBtn.dataset.wbFilter || "all";
+    state.live.wrongBookNotice = "";
+    render();
+    loadLiveWrongBook(state.wrongBookFilter).then(() => render());
+    return;
+  }
+
+  const wbActBtn = e.target.closest("[data-wb-action]");
+  if (wbActBtn) {
+    const action = wbActBtn.dataset.wbAction;
+    const pid = wbActBtn.dataset.wbPid;
+    if (!action || !pid || state.live.wrongBookBusy) return;
+    state.live.wrongBookBusy = true;
+    state.live.wrongBookError = null;
+    state.live.wrongBookNotice = "";
+    render();
+    API.updateWrongBookEntry(pid, { action })
+      .then(() => {
+        state.live.wrongBookNotice = action === "review"
+          ? "已完成本轮复习并更新下次复习时间。"
+          : action === "master"
+          ? "已标记为掌握。"
+          : "已重新加入复习计划。";
+        return loadLiveWrongBook(state.wrongBookFilter || "all");
+      })
+      .catch((err) => { state.live.wrongBookError = formatApiErr(err); })
+      .finally(() => { state.live.wrongBookBusy = false; render(); });
+    return;
+  }
+
+  const wbDelBtn = e.target.closest("[data-wb-delete]");
+  if (wbDelBtn) {
+    const pid = wbDelBtn.dataset.wbDelete;
+    if (!pid || state.live.wrongBookBusy) return;
+    state.live.wrongBookBusy = true;
+    state.live.wrongBookError = null;
+    state.live.wrongBookNotice = "";
+    render();
+    API.deleteWrongBookEntry(pid)
+      .then(() => {
+        state.live.wrongBookNotice = "已从错题本移除。";
+        return loadLiveWrongBook(state.wrongBookFilter || "all");
+      })
+      .catch((err) => { state.live.wrongBookError = formatApiErr(err); })
+      .finally(() => { state.live.wrongBookBusy = false; render(); });
+    return;
+  }
+
+  const editTplBtn = e.target.closest("[data-edit-template]");
+  if (editTplBtn) {
+    const id = Number(editTplBtn.dataset.editTemplate);
+    const tpl = (state.live.codeTemplates || []).find((t) => t.id === id);
+    if (tpl) {
+      state.templateForm = {
+        ...state.templateForm,
+        id: tpl.id,
+        language: tpl.language,
+        name: tpl.name,
+        source: tpl.source,
+        isDefault: Boolean(tpl.is_default),
+        error: null,
+        notice: "",
+      };
+      render();
+    }
+    return;
+  }
+
+  const defaultTplBtn = e.target.closest("[data-default-template]");
+  if (defaultTplBtn) {
+    const id = Number(defaultTplBtn.dataset.defaultTemplate);
+    const tpl = (state.live.codeTemplates || []).find((t) => t.id === id);
+    if (!tpl || state.templateForm.busy) return;
+    state.templateForm.busy = true;
+    state.templateForm.error = null;
+    render();
+    API.updateCodeTemplate(id, { name: tpl.name, source: tpl.source, is_default: true })
+      .then(() => {
+        state.templateForm.notice = "已更新代码模板。";
+        return loadLiveCodeTemplates();
+      })
+      .catch((err) => { state.templateForm.error = formatApiErr(err); })
+      .finally(() => { state.templateForm.busy = false; render(); });
+    return;
+  }
+
+  const delTplBtn = e.target.closest("[data-delete-template]");
+  if (delTplBtn) {
+    const id = Number(delTplBtn.dataset.deleteTemplate);
+    if (!id || state.templateForm.busy) return;
+    state.templateForm.busy = true;
+    state.templateForm.error = null;
+    render();
+    API.deleteCodeTemplate(id)
+      .then(() => {
+        if (state.templateForm.id === id) state.templateForm.id = null;
+        state.templateForm.notice = "已删除代码模板。";
+        return loadLiveCodeTemplates();
+      })
+      .catch((err) => { state.templateForm.error = formatApiErr(err); })
+      .finally(() => { state.templateForm.busy = false; render(); });
+    return;
+  }
+
+  const diffModeBtn = e.target.closest("[data-diff-mode]");
+  if (diffModeBtn) {
+    state.subDiff.mode = diffModeBtn.dataset.diffMode === "split" ? "split" : "unified";
+    render();
     return;
   }
 
@@ -4948,6 +5399,43 @@ document.addEventListener("click", (e) => {
     window.print();
   } else if (act === "upload-ide-code") {
     document.getElementById("ide-code-file")?.click();
+  } else if (act === "toggle-ide-template-save") {
+    state.ideTemplateSaveOpen = !state.ideTemplateSaveOpen;
+    state.ideTemplateName = "";
+    state.ideTemplateDefault = false;
+    refreshIdeEditorBarOnly();
+    if (state.ideTemplateSaveOpen) document.getElementById("ide-tpl-name")?.focus();
+  } else if (act === "restore-cloud-draft") {
+    const conflict = state.live.cloudDraftConflict;
+    if (conflict) {
+      const key = `${conflict.problemId}:${conflict.editorLang}`;
+      state.codeDrafts[key] = conflict.source;
+      writeLocalDraftRecord(conflict.scopeKey, conflict.problemId, conflict.apiLang, conflict.source);
+      state.live.cloudDraftConflict = null;
+      state.live.draftSyncStatus = "synced";
+      if (ideEditor && ideMountedKey === key) ideEditor.setValue(conflict.source);
+      refreshIdeEditorBarOnly();
+    }
+  } else if (act === "reset-template-form") {
+    state.templateForm = {
+      ...state.templateForm,
+      id: null,
+      name: "",
+      source: "",
+      isDefault: false,
+      error: null,
+      notice: "",
+    };
+    render();
+  } else if (act === "run-sub-diff") {
+    const scope = actionEl.dataset.diffScope || "ide";
+    const leftId = (state.subDiff.scope === scope && state.subDiff.leftId) || actionEl.dataset.defaultLeft || "";
+    const rightId = (state.subDiff.scope === scope && state.subDiff.rightId) || actionEl.dataset.defaultRight || "";
+    runSubmissionDiff(scope, leftId, rightId);
+  } else if (act === "close-sub-diff") {
+    state.subDiff.result = null;
+    state.subDiff.error = null;
+    render();
   } else if (act === "download-ide-code") {
     const problem = getProblem(state.problemId);
     if (!problem) return;
@@ -5110,6 +5598,9 @@ document.addEventListener("input", (e) => {
   else if (id === "ca-deadline") state.assignmentForm.deadline = e.target.value;
   else if (id === "ann-body-input") state.annotationDraft = e.target.value;
   else if (id === "appeal-reason") state.appealForm.reason = e.target.value;
+  else if (id === "ide-tpl-name") state.ideTemplateName = e.target.value;
+  else if (id === "tpl-name") state.templateForm.name = e.target.value;
+  else if (id === "tpl-source") state.templateForm.source = e.target.value;
   else if (id === "cp-id") state.problemForm.id = e.target.value;
   else if (id === "cp-rev") state.problemForm.revision = e.target.value;
   else if (id === "cp-judge-source") state.problemForm.judgeSource = e.target.value;
@@ -5207,7 +5698,44 @@ document.addEventListener("change", (e) => {
   if (id === "ide-lang") {
     state.language = toEditorLang(e.target.value);
     state.live.pendingSubmit = null;
+    state.live.draftSyncStatus = "idle";
+    state.live.cloudDraftConflict = null;
     render();
+    loadCloudDraftForCurrentIde();
+    return;
+  }
+  if (id === "ide-template-select") {
+    const tplId = Number(e.target.value);
+    e.target.value = "";
+    const tpl = (state.live.codeTemplates || []).find((t) => t.id === tplId);
+    const problem = getProblem(state.problemId);
+    if (tpl && problem) {
+      const eLang = toEditorLang(state.language);
+      const key = `${problem.id}:${eLang}`;
+      state.codeDrafts[key] = tpl.source;
+      state.live.pendingSubmit = null;
+      if (ideEditor) {
+        ideEditor.setValue(tpl.source);
+        ideMountedKey = key;
+      }
+      scheduleCloudDraftSync(problem.id, eLang, tpl.source);
+    }
+    return;
+  }
+  if (id === "ide-tpl-default") { state.ideTemplateDefault = e.target.checked; return; }
+  if (id === "tpl-lang") { state.templateForm.language = e.target.value; return; }
+  if (id === "tpl-default") { state.templateForm.isDefault = e.target.checked; return; }
+  if (e.target.dataset.diffSelect) {
+    const side = e.target.dataset.diffSelect;
+    const scope = e.target.dataset.diffScope || "ide";
+    if (state.subDiff.scope !== scope) {
+      state.subDiff.scope = scope;
+      state.subDiff.leftId = "";
+      state.subDiff.rightId = "";
+      state.subDiff.result = null;
+    }
+    if (side === "left") state.subDiff.leftId = e.target.value;
+    else state.subDiff.rightId = e.target.value;
     return;
   }
   if (id === "ide-code-file") {
@@ -5681,6 +6209,106 @@ document.addEventListener("submit", async (e) => {
       state.appealForm.error = formatApiErr(err);
     } finally {
       state.appealForm.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.dataset.wbNotesForm) {
+    e.preventDefault();
+    if (state.live.wrongBookBusy) return;
+    const pid = e.target.dataset.wbNotesForm;
+    const notes = e.target.elements.notes?.value ?? "";
+    state.live.wrongBookBusy = true;
+    state.live.wrongBookError = null;
+    state.live.wrongBookNotice = "";
+    render();
+    try {
+      await API.updateWrongBookEntry(pid, { notes });
+      state.live.wrongBookNotice = "已保存错题笔记。";
+      await loadLiveWrongBook(state.wrongBookFilter || "all");
+    } catch (err) {
+      state.live.wrongBookError = formatApiErr(err);
+    } finally {
+      state.live.wrongBookBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-ide-save-template") {
+    e.preventDefault();
+    const problem = getProblem(state.problemId);
+    if (!problem) return;
+    const name = (state.ideTemplateName || document.getElementById("ide-tpl-name")?.value || "").trim();
+    const eLang = toEditorLang(state.language);
+    const apiLang = toApiLang(eLang);
+    const source = ideEditor ? ideEditor.getValue() : getCodeFor(problem, eLang);
+    if (!name || !source) {
+      state.live.problemError = { message: "请填写模板名称和代码内容。", requestId: null };
+      render();
+      return;
+    }
+    try {
+      await API.createCodeTemplate({
+        language: apiLang,
+        name,
+        source,
+        is_default: Boolean(state.ideTemplateDefault),
+      });
+      state.ideTemplateSaveOpen = false;
+      state.ideTemplateName = "";
+      state.ideTemplateDefault = false;
+      await loadLiveCodeTemplates();
+      refreshIdeEditorBarOnly();
+    } catch (err) {
+      state.live.problemError = formatApiErr(err);
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-code-template") {
+    e.preventDefault();
+    const tf = state.templateForm;
+    if (tf.busy) return;
+    const name = (tf.name || "").trim();
+    const source = tf.source || "";
+    if (!name || !source) {
+      tf.error = { message: "请填写模板名称和代码内容。", requestId: null };
+      render();
+      return;
+    }
+    tf.busy = true;
+    tf.error = null;
+    tf.notice = "";
+    render();
+    try {
+      if (tf.id) {
+        await API.updateCodeTemplate(tf.id, {
+          name,
+          source,
+          is_default: Boolean(tf.isDefault),
+        });
+        tf.notice = "已更新代码模板。";
+      } else {
+        await API.createCodeTemplate({
+          language: tf.language || "cpp",
+          name,
+          source,
+          is_default: Boolean(tf.isDefault),
+        });
+        tf.notice = "已保存代码模板。";
+      }
+      tf.id = null;
+      tf.name = "";
+      tf.source = "";
+      tf.isDefault = false;
+      await loadLiveCodeTemplates();
+    } catch (err) {
+      tf.error = formatApiErr(err);
+    } finally {
+      tf.busy = false;
       render();
     }
     return;

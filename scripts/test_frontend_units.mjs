@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { renderMarkdownCached, getMarkdownCacheStats, clearMarkdownCache } from "../prototype/markdown.js";
 import { setLocale, tr } from "../prototype/i18n.js";
+import { computeLineDiff, buildSideBySideRows } from "../prototype/diff.js";
 import {
   api,
   clearApiCache,
@@ -100,5 +101,18 @@ try {
   globalThis.fetch = origFetch;
   clearApiCache();
 }
+
+// 4. Submission version diff engine (B3)
+const diffRes = computeLineDiff("a = 1\nb = 2\nprint(a)\n", "a = 1\nb = 3\nc = 4\nprint(a)\n");
+assert.equal(diffRes.unchanged, 2);
+assert.equal(diffRes.removed, 1);
+assert.equal(diffRes.added, 2);
+assert.equal(diffRes.truncated, false);
+const sbs = buildSideBySideRows(diffRes.ops);
+assert.equal(sbs.length, 4);
+assert.equal(sbs[1].left.text, "b = 2");
+assert.equal(sbs[1].right.text, "b = 3");
+assert.equal(sbs[2].left, null);
+assert.equal(sbs[2].right.text, "c = 4");
 
 console.log("FRONTEND_UNIT_TESTS_OK");

@@ -49,6 +49,8 @@ mod legacy;
 mod operations;
 #[path = "web/personal.rs"]
 mod personal;
+#[path = "web/practice_experience.rs"]
+mod practice_experience;
 #[path = "web/problem_similarity.rs"]
 mod problem_similarity;
 #[path = "web/proxy.rs"]
@@ -577,6 +579,7 @@ async fn main() -> Result<()> {
     )?;
     let samples = sample_proxy()?;
     let mut router = personal::router()
+        .merge(practice_experience::router())
         .merge(rankings::router())
         .merge(realtime::router())
         .merge(api_keys::router())

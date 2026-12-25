@@ -331,12 +331,17 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
         return ApiRoutePolicy::Require(ApiScope::TeachingManage);
     }
 
-    // Personal practice, sample runs, favorites, lists, ranking preferences
+    // Personal practice, sample runs, favorites, lists, ranking preferences, wrong book, drafts, templates
     if matches!(
         path,
-        "/v2/practice/submissions" | "/v2/sample-runs" | "/v2/me/ranking-preferences"
+        "/v2/practice/submissions"
+            | "/v2/sample-runs"
+            | "/v2/me/ranking-preferences"
+            | "/v2/me/drafts"
     ) || path.starts_with("/v2/me/favorites")
         || path.starts_with("/v2/me/problem-lists")
+        || path.starts_with("/v2/me/wrong-book")
+        || path.starts_with("/v2/me/templates")
     {
         return if method == "GET" {
             ApiRoutePolicy::Require(ApiScope::Read)
@@ -511,6 +516,50 @@ mod tests {
         assert_eq!(
             required_scope_for_route("PUT", "/v2/classes/c1/tiers"),
             ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/me/wrong-book"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("PUT", "/v2/me/wrong-book/P1001"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("DELETE", "/v2/me/wrong-book/P1001"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/me/drafts"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("PUT", "/v2/me/drafts"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("DELETE", "/v2/me/drafts"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/me/templates"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/me/templates"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("PUT", "/v2/me/templates/1"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("DELETE", "/v2/me/templates/1"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/me/mastery"),
+            ApiRoutePolicy::Require(ApiScope::Read)
         );
         assert_eq!(
             required_scope_for_route("GET", "/v2/ops/accounts"),

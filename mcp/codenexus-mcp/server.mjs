@@ -1092,6 +1092,134 @@ const TOOLS = [
     },
   },
   {
+    name: "oj_wrong_book",
+    description: "List, update notes/review schedule, or dismiss entries in the caller's automatic wrong book (B1).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "update", "delete"], default: "list" },
+        filter: { type: "string", enum: ["all", "active", "due", "mastered"] },
+        problem_id: { type: "string" },
+        notes: { type: "string" },
+        review_action: { type: "string", enum: ["review", "master", "reopen", "add"] },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list";
+      if (action === "list") {
+        const q = args.filter ? `?filter=${enc(args.filter)}` : "";
+        return (await ojRequest("GET", `/v2/me/wrong-book${q}`)).data;
+      }
+      if (!args.problem_id) throw new Error("problem_id is required");
+      const itemPath = `/v2/me/wrong-book/${enc(args.problem_id)}`;
+      if (action === "delete") {
+        await ojRequest("DELETE", itemPath);
+        return { deleted: true, problem_id: args.problem_id };
+      }
+      const body = {};
+      if (args.notes !== undefined) body.notes = args.notes;
+      if (args.review_action !== undefined) body.action = args.review_action;
+      return (await ojRequest("PUT", itemPath, { body })).data;
+    },
+  },
+  {
+    name: "oj_code_drafts",
+    description: "List, save, or delete cross-device cloud code drafts for the caller (B2).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "save", "delete"], default: "list" },
+        scope_key: { type: "string" },
+        problem_id: { type: "string" },
+        language: { type: "string", enum: ["python3", "cpp", "java", "rust", "go"] },
+        source: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list";
+      if (action === "save") {
+        return (
+          await ojRequest("PUT", "/v2/me/drafts", {
+            body: {
+              scope_key: args.scope_key || "public",
+              problem_id: args.problem_id,
+              language: args.language,
+              source: args.source ?? "",
+            },
+          })
+        ).data;
+      }
+      const params = new URLSearchParams();
+      if (args.scope_key) params.set("scope_key", args.scope_key);
+      if (args.problem_id) params.set("problem_id", args.problem_id);
+      if (args.language) params.set("language", args.language);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      if (action === "delete") {
+        await ojRequest("DELETE", `/v2/me/drafts${qs}`);
+        return { deleted: true };
+      }
+      return (await ojRequest("GET", `/v2/me/drafts${qs}`)).data;
+    },
+  },
+  {
+    name: "oj_code_templates",
+    description: "List, create, update, or delete custom per-language code templates (B4).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "create", "update", "delete"], default: "list" },
+        template_id: { type: "integer", minimum: 1 },
+        language: { type: "string", enum: ["python3", "cpp", "java", "rust", "go"] },
+        name: { type: "string" },
+        source: { type: "string" },
+        is_default: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list";
+      if (action === "list") {
+        const q = args.language ? `?language=${enc(args.language)}` : "";
+        return (await ojRequest("GET", `/v2/me/templates${q}`)).data;
+      }
+      if (action === "create") {
+        return (
+          await ojRequest("POST", "/v2/me/templates", {
+            body: {
+              language: args.language,
+              name: args.name,
+              source: args.source,
+              is_default: Boolean(args.is_default),
+            },
+          })
+        ).data;
+      }
+      if (!args.template_id) throw new Error("template_id is required");
+      const itemPath = `/v2/me/templates/${enc(args.template_id)}`;
+      if (action === "delete") {
+        await ojRequest("DELETE", itemPath);
+        return { deleted: true, template_id: args.template_id };
+      }
+      return (
+        await ojRequest("PUT", itemPath, {
+          body: {
+            name: args.name,
+            source: args.source,
+            is_default: Boolean(args.is_default),
+          },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_knowledge_mastery",
+    description: "Compute the caller's personal algorithm-tag mastery scores and breakdown (B5).",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    handler: async () => (await ojRequest("GET", "/v2/me/mastery")).data,
+  },
+  {
     name: "oj_ops_status",
     description: "Inspect live judge queue depths, enabled languages, and system error telemetry (requires ops:manage).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },

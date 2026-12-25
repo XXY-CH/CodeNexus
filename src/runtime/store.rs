@@ -58,10 +58,15 @@ pub use plagiarism::{
 mod poll;
 mod practice;
 mod practice_batch;
+mod practice_experience;
 mod practice_rankings;
 mod problem_codes;
 pub use practice::PracticeReceipt;
 pub use practice_batch::{PracticeInput, MAX_PRACTICE_BATCH};
+pub use practice_experience::{
+    CloudCodeDraft, CodeTemplate, MasteryReport, PracticeExperienceError, TagMasteryItem,
+    WrongBookEntry, WrongBookSummary,
+};
 pub use practice_rankings::{PracticeRankingEntry, PracticeRankingPage, RankingPreferences};
 pub use problem_codes::{format_problem_code, ProblemPrefix, MAX_ALLOCATE_BATCH};
 mod sample;
@@ -526,6 +531,7 @@ impl Store {
         transaction.batch_execute(include_str!("store/announcements.sql"))?;
         transaction.batch_execute(include_str!("store/virtual_contests.sql"))?;
         transaction.batch_execute(include_str!("store/teaching_workflow.sql"))?;
+        transaction.batch_execute(include_str!("store/practice_experience.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();

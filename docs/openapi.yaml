@@ -2389,6 +2389,259 @@ paths:
         '204': { description: Deleted }
         '403': { description: Forbidden }
         '404': { $ref: '#/components/responses/NotFound' }
+  /v2/me/wrong-book:
+    get:
+      operationId: listWrongBook
+      summary: List personal wrong-book entries (auto-synced from non-AC public practice)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: filter
+          in: query
+          required: false
+          schema: { type: string, enum: [all, active, due, mastered] }
+      responses:
+        '200':
+          description: Personal wrong-book summary and review schedule
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WrongBookSummary' }
+        '400': { description: Invalid filter }
+  /v2/me/wrong-book/{problem_id}:
+    put:
+      operationId: updateWrongBookEntry
+      summary: Update wrong-book notes or advance/master/reopen spaced-repetition review stage
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: problem_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                notes: { type: string, maxLength: 4000 }
+                action: { type: string, enum: [review, master, reopen, add] }
+      responses:
+        '200':
+          description: Updated wrong-book entry
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WrongBookEntry' }
+        '400': { description: Invalid input }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteWrongBookEntry
+      summary: Dismiss a problem from personal wrong book
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: problem_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '204': { description: Dismissed }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/me/drafts:
+    get:
+      operationId: listCodeDrafts
+      summary: List cross-device cloud code drafts for the current user
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: scope_key
+          in: query
+          required: false
+          schema: { type: string }
+        - name: problem_id
+          in: query
+          required: false
+          schema: { type: string }
+        - name: language
+          in: query
+          required: false
+          schema: { type: string, enum: [python3, cpp, java, rust, go] }
+      responses:
+        '200':
+          description: Matching cloud drafts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [drafts]
+                properties:
+                  drafts:
+                    type: array
+                    items: { $ref: '#/components/schemas/CloudCodeDraft' }
+    put:
+      operationId: upsertCodeDraft
+      summary: Upsert a cross-device cloud code draft (max 64 KiB, 200 per account)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope_key, problem_id, language, source]
+              additionalProperties: false
+              properties:
+                scope_key: { type: string, minLength: 1, maxLength: 256 }
+                problem_id: { type: string, minLength: 1, maxLength: 256 }
+                language: { type: string, enum: [python3, cpp, java, rust, go] }
+                source: { type: string, maxLength: 65536 }
+      responses:
+        '200':
+          description: Saved cloud draft
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CloudCodeDraft' }
+        '400': { description: Invalid draft }
+    delete:
+      operationId: deleteCodeDraft
+      summary: Delete a specific cloud code draft
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: scope_key
+          in: query
+          required: true
+          schema: { type: string }
+        - name: problem_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: language
+          in: query
+          required: true
+          schema: { type: string, enum: [python3, cpp, java, rust, go] }
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/me/templates:
+    get:
+      operationId: listCodeTemplates
+      summary: List custom code templates for the current user
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: language
+          in: query
+          required: false
+          schema: { type: string, enum: [python3, cpp, java, rust, go] }
+      responses:
+        '200':
+          description: Custom code templates
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates:
+                    type: array
+                    items: { $ref: '#/components/schemas/CodeTemplate' }
+    post:
+      operationId: createCodeTemplate
+      summary: Create a custom code template (max 32 KiB, 50 per account)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [language, name, source]
+              additionalProperties: false
+              properties:
+                language: { type: string, enum: [python3, cpp, java, rust, go] }
+                name: { type: string, minLength: 1, maxLength: 120 }
+                source: { type: string, minLength: 1, maxLength: 32768 }
+                is_default: { type: boolean, default: false }
+      responses:
+        '201':
+          description: Created template
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CodeTemplate' }
+        '400': { description: Invalid template }
+        '409': { description: Template quota exceeded }
+  /v2/me/templates/{template_id}:
+    put:
+      operationId: updateCodeTemplate
+      summary: Update an existing custom code template
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: template_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, source]
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 1, maxLength: 120 }
+                source: { type: string, minLength: 1, maxLength: 32768 }
+                is_default: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Updated template
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CodeTemplate' }
+        '400': { description: Invalid template }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteCodeTemplate
+      summary: Delete a custom code template
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: template_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/me/mastery:
+    get:
+      operationId: getKnowledgeMastery
+      summary: Compute personal knowledge-tag mastery graph from public practice history
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      responses:
+        '200':
+          description: Tag mastery radar and breakdown report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MasteryReport' }
   /v2/classes/{class_id}/tiers:
     get:
       operationId: listClassTiers
@@ -4393,6 +4646,83 @@ components:
         tiers:
           type: object
           additionalProperties: { type: string }
+    WrongBookEntry:
+      type: object
+      required: [problem_id, title, difficulty, tags, first_failed_at, last_failed_at, fail_count, last_verdict, review_stage, due_now, solved_since_fail, notes, updated_at]
+      properties:
+        problem_id: { type: string }
+        title: { type: string }
+        difficulty: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+        first_failed_at: { type: integer, format: int64 }
+        last_failed_at: { type: integer, format: int64 }
+        fail_count: { type: integer }
+        last_verdict: { type: string }
+        mastered_at: { type: [integer, 'null'], format: int64 }
+        next_review_at: { type: [integer, 'null'], format: int64 }
+        review_stage: { type: integer }
+        due_now: { type: boolean }
+        solved_since_fail: { type: boolean }
+        notes: { type: string }
+        updated_at: { type: integer, format: int64 }
+    WrongBookSummary:
+      type: object
+      required: [total_active, due_count, mastered_count, entries]
+      properties:
+        total_active: { type: integer, minimum: 0 }
+        due_count: { type: integer, minimum: 0 }
+        mastered_count: { type: integer, minimum: 0 }
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/WrongBookEntry' }
+    CloudCodeDraft:
+      type: object
+      required: [scope_key, problem_id, language, source, byte_len, updated_at]
+      properties:
+        scope_key: { type: string }
+        problem_id: { type: string }
+        language: { type: string, enum: [python3, cpp, java, rust, go] }
+        source: { type: string }
+        byte_len: { type: integer, minimum: 0 }
+        updated_at: { type: integer, format: int64 }
+    CodeTemplate:
+      type: object
+      required: [id, language, name, source, is_default, created_at, updated_at]
+      properties:
+        id: { type: integer, format: int64 }
+        language: { type: string, enum: [python3, cpp, java, rust, go] }
+        name: { type: string }
+        source: { type: string }
+        is_default: { type: boolean }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+    TagMasteryItem:
+      type: object
+      required: [tag, score, level, solved_count, attempted_count, catalog_count, pass_rate_bp, avg_attempts]
+      properties:
+        tag: { type: string }
+        score: { type: integer, minimum: 0, maximum: 100 }
+        level: { type: string, enum: [mastered, proficient, developing, weak] }
+        solved_count: { type: integer, minimum: 0 }
+        attempted_count: { type: integer, minimum: 0 }
+        catalog_count: { type: integer, minimum: 0 }
+        pass_rate_bp: { type: integer, minimum: 0, maximum: 10000 }
+        avg_attempts: { type: number }
+        last_activity_at: { type: [integer, 'null'], format: int64 }
+    MasteryReport:
+      type: object
+      required: [overall_score, total_tags, attempted_tags, mastered_tags, solved_problems, tags]
+      properties:
+        overall_score: { type: integer, minimum: 0, maximum: 100 }
+        total_tags: { type: integer, minimum: 0 }
+        attempted_tags: { type: integer, minimum: 0 }
+        mastered_tags: { type: integer, minimum: 0 }
+        solved_problems: { type: integer, minimum: 0 }
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/TagMasteryItem' }
     DiscussionPost:
       type: object
       required: [id, problem_id, author_id, kind, title, body, created_at]

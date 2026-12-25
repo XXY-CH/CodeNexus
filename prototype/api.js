@@ -149,6 +149,13 @@ export function mapApiErrorMessage(status, code = null, retryAfter = null) {
     appeal_already_resolved: "该成绩申诉已结案，不可重复裁决",
     invalid_tier: "分层标识无效，仅支持 foundation / standard / advanced",
     invalid_tier_entry: "分层名单中包含不在本班名册中的学生或无效分层",
+    invalid_wrong_book_filter: "错题本筛选参数无效",
+    invalid_wrong_book_notes: "错题笔记过长或包含非法字符（最多 4000 字）",
+    invalid_wrong_book_action: "错题复习操作类型无效",
+    invalid_code_draft: "云端草稿参数无效或代码超过 64 KiB 上限",
+    invalid_draft_scope: "草稿作用域标识无效",
+    invalid_code_template: "模板名称或代码内容无效（最长 32 KiB）",
+    template_limit_exceeded: "个人代码模板数量已达上限（最多 50 个）",
   };
   if (code && codeMessages[code]) {
     return codeMessages[code];
@@ -1376,6 +1383,90 @@ export function setClassTiers(classId, tiers, opts = {}) {
     json: { tiers },
     signal: opts.signal,
   });
+}
+
+// ============================================================================
+// Phase B: Wrong Book (B1), Cloud Drafts (B2), Templates (B4), Mastery (B5)
+// ============================================================================
+
+export function listWrongBook(filter = "all", opts = {}) {
+  return api(withQuery("/v2/me/wrong-book", { filter }), { signal: opts.signal });
+}
+
+export function updateWrongBookEntry(problemId, payload, opts = {}) {
+  return api(`/v2/me/wrong-book/${seg(problemId)}`, {
+    method: "PUT",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function deleteWrongBookEntry(problemId, opts = {}) {
+  return api(`/v2/me/wrong-book/${seg(problemId)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+export function listCodeDrafts(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/me/drafts", {
+      scope_key: params.scope_key,
+      problem_id: params.problem_id,
+      language: params.language,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+export function upsertCodeDraft(payload, opts = {}) {
+  return api("/v2/me/drafts", {
+    method: "PUT",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function deleteCodeDraft(params, opts = {}) {
+  return api(
+    withQuery("/v2/me/drafts", {
+      scope_key: params.scope_key,
+      problem_id: params.problem_id,
+      language: params.language,
+    }),
+    { method: "DELETE", signal: opts.signal },
+  );
+}
+
+export function listCodeTemplates(language, opts = {}) {
+  return api(withQuery("/v2/me/templates", { language }), { signal: opts.signal });
+}
+
+export function createCodeTemplate(payload, opts = {}) {
+  return api("/v2/me/templates", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function updateCodeTemplate(id, payload, opts = {}) {
+  return api(`/v2/me/templates/${seg(id)}`, {
+    method: "PUT",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function deleteCodeTemplate(id, opts = {}) {
+  return api(`/v2/me/templates/${seg(id)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+export function getKnowledgeMastery(opts = {}) {
+  return api("/v2/me/mastery", { signal: opts.signal });
 }
 
 // ============================================================================
