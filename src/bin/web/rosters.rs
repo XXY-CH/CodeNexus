@@ -114,6 +114,24 @@ fn parse_scope(school_id: String, year: &str, grade: &str) -> HttpResult<RosterS
     })
 }
 
+fn valid_id(id: &str) -> bool {
+    id.len() <= 4096 && !id.trim().is_empty() && !id.chars().any(char::is_control)
+}
+
+async fn body<T: serde::de::DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        Json::<T>::from_request(request, state),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map(|Json(value)| value)
+    .map_err(|error| match error.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        status => status,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,24 +164,6 @@ mod tests {
             Err(StatusCode::BAD_REQUEST)
         );
     }
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() <= 4096 && !id.trim().is_empty() && !id.chars().any(char::is_control)
-}
-
-async fn body<T: serde::de::DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        Json::<T>::from_request(request, state),
-    )
-    .await
-    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-    .map(|Json(value)| value)
-    .map_err(|error| match error.status() {
-        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-        status => status,
-    })
 }
 
 async fn classes(state: &WebState, request: Request) -> HttpResult<Vec<ClassRoster>> {
