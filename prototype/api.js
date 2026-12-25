@@ -961,7 +961,7 @@ export async function pollSubmission(
       }
       let settled = false;
       let tickCount = 0;
-      const es = new globalThis.EventSource(`/v2/submissions/${encodeSegment(id)}/stream`, {
+      const es = new globalThis.EventSource(`/v2/submissions/${seg(id)}/stream`, {
         withCredentials: true,
       });
       const finish = (fn, val) => {

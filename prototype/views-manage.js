@@ -363,12 +363,12 @@ export function renderContestRoomView(state, ctx) {
                   <strong style="margin-left: 6px;">${escapeHtml(myTeam.name)}</strong>
                 </div>
                 <div style="display: inline-flex; align-items: center; gap: 6px;">
-                  ${myTeam.invite_code ? `<button class="copy-id-btn" type="button" data-copy-id="${escapeHtml(myTeam.invite_code)}">邀请码 ${escapeHtml(myTeam.invite_code)}</button>` : ""}
+                  ${myTeam.invite_code ? `<button class="copy-id-btn" type="button" data-copy-text="${escapeHtml(myTeam.invite_code)}">邀请码 ${escapeHtml(myTeam.invite_code)}</button>` : ""}
                   ${!rosterLocked && !viewer.isTeacher ? `<button class="btn btn--sm" type="button" data-action="leave-contest-team" data-contest-id="${escapeHtml(contest.id)}" ${teamForm.busy ? "disabled" : ""}>退出队伍</button>` : ""}
                 </div>
               </div>
               <div class="team-members-list">
-                ${(myTeam.members || []).map((m) => `<span class="inline-code-pill">${escapeHtml(m.display_name || m.learner_id)}${m.is_captain ? " · 队长" : ""}</span>`).join("")}
+                ${(myTeam.members || []).map((m) => `<span class="metric-pill">${escapeHtml(m.display_name || m.learner_id)}${m.is_captain ? " · 队长" : ""}</span>`).join("")}
               </div>
             </div>
           </section>
@@ -3032,13 +3032,13 @@ export function renderClassroomView(state, ctx) {
           : null;
         const aiReady = Boolean(state.live.aiStatus?.configured);
         const reviewKitSection = `
-          <section class="tray" style="margin-top: var(--space-md);" aria-label="错误聚类与自动讲评教案">
+          <section class="tray" data-print-target="review-kit" style="margin-top: var(--space-md);" aria-label="错误聚类与自动讲评教案">
             <div class="tray__head">
               <div>
                 <h2 class="tray__title">错误聚类与自动讲评教案</h2>
                 <p class="page-head__sub">按首个失败测试点、判定类型、规范化编译签名与 AST 结构相似度自动聚类学生高频错因，一键生成结构化 Markdown 讲评教案。</p>
               </div>
-              <div style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <div data-print-hide="1" style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                 ${
                   aiReady
                     ? `<label class="check-row" style="font-size: var(--text-xs);"><input id="rk-use-ai" type="checkbox" ${state.reviewKitUseAi ? "checked" : ""}><span>AI 润色讲评要点</span></label>`
@@ -3063,7 +3063,7 @@ export function renderClassroomView(state, ctx) {
                         <div style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;">
                           <span class="rule-badge verdict--wa">${escapeHtml(cl.cluster_id)}</span>
                           <strong>${escapeHtml(cl.label)}</strong>
-                          <span class="inline-code-pill">共 ${cl.student_count} 人 · 占 ${(cl.student_ratio_bp / 100).toFixed(1)}%</span>
+                          <span class="metric-pill">共 ${cl.student_count} 人 · 占 ${(cl.student_ratio_bp / 100).toFixed(1)}%</span>
                           <span class="inline-code-pill">${escapeHtml(formatLangLabel(cl.language))}</span>
                         </div>
                       </div>
@@ -3085,7 +3085,7 @@ export function renderClassroomView(state, ctx) {
                 rkData
                   ? `
                 <div style="margin-top: var(--space-md);">
-                  <div class="toolbar" style="justify-content: space-between; margin-bottom: var(--space-xs);">
+                  <div class="toolbar" data-print-hide="1" style="justify-content: space-between; margin-bottom: var(--space-xs);">
                     <span class="rule-badge ${rkData.ai_enhanced ? "verdict--ac" : "verdict--none"}">${rkData.ai_enhanced ? `AI 增强 (${escapeHtml(rkData.ai_model || "")})` : "确定性模板生成"}</span>
                     <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
                       <button class="btn btn--sm" type="button" data-action="copy-review-kit">复制 Markdown</button>

@@ -51,6 +51,16 @@ def check_frontend_compat_and_markdown() -> None:
                     f"{path.relative_to(ROOT)}:{lineno}: {stripped}"
                 )
 
+    # Dark-mode selector gate: root uses [data-mode="dark"], never [data-theme="dark"].
+    for path in sorted((ROOT / "prototype").glob("*.css")):
+        css_text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(css_text.splitlines(), 1):
+            if "[data-theme=" in line:
+                raise AssertionError(
+                    f"Invalid dark-mode selector [data-theme=...] (use [data-mode=...]) in "
+                    f"{path.relative_to(ROOT)}:{lineno}: {line.strip()}"
+                )
+
     res = subprocess.run(
         ["node", str(ROOT / "scripts" / "test_frontend_units.mjs")],
         cwd=ROOT,
@@ -120,6 +130,40 @@ def check_openapi() -> None:
 
     walk(doc)
     assert not missing_refs, f"Unresolved OpenAPI $ref(s): {sorted(set(missing_refs))}"
+
+    # Verify every {param} path placeholder has a matching `in: path` parameter name
+    comp_params = (doc.get("components") or {}).get("parameters") or {}
+    path_param_re = re.compile(r"\{([^}]+)\}")
+    param_mismatches: list[str] = []
+
+    def resolve_param_names(param_list: list) -> set[str]:
+        names: set[str] = set()
+        for item in param_list or []:
+            if not isinstance(item, dict):
+                continue
+            target = item
+            ref = item.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/components/parameters/"):
+                target = comp_params.get(ref.split("/", 3)[-1], {})
+            if target.get("in") == "path" and isinstance(target.get("name"), str):
+                names.add(target["name"])
+        return names
+
+    for route, spec in paths.items():
+        if not isinstance(spec, dict):
+            continue
+        expected = set(path_param_re.findall(route))
+        if not expected:
+            continue
+        shared = resolve_param_names(spec.get("parameters") or [])
+        for method, op in spec.items():
+            if method.lower() not in ("get", "post", "put", "patch", "delete") or not isinstance(op, dict):
+                continue
+            declared = shared | resolve_param_names(op.get("parameters") or [])
+            missing = expected - declared
+            if missing:
+                param_mismatches.append(f"{method.upper()} {route}: missing path param(s) {sorted(missing)}")
+    assert not param_mismatches, f"OpenAPI path parameter mismatches: {param_mismatches[:10]}"
 
     # Verify key live backend routes are present in OpenAPI (hard parity gate)
     required_paths = [

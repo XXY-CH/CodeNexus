@@ -826,7 +826,7 @@ export function renderProblemsView(state, ctx) {
                 </div>
                 <strong style="font-size: var(--text-sm);">${escapeHtml(r.title)}</strong>
                 <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center;">
-                  <span class="inline-code-pill">${escapeHtml(r.target_tag)} · 掌握度 ${r.target_tag_score}%</span>
+                  <span class="metric-pill">${escapeHtml(r.target_tag)} · 掌握度 ${r.target_tag_score}%</span>
                   ${r.in_wrong_book ? `<span class="rule-badge verdict--partial">错题本关联</span>` : ""}
                 </div>
                 <div class="rec-card__reason">${escapeHtml(r.reason)}</div>
@@ -861,7 +861,7 @@ export function renderProblemsView(state, ctx) {
 
     <div class="toolbar" role="search" aria-label="题库筛选">
       <label class="visually-hidden" for="problem-search">按题号或标题检索</label>
-      <input id="problem-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.search)}" placeholder="搜索题号（如 P1001、1001）或标题">
+      <input id="problem-search" class="field-input toolbar__search" type="search" value="${escapeHtml(state.search)}" placeholder="搜索题号（如 P1001、1001）或标题（按 / 聚焦）">
 
       <div class="toolbar__group">
         <label class="visually-hidden" for="filter-tag">按算法标签筛选</label>
@@ -1192,6 +1192,8 @@ export function renderIdeLeftPaneInner(state, vm) {
             }
           </div>
           ${renderApiBanner(state.live.discussionsError)}
+          ${state.live.problemNotice ? renderApiBanner(state.live.problemNotice, "ok") : ""}
+          ${state.live.reportDiscError ? renderApiBanner(state.live.reportDiscError, "error") : ""}
           ${
             discForm.open && viewer.canSubmit
               ? `
@@ -2436,13 +2438,13 @@ function renderGrowthPortfolioHtml(portfolio, loading, error = null) {
   const maxLangSubs = Math.max(1, ...langs.map((l) => l.submissions || 0));
 
   return `
-    <div class="clar-stack">
+    <div class="clar-stack" data-print-target="portfolio">
       <div class="toolbar" style="justify-content: space-between;">
         <div style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
           <h2 style="margin: 0;">编程能力长期成长档案</h2>
           <span class="rule-badge ${portfolio.visibility === "full" ? "verdict--ac" : "verdict--none"}">${portfolio.visibility === "full" ? "完整版（本人/教师可见）" : "脱敏公开版"}</span>
         </div>
-        <button class="btn btn--sm" type="button" data-action="print-portfolio">打印 / 导出 PDF 档案</button>
+        <button class="btn btn--sm" type="button" data-print-hide="1" data-action="print-portfolio">打印 / 导出 PDF 档案</button>
       </div>
 
       <div class="stat-strip">
@@ -3430,7 +3432,7 @@ export function renderPublicUserView(state, ctx) {
 
     ${
       viewer.canSubmit && state.live.growthPortfolio && state.live.growthPortfolio.profile?.account_id === user.user_id
-        ? `<section style="margin-bottom: var(--space-md);">${renderGrowthPortfolioHtml(state.live.growthPortfolio, state.live.growthPortfolioLoading)}</section>`
+        ? `<section data-print-target="portfolio" style="margin-bottom: var(--space-md);">${renderGrowthPortfolioHtml(state.live.growthPortfolio, state.live.growthPortfolioLoading)}</section>`
         : ""
     }
 

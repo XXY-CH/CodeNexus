@@ -14,6 +14,7 @@ import {
   clearApiCache,
   createRequestId,
   mapApiErrorMessage,
+  pollSubmission,
   sanitizeUrl,
 } from "../prototype/api.js";
 
@@ -45,6 +46,14 @@ assert.equal(tr("已复制"), "Copied");
 assert.equal(tr("正式比赛期间已禁用辅助提示"), "Hints are disabled during official contests.");
 assert.equal(tr("当前密码不正确，请重试"), "Current password is incorrect. Please try again.");
 assert.equal(tr("Rating 1580 · 3 场"), "Rating 1580 · 3 contests");
+assert.equal(tr("共 2 人 · 占 66.7%"), "2 student(s) · 66.7%");
+assert.equal(tr("alice · 队长"), "alice · Captain");
+assert.equal(tr("dp · 掌握度 40%"), "dp · 40% mastery");
+assert.equal(tr("队伍名称无效（1–80 个字符）"), "Invalid team name (1–80 characters).");
+assert.equal(tr("已提交内容举报，感谢反馈。"), "Content report submitted. Thank you for the feedback.");
+assert.equal(tr("每队人数上限：2"), "Max team size: 2");
+assert.equal(tr("邀请码 "), "Invite Code ");
+assert.equal(tr("邀请码 TM8ZQ3PGGQ"), "Invite TM8ZQ3PGGQ");
 setLocale("zh-CN");
 assert.equal(tr("我的排名 #2"), "我的排名 #2");
 
@@ -98,6 +107,48 @@ try {
     () => api("/v2/problems?slow=1", { cache: false, timeoutMs: 25 }),
     (err) => err && err.status === 408 && err.code === "request_timeout",
   );
+
+  // Test pollSubmission SSE EventSource URL encoding & finished / OI submitted handling
+  const origEventSource = globalThis.EventSource;
+  try {
+    const openedUrls = [];
+    class FakeEventSource {
+      constructor(url, opts) {
+        this.url = url;
+        this.opts = opts;
+        this.listeners = new Map();
+        this.closed = false;
+        openedUrls.push({ url, opts });
+        queueMicrotask(() => {
+          const payload = url.includes("oi%2F1")
+            ? { state: "submitted", result: null, score_basis_points: null }
+            : { state: "finished", result: "accepted", score_basis_points: 10000 };
+          for (const fn of this.listeners.get("status") || []) {
+            fn({ data: JSON.stringify(payload) });
+          }
+        });
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    globalThis.EventSource = FakeEventSource;
+    const fin = await pollSubmission("sub-100");
+    assert.equal(fin.state, "finished");
+    assert.equal(fin.result, "accepted");
+    assert.equal(openedUrls[0].url, "/v2/submissions/sub-100/stream");
+    assert.equal(openedUrls[0].opts?.withCredentials, true);
+
+    const oiSub = await pollSubmission("oi/1");
+    assert.equal(oiSub.state, "submitted");
+    assert.equal(openedUrls[1].url, "/v2/submissions/oi%2F1/stream");
+  } finally {
+    globalThis.EventSource = origEventSource;
+  }
 } finally {
   globalThis.fetch = origFetch;
   clearApiCache();

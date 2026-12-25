@@ -146,6 +146,8 @@ const state = {
     problemDetails: {},
     problemLoading: false,
     problemError: null,
+    problemNotice: "",
+    reportDiscError: null,
     ideClassId: null,
     ideAssignmentId: null,
     ideIsHomework: false,
@@ -730,6 +732,112 @@ function copyTextSafe(text) {
   return Promise.resolve(fallbackCopy());
 }
 
+const copyFeedbackTimers = typeof WeakMap === "function" ? new WeakMap() : null;
+let lastAnnouncedMessage = "";
+let activePrintCleanupTimer = null;
+
+function announceLive(message) {
+  const clean = tr(String(message || "")).trim();
+  if (!clean) return;
+  if (typeof document !== "undefined" && typeof document.ariaNotify === "function") {
+    try {
+      document.ariaNotify(clean, { priority: "normal" });
+      return;
+    } catch {
+      // fall through to live region
+    }
+  }
+  const region = document.getElementById("sr-announcer");
+  if (!region) return;
+  const next = clean === lastAnnouncedMessage ? `${clean}\u00A0` : clean;
+  lastAnnouncedMessage = next;
+  region.textContent = "";
+  requestAnimationFrame(() => {
+    region.textContent = next;
+  });
+}
+
+function showToast(message, tone = "ok") {
+  const clean = tr(String(message || "")).trim();
+  if (!clean) return;
+  // Suppress transient toasts while a modal dialog is open
+  if (document.getElementById("cmd-dialog")?.open) return;
+  const host = document.getElementById("toast-region");
+  if (!host) return;
+  announceLive(clean);
+
+  // Cap stack to 3 visible toasts
+  while (host.children.length >= 3) {
+    host.firstElementChild?.remove();
+  }
+
+  const card = document.createElement("div");
+  card.className = `toast-card toast-card--${tone === "error" ? "error" : tone === "info" ? "info" : "ok"}`;
+  card.innerHTML = `
+    <div class="toast-card__inner">
+      <span class="toast-card__lead">
+        <span class="toast-card__dot" aria-hidden="true"></span>
+        <span>${escapeHtml(clean)}</span>
+      </span>
+      <button class="toast-card__close" type="button" aria-label="${escapeHtml(tr("关闭提示"))}">×</button>
+    </div>
+  `;
+
+  let timer = null;
+  const dismiss = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    card.classList.remove("is-visible");
+    setTimeout(() => card.remove(), 170);
+  };
+  const armTimer = (delay = 3000) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (card.matches(":hover") || card.matches(":focus-within")) {
+        armTimer(1200);
+        return;
+      }
+      dismiss();
+    }, delay);
+  };
+
+  const closeBtn = card.querySelector(".toast-card__close");
+  closeBtn?.addEventListener("click", () => {
+    const nextToastBtn = card.nextElementSibling?.querySelector(".toast-card__close")
+      || card.previousElementSibling?.querySelector(".toast-card__close");
+    dismiss();
+    if (nextToastBtn) nextToastBtn.focus();
+  });
+  card.addEventListener("mouseenter", () => { if (timer) { clearTimeout(timer); timer = null; } });
+  card.addEventListener("focusin", () => { if (timer) { clearTimeout(timer); timer = null; } });
+  card.addEventListener("mouseleave", () => armTimer(1800));
+  card.addEventListener("focusout", () => armTimer(1800));
+
+  host.appendChild(card);
+  requestAnimationFrame(() => card.classList.add("is-visible"));
+  armTimer(tone === "error" ? 4500 : 3000);
+}
+
+function clearPrintScopeClasses() {
+  document.body.classList.remove("print-review-kit", "print-portfolio");
+  if (activePrintCleanupTimer) {
+    clearTimeout(activePrintCleanupTimer);
+    activePrintCleanupTimer = null;
+  }
+}
+
+function printScoped(scope) {
+  clearPrintScopeClasses();
+  if (scope === "review-kit") document.body.classList.add("print-review-kit");
+  else if (scope === "portfolio") document.body.classList.add("print-portfolio");
+  const cleanup = () => clearPrintScopeClasses();
+  window.addEventListener("afterprint", cleanup, { once: true });
+  activePrintCleanupTimer = setTimeout(cleanup, 15000);
+  window.print();
+}
+
 function formatApiErr(err) {
   if (!err) return { message: "请求失败", requestId: null };
   if (err instanceof API.ApiError) {
@@ -1026,10 +1134,41 @@ function getCurrentDraftScopeKey() {
   if (state.ideContext === "contest" && state.activeContestId) {
     return `contest:${state.activeContestId}`;
   }
-  if (state.ideContext === "assignment" && state.classroomId && state.activeAssignmentId) {
-    return `assignment:${state.classroomId}:${state.activeAssignmentId}`;
+  if (state.ideContext === "assignment" && state.live.ideClassId && state.live.ideAssignmentId) {
+    return `assignment:${state.live.ideClassId}:${state.live.ideAssignmentId}`;
   }
   return "public";
+}
+
+function getCodeDraftKey(problemId, editorLang, scopeKey = getCurrentDraftScopeKey()) {
+  return `${scopeKey}:${problemId}:${editorLang}`;
+}
+
+function getLocalDraftOwnerPrefix() {
+  return state.live.viewer?.id || "guest";
+}
+
+function clearLocalDraftsForAccount(accountId) {
+  try {
+    const raw = localStorage.getItem(LOCAL_DRAFTS_STORAGE_KEY);
+    if (!raw) return;
+    const map = JSON.parse(raw);
+    if (!map || typeof map !== "object") return;
+    const targetPrefix = `${accountId || "guest"}:`;
+    let changed = false;
+    for (const k of Object.keys(map)) {
+      if (k.startsWith(targetPrefix) || k.startsWith("guest:") || k.startsWith("public:") || k.startsWith("assignment:") || k.startsWith("contest:")) {
+        delete map[k];
+        changed = true;
+      }
+    }
+    if (changed) {
+      if (Object.keys(map).length === 0) localStorage.removeItem(LOCAL_DRAFTS_STORAGE_KEY);
+      else localStorage.setItem(LOCAL_DRAFTS_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function readLocalDraftRecord(scopeKey, problemId, apiLang) {
@@ -1037,7 +1176,8 @@ function readLocalDraftRecord(scopeKey, problemId, apiLang) {
     const raw = localStorage.getItem(LOCAL_DRAFTS_STORAGE_KEY);
     if (!raw) return null;
     const map = JSON.parse(raw);
-    const rec = map?.[`${scopeKey}:${problemId}:${apiLang}`];
+    const owner = getLocalDraftOwnerPrefix();
+    const rec = map?.[`${owner}:${scopeKey}:${problemId}:${apiLang}`];
     if (rec && typeof rec.source === "string") return rec;
   } catch {
     // ignore storage errors
@@ -1049,7 +1189,8 @@ function writeLocalDraftRecord(scopeKey, problemId, apiLang, source) {
   try {
     const raw = localStorage.getItem(LOCAL_DRAFTS_STORAGE_KEY);
     const map = raw ? JSON.parse(raw) : {};
-    const k = `${scopeKey}:${problemId}:${apiLang}`;
+    const owner = getLocalDraftOwnerPrefix();
+    const k = `${owner}:${scopeKey}:${problemId}:${apiLang}`;
     map[k] = { source: String(source), updatedAt: Math.floor(Date.now() / 1000) };
     const entries = Object.entries(map);
     if (entries.length > 80) {
@@ -1131,7 +1272,7 @@ async function loadCloudDraftForCurrentIde() {
   const editorLang = toEditorLang(state.language);
   const apiLang = toApiLang(editorLang);
   const scopeKey = getCurrentDraftScopeKey();
-  const key = `${problem.id}:${editorLang}`;
+  const key = getCodeDraftKey(problem.id, editorLang, scopeKey);
   state.live.cloudDraftConflict = null;
 
   // Hydrate from localStorage first if in-memory draft is empty
@@ -1152,7 +1293,11 @@ async function loadCloudDraftForCurrentIde() {
     });
     const cloud = res?.drafts?.[0];
     if (!cloud) return;
-    if (state.problemId !== problem.id || toEditorLang(state.language) !== editorLang) return;
+    if (
+      state.problemId !== problem.id ||
+      toEditorLang(state.language) !== editorLang ||
+      getCurrentDraftScopeKey() !== scopeKey
+    ) return;
     const currentVal = state.codeDrafts[key];
     if (currentVal === undefined) {
       state.codeDrafts[key] = cloud.source;
@@ -1396,7 +1541,7 @@ async function runSubmissionDiff(scope, leftId, rightId) {
 function getCodeFor(problem, lang) {
   if (!problem) return "";
   const editorLang = toEditorLang(lang);
-  const key = `${problem.id}:${editorLang}`;
+  const key = getCodeDraftKey(problem.id, editorLang);
   if (state.codeDrafts[key] !== undefined) return state.codeDrafts[key];
   return getStarterFor(problem, editorLang);
 }
@@ -1555,6 +1700,7 @@ function clearLiveUserCaches() {
     clearTimeout(cloudDraftSyncTimer);
     cloudDraftSyncTimer = null;
   }
+  stopReplayTimer();
   state.live.contests = [];
   state.live.contestsNext = null;
   state.live.contestDetail = null;
@@ -1562,9 +1708,22 @@ function clearLiveUserCaches() {
   state.ideContext = "public";
   state.live.contestProblems = [];
   state.live.contestScoreboard = null;
+  state.live.contestTeams = null;
+  state.live.contestReplay = null;
+  state.live.contestReplayError = null;
+  state.live.contestHacks = [];
+  state.live.contestHackTargets = [];
+  state.live.contestAppeals = [];
+  state.live.contestRejudgeBusy = false;
+  state.live.contestClarifications = [];
   state.live.contestInvitations = [];
   state.live.invitationsError = null;
   state.live.contestRoomError = null;
+  state.live.apiKeys = [];
+  state.live.apiKeyAudit = [];
+  state.live.apiKeyCreated = null;
+  state.live.problemNotice = "";
+  state.live.reportDiscError = null;
   state.live.teacherProblems = [];
   state.live.revisionsByProblem = {};
   state.live.errorClusters = null;
@@ -1811,6 +1970,16 @@ async function loadLiveProblemDetail(problemId = state.problemId) {
     state.live.problemDetails[cacheKey] = norm;
     if (norm.samples.length > 0 && !norm.samples.some((s) => s.id === state.live.selectedSampleId)) {
       state.live.selectedSampleId = norm.samples[0].id;
+    }
+    if (state.live.viewer && state.view === "ide" && state.problemId === problemId) {
+      const tplPromise = (state.live.codeTemplates || []).length === 0
+        ? loadLiveCodeTemplates()
+        : Promise.resolve();
+      tplPromise.then(() => {
+        if (state.view === "ide" && state.problemId === problemId) {
+          loadCloudDraftForCurrentIde();
+        }
+      });
     }
   } catch (err) {
     state.live.problemError = formatApiErr(err);
@@ -2622,6 +2791,7 @@ async function toggleLiveFavorite(problemId) {
       await API.removeFavorite(problemId);
       state.live.favoriteIds.delete(problemId);
       state.live.favorites = state.live.favorites.filter((p) => p.id !== problemId);
+      showToast("已取消收藏", "info");
     } else {
       await API.addFavorite(problemId);
       state.live.favoriteIds.add(problemId);
@@ -2629,6 +2799,7 @@ async function toggleLiveFavorite(problemId) {
       if (p && !state.live.favorites.some((x) => x.id === problemId)) {
         state.live.favorites.unshift(p);
       }
+      showToast("已加入收藏", "ok");
     }
     render();
   } catch (err) {
@@ -2821,7 +2992,7 @@ async function runLiveSubmission() {
         state: "submitted",
         rawResult: null,
         verdict: "SUBMITTED",
-        score: "—",
+        score: null,
         scoreBasisPoints: null,
         note: "已提交（赛后统一公布成绩）",
         details: null,
@@ -2830,7 +3001,7 @@ async function runLiveSubmission() {
       };
       state.live.submissions = state.live.submissions.map((s) =>
         s.id === subId
-          ? { ...s, state: "submitted", verdict: "SUBMITTED", score: "—", note: "已提交（赛后统一公布成绩）" }
+          ? { ...s, state: "submitted", verdict: "SUBMITTED", score: null, note: "已提交（赛后统一公布成绩）" }
           : s
       );
       return;
@@ -2924,11 +3095,20 @@ async function inspectLiveSubmission(subId) {
       API.getSubmissionStatus(subId).catch(() => null),
       API.getSubmissionSource(subId).catch(() => null),
     ]);
-    const verdict = status ? API.mapBackendVerdict(status.result, status.score_basis_points) : (sub?.verdict || "NONE");
+    const verdict = !status
+      ? (sub?.verdict || "NONE")
+      : status.state === "submitted"
+      ? "SUBMITTED"
+      : status.state === "running"
+      ? "RUNNING"
+      : status.state === "queued"
+      ? "QUEUED"
+      : API.mapBackendVerdict(status.result, status.score_basis_points);
     const subContest = sub?.contestId ? getContest(sub.contestId) : (state.ideContext === "contest" ? getContest(state.activeContestId) : null);
     const isContestSub = sub?.rawContext === "contest" || state.ideContext === "contest";
     const hideDetails = Boolean(
-      isContestSub && !(subContest && subContest.status === "ended" && subContest.unfrozen === true)
+      status?.state === "submitted" ||
+      (isContestSub && !(subContest && subContest.status === "ended" && subContest.unfrozen === true))
     );
     const [details, diag] = await Promise.all([
       hideDetails ? Promise.resolve(null) : API.getSubmissionDetails(subId).catch(() => null),
@@ -2939,9 +3119,11 @@ async function inspectLiveSubmission(subId) {
       state: status?.state || "finished",
       rawResult: status?.result ?? sub?.rawResult,
       verdict,
-      score: status ? API.formatBasisPoints(status.score_basis_points) : sub?.score ?? null,
-      scoreBasisPoints: status?.score_basis_points ?? sub?.scoreBasisPoints ?? null,
-      note: status ? API.formatBackendVerdictLabel(status.result) : sub?.note || "",
+      score: status?.state === "submitted" ? null : (status ? API.formatBasisPoints(status.score_basis_points) : sub?.score ?? null),
+      scoreBasisPoints: status?.state === "submitted" ? null : (status?.score_basis_points ?? sub?.scoreBasisPoints ?? null),
+      note: status?.state === "submitted"
+        ? "已提交（赛后统一公布成绩）"
+        : (status ? API.formatBackendVerdictLabel(status.result) : sub?.note || ""),
       details,
       diagnostic: diag,
       source: srcRes?.source ?? null,
@@ -3288,7 +3470,7 @@ function mountOrSyncIdeEditor() {
   }
   const editorLang = toEditorLang(state.language);
   const code = getCodeFor(problem, editorLang);
-  const nextKey = `${problem.id}:${editorLang}`;
+  const nextKey = getCodeDraftKey(problem.id, editorLang);
 
   if (ideEditor && (!ideEditor.isMountedIn || !ideEditor.isMountedIn(mountEl))) {
     destroyIdeEditor();
@@ -3303,7 +3485,7 @@ function mountOrSyncIdeEditor() {
         const curProb = getProblem(state.problemId);
         if (!curProb) return;
         const eLang = toEditorLang(state.language);
-        state.codeDrafts[`${curProb.id}:${eLang}`] = nextCode;
+        state.codeDrafts[getCodeDraftKey(curProb.id, eLang)] = nextCode;
         state.live.pendingSubmit = null;
         scheduleCloudDraftSync(curProb.id, eLang, nextCode);
       },
@@ -3314,7 +3496,7 @@ function mountOrSyncIdeEditor() {
         const curProb = getProblem(state.problemId);
         if (!curProb) return "";
         const eLang = toEditorLang(state.language);
-        delete state.codeDrafts[`${curProb.id}:${eLang}`];
+        delete state.codeDrafts[getCodeDraftKey(curProb.id, eLang)];
         state.live.pendingSubmit = null;
         return getStarterFor(curProb, eLang);
       },
@@ -3559,6 +3741,8 @@ function renderAccountPopover() {
 }
 
 async function handleLiveLogout() {
+  const prevViewerId = state.live.viewer?.id || null;
+  clearLocalDraftsForAccount(prevViewerId);
   try { await API.logoutSession(); } catch {}
   try {
     const bs = await API.getBootstrap();
@@ -3590,6 +3774,11 @@ function resetIdeLiveTransient() {
   state.live.pendingSubmit = null;
   state.live.selectedSampleId = null;
   state.live.drawerMode = "submission";
+  state.live.draftSyncStatus = "idle";
+  state.live.cloudDraftConflict = null;
+  state.live.problemNotice = "";
+  state.live.reportDiscError = null;
+  state.reportDiscId = 0;
   state.aiHint.error = "";
   state.aiHint.result = null;
   state.aiHint.disclaimer = "";
@@ -4492,6 +4681,8 @@ document.addEventListener("click", (e) => {
   if (openReportBtn) {
     const pid = Number(openReportBtn.dataset.openReportDisc) || 0;
     state.reportDiscId = state.reportDiscId === pid ? 0 : pid;
+    state.live.reportDiscError = null;
+    state.live.problemNotice = "";
     render();
     return;
   }
@@ -5052,13 +5243,27 @@ document.addEventListener("click", (e) => {
   const copyTextBtn = e.target.closest("[data-copy-text]");
   if (copyTextBtn) {
     const raw = copyTextBtn.dataset.copyText || "";
-    const orig = copyTextBtn.textContent;
+    const orig = copyTextBtn.dataset.copyOrigLabel || copyTextBtn.textContent;
+    if (!copyTextBtn.dataset.copyOrigLabel) copyTextBtn.dataset.copyOrigLabel = orig;
+    if (copyFeedbackTimers?.has(copyTextBtn)) {
+      clearTimeout(copyFeedbackTimers.get(copyTextBtn));
+    }
+    copyTextBtn.removeAttribute("data-copied");
+    copyTextBtn.removeAttribute("data-failed");
     copyTextSafe(raw).then((ok) => {
-      if (!ok) return;
-      copyTextBtn.textContent = "已复制";
-      setTimeout(() => {
-        if (copyTextBtn.isConnected) copyTextBtn.textContent = orig;
-      }, 1400);
+      if (copyTextBtn.isConnected) {
+        copyTextBtn.setAttribute(ok ? "data-copied" : "data-failed", "");
+        copyTextBtn.textContent = tr(ok ? "已复制 ✓" : "复制失败");
+        const tid = setTimeout(() => {
+          if (copyTextBtn.isConnected) {
+            copyTextBtn.removeAttribute("data-copied");
+            copyTextBtn.removeAttribute("data-failed");
+            copyTextBtn.textContent = tr(orig);
+          }
+        }, 1600);
+        copyFeedbackTimers?.set(copyTextBtn, tid);
+      }
+      showToast(ok ? "已复制" : "复制失败", ok ? "ok" : "error");
     });
     return;
   }
@@ -5068,6 +5273,8 @@ document.addEventListener("click", (e) => {
     const idx = Number(analysisQBtn.dataset.analysisQIdx) || 0;
     state.analysisQuestionIdx = idx;
     state.highlightedEvidenceId = null;
+    state.live.errorClustersError = null;
+    state.live.reviewKitNotice = "";
     const clsId = state.classroomId;
     const items = state.live.assignmentsByClass[clsId] || [];
     const activeItem = items.find((x) => x.id === state.assignmentId) || items[0];
@@ -5172,6 +5379,18 @@ document.addEventListener("click", (e) => {
       .then(([srcRes, annRes]) => {
         state.live.inspectorLearnerSubs = [];
         state.live.inspectorAnnotations = annRes?.annotations || [];
+        const gradeEntry = activeItem?.kind === "homework"
+          ? (state.live.assignmentGrade?.questions || []).find((q) => q.assignment_id === asgnId)
+          : state.live.assignmentGrade;
+        const onTimeObj = gradeEntry?.on_time || null;
+        const lateObj = gradeEntry?.late || null;
+        const scoreBp = onTimeObj?.score_basis_points ?? lateObj?.score_basis_points ?? null;
+        const rawRes = onTimeObj?.result || lateObj?.result || null;
+        const resolvedVerdict = (rawRes || scoreBp !== null) ? API.mapBackendVerdict(rawRes, scoreBp) : "NONE";
+        const resolvedScore = scoreBp !== null ? API.formatBasisPoints(scoreBp) : "—";
+        const resolvedAt = (onTimeObj?.received_at || lateObj?.received_at)
+          ? API.formatUnixTime(onTimeObj?.received_at || lateObj?.received_at, { includeSeconds: true })
+          : "—";
         state.inspectedCell = {
           studentName: state.live.viewer?.id || "我",
           handle: state.live.viewer?.id || "",
@@ -5183,10 +5402,10 @@ document.addEventListener("click", (e) => {
           readOnly: true,
           cell: {
             submissionId: subId,
-            verdict: "AC",
-            cutoffScore: API.formatBasisPoints(state.live.assignmentGrade?.on_time?.score_basis_points ?? state.live.assignmentGrade?.late?.score_basis_points) ?? "—",
-            upsolved: false,
-            receivedAt: "—",
+            verdict: resolvedVerdict,
+            cutoffScore: resolvedScore ?? "—",
+            upsolved: !onTimeObj && Boolean(lateObj),
+            receivedAt: resolvedAt,
             language: formatLangLabel(srcRes?.language || "python3"),
             attemptsBeforeCutoff: "—",
             source: srcRes?.source || "",
@@ -5387,6 +5606,7 @@ document.addEventListener("click", (e) => {
     document.documentElement.dataset.mode = next;
     try { localStorage.setItem("codenexus-v2-mode", next); } catch {}
     syncShellChrome();
+    showToast(next === "dark" ? "已切换深色主题" : "已切换浅色主题", "info");
   } else if (act === "toggle-locale") {
     toggleLocale();
     syncStaticShellLocale();
@@ -5398,6 +5618,7 @@ document.addEventListener("click", (e) => {
     if (document.getElementById("cmd-dialog")?.open) {
       renderCommandList();
     }
+    showToast(isEnglish() ? "Switched to English" : "已切换为简体中文", "info");
   } else if (act === "toggle-drawer") {
     state.drawerCollapsed = !state.drawerCollapsed;
     render();
@@ -5623,14 +5844,15 @@ document.addEventListener("click", (e) => {
     if (sub && typeof sub.source === "string") {
       const eLang = sub.rawLanguage ? toEditorLang(sub.rawLanguage) : toEditorLang(state.language);
       state.language = eLang;
-      state.codeDrafts[`${state.problemId}:${eLang}`] = sub.source;
+      const draftKey = getCodeDraftKey(state.problemId, eLang);
+      state.codeDrafts[draftKey] = sub.source;
       state.live.pendingSubmit = null;
       ideMountedKey = null;
       render();
       if (ideEditor) {
         ideEditor.setLanguage(eLang);
         ideEditor.setValue(sub.source);
-        ideMountedKey = `${state.problemId}:${eLang}`;
+        ideMountedKey = draftKey;
       }
     }
   } else if (act === "live-logout") {
@@ -6052,7 +6274,7 @@ document.addEventListener("click", (e) => {
   } else if (act === "restore-cloud-draft") {
     const conflict = state.live.cloudDraftConflict;
     if (conflict) {
-      const key = `${conflict.problemId}:${conflict.editorLang}`;
+      const key = getCodeDraftKey(conflict.problemId, conflict.editorLang, conflict.scopeKey);
       state.codeDrafts[key] = conflict.source;
       writeLocalDraftRecord(conflict.scopeKey, conflict.problemId, conflict.apiLang, conflict.source);
       state.live.cloudDraftConflict = null;
@@ -6240,6 +6462,7 @@ document.addEventListener("click", (e) => {
         state.live.reviewKitNotice = res.ai_enhanced
           ? `已生成 AI 润色讲评教案（${res.ai_model || "AI"}）。`
           : "已生成结构化 Markdown 讲评教案。";
+        showToast(state.live.reviewKitNotice, "ok");
       })
       .catch((err) => {
         state.live.errorClustersError = formatApiErr(err);
@@ -6254,8 +6477,10 @@ document.addEventListener("click", (e) => {
     copyTextSafe(md).then((ok) => {
       if (ok) {
         state.live.reviewKitNotice = "已复制教案 Markdown。";
+        showToast("已复制教案 Markdown。", "ok");
       } else {
         state.live.errorClustersError = { message: "剪贴板不可用，请使用下载 .md 功能。", requestId: null };
+        showToast("复制失败", "error");
       }
       render();
     });
@@ -6264,11 +6489,14 @@ document.addEventListener("click", (e) => {
     if (!rk?.markdown) return;
     triggerTextDownload(`review-kit-${rk.problem_id || "lesson"}.md`, rk.markdown, "text/markdown;charset=utf-8");
     state.live.reviewKitNotice = "已导出讲评教案 Markdown 文件。";
+    showToast("已导出讲评教案 Markdown 文件。", "ok");
     render();
-  } else if (act === "print-review-kit" || act === "print-portfolio") {
-    window.print();
+  } else if (act === "print-review-kit") {
+    printScoped("review-kit");
+  } else if (act === "print-portfolio") {
+    printScoped("portfolio");
   } else if (act === "refresh-recommendations") {
-    loadLiveRecommendations();
+    loadLiveRecommendations().then(() => showToast("已刷新个性化推荐", "info"));
   } else if (act === "load-problem-variants") {
     const pid = actionEl.dataset.problemId || state.problemId;
     if (pid) loadLiveProblemVariants(pid);
@@ -6501,7 +6729,7 @@ document.addEventListener("change", (e) => {
     const problem = getProblem(state.problemId);
     if (tpl && problem) {
       const eLang = toEditorLang(state.language);
-      const key = `${problem.id}:${eLang}`;
+      const key = getCodeDraftKey(problem.id, eLang);
       state.codeDrafts[key] = tpl.source;
       state.live.pendingSubmit = null;
       if (ideEditor) {
@@ -6546,13 +6774,16 @@ document.addEventListener("change", (e) => {
     }
     file.text().then((content) => {
       const eLang = toEditorLang(state.language);
-      state.codeDrafts[`${problem.id}:${eLang}`] = content;
+      const key = getCodeDraftKey(problem.id, eLang);
+      state.codeDrafts[key] = content;
       state.live.pendingSubmit = null;
       if (ideEditor) {
         ideEditor.setLanguage(eLang);
         ideEditor.setValue(content);
-        ideMountedKey = `${problem.id}:${eLang}`;
+        ideMountedKey = key;
       }
+      scheduleCloudDraftSync(problem.id, eLang, content);
+      showToast("已载入本地代码文件", "ok");
       render();
     });
     return;
@@ -7133,10 +7364,12 @@ document.addEventListener("submit", async (e) => {
     try {
       await API.createContentReport({ target_kind: "discussion", target_id: postId, reason });
       state.reportDiscId = 0;
-      state.discussionForm.error = null;
+      state.live.reportDiscError = null;
       state.live.problemNotice = "已提交内容举报，感谢反馈。";
+      showToast("已提交内容举报，感谢反馈。", "ok");
     } catch (err) {
-      state.discussionForm.error = formatApiErr(err);
+      state.live.reportDiscError = formatApiErr(err);
+      state.live.problemNotice = "";
     }
     render();
     return;
@@ -7974,13 +8207,52 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
+  // Quick search focus via '/' when not editing text
+  if (
+    e.key === "/" &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !(e.target instanceof HTMLElement && (e.target.matches("input, textarea, select") || e.target.isContentEditable))
+  ) {
+    const searchEl = state.view === "problems"
+      ? document.getElementById("problem-search")
+      : state.view === "leaderboard"
+      ? document.getElementById("lb-search")
+      : null;
+    if (searchEl) {
+      e.preventDefault();
+      searchEl.focus();
+      searchEl.select?.();
+      return;
+    }
+  }
+
   if (e.key === "Escape") {
+    if (document.activeElement?.id === "problem-search" && state.search) {
+      state.search = "";
+      render();
+      loadLiveProblems({ append: false });
+      return;
+    }
+    if (document.activeElement?.id === "lb-search" && state.lbSearch) {
+      state.lbSearch = "";
+      render();
+      return;
+    }
     if (state.personaPopoverOpen) {
       state.personaPopoverOpen = false;
       syncShellChrome();
     } else if (state.inspectedCell) {
       state.inspectedCell = null;
       render();
+    } else if (state.reportDiscId) {
+      state.reportDiscId = 0;
+      state.live.reportDiscError = null;
+      render();
+    } else if (state.ideTemplateSaveOpen) {
+      state.ideTemplateSaveOpen = false;
+      refreshIdeEditorBarOnly();
     } else if (state.mobileMenuOpen) {
       state.mobileMenuOpen = false;
       syncShellChrome();
