@@ -89,6 +89,7 @@ fn contest_discovery_registration_and_spectators() {
         registration_opens_at: now - 600,
         registration_closes_at: Some(now + 60),
         spectator_scoreboard: true,
+        ..Default::default()
     };
     assert!(store
         .publish_contest_with_options(

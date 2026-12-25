@@ -1233,7 +1233,7 @@ paths:
     parameters: [{ $ref: '#/components/parameters/ContestId' }]
     post:
       operationId: unfreezeContest
-      description: Unfreezes the scoreboard as the organizer after the contest ends.
+      description: Unfreezes the scoreboard (or publishes OI post-contest results) as the organizer after the contest ends.
       security: *requiredAuth
       parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
       responses:
@@ -1246,6 +1246,306 @@ paths:
         '404': { $ref: '#/components/responses/GatewayNotFound' }
         '409': { $ref: '#/components/responses/GatewayConflict' }
         '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/scoreboard/replay:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }]
+    get:
+      operationId: getContestScoreboardReplay
+      description: Returns chronological scoreboard replay events for an ended and unfrozen/published contest (D3).
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Replay event timeline.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContestScoreboardReplay' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/rejudge:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }]
+    post:
+      operationId: rejudgeContestSubmissions
+      description: Organizer system test / post-contest rejudge across official submissions including appended hack cases (D4).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                problem_id: { type: [string, 'null'] }
+                submission_id: { type: [string, 'null'] }
+      responses:
+        '200':
+          description: Submissions requeued for system test.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContestRejudgeResult' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/teams:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }]
+    get:
+      operationId: listContestTeams
+      description: Lists teams registered in a contest and the caller's own team if any (D1).
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Contest teams directory.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContestTeamsResponse' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    post:
+      operationId: createContestTeam
+      description: Creates a new contest team before the contest starts and auto-registers the captain (D1).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80 }
+      responses:
+        '201':
+          description: Created team.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContestTeam' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/teams/join:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }]
+    post:
+      operationId: joinContestTeam
+      description: Joins a contest team by invite code before the contest starts (D1).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [invite_code]
+              properties:
+                invite_code: { type: string, minLength: 4, maxLength: 32 }
+      responses:
+        '200':
+          description: Joined team.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContestTeam' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/teams/leave:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }]
+    post:
+      operationId: leaveContestTeam
+      description: Leaves the caller's contest team before the contest starts (D1).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '204':
+          description: Left team.
+          headers: *gatewayHeaders
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/hacks:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }]
+    get:
+      operationId: listContestHacks
+      description: Lists submitted hack attempts and verdicts for a contest (D4).
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Contest hacks list.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hacks]
+                properties:
+                  hacks: { type: array, items: { $ref: '#/components/schemas/ContestHackRecord' } }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    post:
+      operationId: submitContestHack
+      description: Queues a hack counterexample against an accepted submission for sandbox verification (D4).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_submission_id, hack_input]
+              properties:
+                target_submission_id: { type: string, minLength: 1 }
+                hack_input: { type: string, minLength: 1, maxLength: 262144 }
+      responses:
+        '202':
+          description: Hack queued.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContestHackRecord' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/hacks/targets:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }]
+    get:
+      operationId: listHackableTargets
+      description: Lists hackable official accepted submissions for problems the caller is eligible to hack (D4).
+      security: *requiredAuth
+      parameters:
+        - name: problem_id
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: Hackable targets list.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [targets]
+                properties:
+                  targets: { type: array, items: { $ref: '#/components/schemas/HackableTarget' } }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/appeals:
+    parameters: [{ $ref: '#/components/parameters/ContestId' }]
+    get:
+      operationId: listContestAppeals
+      description: Lists contest grade appeals (all for organizer, own/team for participants) (D5).
+      security: *requiredAuth
+      responses:
+        '200':
+          description: Contest appeals list.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [appeals]
+                properties:
+                  appeals: { type: array, items: { $ref: '#/components/schemas/ContestAppealRecord' } }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+    post:
+      operationId: createContestAppeal
+      description: Files a post-contest grade appeal for an own/team submission (D5).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [submission_id, reason]
+              properties:
+                submission_id: { type: string, minLength: 1 }
+                reason: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '201':
+          description: Appeal created.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContestAppealRecord' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
+        '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/contests/{contest_id}/appeals/{appeal_id}/resolve:
+    parameters:
+      - { $ref: '#/components/parameters/ContestId' }
+      - name: appeal_id
+        in: path
+        required: true
+        schema: { type: integer, format: int64, minimum: 1 }
+    post:
+      operationId: resolveContestAppeal
+      description: Arbitrates an open contest grade appeal and optionally triggers submission rejudge (D5).
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision, ruling_note]
+              properties:
+                decision: { type: string, enum: [upheld, rejected, rejudged] }
+                ruling_note: { type: string, minLength: 1, maxLength: 2000 }
+                trigger_rejudge: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Appeal resolved.
+          headers: *gatewayHeaders
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContestAppealRecord' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
         '503': { $ref: '#/components/responses/GatewayUnavailable' }
   /v2/classes/{class}/assignments/{assignment}/analysis:
     parameters: [{ $ref: '#/components/parameters/ClassId' }, { $ref: '#/components/parameters/AssignmentId' }]
@@ -4296,10 +4596,12 @@ components:
         starts_at: *unixSeconds
         ends_at: *unixSeconds
         freeze_at: &nullableUnixSeconds { type: [integer, 'null'], format: int64 }
-        format: { type: string, enum: [ACM, IOI], default: ACM }
+        format: { type: string, enum: [ACM, IOI, OI], default: ACM }
         registration_opens_at: { type: integer, format: int64, default: 0 }
         registration_closes_at: *nullableUnixSeconds
         spectator_scoreboard: { type: boolean, default: false }
+        team_size_max: { type: integer, minimum: 1, maximum: 5, default: 1 }
+        allow_hacks: { type: boolean, default: false }
         problems: &contestProblemArray
           type: array
           items: { $ref: '#/components/schemas/ContestProblemVersion' }
@@ -4360,12 +4662,17 @@ components:
         registered: { type: boolean }
         organizer: { type: boolean }
         spectator_scoreboard: { type: boolean }
+        team_size_max: { type: integer, minimum: 1, maximum: 5 }
+        allow_hacks: { type: boolean }
+        oi_hidden: { type: boolean }
+        can_replay: { type: boolean }
+        my_team_id: { type: [string, 'null'] }
         rules: { $ref: '#/components/schemas/ContestRules' }
     ContestRules:
       type: object
       required: [format, penalty_minutes_per_wrong_before_first_ac, ranking, timing, freeze]
       properties:
-        format: { type: string, enum: [ACM, IOI] }
+        format: { type: string, enum: [ACM, IOI, OI] }
         penalty_minutes_per_wrong_before_first_ac: { type: integer, minimum: 0 }
         ranking: { type: string }
         timing: { type: string }
@@ -4414,6 +4721,7 @@ components:
       properties:
         contest_id: { type: string }
         frozen: { type: boolean }
+        hidden: { type: boolean }
         rows:
           type: array
           items:
@@ -4421,6 +4729,9 @@ components:
             required: [learner_id, rank, solved, penalty_minutes]
             properties:
               learner_id: { type: string }
+              team_id: { type: string }
+              team_name: { type: string }
+              team_members: { type: array, items: { type: string } }
               rank: { type: integer, minimum: 1 }
               solved: { type: integer, minimum: 0 }
               penalty_minutes: { type: integer, minimum: 0 }
@@ -5432,3 +5743,127 @@ components:
               linked_fragments: { type: integer }
               left_excerpt: { type: string }
               right_excerpt: { type: string }
+    ContestTeamMember:
+      type: object
+      required: [learner_id, display_name, joined_at, is_captain]
+      properties:
+        learner_id: { type: string }
+        display_name: { type: string }
+        joined_at: { type: integer, format: int64 }
+        is_captain: { type: boolean }
+    ContestTeam:
+      type: object
+      required: [team_id, contest_id, name, captain_id, created_at, members]
+      properties:
+        team_id: { type: string }
+        contest_id: { type: string }
+        name: { type: string }
+        captain_id: { type: string }
+        invite_code: { type: string }
+        created_at: { type: integer, format: int64 }
+        members: { type: array, items: { $ref: '#/components/schemas/ContestTeamMember' } }
+    ContestTeamsResponse:
+      type: object
+      required: [contest_id, team_size_max, roster_locked, teams]
+      properties:
+        contest_id: { type: string }
+        team_size_max: { type: integer, minimum: 1, maximum: 5 }
+        roster_locked: { type: boolean }
+        my_team:
+          oneOf:
+            - { $ref: '#/components/schemas/ContestTeam' }
+            - { type: 'null' }
+        teams: { type: array, items: { $ref: '#/components/schemas/ContestTeam' } }
+    ContestScoreboardReplay:
+      type: object
+      required: [contest_id, format, starts_at, ends_at, duration_minutes, penalty_minutes, problems, entrants, events]
+      properties:
+        contest_id: { type: string }
+        format: { type: string, enum: [ACM, IOI, OI] }
+        starts_at: { type: integer, format: int64 }
+        ends_at: { type: integer, format: int64 }
+        duration_minutes: { type: integer, minimum: 1 }
+        penalty_minutes: { type: integer, minimum: 0 }
+        problems: { type: array, items: { type: string } }
+        entrants:
+          type: array
+          items:
+            type: object
+            required: [entrant_id, display_name]
+            properties:
+              entrant_id: { type: string }
+              display_name: { type: string }
+              team_id: { type: string }
+              members: { type: array, items: { type: string } }
+        events:
+          type: array
+          items:
+            type: object
+            required: [submission_id, elapsed_sec, minute, entrant_id, entrant_name, problem_id, verdict, score_basis_points]
+            properties:
+              submission_id: { type: string }
+              elapsed_sec: { type: integer, format: int64 }
+              minute: { type: integer, format: int64 }
+              entrant_id: { type: string }
+              entrant_name: { type: string }
+              problem_id: { type: string }
+              verdict: { type: string }
+              score_basis_points: { type: integer, minimum: 0, maximum: 10000 }
+    ContestHackRecord:
+      type: object
+      required: [id, contest_id, problem_id, revision, hacker_id, target_submission_id, target_learner_id, status, detail, appended_to_tests, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        contest_id: { type: string }
+        problem_id: { type: string }
+        revision: { type: string }
+        hacker_id: { type: string }
+        target_submission_id: { type: string }
+        target_learner_id: { type: string }
+        status: { type: string, enum: [queued, running, succeeded, unsuccessful, invalid_input, error] }
+        verdict: { type: [string, 'null'] }
+        detail: { type: string }
+        appended_to_tests: { type: boolean }
+        hack_input_preview: { type: string }
+        created_at: { type: integer, format: int64 }
+        judged_at: { type: [integer, 'null'], format: int64 }
+    HackableTarget:
+      type: object
+      required: [submission_id, problem_id, revision, learner_id, language, received_at, source]
+      properties:
+        submission_id: { type: string }
+        problem_id: { type: string }
+        revision: { type: string }
+        learner_id: { type: string }
+        team_id: { type: string }
+        language: { type: string }
+        received_at: { type: integer, format: int64 }
+        source: { type: string }
+    ContestRejudgeResult:
+      type: object
+      required: [contest_id, requeued, hack_cases_active]
+      properties:
+        contest_id: { type: string }
+        requeued: { type: integer, minimum: 0 }
+        hack_cases_active: { type: integer, minimum: 0 }
+    ContestAppealRecord:
+      type: object
+      required: [id, contest_id, submission_id, problem_id, revision, language, appellant_id, reason, status, ruling_note, rejudge_triggered, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        contest_id: { type: string }
+        submission_id: { type: string }
+        problem_id: { type: string }
+        revision: { type: string }
+        language: { type: string }
+        submission_result: { type: [string, 'null'] }
+        score_basis_points: { type: [integer, 'null'], minimum: 0, maximum: 10000 }
+        submission_source: { type: string }
+        appellant_id: { type: string }
+        reason: { type: string }
+        status: { type: string, enum: [open, upheld, rejected, rejudged] }
+        ruling_note: { type: string }
+        judge_id: { type: [string, 'null'] }
+        rejudge_triggered: { type: boolean }
+        created_at: { type: integer, format: int64 }
+        resolved_at: { type: [integer, 'null'], format: int64 }

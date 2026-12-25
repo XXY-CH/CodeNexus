@@ -2,10 +2,12 @@ use codenexus_core::ide::Language;
 use codenexus_core::runtime::{
     runner,
     store::{
-        CaseState, Claim, JudgeAttemptDetails, JudgeCaseRecord, JudgeFault, JudgeGroupRecord, Store,
+        CaseState, Claim, HackClaim, JudgeAttemptDetails, JudgeCaseRecord, JudgeFault,
+        JudgeGroupRecord, Store,
     },
     Result, RunResult, Subtask, TestCase,
 };
+use codenexus_core::similarity::Language as RefLanguage;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::{env, thread, time::Duration};
@@ -29,6 +31,193 @@ struct Images {
     java: Option<String>,
     rust: Option<String>,
     go: Option<String>,
+}
+
+impl Images {
+    fn image_for(&self, language: Language) -> Option<&str> {
+        match language {
+            Language::Python3 => Some(self.python.as_str()),
+            Language::Cpp => self.cpp.as_deref(),
+            Language::Java => self.java.as_deref(),
+            Language::Rust => self.rust.as_deref(),
+            Language::Go => self.go.as_deref(),
+        }
+    }
+}
+
+fn judge_hack(store: &mut Store, images: &Images, hack: &HackClaim) -> Result<()> {
+    let ref_choice = hack.references.iter().find_map(|r| {
+        let lang = match r.language {
+            RefLanguage::Python => Language::Python3,
+            RefLanguage::Cpp => Language::Cpp,
+        };
+        images
+            .image_for(lang)
+            .map(|img| (lang, img, r.source.as_str()))
+    });
+    let Some((ref_lang, ref_img, ref_source)) = ref_choice else {
+        return store.finish_hack(
+            hack,
+            "error",
+            None,
+            None,
+            "no compatible reference solution or worker image available",
+        );
+    };
+
+    let ref_compiled = if ref_lang != Language::Python3 {
+        match runner::compile_for_language_with_diagnostic(ref_img, ref_lang, ref_source) {
+            Ok(Ok(program)) => Some(program),
+            Ok(Err((verdict, _))) => {
+                return store.finish_hack(
+                    hack,
+                    "error",
+                    Some(verdict),
+                    None,
+                    "reference solution failed to compile",
+                );
+            }
+            Err(err) => {
+                error!(?ref_lang, "reference compile error during hack: {err}");
+                return store.finish_hack(
+                    hack,
+                    "error",
+                    Some(RunResult::SystemError),
+                    None,
+                    "reference compiler infrastructure error",
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let ref_learner = match &ref_compiled {
+        Some(compiled) => compiled.as_learner(),
+        None => runner::LearnerProgram::Python(ref_source),
+    };
+    let expected_output =
+        match runner::run_program_capture(ref_img, ref_learner, &hack.hack_input, hack.limits) {
+            Ok(captured) if captured.failure.is_none() => {
+                match String::from_utf8(captured.stdout) {
+                    Ok(out) => out,
+                    Err(_) => {
+                        return store.finish_hack(
+                            hack,
+                            "invalid_input",
+                            None,
+                            None,
+                            "reference solution produced non-UTF-8 output",
+                        );
+                    }
+                }
+            }
+            Ok(captured) => {
+                return store.finish_hack(
+                    hack,
+                    "invalid_input",
+                    captured.failure,
+                    None,
+                    "reference solution failed on hack input",
+                );
+            }
+            Err((_, err)) => {
+                error!("reference execution error during hack: {err}");
+                return store.finish_hack(
+                    hack,
+                    "error",
+                    Some(RunResult::SystemError),
+                    None,
+                    "reference execution infrastructure error",
+                );
+            }
+        };
+
+    let Some(target_img) = images.image_for(hack.target_language) else {
+        return store.finish_hack(
+            hack,
+            "error",
+            None,
+            Some(&expected_output),
+            "target submission language image is not configured on this worker",
+        );
+    };
+    let target_compiled = if hack.target_language != Language::Python3 {
+        match runner::compile_for_language_with_diagnostic(
+            target_img,
+            hack.target_language,
+            &hack.target_source,
+        ) {
+            Ok(Ok(program)) => Some(program),
+            Ok(Err((verdict, _))) => {
+                return store.finish_hack(
+                    hack,
+                    "succeeded",
+                    Some(verdict),
+                    Some(&expected_output),
+                    "target submission failed to compile during hack verification",
+                );
+            }
+            Err(err) => {
+                error!(?hack.target_language, "target compile error during hack: {err}");
+                return store.finish_hack(
+                    hack,
+                    "error",
+                    Some(RunResult::SystemError),
+                    Some(&expected_output),
+                    "target compiler infrastructure error",
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let target_learner = match &target_compiled {
+        Some(compiled) => compiled.as_learner(),
+        None => runner::LearnerProgram::Python(&hack.target_source),
+    };
+    let checker = hack
+        .checker_source
+        .as_deref()
+        .map(|src| (images.python.as_str(), src));
+    let case = TestCase {
+        input: hack.hack_input.clone(),
+        expected: expected_output.clone(),
+    };
+    match runner::judge_case(target_img, target_learner, &case, hack.limits, checker) {
+        Ok(RunResult::Accepted) => store.finish_hack(
+            hack,
+            "unsuccessful",
+            Some(RunResult::Accepted),
+            Some(&expected_output),
+            "target submission passed the hack input",
+        ),
+        Ok(RunResult::SystemError) => store.finish_hack(
+            hack,
+            "error",
+            Some(RunResult::SystemError),
+            Some(&expected_output),
+            "judge execution infrastructure error",
+        ),
+        Ok(verdict) => store.finish_hack(
+            hack,
+            "succeeded",
+            Some(verdict),
+            Some(&expected_output),
+            "target submission failed on validated hack input",
+        ),
+        Err((_, err)) => {
+            error!("target execution error during hack: {err}");
+            store.finish_hack(
+                hack,
+                "error",
+                Some(RunResult::SystemError),
+                Some(&expected_output),
+                "target execution infrastructure error",
+            )
+        }
+    }
 }
 
 fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Claim) -> Result<()> {
@@ -213,6 +402,13 @@ fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBoo
                 processed = true;
                 idle_delay = MIN_IDLE_DELAY;
                 break;
+            }
+        }
+        if !processed {
+            if let Some(hack) = store.claim_hack(LEASE_SECONDS)? {
+                judge_hack(&mut store, images, &hack)?;
+                processed = true;
+                idle_delay = MIN_IDLE_DELAY;
             }
         }
         match (processed, mode) {

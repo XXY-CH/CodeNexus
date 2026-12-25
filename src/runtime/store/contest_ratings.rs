@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-use super::{standings, Principal, Result, StmtKey, Store};
+use super::{contest::ContestFormat, standings, Principal, Result, StmtKey, Store};
 use crate::contest_rating::{
     calculate_contest_ratings, contest_tier, RatingParticipant, INITIAL_RATING,
 };
@@ -13,7 +13,9 @@ const CONTEST_RATINGS_STALE_SQL: &str = r#"SELECT
         FROM public.codenexus_v2_contests c
         LEFT JOIN public.codenexus_v2_contest_rating_runs r ON r.contest_id = c.contest_id
         WHERE c.ends_at <= EXTRACT(EPOCH FROM statement_timestamp())::bigint
+          AND c.team_size_max = 1
           AND (c.freeze_at IS NULL OR c.unfrozen)
+          AND (c.format <> 'OI' OR c.unfrozen)
           AND (r.contest_id IS NULL OR r.standings_revision <> c.standings_revision)
     )
     OR EXISTS (
@@ -21,14 +23,18 @@ const CONTEST_RATINGS_STALE_SQL: &str = r#"SELECT
         FROM public.codenexus_v2_contest_rating_runs r
         LEFT JOIN public.codenexus_v2_contests c ON c.contest_id = r.contest_id
         WHERE c.contest_id IS NULL
+           OR c.team_size_max <> 1
            OR c.ends_at > EXTRACT(EPOCH FROM statement_timestamp())::bigint
            OR (c.freeze_at IS NOT NULL AND NOT c.unfrozen)
+           OR (c.format = 'OI' AND NOT c.unfrozen)
     )"#;
 
-const SETTLED_CONTESTS_SQL: &str = r#"SELECT contest_id, starts_at, ends_at, standings_revision, format = 'IOI' AS is_ioi
+const SETTLED_CONTESTS_SQL: &str = r#"SELECT contest_id, starts_at, ends_at, standings_revision, format
     FROM public.codenexus_v2_contests
     WHERE ends_at <= EXTRACT(EPOCH FROM statement_timestamp())::bigint
+      AND team_size_max = 1
       AND (freeze_at IS NULL OR unfrozen)
+      AND (format <> 'OI' OR unfrozen)
     ORDER BY ends_at ASC, contest_id COLLATE "C" ASC"#;
 
 const CONTEST_RANKINGS_SQL: &str = r#"SELECT
@@ -163,13 +169,13 @@ impl Store {
             let starts_at: i64 = row.get("starts_at");
             let ends_at: i64 = row.get("ends_at");
             let revision: i64 = row.get("standings_revision");
-            let is_ioi: bool = row.get("is_ioi");
+            let format = ContestFormat::from_db(row.get::<_, &str>("format"));
 
             let board = standings::calculate_final_for_rating(
                 &mut tx,
                 &contest_id,
                 starts_at,
-                is_ioi,
+                format,
                 revision,
             )?;
 

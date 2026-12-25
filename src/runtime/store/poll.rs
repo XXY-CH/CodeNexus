@@ -15,9 +15,21 @@ macro_rules! status_query {
     ($input:literal, $match_session:literal, $match_key:literal) => {
         concat!("
     SELECT active.account_id IS NOT NULL, owned.id, owned.problem_id, owned.revision,
-           CASE WHEN task.result IS NOT NULL THEN 'finished'
+           CASE WHEN COALESCE(contest.format = 'OI' AND NOT contest.unfrozen AND owned.contest_official, false)
+                     AND task.result IS NOT NULL AND task.result <> '\"compilation_error\"'::jsonb
+                THEN 'submitted'
+                WHEN task.result IS NOT NULL THEN 'finished'
                 WHEN task.lease_until > statement_timestamp() THEN 'running'
-                ELSE 'queued' END, task.result, task.submission_id, task.partial_score
+                ELSE 'queued' END,
+           CASE WHEN COALESCE(contest.format = 'OI' AND NOT contest.unfrozen AND owned.contest_official, false)
+                     AND task.result IS NOT NULL AND task.result <> '\"compilation_error\"'::jsonb
+                THEN NULL::jsonb
+                ELSE task.result END,
+           task.submission_id,
+           CASE WHEN COALESCE(contest.format = 'OI' AND NOT contest.unfrozen AND owned.contest_official, false)
+                     AND task.result IS NOT NULL AND task.result <> '\"compilation_error\"'::jsonb
+                THEN NULL::smallint
+                ELSE task.partial_score END
     FROM ", $input, "
     LEFT JOIN LATERAL (
         SELECT account_id FROM (
@@ -39,11 +51,12 @@ macro_rules! status_query {
         LIMIT 1
     ) AS active ON true
     LEFT JOIN LATERAL (
-        SELECT id, problem_id, revision, language
+        SELECT id, problem_id, revision, language, contest_id, contest_official
         FROM public.codenexus_v2_submissions
         WHERE id = request.id AND learner_id = active.account_id
         LIMIT 1
     ) AS owned ON true
+    LEFT JOIN public.codenexus_v2_contests AS contest ON contest.contest_id = owned.contest_id
     LEFT JOIN LATERAL (
         SELECT submission_id, result, lease_until, partial_score FROM public.codenexus_v2_tasks
         WHERE owned.language = 'python3' AND submission_id = owned.id

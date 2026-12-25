@@ -10,7 +10,9 @@ use rand_core::{OsRng, RngCore};
 use super::{Result, RunResult, TestCase};
 
 mod checker;
-pub use checker::{judge_case, judge_case_measured, LearnerProgram};
+pub use checker::{
+    judge_case, judge_case_measured, run_program_capture, CapturedRun, LearnerProgram,
+};
 mod diagnostics;
 pub use diagnostics::{compilation_diagnostic, CompilationDiagnostic};
 mod interactive;

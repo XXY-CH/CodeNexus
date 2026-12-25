@@ -2,6 +2,7 @@
 import * as API from "./api.js";
 import { mountCodeEditor } from "./ide-editor.js";
 import { computeLineDiff } from "./diff.js";
+import { computeReplaySnapshot } from "./contest-replay.js";
 import { isEnglish, toggleLocale, tr, translateDomTree, syncStaticShellLocale } from "./i18n.js";
 import { clearMarkdownCache } from "./markdown.js";
 import { captureFocusSnapshot, restoreFocusSnapshot, activateModalFocusTrap } from "./focus-trap.js";
@@ -238,6 +239,13 @@ const state = {
     contestDetail: null,
     contestProblems: [],
     contestScoreboard: null,
+    contestTeams: null,
+    contestReplay: null,
+    contestReplayError: null,
+    contestHacks: [],
+    contestHackTargets: [],
+    contestAppeals: [],
+    contestRejudgeBusy: false,
     virtualContest: null,
     virtualBusy: false,
     plagiarismReport: null,
@@ -318,6 +326,31 @@ const state = {
     isAnnouncement: true,
     busy: false,
     error: null,
+  },
+  contestTeamForm: {
+    name: "",
+    inviteCode: "",
+    busy: false,
+    error: null,
+  },
+  contestHackForm: {
+    problemFilter: "",
+    targetSubmissionId: "",
+    hackInput: "",
+    busy: false,
+    error: null,
+  },
+  contestAppealForm: {
+    submissionId: "",
+    reason: "",
+    busy: false,
+    error: null,
+  },
+  replayState: {
+    playing: false,
+    speed: 4,
+    currentSec: 0,
+    prevRankMap: null,
   },
   aiHint: {
     level: 1,
@@ -508,6 +541,8 @@ const state = {
   contestForm: {
     title: "",
     format: "ACM",
+    teamSizeMax: 1,
+    allowHacks: false,
     eligibilityKind: "open",
     rosterClassId: "",
     invitedStudents: "",
@@ -584,7 +619,7 @@ function readUrlState() {
     }
     state.activeContestId = nextContest;
   }
-  if (["problems", "scoreboard", "submissions", "clarifications", "invitations", "plagiarism"].includes(params.get("ctab"))) {
+  if (["problems", "scoreboard", "teams", "replay", "hacks", "appeals", "submissions", "clarifications", "invitations", "plagiarism"].includes(params.get("ctab"))) {
     state.contestTab = params.get("ctab");
   }
   if (params.get("id") && state.view === "user") {
@@ -748,6 +783,8 @@ function normalizeLiveSubmission(s) {
     ? "QUEUED"
     : s.state === "running"
     ? "RUNNING"
+    : s.state === "submitted"
+    ? "SUBMITTED"
     : s.state === "finished"
     ? API.mapBackendVerdict(s.result, s.score_basis_points)
     : "NONE";
@@ -771,6 +808,8 @@ function normalizeLiveSubmission(s) {
       ? "排队中…"
       : s.state === "running"
       ? "沙箱评测中…"
+      : s.state === "submitted"
+      ? "已提交（赛后统一公布成绩）"
       : API.formatBackendVerdictLabel(s.result),
   };
 }
@@ -780,13 +819,14 @@ function normalizeLiveContest(c) {
   const startsAt = c.starts_at ?? 0;
   const endsAt = c.ends_at ?? 0;
   const freezeAt = c.freeze_at ?? null;
+  const fmt = c.rules?.format || c.format || "ACM";
   let status = "upcoming";
   let statusLabel = "报名中";
   if (nowSec >= endsAt && endsAt > 0) {
     status = "ended";
     statusLabel = "已结束";
   } else if (nowSec >= startsAt && startsAt > 0) {
-    if (freezeAt && nowSec >= freezeAt && !c.unfrozen) {
+    if (((freezeAt && nowSec >= freezeAt) || fmt === "OI") && !c.unfrozen) {
       status = "frozen";
       statusLabel = "封榜中";
     } else {
@@ -797,7 +837,12 @@ function normalizeLiveContest(c) {
   return {
     id: c.contest_id || c.id,
     title: c.title || c.contest_id,
-    format: c.rules?.format || c.format || "ACM",
+    format: fmt,
+    teamSizeMax: Number(c.team_size_max) || 1,
+    allowHacks: Boolean(c.allow_hacks),
+    oiHidden: Boolean(c.oi_hidden),
+    canReplay: Boolean(c.can_replay),
+    myTeamId: c.my_team_id || null,
     visibility: c.eligibility?.kind === "restricted"
       ? "受限报名"
       : c.eligibility?.kind === "open"
@@ -820,7 +865,7 @@ function normalizeLiveContest(c) {
     isOrganizer: Boolean(c.organizer),
     unfrozen: Boolean(c.unfrozen),
     frozen: Boolean(c.frozen || status === "frozen"),
-    canUnfreeze: Boolean(c.can_unfreeze || (c.organizer && freezeAt && !c.unfrozen && endsAt > 0 && nowSec >= endsAt)),
+    canUnfreeze: Boolean(c.can_unfreeze || (c.organizer && (freezeAt || fmt === "OI") && !c.unfrozen && endsAt > 0 && nowSec >= endsAt)),
   };
 }
 
@@ -1770,11 +1815,81 @@ async function loadLiveContests({ append = false, silent = false } = {}) {
   }
 }
 
+let replayIntervalId = null;
+
+function stopReplayTimer() {
+  if (replayIntervalId !== null) {
+    clearInterval(replayIntervalId);
+    replayIntervalId = null;
+  }
+  state.replayState.playing = false;
+}
+
+function startReplayTimer() {
+  stopReplayTimer();
+  const replay = state.live.contestReplay;
+  if (!replay) return;
+  const totalSec = Math.max(60, (replay.ends_at - replay.starts_at) || (replay.duration_minutes * 60));
+  if (state.replayState.currentSec >= totalSec) {
+    state.replayState.currentSec = 0;
+    state.replayState.prevRankMap = null;
+  }
+  state.replayState.playing = true;
+  replayIntervalId = setInterval(() => {
+    const r = state.live.contestReplay;
+    if (!r || state.view !== "contest-room" || state.contestTab !== "replay") {
+      stopReplayTimer();
+      return;
+    }
+    const maxS = Math.max(60, (r.ends_at - r.starts_at) || (r.duration_minutes * 60));
+    const prevSnap = computeReplaySnapshot(r, state.replayState.currentSec, null);
+    state.replayState.prevRankMap = prevSnap.rankMap;
+    const step = Math.max(1, Number(state.replayState.speed) || 4) * 5;
+    const nextSec = Math.min(maxS, state.replayState.currentSec + step);
+    state.replayState.currentSec = nextSec;
+    if (nextSec >= maxS) {
+      stopReplayTimer();
+    }
+    render();
+  }, 500);
+}
+
+async function loadLiveContestReplay(contestId = state.activeContestId) {
+  if (!contestId || !state.live.backendOnline || !state.live.viewer) return;
+  state.live.contestReplayError = null;
+  try {
+    const data = await API.getContestScoreboardReplay(contestId);
+    state.live.contestReplay = data;
+    state.replayState.currentSec = 0;
+    state.replayState.prevRankMap = null;
+    stopReplayTimer();
+  } catch (err) {
+    state.live.contestReplay = null;
+    state.live.contestReplayError = formatApiErr(err);
+  }
+  render();
+}
+
+async function loadLiveContestHacks(contestId = state.activeContestId) {
+  if (!contestId || !state.live.backendOnline || !state.live.viewer) return;
+  const problemId = state.contestHackForm.problemFilter || "";
+  const [hacksRes, targetsRes] = await Promise.all([
+    API.listContestHacks(contestId).catch(() => ({ hacks: [] })),
+    API.listHackableTargets(contestId, { problem_id: problemId }).catch(() => ({ targets: [] })),
+  ]);
+  state.live.contestHacks = hacksRes?.hacks || [];
+  state.live.contestHackTargets = targetsRes?.targets || [];
+  render();
+}
+
 async function loadLiveContestRoom(contestId = state.activeContestId) {
   if (!state.live.backendOnline || !state.live.viewer || !contestId) return;
   state.live.contestRoomError = null;
+  stopReplayTimer();
   if (state.live.contestDetail && state.live.contestDetail.id !== contestId) {
     state.live.contestRoomNotice = "";
+    state.live.contestReplay = null;
+    state.live.contestReplayError = null;
   }
   render();
   try {
@@ -1782,12 +1897,16 @@ async function loadLiveContestRoom(contestId = state.activeContestId) {
     const detail = normalizeLiveContest(detailRaw);
     const canListProblems = Boolean(detail.isRegistered || detail.isOrganizer || detail.status === "ended");
     const fetchVirtual = detail.status === "ended" && state.live.viewer?.role === "student";
-    const [rulesRes, probsRes, sbRes, clarRes, virtRes] = await Promise.all([
+    const [rulesRes, probsRes, sbRes, clarRes, virtRes, teamsRes, hacksRes, targetsRes, appealsRes] = await Promise.all([
       API.getContestRules(contestId).catch(() => null),
       canListProblems ? API.listContestProblems(contestId).catch(() => ({ problems: [] })) : Promise.resolve({ problems: [] }),
       API.getContestScoreboard(contestId).catch(() => null),
       API.listContestClarifications(contestId).catch(() => ({ clarifications: [] })),
       fetchVirtual ? API.getVirtualContest(contestId).catch(() => null) : Promise.resolve(null),
+      detail.teamSizeMax > 1 ? API.listContestTeams(contestId).catch(() => null) : Promise.resolve(null),
+      detail.allowHacks ? API.listContestHacks(contestId).catch(() => ({ hacks: [] })) : Promise.resolve({ hacks: [] }),
+      detail.allowHacks ? API.listHackableTargets(contestId, { problem_id: state.contestHackForm.problemFilter || "" }).catch(() => ({ targets: [] })) : Promise.resolve({ targets: [] }),
+      (detail.isOrganizer || detail.isRegistered) ? API.listContestAppeals(contestId).catch(() => ({ appeals: [] })) : Promise.resolve({ appeals: [] }),
     ]);
     if (rulesRes) {
       detail.format = rulesRes.format || detail.format;
@@ -1803,8 +1922,15 @@ async function loadLiveContestRoom(contestId = state.activeContestId) {
     state.live.contestScoreboard = sbRes;
     state.live.contestClarifications = clarRes?.clarifications || [];
     state.live.virtualContest = virtRes?.session ?? virtRes?.virtual ?? null;
+    state.live.contestTeams = teamsRes;
+    state.live.contestHacks = hacksRes?.hacks || [];
+    state.live.contestHackTargets = targetsRes?.targets || [];
+    state.live.contestAppeals = appealsRes?.appeals || [];
     state.live.plagiarismReport = null;
     state.live.plagiarismError = null;
+    if (detail.canReplay && state.contestTab === "replay") {
+      loadLiveContestReplay(contestId);
+    }
     if (detail.isOrganizer) {
       state.live.invitationsLoading = true;
       state.live.invitationsError = null;
@@ -2603,6 +2729,27 @@ async function runLiveSubmission() {
       },
     });
     activePollController = null;
+
+    if (finalStatus && finalStatus.state === "submitted") {
+      state.live.activeSubmission = {
+        ...state.live.activeSubmission,
+        state: "submitted",
+        rawResult: null,
+        verdict: "SUBMITTED",
+        score: "—",
+        scoreBasisPoints: null,
+        note: "已提交（赛后统一公布成绩）",
+        details: null,
+        diagnostic: null,
+        error: null,
+      };
+      state.live.submissions = state.live.submissions.map((s) =>
+        s.id === subId
+          ? { ...s, state: "submitted", verdict: "SUBMITTED", score: "—", note: "已提交（赛后统一公布成绩）" }
+          : s
+      );
+      return;
+    }
 
     if (!finalStatus || finalStatus.state !== "finished" || finalStatus._pollTimedOut) {
       const pendingVerdict = finalStatus?.state === "running" ? "RUNNING" : "QUEUED";
@@ -4737,8 +4884,24 @@ document.addEventListener("click", (e) => {
 
   const cTab = e.target.closest("[data-ctab]");
   if (cTab) {
-    state.contestTab = cTab.dataset.ctab;
+    const nextTab = cTab.dataset.ctab;
+    if (nextTab !== "replay") stopReplayTimer();
+    state.contestTab = nextTab;
     render();
+    if (nextTab === "replay" && state.activeContestId && state.live.contestDetail?.canReplay && (!state.live.contestReplay || state.live.contestReplay.contest_id !== state.activeContestId)) {
+      loadLiveContestReplay(state.activeContestId);
+    } else if (nextTab === "hacks" && state.activeContestId && state.live.contestDetail?.allowHacks) {
+      loadLiveContestHacks(state.activeContestId);
+    }
+    return;
+  }
+
+  const pickHackTarget = e.target.closest("[data-select-hack-target]");
+  if (pickHackTarget) {
+    state.contestHackForm.targetSubmissionId = pickHackTarget.dataset.selectHackTarget || "";
+    state.contestHackForm.error = null;
+    render();
+    document.getElementById("hack-input-text")?.focus();
     return;
   }
 
@@ -5401,13 +5564,71 @@ document.addEventListener("click", (e) => {
     if (!cid) return;
     API.unfreezeContest(cid)
       .then(() => {
-        state.live.contestRoomNotice = "已解除封榜，最终榜单已对外公布。";
+        const isOi = state.live.contestDetail?.format === "OI";
+        state.live.contestRoomNotice = isOi
+          ? "已统一公布 OI 最终成绩与榜单。"
+          : "已解除封榜，最终榜单已对外公布。";
         return loadLiveContestRoom(cid);
       })
       .catch((err) => {
         state.live.contestRoomError = formatApiErr(err);
         render();
       });
+  } else if (act === "rejudge-contest") {
+    const cid = actionEl.dataset.contestId || state.activeContestId;
+    if (!cid || state.live.contestRejudgeBusy) return;
+    state.live.contestRejudgeBusy = true;
+    state.live.contestRoomError = null;
+    render();
+    API.rejudgeContest(cid, {})
+      .then((res) => {
+        state.live.contestRoomNotice = `已触发全赛场补测：重判 ${res?.requeued ?? 0} 份提交（含 ${res?.hack_cases_active ?? 0} 组 Hack 补测用例）。`;
+        return loadLiveContestRoom(cid);
+      })
+      .catch((err) => {
+        state.live.contestRoomError = formatApiErr(err);
+      })
+      .finally(() => {
+        state.live.contestRejudgeBusy = false;
+        render();
+      });
+  } else if (act === "leave-contest-team") {
+    const cid = actionEl.dataset.contestId || state.activeContestId;
+    if (!cid || state.contestTeamForm.busy) return;
+    state.contestTeamForm.busy = true;
+    state.contestTeamForm.error = null;
+    render();
+    API.leaveContestTeam(cid)
+      .then(() => {
+        state.live.contestRoomNotice = "已退出队伍。";
+        return loadLiveContestRoom(cid);
+      })
+      .catch((err) => {
+        state.contestTeamForm.error = formatApiErr(err);
+      })
+      .finally(() => {
+        state.contestTeamForm.busy = false;
+        render();
+      });
+  } else if (act === "load-contest-replay") {
+    const cid = actionEl.dataset.contestId || state.activeContestId;
+    if (cid) loadLiveContestReplay(cid);
+  } else if (act === "replay-toggle") {
+    if (state.replayState.playing) {
+      stopReplayTimer();
+      render();
+    } else {
+      startReplayTimer();
+      render();
+    }
+  } else if (act === "replay-reset") {
+    stopReplayTimer();
+    state.replayState.currentSec = 0;
+    state.replayState.prevRankMap = null;
+    render();
+  } else if (act === "refresh-contest-hacks") {
+    const cid = actionEl.dataset.contestId || state.activeContestId;
+    if (cid) loadLiveContestHacks(cid);
   } else if (act === "publish-homework") {
     const cid = actionEl.dataset.classId;
     const hid = actionEl.dataset.homeworkId;
@@ -6007,6 +6228,21 @@ document.addEventListener("input", (e) => {
   else if (id === "disc-title") state.discussionForm.title = e.target.value;
   else if (id === "disc-body") state.discussionForm.body = e.target.value;
   else if (id === "clar-question") state.clarForm.question = e.target.value;
+  else if (id === "ct-team-name") state.contestTeamForm.name = e.target.value;
+  else if (id === "ct-invite-code") state.contestTeamForm.inviteCode = e.target.value;
+  else if (id === "hack-target-id") state.contestHackForm.targetSubmissionId = e.target.value;
+  else if (id === "hack-input-text") state.contestHackForm.hackInput = e.target.value;
+  else if (id === "ca-reason") state.contestAppealForm.reason = e.target.value;
+  else if (id === "replay-slider") {
+    stopReplayTimer();
+    const r = state.live.contestReplay;
+    if (r) {
+      const prevSnap = computeReplaySnapshot(r, state.replayState.currentSec, null);
+      state.replayState.prevRankMap = prevSnap.rankMap;
+    }
+    state.replayState.currentSec = Math.max(0, Number(e.target.value) || 0);
+    render();
+  }
   else if (id === "pw-current") state.pwForm.current = e.target.value;
   else if (id === "pw-new") state.pwForm.next = e.target.value;
   else if (id === "pw-confirm") state.pwForm.confirm = e.target.value;
@@ -6143,9 +6379,18 @@ document.addEventListener("change", (e) => {
     return;
   }
   if (id === "cc-format") { state.contestForm.format = e.target.value; return; }
+  if (id === "cc-team-size") { state.contestForm.teamSizeMax = Number(e.target.value) || 1; return; }
+  if (id === "cc-allow-hacks") { state.contestForm.allowHacks = e.target.checked; return; }
   if (id === "cc-vis") { state.contestForm.eligibilityKind = e.target.value; render(); return; }
   if (id === "cc-roster-class") { state.contestForm.rosterClassId = e.target.value; return; }
   if (id === "cc-spectator") { state.contestForm.spectatorScoreboard = e.target.checked; return; }
+  if (id === "replay-speed") { state.replayState.speed = Number(e.target.value) || 4; return; }
+  if (id === "hack-problem-filter") {
+    state.contestHackForm.problemFilter = e.target.value;
+    loadLiveContestHacks(state.activeContestId);
+    return;
+  }
+  if (id === "ca-sub-id") { state.contestAppealForm.submissionId = e.target.value; return; }
   if (id === "ca-class") { state.assignmentForm.classroomId = e.target.value; return; }
   if (id === "ca-publish") { state.assignmentForm.publishMode = e.target.value; return; }
   if (id === "ca-upsolve") { state.assignmentForm.allowUpsolving = e.target.checked; return; }
@@ -6355,7 +6600,9 @@ document.addEventListener("submit", async (e) => {
         starts_at: startsAt,
         ends_at: endsAt,
         freeze_at: freezeAt,
-        format: f.format === "IOI" ? "IOI" : "ACM",
+        format: f.format === "IOI" ? "IOI" : f.format === "OI" ? "OI" : "ACM",
+        team_size_max: Math.max(1, Math.min(5, Number(f.teamSizeMax) || 1)),
+        allow_hacks: Boolean(f.allowHacks),
         registration_opens_at: 0,
         registration_closes_at: endsAt,
         spectator_scoreboard: Boolean(f.spectatorScoreboard),
@@ -7132,6 +7379,140 @@ document.addEventListener("submit", async (e) => {
       df.error = formatApiErr(err);
     } finally {
       df.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-contest-create-team") {
+    e.preventDefault();
+    const cid = state.activeContestId;
+    const tf = state.contestTeamForm;
+    if (!cid || !tf.name.trim()) {
+      tf.error = "请填写队伍名称。";
+      render();
+      return;
+    }
+    tf.busy = true;
+    tf.error = null;
+    render();
+    try {
+      await API.createContestTeam(cid, { name: tf.name.trim() });
+      tf.name = "";
+      state.live.contestRoomNotice = "已创建队伍并自动完成报名。";
+      await loadLiveContestRoom(cid);
+    } catch (err) {
+      tf.error = formatApiErr(err);
+    } finally {
+      tf.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-contest-join-team") {
+    e.preventDefault();
+    const cid = state.activeContestId;
+    const tf = state.contestTeamForm;
+    if (!cid || !tf.inviteCode.trim()) {
+      tf.error = "请输入队伍邀请码。";
+      render();
+      return;
+    }
+    tf.busy = true;
+    tf.error = null;
+    render();
+    try {
+      await API.joinContestTeam(cid, { invite_code: tf.inviteCode.trim() });
+      tf.inviteCode = "";
+      state.live.contestRoomNotice = "已加入队伍并自动完成报名。";
+      await loadLiveContestRoom(cid);
+    } catch (err) {
+      tf.error = formatApiErr(err);
+    } finally {
+      tf.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-contest-hack") {
+    e.preventDefault();
+    const cid = state.activeContestId;
+    const hf = state.contestHackForm;
+    if (!cid || !hf.targetSubmissionId.trim() || !hf.hackInput) {
+      hf.error = "请指定目标提交编号并输入反例数据。";
+      render();
+      return;
+    }
+    hf.busy = true;
+    hf.error = null;
+    render();
+    try {
+      await API.submitContestHack(cid, {
+        target_submission_id: hf.targetSubmissionId.trim(),
+        hack_input: hf.hackInput,
+      });
+      hf.hackInput = "";
+      state.live.contestRoomNotice = "已提交 Hack 反例，评测队列正在使用官方标程与目标代码沙箱校验。";
+      await loadLiveContestHacks(cid);
+    } catch (err) {
+      hf.error = formatApiErr(err);
+    } finally {
+      hf.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-contest-appeal") {
+    e.preventDefault();
+    const cid = state.activeContestId;
+    const af = state.contestAppealForm;
+    if (!cid || !af.submissionId.trim() || !af.reason.trim()) {
+      af.error = "请选择要申诉的提交并填写申诉理由。";
+      render();
+      return;
+    }
+    af.busy = true;
+    af.error = null;
+    render();
+    try {
+      await API.createContestAppeal(cid, {
+        submission_id: af.submissionId.trim(),
+        reason: af.reason.trim(),
+      });
+      af.reason = "";
+      state.live.contestRoomNotice = "竞赛申诉已提交，等待裁判仲裁。";
+      await loadLiveContestRoom(cid);
+    } catch (err) {
+      af.error = formatApiErr(err);
+    } finally {
+      af.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.classList && e.target.classList.contains("contest-appeal-resolve-form")) {
+    e.preventDefault();
+    const aid = Number(e.target.dataset.resolveContestAppeal);
+    const cid = e.target.dataset.contestId || state.activeContestId;
+    const noteEl = e.target.querySelector('input[name="ruling_note"]');
+    const rejEl = e.target.querySelector('input[name="trigger_rejudge"]');
+    const decision = e.submitter?.dataset?.decision || "upheld";
+    const rulingNote = (noteEl?.value || "").trim();
+    if (!aid || !cid || !rulingNote) return;
+    try {
+      await API.resolveContestAppeal(cid, aid, {
+        decision,
+        ruling_note: rulingNote,
+        trigger_rejudge: Boolean(rejEl?.checked) || decision === "rejudged",
+      });
+      state.live.contestRoomNotice = "仲裁结果已保存并通知选手。";
+      await loadLiveContestRoom(cid);
+    } catch (err) {
+      state.live.contestRoomError = formatApiErr(err);
       render();
     }
     return;

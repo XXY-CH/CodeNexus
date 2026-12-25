@@ -9,6 +9,7 @@ pub enum ContestFormat {
     #[default]
     Acm,
     Ioi,
+    Oi,
 }
 
 impl ContestFormat {
@@ -16,11 +17,20 @@ impl ContestFormat {
         match self {
             Self::Acm => "ACM",
             Self::Ioi => "IOI",
+            Self::Oi => "OI",
+        }
+    }
+
+    pub(in crate::runtime::store) fn from_db(value: &str) -> Self {
+        match value {
+            "IOI" => Self::Ioi,
+            "OI" => Self::Oi,
+            _ => Self::Acm,
         }
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct ContestOptions<'a> {
     pub title: Option<&'a str>,
     pub format: ContestFormat,
@@ -30,6 +40,24 @@ pub struct ContestOptions<'a> {
     pub registration_closes_at: Option<i64>,
     /// Any authenticated user may read the contestant view of the scoreboard.
     pub spectator_scoreboard: bool,
+    /// Maximum members per team (1 = individual contest, 2..=5 = team contest).
+    pub team_size_max: u8,
+    /// Whether participants may submit hack counterexamples against accepted submissions.
+    pub allow_hacks: bool,
+}
+
+impl Default for ContestOptions<'_> {
+    fn default() -> Self {
+        Self {
+            title: None,
+            format: ContestFormat::Acm,
+            registration_opens_at: 0,
+            registration_closes_at: None,
+            spectator_scoreboard: false,
+            team_size_max: 1,
+            allow_hacks: false,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -50,6 +78,12 @@ pub struct ContestInfo {
     pub registered: bool,
     pub organizer: bool,
     pub spectator_scoreboard: bool,
+    pub team_size_max: i32,
+    pub allow_hacks: bool,
+    pub oi_hidden: bool,
+    pub can_replay: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub my_team_id: Option<String>,
     pub rules: ContestRules,
 }
 
@@ -78,6 +112,7 @@ pub struct ContestProblemVersion {
 }
 
 fn contest_info(row: &Row) -> ContestInfo {
+    let format = ContestFormat::from_db(row.get::<_, &str>("format"));
     ContestInfo {
         contest_id: row.get("contest_id"),
         title: row.get("title"),
@@ -94,15 +129,21 @@ fn contest_info(row: &Row) -> ContestInfo {
         registered: row.get("registered"),
         organizer: row.get("organizer"),
         spectator_scoreboard: row.get("spectator_scoreboard"),
-        rules: if row.get::<_, bool>("is_ioi") {
-            IOI_RULES
-        } else {
-            ACM_RULES
+        team_size_max: row.get("team_size_max"),
+        allow_hacks: row.get("allow_hacks"),
+        oi_hidden: row.get("oi_hidden"),
+        can_replay: row.get("can_replay"),
+        my_team_id: row.get("my_team_id"),
+        rules: match format {
+            ContestFormat::Ioi => IOI_RULES,
+            ContestFormat::Oi => OI_RULES,
+            ContestFormat::Acm => ACM_RULES,
         },
     }
 }
 
 const FREEZE_RULE: &str = "From freeze time, participant and spectator standings use only attempts received before freeze. Organizers see live results and may unfreeze after the end.";
+const OI_FREEZE_RULE: &str = "During the contest, verdicts and standings are hidden from participants. After the contest ends, the organizer reveals final scores based on each entrant's last submission per problem.";
 
 const ACM_RULES: ContestRules = ContestRules {
     format: "ACM",
@@ -120,14 +161,24 @@ const IOI_RULES: ContestRules = ContestRules {
     freeze: FREEZE_RULE,
 };
 
+const OI_RULES: ContestRules = ContestRules {
+    format: "OI",
+    penalty_minutes_per_wrong_before_first_ac: 0,
+    ranking: "Sum each problem's final valid submission score. Equal totals share rank.",
+    timing: "Each problem is worth 10000 basis points. Only compile status is visible during the contest; full scores and standings are revealed after the contest ends.",
+    freeze: OI_FREEZE_RULE,
+};
+
 macro_rules! contest_info_sql {
     ($tail:literal) => {
         concat!(
             "SELECT c.contest_id, coalesce(c.title, c.contest_id) AS title,
                 c.starts_at, c.ends_at, c.freeze_at, c.unfrozen,
-                (c.freeze_at IS NOT NULL AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.freeze_at) AS frozen,
-                ($2 AND c.organizer_id=$1 AND c.freeze_at IS NOT NULL AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.ends_at) AS can_unfreeze,
-                c.registration_opens_at, c.format = 'IOI' AS is_ioi,
+                ((c.freeze_at IS NOT NULL AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.freeze_at)
+                 OR (c.format = 'OI' AND NOT c.unfrozen)) AS frozen,
+                ($2 AND c.organizer_id=$1 AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.ends_at
+                 AND (c.freeze_at IS NOT NULL OR c.format = 'OI')) AS can_unfreeze,
+                c.registration_opens_at, c.format,
                 coalesce(c.registration_closes_at, c.ends_at) AS registration_closes_at,
                 extract(epoch FROM statement_timestamp()) >= c.registration_opens_at AND
                     extract(epoch FROM statement_timestamp()) < coalesce(c.registration_closes_at, c.ends_at) AS registration_open,
@@ -135,7 +186,13 @@ macro_rules! contest_info_sql {
                     c.contest_id, c.eligibility_policy IS NULL, $1) AS registration_eligible,
                 NOT $2 AND EXISTS (SELECT FROM public.codenexus_v2_active_contest_registrations r
                     WHERE r.contest_id=c.contest_id AND r.learner_id=$1) AS registered,
-                $2 AND c.organizer_id=$1 AS organizer, c.spectator_scoreboard
+                $2 AND c.organizer_id=$1 AS organizer, c.spectator_scoreboard,
+                c.team_size_max, c.allow_hacks,
+                (c.format = 'OI' AND NOT c.unfrozen AND NOT ($2 AND c.organizer_id=$1)) AS oi_hidden,
+                (extract(epoch FROM statement_timestamp()) >= c.ends_at
+                 AND ((c.freeze_at IS NULL AND c.format <> 'OI') OR c.unfrozen)) AS can_replay,
+                (SELECT tm.team_id FROM public.codenexus_v2_contest_team_members tm
+                 WHERE tm.contest_id = c.contest_id AND tm.learner_id = $1 LIMIT 1) AS my_team_id
                 FROM public.codenexus_v2_contests c ",
             $tail
         )

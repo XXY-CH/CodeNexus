@@ -1,5 +1,6 @@
 // Contests, Classroom, Authoring, Ops & Inspector Views (100% Real Backend Data)
 import * as API from "./api.js";
+import { computeReplaySnapshot, formatReplayClock } from "./contest-replay.js";
 import {
   DIFFICULTIES,
   ICONS,
@@ -314,7 +315,7 @@ export function renderContestRoomView(state, ctx) {
   const probs = state.live.contestProblems || [];
   const sb = state.live.contestScoreboard;
   const rows = sb?.rows || [];
-  const isIoi = contest.format === "IOI";
+  const isScoredFormat = contest.format === "IOI" || contest.format === "OI";
   const mySubs = state.live.submissions.filter(
     (s) => s.rawContext === "contest" && (!s.contestId || s.contestId === contest.id)
   );
@@ -323,12 +324,474 @@ export function renderContestRoomView(state, ctx) {
   const vc = state.live.virtualContest && state.live.virtualContest.contest_id === contest.id
     ? state.live.virtualContest
     : null;
+  const teamsData = state.live.contestTeams && state.live.contestTeams.contest_id === contest.id
+    ? state.live.contestTeams
+    : null;
+  const replayData = state.live.contestReplay && state.live.contestReplay.contest_id === contest.id
+    ? state.live.contestReplay
+    : null;
+  const hacksList = state.live.contestHacks || [];
+  const hackTargets = state.live.contestHackTargets || [];
+  const appealsList = state.live.contestAppeals || [];
+  const hackForm = state.contestHackForm || { problemFilter: "", targetSubmissionId: "", hackInput: "", busy: false, error: null };
+  const appealForm = state.contestAppealForm || { submissionId: "", reason: "", busy: false, error: null };
+  const teamForm = state.contestTeamForm || { name: "", inviteCode: "", busy: false, error: null };
+
+  const renderContestTeamsPanel = () => {
+    if ((contest.teamSizeMax || 1) <= 1) {
+      return renderStatePanel({ title: "团队", description: "本场为个人赛，未开启团队组队。" });
+    }
+    const rosterLocked = Boolean(teamsData?.roster_locked || contest.status !== "upcoming");
+    const myTeam = teamsData?.my_team || null;
+    const allTeams = teamsData?.teams || [];
+    return `
+      <div class="clar-stack">
+        <div class="toolbar" style="justify-content: space-between;">
+          <span class="rule-badge ${rosterLocked ? "verdict--none" : "verdict--ac"}">${rosterLocked ? "成员名单已锁定（开赛后不可变更）" : "开赛前可自由组队或调整成员"}</span>
+          <span class="page-head__sub">每队人数上限：${contest.teamSizeMax || 1}</span>
+        </div>
+        ${teamForm.error ? renderApiBanner(teamForm.error, "error") : ""}
+        ${
+          myTeam
+            ? `
+          <section class="team-card">
+            <div class="team-card__inner">
+              <div class="team-card__head">
+                <div>
+                  <span class="rule-badge verdict--ac">我的队伍</span>
+                  <strong style="margin-left: 6px;">${escapeHtml(myTeam.name)}</strong>
+                </div>
+                <div style="display: inline-flex; align-items: center; gap: 6px;">
+                  ${myTeam.invite_code ? `<button class="copy-id-btn" type="button" data-copy-id="${escapeHtml(myTeam.invite_code)}">邀请码 ${escapeHtml(myTeam.invite_code)}</button>` : ""}
+                  ${!rosterLocked && !viewer.isTeacher ? `<button class="btn btn--sm" type="button" data-action="leave-contest-team" data-contest-id="${escapeHtml(contest.id)}" ${teamForm.busy ? "disabled" : ""}>退出队伍</button>` : ""}
+                </div>
+              </div>
+              <div class="team-members-list">
+                ${(myTeam.members || []).map((m) => `<span class="inline-code-pill">${escapeHtml(m.display_name || m.learner_id)}${m.is_captain ? " · 队长" : ""}</span>`).join("")}
+              </div>
+            </div>
+          </section>
+        `
+            : !viewer.isTeacher && viewer.canSubmit && !rosterLocked
+            ? `
+          <div class="ops-forms-grid">
+            <form id="form-contest-create-team" class="form-section" novalidate>
+              <div class="form-section__card">
+                <div class="form-grid">
+                  <div class="form-field form-field--full">
+                    <label for="ct-team-name">队伍名称</label>
+                    <input id="ct-team-name" class="field-input" type="text" maxlength="80" value="${escapeHtml(teamForm.name || "")}" placeholder="输入队伍名称…">
+                  </div>
+                </div>
+                <div class="form-actions" style="margin-top: 0;">
+                  <button class="btn btn--primary btn--sm" type="submit" ${teamForm.busy ? "disabled" : ""}>创建队伍</button>
+                </div>
+              </div>
+            </form>
+            <form id="form-contest-join-team" class="form-section" novalidate>
+              <div class="form-section__card">
+                <div class="form-grid">
+                  <div class="form-field form-field--full">
+                    <label for="ct-invite-code">通过邀请码加入队伍</label>
+                    <input id="ct-invite-code" class="field-input" type="text" maxlength="32" value="${escapeHtml(teamForm.inviteCode || "")}" placeholder="输入队伍邀请码…">
+                  </div>
+                </div>
+                <div class="form-actions" style="margin-top: 0;">
+                  <button class="btn btn--primary btn--sm" type="submit" ${teamForm.busy ? "disabled" : ""}>加入队伍</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        `
+            : ""
+        }
+        ${
+          allTeams.length === 0
+            ? renderStatePanel({ title: "暂无参赛队伍。", description: "队伍创建并报名后将展示在此处。" })
+            : `
+          <div class="team-grid">
+            ${allTeams
+              .map(
+                (t) => `
+              <article class="team-card">
+                <div class="team-card__inner">
+                  <div class="team-card__head">
+                    <strong>${escapeHtml(t.name)}</strong>
+                    <span class="cell-code">${(t.members || []).length}/${contest.teamSizeMax || 1}</span>
+                  </div>
+                  ${t.invite_code ? `<div class="page-head__sub">邀请码 <code class="inline-code-pill">${escapeHtml(t.invite_code)}</code></div>` : ""}
+                  <div class="team-members-list">
+                    ${(t.members || []).map((m) => `<span class="inline-code-pill">${escapeHtml(m.display_name || m.learner_id)}${m.is_captain ? " ★" : ""}</span>`).join("")}
+                  </div>
+                </div>
+              </article>
+            `
+              )
+              .join("")}
+          </div>
+        `
+        }
+      </div>
+    `;
+  };
+
+  const renderContestReplayPanel = () => {
+    if (!contest.canReplay) {
+      return renderStatePanel({
+        title: "榜单回放暂不可用",
+        description: "榜单动态回放仅在比赛结束且已解封/公布成绩后开放。",
+      });
+    }
+    if (!replayData) {
+      return renderStatePanel({
+        title: "榜单回放",
+        description: state.live.contestReplayError ? state.live.contestReplayError.message : "加载回放数据",
+        actionsHtml: `<button class="btn btn--primary btn--sm" type="button" data-action="load-contest-replay" data-contest-id="${escapeHtml(contest.id)}">加载回放数据</button>`,
+      });
+    }
+    const totalSec = Math.max(60, (replayData.ends_at - replayData.starts_at) || (replayData.duration_minutes * 60));
+    const curSec = Math.max(0, Math.min(totalSec, Number(state.replayState.currentSec) || 0));
+    const pct = totalSec > 0 ? Math.min(100, Math.max(0, (curSec / totalSec) * 100)).toFixed(1) : "0";
+    const snap = computeReplaySnapshot(replayData, curSec, state.replayState.prevRankMap);
+    const replayIsScored = replayData.format === "IOI" || replayData.format === "OI";
+    const replayProbs = (replayData.problems || []).map((pid, idx) => ({
+      problemId: pid,
+      letter: String.fromCharCode(65 + (idx % 26)),
+    }));
+    return `
+      <div class="replay-shell">
+        <div class="replay-shell__inner">
+          <div class="replay-controls">
+            <button class="btn btn--primary btn--sm" type="button" data-action="replay-toggle">${state.replayState.playing ? "暂停" : "播放"}</button>
+            <button class="btn btn--sm" type="button" data-action="replay-reset">重置</button>
+            <label for="replay-speed" class="page-head__sub">倍速</label>
+            <select id="replay-speed" class="field-select" style="width: auto; min-height: 32px; padding: 4px 26px 4px 8px;">
+              ${[1, 4, 16, 64].map((sp) => `<option value="${sp}" ${Number(state.replayState.speed) === sp ? "selected" : ""}>${sp}x</option>`).join("")}
+            </select>
+            <span class="replay-clock">${escapeHtml(formatReplayClock(curSec))} / ${escapeHtml(formatReplayClock(totalSec))}</span>
+            <div class="replay-slider-wrap">
+              <input
+                id="replay-slider"
+                class="replay-slider"
+                type="range"
+                min="0"
+                max="${totalSec}"
+                step="1"
+                value="${curSec}"
+                aria-label="榜单回放"
+                aria-valuetext="${escapeHtml(formatReplayClock(curSec))}"
+                style="--slider-pct: ${pct}%;"
+              >
+            </div>
+            <span class="page-head__sub">已推进 ${snap.processedCount} / ${(replayData.events || []).length} 条提交事件</span>
+          </div>
+          ${
+            snap.recentEvents.length > 0
+              ? `
+            <div class="replay-ticker" aria-live="polite">
+              <span>最新赛况事件：</span>
+              ${snap.recentEvents
+                .slice(0, 4)
+                .map(
+                  (ev) => `<span class="inline-code-pill">${escapeHtml(formatReplayClock(ev.elapsed_sec))} · ${escapeHtml(ev.entrant_name)} · ${escapeHtml(ev.problem_id)} · ${escapeHtml(API.mapBackendVerdict(ev.verdict, ev.score_basis_points))}</span>`
+                )
+                .join("")}
+            </div>
+          `
+              : `<div class="page-head__sub">暂无已记录的正式提交事件。</div>`
+          }
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>名次</th>
+              <th>选手</th>
+              <th class="num">${replayIsScored ? "总分" : "过题"}</th>
+              <th class="num">${replayIsScored ? "基点" : "罚时"}</th>
+              ${replayProbs.map((p) => `<th class="sb-cell" title="${escapeHtml(p.problemId)}">${escapeHtml(p.letter)}</th>`).join("")}
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              snap.rows.length === 0
+                ? `<tr><td colspan="${4 + replayProbs.length}">暂无榜单记录</td></tr>`
+                : snap.rows
+                    .map((r) => {
+                      const deltaHtml = r.rankDelta > 0
+                        ? `<span class="rank-delta rank-delta--up">▲${r.rankDelta}</span>`
+                        : r.rankDelta < 0
+                        ? `<span class="rank-delta rank-delta--down">▼${Math.abs(r.rankDelta)}</span>`
+                        : "";
+                      const cells = replayProbs
+                        .map((p) => {
+                          if (replayIsScored) {
+                            const bp = (r.problem_basis_points || {})[p.problemId];
+                            if (bp == null) return `<td class="sb-cell">—</td>`;
+                            const cls = bp >= 10000 ? "sb-cell__badge--ac" : bp > 0 ? "sb-cell__badge--partial" : "sb-cell__badge--wa";
+                            return `<td class="sb-cell"><span class="sb-cell__badge ${cls}">${API.formatBasisPoints(bp)}</span></td>`;
+                          }
+                          const res = (r.problem_results || {})[p.problemId];
+                          if (!res) return `<td class="sb-cell">—</td>`;
+                          if (res.solved) {
+                            const tries = res.wrong_attempts > 0 ? `+${res.wrong_attempts}` : "+";
+                            const cls = res.first_blood ? "sb-cell__badge--fb" : "sb-cell__badge--ac";
+                            return `<td class="sb-cell"><span class="sb-cell__badge ${cls}"><span>${res.first_blood ? "★ " : ""}${tries}</span><span class="sb-cell__sub">${res.solve_minutes ?? 0}m</span></span></td>`;
+                          }
+                          return `<td class="sb-cell"><span class="sb-cell__badge sb-cell__badge--wa">-${res.wrong_attempts || 1}</span></td>`;
+                        })
+                        .join("");
+                      return `
+                        <tr>
+                          <td class="rank-num">#${r.rank}${deltaHtml}</td>
+                          <td><strong>${escapeHtml(r.display_name)}</strong>${r.members && r.members.length > 0 ? ` <span class="page-head__sub">(${escapeHtml(r.members.join(", "))})</span>` : ""}</td>
+                          <td class="num rank-num">${replayIsScored ? API.formatBasisPoints(r.total_basis_points) : r.solved}</td>
+                          <td class="num cell-code">${replayIsScored ? (r.total_basis_points ?? 0) : r.penalty_minutes}</td>
+                          ${cells}
+                        </tr>
+                      `;
+                    })
+                    .join("")
+            }
+          </tbody>
+        </table>
+      </div>
+    `;
+  };
+
+  const renderContestHacksPanel = () => {
+    if (!contest.allowHacks) {
+      return renderStatePanel({ title: "Hack 互测", description: "本场比赛未开启 Hack 机制。" });
+    }
+    const hackBadge = (status) => {
+      if (status === "succeeded") return `<span class="rule-badge verdict--ac">Hack 成功</span>`;
+      if (status === "unsuccessful") return `<span class="rule-badge verdict--wa">Hack 未成功</span>`;
+      if (status === "invalid_input") return `<span class="rule-badge verdict--partial">非法反例</span>`;
+      if (status === "error") return `<span class="rule-badge verdict--sys">校验异常</span>`;
+      if (status === "running") return `<span class="rule-badge verdict--running">评测中</span>`;
+      return `<span class="rule-badge verdict--queued">排队中</span>`;
+    };
+    return `
+      <div class="clar-stack">
+        <div class="toolbar" style="justify-content: space-between; flex-wrap: wrap; gap: 8px;">
+          <div style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <label for="hack-problem-filter" class="page-head__sub">按题目筛选</label>
+            <select id="hack-problem-filter" class="field-select" style="width: auto; min-height: 32px;">
+              <option value="">全部题目</option>
+              ${probs.map((p) => `<option value="${escapeHtml(p.problemId)}" ${hackForm.problemFilter === p.problemId ? "selected" : ""}>${escapeHtml(p.letter)}. ${escapeHtml(p.problemId)}</option>`).join("")}
+            </select>
+            <button class="btn btn--sm" type="button" data-action="refresh-contest-hacks" data-contest-id="${escapeHtml(contest.id)}">加载目标代码</button>
+          </div>
+          ${
+            contest.isOrganizer
+              ? `<button class="btn btn--primary btn--sm" type="button" data-action="rejudge-contest" data-contest-id="${escapeHtml(contest.id)}" ${state.live.contestRejudgeBusy ? "disabled" : ""}>${state.live.contestRejudgeBusy ? "补测触发中…" : "全赛场补测 (System Test)"}</button>`
+              : ""
+          }
+        </div>
+        ${hackForm.error ? renderApiBanner(hackForm.error, "error") : ""}
+        <section class="form-section">
+          <div class="tray__head"><h2 class="tray__title">可 Hack 目标提交</h2></div>
+          <div class="form-section__card">
+            ${
+              hackTargets.length === 0
+                ? `<p class="page-head__sub">当前暂无可 Hack 的目标提交（赛中需先通过该题方可查看他人代码）。</p>`
+                : `
+              <div class="clar-stack">
+                ${hackTargets
+                  .map(
+                    (t) => `
+                  <article class="clar-card">
+                    <div class="clar-card__head">
+                      <div style="display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                        <code class="inline-code-pill">${escapeHtml(t.problem_id)}</code>
+                        <span class="cell-code">${escapeHtml(shortId(t.submission_id))}</span>
+                        <span>${escapeHtml(t.learner_id)}</span>
+                        <span class="inline-code-pill">${escapeHtml(formatLangLabel(t.language))}</span>
+                      </div>
+                      <button class="btn btn--sm ${hackForm.targetSubmissionId === t.submission_id ? "btn--primary" : ""}" type="button" data-select-hack-target="${escapeHtml(t.submission_id)}">发起 Hack</button>
+                    </div>
+                    <details>
+                      <summary class="page-head__sub" style="cursor: pointer;">查看源码</summary>
+                      <pre class="hack-code-pre">${escapeHtml(t.source)}</pre>
+                    </details>
+                  </article>
+                `
+                  )
+                  .join("")}
+              </div>
+            `
+            }
+          </div>
+        </section>
+
+        ${
+          contest.isOrganizer || contest.isRegistered
+            ? `
+          <form id="form-contest-hack" class="form-section" novalidate>
+            <div class="tray__head"><h2 class="tray__title">发起 Hack</h2></div>
+            <div class="form-section__card">
+              <div class="form-grid">
+                <div class="form-field form-field--full">
+                  <label for="hack-target-id">提交编号</label>
+                  <input id="hack-target-id" class="field-input cell-code" type="text" value="${escapeHtml(hackForm.targetSubmissionId || "")}" placeholder="点击上方目标提交或输入提交编号…">
+                </div>
+                <div class="form-field form-field--full">
+                  <label for="hack-input-text">反例输入数据</label>
+                  <textarea id="hack-input-text" class="field-textarea cell-code" rows="4" placeholder="输入使该代码出错或超时的合法输入数据…">${escapeHtml(hackForm.hackInput || "")}</textarea>
+                </div>
+              </div>
+              <div class="form-actions" style="margin-top: 0;">
+                <button class="btn btn--primary btn--sm" type="submit" ${hackForm.busy ? "disabled" : ""}>提交反例验证</button>
+              </div>
+            </div>
+          </form>
+        `
+            : ""
+        }
+
+        <div class="tray__head"><h2 class="tray__title">Hack 记录</h2></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>题目</th>
+                <th>发起人</th>
+                <th>目标提交</th>
+                <th>状态</th>
+                <th>说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                hacksList.length === 0
+                  ? `<tr><td colspan="6">暂无 Hack 记录。</td></tr>`
+                  : hacksList
+                      .map(
+                        (h) => `
+                    <tr>
+                      <td class="cell-code">#${h.id}</td>
+                      <td class="cell-code">${escapeHtml(h.problem_id)}</td>
+                      <td>${escapeHtml(h.hacker_id)}</td>
+                      <td class="cell-code" title="${escapeHtml(h.target_submission_id)}">${escapeHtml(shortId(h.target_submission_id))} (${escapeHtml(h.target_learner_id)})</td>
+                      <td>${hackBadge(h.status)}${h.appended_to_tests ? ` <span class="rule-badge verdict--ac">已加入补测集</span>` : ""}</td>
+                      <td>
+                        <div class="page-head__sub">${escapeHtml(h.detail || h.verdict || "—")}</div>
+                        ${h.hack_input_preview ? `<code class="inline-code-pill" style="margin-top: 4px; max-width: 240px; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(h.hack_input_preview)}</code>` : ""}
+                      </td>
+                    </tr>
+                  `
+                      )
+                      .join("")
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  };
+
+  const renderContestAppealsPanel = () => {
+    const appealBadge = (status) => {
+      if (status === "upheld") return `<span class="rule-badge verdict--ac">支持申诉</span>`;
+      if (status === "rejudged") return `<span class="rule-badge verdict--partial">已触发重判</span>`;
+      if (status === "rejected") return `<span class="rule-badge verdict--wa">驳回申诉</span>`;
+      return `<span class="rule-badge verdict--upsolve">待仲裁</span>`;
+    };
+    return `
+      <div class="clar-stack">
+        ${appealForm.error ? renderApiBanner(appealForm.error, "error") : ""}
+        ${
+          !viewer.isTeacher && contest.isRegistered
+            ? contest.status !== "ended"
+              ? renderStatePanel({ title: "成绩申诉", description: "赛后方可提交成绩申诉。" })
+              : `
+            <form id="form-contest-appeal" class="form-section" novalidate>
+              <div class="tray__head"><h2 class="tray__title">发起成绩申诉</h2></div>
+              <div class="form-section__card">
+                <div class="form-grid">
+                  <div class="form-field form-field--full">
+                    <label for="ca-sub-id">选择要申诉的提交</label>
+                    <select id="ca-sub-id" class="field-select">
+                      <option value="">请选择竞赛提交…</option>
+                      ${mySubs.map((s) => `<option value="${escapeHtml(s.id)}" ${appealForm.submissionId === s.id ? "selected" : ""}>${escapeHtml(s.problemId)} · ${escapeHtml(shortId(s.id))} (${escapeHtml(s.verdict)})</option>`).join("")}
+                    </select>
+                  </div>
+                  <div class="form-field form-field--full">
+                    <label for="ca-reason">申诉理由</label>
+                    <textarea id="ca-reason" class="field-textarea" rows="3" placeholder="请清晰说明测试点、时限或判题异议原因…">${escapeHtml(appealForm.reason || "")}</textarea>
+                  </div>
+                </div>
+                <div class="form-actions" style="margin-top: 0;">
+                  <button class="btn btn--primary btn--sm" type="submit" ${appealForm.busy ? "disabled" : ""}>提交申诉</button>
+                </div>
+              </div>
+            </form>
+          `
+            : ""
+        }
+
+        <div class="tray__head"><h2 class="tray__title">${contest.isOrganizer ? "裁判仲裁队列" : "我的申诉记录"}</h2></div>
+        ${
+          appealsList.length === 0
+            ? renderStatePanel({ title: "暂无竞赛申诉记录。", description: "赛后提交的仲裁申诉与裁判裁决将留痕展示在此处。" })
+            : appealsList
+                .map(
+                  (a) => `
+              <article class="clar-card">
+                <div class="clar-card__head">
+                  <div style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+                    ${appealBadge(a.status)}
+                    <code class="inline-code-pill">${escapeHtml(a.problem_id)}</code>
+                    <span class="cell-code">${escapeHtml(shortId(a.submission_id))}</span>
+                    <span>${escapeHtml(a.appellant_id)}</span>
+                    <span class="inline-code-pill">${escapeHtml(formatLangLabel(a.language))}</span>
+                    ${a.submission_result ? renderVerdictBadge(API.mapBackendVerdict(a.submission_result, a.score_basis_points)) : ""}
+                  </div>
+                  <span class="cell-code">${escapeHtml(API.formatUnixTime(a.created_at, { includeYear: false, includeSeconds: true }))}</span>
+                </div>
+                <div style="font-size: var(--text-sm); white-space: pre-wrap;">${escapeHtml(a.reason)}</div>
+                ${
+                  a.submission_source
+                    ? `<details><summary class="page-head__sub" style="cursor: pointer;">查看源码</summary><pre class="hack-code-pre">${escapeHtml(a.submission_source)}</pre></details>`
+                    : ""
+                }
+                ${
+                  a.status !== "open"
+                    ? `<div class="clar-card__answer"><strong>仲裁说明（${escapeHtml(a.judge_id || "裁判")}${a.rejudge_triggered ? " · 已触发重判" : ""}）：</strong>${escapeHtml(a.ruling_note)}</div>`
+                    : contest.isOrganizer
+                    ? `
+                  <form class="contest-appeal-resolve-form" data-resolve-contest-appeal="${a.id}" data-contest-id="${escapeHtml(contest.id)}" style="display: flex; flex-direction: column; gap: 8px; padding-top: 6px;">
+                    <input class="field-input" type="text" name="ruling_note" placeholder="输入裁判仲裁意见…" required>
+                    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between;">
+                      <label class="check-row" style="font-size: var(--text-xs);">
+                        <input type="checkbox" name="trigger_rejudge"> <span>同时触发该提交重判</span>
+                      </label>
+                      <div style="display: inline-flex; gap: 6px;">
+                        <button class="btn btn--sm btn--primary" type="submit" data-decision="upheld">维持并支持</button>
+                        <button class="btn btn--sm" type="submit" data-decision="rejudged">重判结案</button>
+                        <button class="btn btn--sm" type="submit" data-decision="rejected">驳回</button>
+                      </div>
+                    </div>
+                  </form>
+                `
+                    : ""
+                }
+              </article>
+            `
+                )
+                .join("")
+        }
+      </div>
+    `;
+  };
 
   return `
     <header class="page-head">
       <div class="page-head__title">
         <h1>${escapeHtml(contest.title && contest.title !== contest.id ? `${contest.id} ${contest.title}` : contest.id)}</h1>
-        <p class="page-head__sub">${escapeHtml(contest.format)}${contest.freezeAt ? ` · 封榜 ${escapeHtml(String(contest.freezeTime).slice(11, 16))}` : ""}</p>
+        <p class="page-head__sub">${escapeHtml(contest.format)}${contest.teamSizeMax > 1 ? ` · 团队赛（≤${contest.teamSizeMax}人）` : ""}${contest.allowHacks ? " · Hack 互测" : ""}${contest.freezeAt ? ` · 封榜 ${escapeHtml(String(contest.freezeTime).slice(11, 16))}` : ""}</p>
       </div>
       <div class="page-head__actions">
         <button class="btn" type="button" data-nav="contests">竞赛列表</button>
@@ -339,9 +802,14 @@ export function renderContestRoomView(state, ctx) {
         }
         ${
           contest.isOrganizer && contest.canUnfreeze
-            ? `<button class="btn btn--primary" type="button" data-action="unfreeze-contest" data-contest-id="${escapeHtml(contest.id)}">解除封榜</button>`
+            ? `<button class="btn btn--primary" type="button" data-action="unfreeze-contest" data-contest-id="${escapeHtml(contest.id)}">${contest.format === "OI" ? "统一公布成绩" : "解除封榜"}</button>`
             : contest.isOrganizer && contest.frozen
             ? `<button class="btn" type="button" disabled title="比赛结束后方可解除封榜">封榜中（赛后可解封）</button>`
+            : ""
+        }
+        ${
+          contest.isOrganizer && contest.status === "ended"
+            ? `<button class="btn" type="button" data-action="rejudge-contest" data-contest-id="${escapeHtml(contest.id)}" ${state.live.contestRejudgeBusy ? "disabled" : ""}>${state.live.contestRejudgeBusy ? "补测触发中…" : "全赛场补测 (System Test)"}</button>`
             : ""
         }
         ${
@@ -396,7 +864,27 @@ export function renderContestRoomView(state, ctx) {
 
     <div class="tablist" role="tablist" aria-label="比赛内视图">
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "problems"}" data-ctab="problems">赛题 <span class="tab__count">${probs.length}</span></button>
-      <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "scoreboard"}" data-ctab="scoreboard">${sb?.frozen ? "榜单（封榜中）" : "榜单"} <span class="tab__count">${rows.length}</span></button>
+      <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "scoreboard"}" data-ctab="scoreboard">${sb?.hidden ? "榜单（OI 待公布）" : sb?.frozen ? "榜单（封榜中）" : "榜单"} <span class="tab__count">${rows.length}</span></button>
+      ${
+        contest.teamSizeMax > 1
+          ? `<button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "teams"}" data-ctab="teams">团队 <span class="tab__count">${(teamsData?.teams || []).length}</span></button>`
+          : ""
+      }
+      ${
+        contest.status === "ended"
+          ? `<button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "replay"}" data-ctab="replay">榜单回放</button>`
+          : ""
+      }
+      ${
+        contest.allowHacks
+          ? `<button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "hacks"}" data-ctab="hacks">Hack 互测 <span class="tab__count">${hacksList.length}</span></button>`
+          : ""
+      }
+      ${
+        contest.isOrganizer || contest.isRegistered
+          ? `<button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "appeals"}" data-ctab="appeals">成绩申诉 <span class="tab__count">${appealsList.length}</span></button>`
+          : ""
+      }
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "clarifications"}" data-ctab="clarifications">公告与答疑 <span class="tab__count">${clarList.length}</span></button>
       <button class="tab" type="button" role="tab" aria-selected="${state.contestTab === "submissions"}" data-ctab="submissions">我的提交 <span class="tab__count">${mySubs.length}</span></button>
       ${
@@ -408,7 +896,15 @@ export function renderContestRoomView(state, ctx) {
     </div>
 
     ${
-      state.contestTab === "plagiarism" && contest.isOrganizer
+      state.contestTab === "teams"
+        ? renderContestTeamsPanel()
+        : state.contestTab === "replay"
+        ? renderContestReplayPanel()
+        : state.contestTab === "hacks"
+        ? renderContestHacksPanel()
+        : state.contestTab === "appeals"
+        ? renderContestAppealsPanel()
+        : state.contestTab === "plagiarism" && contest.isOrganizer
         ? renderPlagiarismPanelHtml(state, {
             scopeKind: "contest",
             contestId: contest.id,
@@ -530,7 +1026,12 @@ export function renderContestRoomView(state, ctx) {
       </div>
     `
         : state.contestTab === "scoreboard"
-        ? rows.length === 0 && !vc
+        ? sb?.hidden
+          ? renderStatePanel({
+              title: "OI 赛制榜单暂未公布",
+              description: "OI 赛制在比赛结束并由组织者统一公布成绩前，不对选手展示实时榜单与测试点得分。",
+            })
+          : rows.length === 0 && !vc
           ? renderStatePanel({ title: "暂无榜单记录", description: "开赛并产生有效提交后自动更新。" })
           : `
         <div class="toolbar" style="margin-bottom: var(--space-sm); justify-content: space-between;">
@@ -543,8 +1044,8 @@ export function renderContestRoomView(state, ctx) {
               <tr>
                 <th>名次</th>
                 <th>选手</th>
-                <th class="num">${isIoi ? "总分" : "过题"}</th>
-                <th class="num">${isIoi ? "基点" : "罚时"}</th>
+                <th class="num">${isScoredFormat ? "总分" : "过题"}</th>
+                <th class="num">${isScoredFormat ? "基点" : "罚时"}</th>
                 ${probs.map((p) => `<th class="sb-cell" title="${escapeHtml(p.problemId)}">${escapeHtml(p.letter)}</th>`).join("")}
               </tr>
             </thead>
@@ -575,12 +1076,12 @@ export function renderContestRoomView(state, ctx) {
               }
               ${rows
                 .map((r, i) => {
-                  const totalScore = isIoi ? API.formatBasisPoints(r.total_basis_points) : r.solved;
+                  const totalScore = isScoredFormat ? API.formatBasisPoints(r.total_basis_points) : r.solved;
                   const pScores = r.problem_basis_points || {};
                   const pResults = r.problem_results || {};
                   const cellsHtml = probs
                     .map((p) => {
-                      if (isIoi) {
+                      if (isScoredFormat) {
                         const bp = pScores[p.problemId];
                         if (bp == null) return `<td class="sb-cell">—</td>`;
                         const pts = API.formatBasisPoints(bp);
@@ -599,12 +1100,15 @@ export function renderContestRoomView(state, ctx) {
                       return `<td class="sb-cell"><span class="sb-cell__badge sb-cell__badge--wa">-${res.wrong_attempts || 1}</span></td>`;
                     })
                     .join("");
+                  const entrantCell = r.team_name
+                    ? `<strong>${escapeHtml(r.team_name)}</strong>${Array.isArray(r.team_members) && r.team_members.length ? `<div class="page-head__sub">${escapeHtml(r.team_members.join(", "))}</div>` : ""}`
+                    : `<button class="user-link" type="button" data-open-user="${escapeHtml(r.learner_id)}">${escapeHtml(r.learner_id)}</button>`;
                   return `
                   <tr>
                     <td class="rank-num">#${r.rank ?? i + 1}</td>
-                    <td><button class="user-link" type="button" data-open-user="${escapeHtml(r.learner_id)}">${escapeHtml(r.learner_id)}</button></td>
+                    <td>${entrantCell}</td>
                     <td class="num rank-num">${totalScore ?? 0}</td>
-                    <td class="num cell-code">${isIoi ? (r.total_basis_points ?? 0) : (r.penalty_minutes ?? 0)}</td>
+                    <td class="num cell-code">${isScoredFormat ? (r.total_basis_points ?? 0) : (r.penalty_minutes ?? 0)}</td>
                     ${cellsHtml}
                   </tr>
                 `;
@@ -737,6 +1241,18 @@ export function renderCreateContestView(state, ctx) {
                 <select id="cc-format" class="field-select">
                   <option value="ACM" ${f.format === "ACM" ? "selected" : ""}>ACM</option>
                   <option value="IOI" ${f.format === "IOI" ? "selected" : ""}>IOI</option>
+                  <option value="OI" ${f.format === "OI" ? "selected" : ""}>OI（赛后公布成绩）</option>
+                </select>
+              </div>
+
+              <div class="form-field">
+                <label for="cc-team-size">每队人数上限</label>
+                <select id="cc-team-size" class="field-select">
+                  <option value="1" ${Number(f.teamSizeMax || 1) === 1 ? "selected" : ""}>个人赛（1 人）</option>
+                  <option value="2" ${Number(f.teamSizeMax) === 2 ? "selected" : ""}>2 人团队赛</option>
+                  <option value="3" ${Number(f.teamSizeMax) === 3 ? "selected" : ""}>3 人团队赛</option>
+                  <option value="4" ${Number(f.teamSizeMax) === 4 ? "selected" : ""}>4 人团队赛</option>
+                  <option value="5" ${Number(f.teamSizeMax) === 5 ? "selected" : ""}>5 人团队赛</option>
                 </select>
               </div>
 
@@ -746,6 +1262,14 @@ export function renderCreateContestView(state, ctx) {
                   <option value="open" ${f.eligibilityKind === "open" ? "selected" : ""}>公开报名</option>
                   <option value="restricted" ${f.eligibilityKind === "restricted" ? "selected" : ""}>指定范围 / 邀请名单</option>
                 </select>
+              </div>
+
+              <div class="form-field">
+                <label>允许 Hack 与补测</label>
+                <label class="check-row">
+                  <input id="cc-allow-hacks" type="checkbox" ${f.allowHacks ? "checked" : ""}>
+                  <span>允许赛中/赛后提交反例并触发补测</span>
+                </label>
               </div>
 
               ${

@@ -17,6 +17,41 @@ pub enum LearnerProgram<'a> {
     Go(&'a GoProgram),
 }
 
+pub struct CapturedRun {
+    pub failure: Option<RunResult>,
+    pub stdout: Vec<u8>,
+}
+
+/// Run a program against custom input and capture its raw stdout or execution failure.
+/// Used by contest hack validation to generate expected output from an official reference solution.
+pub fn run_program_capture(
+    image: &str,
+    program: LearnerProgram<'_>,
+    input: &str,
+    limits: ExecutionLimits,
+) -> std::result::Result<CapturedRun, (JudgeFault, RuntimeError)> {
+    let output = match program {
+        LearnerProgram::Python(source) => {
+            run_python(image, source, input, limits, BATCH_STDOUT_LIMIT)
+        }
+        LearnerProgram::Cpp(program) => run_cpp(image, program, input, limits, BATCH_STDOUT_LIMIT),
+        LearnerProgram::Java(program) => {
+            run_java(image, &program.0, input, limits, BATCH_STDOUT_LIMIT)
+        }
+        LearnerProgram::Rust(program) => {
+            run_elf(image, &program.0, input, limits, BATCH_STDOUT_LIMIT)
+        }
+        LearnerProgram::Go(program) => {
+            run_elf(image, &program.0, input, limits, BATCH_STDOUT_LIMIT)
+        }
+    }
+    .map_err(|error| (JudgeFault::ExecutionInfrastructure, error))?;
+    Ok(CapturedRun {
+        failure: output.failure,
+        stdout: output.stdout,
+    })
+}
+
 /// The case answer and checker source enter only the second, fresh container.
 pub fn judge_case(
     image: &str,

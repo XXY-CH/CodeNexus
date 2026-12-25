@@ -62,6 +62,8 @@ pub struct ContestProblem<'a> {
 pub struct ContestScoreboard {
     pub contest_id: String,
     pub frozen: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     pub rows: Vec<ContestScoreboardRow>,
 }
 
@@ -78,13 +80,19 @@ pub struct AcmProblemStanding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ContestScoreboardRow {
     pub learner_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_members: Option<Vec<String>>,
     pub rank: i64,
     pub solved: i64,
     pub penalty_minutes: i64,
-    /// Sum of per-problem best scores for IOI. Omitted on ACM standings.
+    /// Sum of per-problem best/final scores for IOI/OI. Omitted on ACM standings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_basis_points: Option<i64>,
-    /// Best valid receipt by problem for IOI. Unattempted problems have no entry.
+    /// Per-problem scores for IOI/OI. Unattempted problems have no entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem_basis_points: Option<std::collections::BTreeMap<String, u16>>,
     /// Per-problem solve status & wrong attempts for ACM. Unattempted problems have no entry.
@@ -147,6 +155,7 @@ impl Store {
             || options
                 .registration_closes_at
                 .is_some_and(|t| t > contest.ends_at)
+            || !(1..=5).contains(&options.team_size_max)
             || contest.problems.is_empty()
         {
             return Err(ContestError::Invalid("invalid contest definition").into());
@@ -168,6 +177,7 @@ impl Store {
         }
 
         let configuration = eligibility.configuration()?;
+        let team_size_max = i32::from(options.team_size_max);
         let mut transaction = self.client.transaction()?;
         let params: &[&(dyn postgres::types::ToSql + Sync)] = &[
             &contest.contest_id,
@@ -181,13 +191,15 @@ impl Store {
             &options.spectator_scoreboard,
             &options.format.as_str(),
             &configuration,
+            &team_size_max,
+            &options.allow_hacks,
         ];
         let inserted = transaction.execute(
             "INSERT INTO public.codenexus_v2_contests
                  (contest_id, organizer_id, starts_at, ends_at, freeze_at, title,
                   registration_opens_at, registration_closes_at, spectator_scoreboard, format,
-                  eligibility_policy)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (contest_id) DO NOTHING",
+                  eligibility_policy, team_size_max, allow_hacks)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (contest_id) DO NOTHING",
             params,
         )?;
         if inserted == 1 {
@@ -225,6 +237,7 @@ impl Store {
                             AND registration_opens_at = $7 AND registration_closes_at IS NOT DISTINCT FROM $8
                             AND spectator_scoreboard = $9 AND format = $10
                             AND eligibility_policy IS NOT DISTINCT FROM $11
+                            AND team_size_max = $12 AND allow_hacks = $13
                      FROM public.codenexus_v2_contests WHERE contest_id = $1",
                     params,
                 )?
@@ -367,7 +380,9 @@ impl Store {
             .into());
         }
         let updated = self.client.execute(
-            "UPDATE public.codenexus_v2_contests SET unfrozen = true
+            "UPDATE public.codenexus_v2_contests
+             SET unfrozen = true,
+                 standings_revision = standings_revision + 1
              WHERE contest_id = $1 AND organizer_id = $2
                AND EXTRACT(EPOCH FROM statement_timestamp()) >= ends_at",
             &[&contest_id, &principal.id()],

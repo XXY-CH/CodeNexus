@@ -17,7 +17,8 @@ const OWN_JUDGE_DETAILS_SQL: &str = "SELECT d.details
  LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=s.contest_id
  WHERE s.id=$1 AND s.learner_id=$2 AND t.result IS NOT NULL
    AND (s.contest_id IS NULL OR (extract(epoch from statement_timestamp()) >= c.ends_at
-        AND (c.freeze_at IS NULL OR c.unfrozen)))";
+        AND (c.freeze_at IS NULL OR c.unfrozen)
+        AND (c.format <> 'OI' OR c.unfrozen)))";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

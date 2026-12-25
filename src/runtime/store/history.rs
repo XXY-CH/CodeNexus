@@ -7,11 +7,26 @@ macro_rules! const_concat_history {
         concat!(
             "SELECT s.id, s.received_at, s.problem_id, s.revision, s.language,
              CASE WHEN s.contest_id IS NOT NULL THEN 'contest' WHEN s.class_id IS NOT NULL THEN 'assignment' ELSE 'public' END,
-             CASE WHEN t.result IS NOT NULL THEN 'finished' WHEN t.lease_until > statement_timestamp() THEN 'running' ELSE 'queued' END, t.result, t.partial_score, s.contest_id
-             FROM (SELECT id, received_at, problem_id, revision, language, contest_id, class_id
+             CASE WHEN COALESCE(c.format = 'OI' AND NOT c.unfrozen AND s.contest_official, false)
+                       AND t.result IS NOT NULL AND t.result <> '\"compilation_error\"'::jsonb
+                  THEN 'submitted'
+                  WHEN t.result IS NOT NULL THEN 'finished'
+                  WHEN t.lease_until > statement_timestamp() THEN 'running'
+                  ELSE 'queued' END,
+             CASE WHEN COALESCE(c.format = 'OI' AND NOT c.unfrozen AND s.contest_official, false)
+                       AND t.result IS NOT NULL AND t.result <> '\"compilation_error\"'::jsonb
+                  THEN NULL::jsonb
+                  ELSE t.result END,
+             CASE WHEN COALESCE(c.format = 'OI' AND NOT c.unfrozen AND s.contest_official, false)
+                       AND t.result IS NOT NULL AND t.result <> '\"compilation_error\"'::jsonb
+                  THEN NULL::smallint
+                  ELSE t.partial_score END,
+             s.contest_id
+             FROM (SELECT id, received_at, problem_id, revision, language, contest_id, contest_official, class_id
                    FROM public.codenexus_v2_submissions s WHERE learner_id = $1",
             $filter,
             " ORDER BY received_at DESC, id COLLATE \"C\" DESC LIMIT $2) s
+             LEFT JOIN public.codenexus_v2_contests c ON c.contest_id = s.contest_id
              JOIN LATERAL (SELECT result, lease_until, partial_score FROM public.codenexus_v2_tasks WHERE s.language='python3' AND submission_id=s.id
                            UNION ALL SELECT result, lease_until, partial_score FROM public.codenexus_v2_cpp_tasks WHERE s.language<>'python3' AND submission_id=s.id) t ON true
              ORDER BY s.received_at DESC, s.id COLLATE \"C\" DESC"

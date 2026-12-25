@@ -297,7 +297,12 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
         if method == "GET" {
             return ApiRoutePolicy::Require(ApiScope::Read);
         }
-        if path == "/v2/contests" || path.ends_with("/unfreeze") || path.ends_with("/reply") {
+        if path == "/v2/contests"
+            || path.ends_with("/unfreeze")
+            || path.ends_with("/rejudge")
+            || path.ends_with("/reply")
+            || (path.contains("/appeals/") && path.ends_with("/resolve"))
+        {
             return ApiRoutePolicy::Require(ApiScope::ContestsManage);
         }
         if path.ends_with("/register")
@@ -305,6 +310,11 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
             || path.ends_with("/submissions")
             || path.ends_with("/clarifications")
             || path.ends_with("/virtual/start")
+            || path.ends_with("/teams")
+            || path.ends_with("/teams/join")
+            || path.ends_with("/teams/leave")
+            || path.ends_with("/hacks")
+            || path.ends_with("/appeals")
         {
             return ApiRoutePolicy::Require(ApiScope::PracticeWrite);
         }
@@ -440,6 +450,42 @@ mod tests {
         );
         assert_eq!(
             required_scope_for_route("POST", "/v2/contests/c1/unfreeze"),
+            ApiRoutePolicy::Require(ApiScope::ContestsManage)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/rejudge"),
+            ApiRoutePolicy::Require(ApiScope::ContestsManage)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/contests/c1/scoreboard/replay"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/teams"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/teams/join"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/teams/leave"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/contests/c1/hacks/targets"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/hacks"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/appeals"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/contests/c1/appeals/1/resolve"),
             ApiRoutePolicy::Require(ApiScope::ContestsManage)
         );
         assert_eq!(

@@ -169,6 +169,24 @@ export function mapApiErrorMessage(status, code = null, retryAfter = null) {
     report_already_open: "你已举报过该条内容，请等待审核处理",
     invalid_moderation_action: "审核动作或备注无效",
     report_already_resolved: "该举报已处理完毕，不可重复操作",
+    invalid_team_name: "队伍名称无效（1–80 个字符）",
+    teams_not_enabled: "本场竞赛未开启团队赛模式",
+    team_roster_locked: "比赛已开始，队伍成员名单已锁定",
+    registration_unavailable: "当前不在报名窗口内或无本场参赛资格",
+    already_in_team: "你已加入本场竞赛的其他队伍",
+    team_name_taken: "本场竞赛中已存在同名队伍",
+    team_full: "该队伍人数已满",
+    replay_not_available: "榜单回放仅在比赛结束且已解封/公布成绩后开放",
+    oi_results_hidden: "OI 赛制成绩尚未统一公布",
+    hacks_disabled: "本场竞赛未开启 Hack 机制",
+    contest_not_started: "比赛尚未开始",
+    contest_not_ended: "比赛尚未结束，赛后方可发起成绩申诉",
+    target_not_accepted: "仅可对已通过（AC）的正式提交发起 Hack",
+    cannot_hack_own_submission: "不能对自己或本队的提交发起 Hack",
+    no_reference_solution: "该题尚未配置官方参考解，暂无法校验 Hack 反例",
+    invalid_hack_input: "反例输入不能为空且须小于 256 KiB",
+    invalid_appeal_input: "请填写有效的申诉提交编号与理由",
+    appeal_already_open: "该提交已有待处理的申诉记录",
   };
   if (code && codeMessages[code]) {
     return codeMessages[code];
@@ -962,7 +980,7 @@ export async function pollSubmission(
           const data = JSON.parse(evt.data);
           tickCount += 1;
           if (typeof onTick === "function") onTick(data, tickCount);
-          if (data?.state === "finished") {
+          if (data?.state === "finished" || data?.state === "submitted") {
             finish(resolve, data);
           }
         } catch {
@@ -972,7 +990,7 @@ export async function pollSubmission(
       es.addEventListener("done", () => finish(resolve, null));
       es.onerror = () => finish(resolve, null);
     });
-    if (sseResult && sseResult.state === "finished") {
+    if (sseResult && (sseResult.state === "finished" || sseResult.state === "submitted")) {
       return sseResult;
     }
   }
@@ -990,7 +1008,7 @@ export async function pollSubmission(
     if (typeof onTick === "function") {
       onTick(latest, attempt);
     }
-    if (latest?.state === "finished") {
+    if (latest?.state === "finished" || latest?.state === "submitted") {
       return latest;
     }
     if (attempt < totalAttempts) {
@@ -1723,6 +1741,86 @@ export function getContestScoreboard(contestId, opts = {}) {
 export function unfreezeContest(contestId, opts = {}) {
   return api(`/v2/contests/${seg(contestId)}/unfreeze`, {
     method: "POST",
+    signal: opts.signal,
+  });
+}
+
+export function getContestScoreboardReplay(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/scoreboard/replay`, { signal: opts.signal });
+}
+
+export function rejudgeContest(contestId, payload = {}, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/rejudge`, {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function listContestTeams(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/teams`, { signal: opts.signal });
+}
+
+export function createContestTeam(contestId, { name }, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/teams`, {
+    method: "POST",
+    json: { name },
+    signal: opts.signal,
+  });
+}
+
+export function joinContestTeam(contestId, { invite_code }, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/teams/join`, {
+    method: "POST",
+    json: { invite_code },
+    signal: opts.signal,
+  });
+}
+
+export function leaveContestTeam(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/teams/leave`, {
+    method: "POST",
+    signal: opts.signal,
+  });
+}
+
+export function listContestHacks(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/hacks`, { signal: opts.signal });
+}
+
+export function listHackableTargets(contestId, params = {}, opts = {}) {
+  return api(
+    withQuery(`/v2/contests/${seg(contestId)}/hacks/targets`, {
+      problem_id: params.problem_id || undefined,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+export function submitContestHack(contestId, { target_submission_id, hack_input }, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/hacks`, {
+    method: "POST",
+    json: { target_submission_id, hack_input },
+    signal: opts.signal,
+  });
+}
+
+export function listContestAppeals(contestId, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/appeals`, { signal: opts.signal });
+}
+
+export function createContestAppeal(contestId, { submission_id, reason }, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/appeals`, {
+    method: "POST",
+    json: { submission_id, reason },
+    signal: opts.signal,
+  });
+}
+
+export function resolveContestAppeal(contestId, appealId, { decision, ruling_note, trigger_rejudge = false }, opts = {}) {
+  return api(`/v2/contests/${seg(contestId)}/appeals/${seg(appealId)}/resolve`, {
+    method: "POST",
+    json: { decision, ruling_note, trigger_rejudge: Boolean(trigger_rejudge) },
     signal: opts.signal,
   });
 }

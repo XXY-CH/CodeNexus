@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { renderMarkdownCached, getMarkdownCacheStats, clearMarkdownCache } from "../prototype/markdown.js";
 import { setLocale, tr } from "../prototype/i18n.js";
 import { computeLineDiff, buildSideBySideRows } from "../prototype/diff.js";
+import { computeReplaySnapshot, formatReplayClock } from "../prototype/contest-replay.js";
 import {
   api,
   clearApiCache,
@@ -114,5 +115,46 @@ assert.equal(sbs[1].left.text, "b = 2");
 assert.equal(sbs[1].right.text, "b = 3");
 assert.equal(sbs[2].left, null);
 assert.equal(sbs[2].right.text, "c = 4");
+
+// 5. Contest scoreboard replay engine (D3: ACM, IOI, OI)
+const acmReplay = {
+  format: "ACM",
+  penalty_minutes: 20,
+  problems: ["P1", "P2"],
+  entrants: [
+    { entrant_id: "alice", display_name: "alice", team_id: null, members: [] },
+    { entrant_id: "team-1", display_name: "Alpha", team_id: "team-1", members: ["bob", "carol"] },
+  ],
+  events: [
+    { submission_id: "s1", elapsed_sec: 300, minute: 5, entrant_id: "alice", entrant_name: "alice", problem_id: "P1", verdict: "wrong_answer", score_basis_points: 0 },
+    { submission_id: "s2", elapsed_sec: 600, minute: 10, entrant_id: "team-1", entrant_name: "Alpha", problem_id: "P1", verdict: "accepted", score_basis_points: 10000 },
+    { submission_id: "s3", elapsed_sec: 900, minute: 15, entrant_id: "alice", entrant_name: "alice", problem_id: "P1", verdict: "accepted", score_basis_points: 10000 },
+    { submission_id: "s4", elapsed_sec: 1200, minute: 20, entrant_id: "alice", entrant_name: "alice", problem_id: "P2", verdict: "accepted", score_basis_points: 10000 },
+  ],
+};
+const snap10 = computeReplaySnapshot(acmReplay, 600);
+assert.equal(snap10.rows[0].entrant_id, "team-1");
+assert.equal(snap10.rows[0].problem_results.P1.first_blood, true);
+assert.equal(snap10.rows[0].penalty_minutes, 10);
+const snap20 = computeReplaySnapshot(acmReplay, 1200, snap10.rankMap);
+assert.equal(snap20.rows[0].entrant_id, "alice");
+assert.equal(snap20.rows[0].rankDelta, 1); // climbed from #2 -> #1
+assert.equal(snap20.rows[0].penalty_minutes, 15 + 20 + 20); // P1: 15m + 20m wrong, P2: 20m
+
+// OI uses latest official submission per problem, whereas IOI uses best
+const oiReplay = {
+  format: "OI",
+  penalty_minutes: 0,
+  problems: ["P1"],
+  entrants: [{ entrant_id: "alice", display_name: "alice", team_id: null, members: [] }],
+  events: [
+    { submission_id: "s1", elapsed_sec: 120, minute: 2, entrant_id: "alice", entrant_name: "alice", problem_id: "P1", verdict: "accepted", score_basis_points: 10000 },
+    { submission_id: "s2", elapsed_sec: 300, minute: 5, entrant_id: "alice", entrant_name: "alice", problem_id: "P1", verdict: "wrong_answer", score_basis_points: 2000 },
+  ],
+};
+assert.equal(computeReplaySnapshot(oiReplay, 300).rows[0].total_basis_points, 2000);
+assert.equal(computeReplaySnapshot({ ...oiReplay, format: "IOI" }, 300).rows[0].total_basis_points, 10000);
+assert.equal(formatReplayClock(3665), "1:01:05");
+assert.equal(formatReplayClock(95), "01:35");
 
 console.log("FRONTEND_UNIT_TESTS_OK");

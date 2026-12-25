@@ -36,6 +36,12 @@ pub use community::{
     ActivityDay, CommunityError, DiscussionPost, PublicUserProfile, RecentPublicSubmission,
 };
 mod contest;
+mod contest_advanced;
+pub use contest_advanced::{
+    ContestAdvancedError, ContestAppealRecord, ContestHackRecord, ContestRejudgeResult,
+    ContestScoreboardReplay, ContestTeam, ContestTeamMember, ContestTeamsResponse, HackClaim,
+    HackableTarget, ReplayEntrant, ReplayEvent,
+};
 mod contest_ratings;
 pub use contest_ratings::{
     ContestRankingEntry, ContestRankingPage, ContestRatingHistoryItem, PersonalContestRating,
@@ -191,6 +197,8 @@ pub struct Claim {
     pub language: Language,
     pub source: String,
     pub case_count: usize,
+    base_case_count: usize,
+    contest_id: Option<String>,
     problem_id: String,
     revision: String,
     pub subtasks: Vec<super::Subtask>,
@@ -262,7 +270,14 @@ const CLAIM_CPP_SQL: &str = "WITH next_task AS (
  RETURNING task.submission_id, task.attempt";
 
 const CLAIM_DETAIL_SQL: &str =
-    "SELECT submission.source, version.problem_id, version.revision, version.case_count,
+    "SELECT submission.source, submission.contest_id, version.problem_id, version.revision,
+        version.case_count,
+        CASE WHEN submission.contest_id IS NOT NULL THEN (
+            SELECT count(*)::integer FROM public.codenexus_v2_contest_hack_cases hc
+            WHERE hc.contest_id = submission.contest_id
+              AND hc.problem_id = version.problem_id
+              AND hc.revision = version.revision
+        ) ELSE 0 END AS hack_case_count,
         version.time_limit_ms, version.memory_limit_mib, version.subtasks,
         version.checker_source, version.interactor_source
  FROM public.codenexus_v2_submissions AS submission
@@ -321,11 +336,22 @@ const RENEW_PYTHON_SQL: &str = renew_task_sql!("codenexus_v2_tasks");
 const RENEW_CPP_SQL: &str = renew_task_sql!("codenexus_v2_cpp_tasks");
 
 const STATUS_SQL: &str = "SELECT submission.id, submission.problem_id, submission.revision,
-        CASE WHEN task.result IS NOT NULL THEN 'finished'
+        CASE WHEN COALESCE(contest.format = 'OI' AND NOT contest.unfrozen AND submission.contest_official, false)
+                  AND task.result IS NOT NULL AND task.result <> '\"compilation_error\"'::jsonb
+             THEN 'submitted'
+             WHEN task.result IS NOT NULL THEN 'finished'
              WHEN task.lease_until > statement_timestamp() THEN 'running'
              ELSE 'queued' END,
-        task.result, task.partial_score
+        CASE WHEN COALESCE(contest.format = 'OI' AND NOT contest.unfrozen AND submission.contest_official, false)
+                  AND task.result IS NOT NULL AND task.result <> '\"compilation_error\"'::jsonb
+             THEN NULL::jsonb
+             ELSE task.result END,
+        CASE WHEN COALESCE(contest.format = 'OI' AND NOT contest.unfrozen AND submission.contest_official, false)
+                  AND task.result IS NOT NULL AND task.result <> '\"compilation_error\"'::jsonb
+             THEN NULL::smallint
+             ELSE task.partial_score END
  FROM public.codenexus_v2_submissions AS submission
+ LEFT JOIN public.codenexus_v2_contests AS contest ON contest.contest_id = submission.contest_id
  JOIN LATERAL (
      SELECT result, lease_until, partial_score FROM public.codenexus_v2_tasks
      WHERE submission.language = 'python3' AND submission_id = submission.id
@@ -540,6 +566,7 @@ impl Store {
         transaction.batch_execute(include_str!("store/teaching_workflow.sql"))?;
         transaction.batch_execute(include_str!("store/practice_experience.sql"))?;
         transaction.batch_execute(include_str!("store/collaboration.sql"))?;
+        transaction.batch_execute(include_str!("store/contest_advanced.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();
@@ -760,16 +787,28 @@ impl Store {
             let submission_id: String = task.get(0);
             // Read the effective revision after locking the task, using a fresh snapshot.
             let row = transaction.query_one(&detail_stmt, &[&submission_id])?;
+            let base_case_count = usize::try_from(row.get::<_, i32>("case_count"))?;
+            let hack_case_count = usize::try_from(row.get::<_, i32>("hack_case_count"))?;
+            let mut subtasks: Vec<super::Subtask> = serde_json::from_value(row.get("subtasks"))?;
+            if hack_case_count > 0 {
+                if let Some(last) = subtasks.last_mut() {
+                    last.case_count = last
+                        .case_count
+                        .saturating_add(u16::try_from(hack_case_count).unwrap_or(u16::MAX));
+                }
+            }
             let claim = Claim {
                 submission_id,
                 attempt: task.get(1),
                 language,
                 source: String::from_utf8(row.get("source"))?,
+                contest_id: row.get("contest_id"),
                 problem_id: row.get("problem_id"),
                 revision: row.get("revision"),
-                case_count: usize::try_from(row.get::<_, i32>("case_count"))?,
+                case_count: base_case_count + hack_case_count,
+                base_case_count,
                 limits: limits_from_row(&row)?,
-                subtasks: serde_json::from_value(row.get("subtasks"))?,
+                subtasks,
                 checker_source: row.get("checker_source"),
                 interactor_source: row.get("interactor_source"),
             };
@@ -786,10 +825,23 @@ impl Store {
         if index >= claim.case_count {
             return Err("test case index is outside the claimed revision".into());
         }
-        let stmt = self.prepare_cached(StmtKey::ClaimCase, CLAIM_CASE_SQL)?;
+        if index < claim.base_case_count {
+            let stmt = self.prepare_cached(StmtKey::ClaimCase, CLAIM_CASE_SQL)?;
+            let row = self.client.query_one(
+                &stmt,
+                &[&claim.problem_id, &claim.revision, &i32::try_from(index)?],
+            )?;
+            return Ok(serde_json::from_value(row.get(0))?);
+        }
+        let contest_id = claim
+            .contest_id
+            .as_deref()
+            .ok_or("contest hack case requires contest scope")?;
+        let hack_idx = i32::try_from(index - claim.base_case_count)?;
         let row = self.client.query_one(
-            &stmt,
-            &[&claim.problem_id, &claim.revision, &i32::try_from(index)?],
+            "SELECT payload FROM public.codenexus_v2_contest_hack_cases
+             WHERE contest_id = $1 AND problem_id = $2 AND revision = $3 AND case_index = $4",
+            &[&contest_id, &claim.problem_id, &claim.revision, &hack_idx],
         )?;
         Ok(serde_json::from_value(row.get(0))?)
     }
@@ -941,13 +993,32 @@ impl Store {
         if index >= claim.case_count {
             return Err("test case index is outside the claimed revision".into());
         }
-        let Some(row) = self.renew_task(claim, lease_secs, Some(i32::try_from(index)?))? else {
+        if index < claim.base_case_count {
+            let Some(row) = self.renew_task(claim, lease_secs, Some(i32::try_from(index)?))? else {
+                return Ok(None);
+            };
+            let payload = row
+                .try_get::<_, Option<Value>>(0)?
+                .ok_or("test case is missing from the claimed revision")?;
+            return Ok(Some(serde_json::from_value(payload)?));
+        }
+        if self.renew_task(claim, lease_secs, None)?.is_none() {
             return Ok(None);
+        }
+        let contest_id = claim
+            .contest_id
+            .as_deref()
+            .ok_or("contest hack case requires contest scope")?;
+        let hack_idx = i32::try_from(index - claim.base_case_count)?;
+        let row = self.client.query_opt(
+            "SELECT payload FROM public.codenexus_v2_contest_hack_cases
+             WHERE contest_id = $1 AND problem_id = $2 AND revision = $3 AND case_index = $4",
+            &[&contest_id, &claim.problem_id, &claim.revision, &hack_idx],
+        )?;
+        let Some(row) = row else {
+            return Err("contest hack case is missing from the claimed revision".into());
         };
-        let payload = row
-            .try_get::<_, Option<Value>>(0)?
-            .ok_or("test case is missing from the claimed revision")?;
-        Ok(Some(serde_json::from_value(payload)?))
+        Ok(Some(serde_json::from_value(row.get(0))?))
     }
 
     fn renew_task(

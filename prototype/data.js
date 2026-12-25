@@ -75,6 +75,7 @@ export const VERDICTS = {
   TLE: { code: "TLE", label: "运行超时", cls: "verdict--tle" },
   CE: { code: "CE", label: "编译错误", cls: "verdict--ce" },
   PARTIAL: { code: "PARTIAL", label: "部分通过", cls: "verdict--partial" },
+  SUBMITTED: { code: "SUBMITTED", label: "已提交 (OI)", cls: "verdict--upsolve" },
   QUEUED: { code: "QUEUED", label: "排队中", cls: "verdict--queued" },
   RUNNING: { code: "RUNNING", label: "评测中", cls: "verdict--running" },
   SYS: { code: "SYS", label: "系统异常", cls: "verdict--sys" },

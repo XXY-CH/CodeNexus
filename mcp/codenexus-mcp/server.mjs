@@ -487,18 +487,20 @@ const TOOLS = [
   },
   {
     name: "oj_create_contest",
-    description: "Create a new ACM or IOI contest (requires teacher role + contests:manage scope).",
+    description: "Create a new ACM, IOI, or OI contest with optional team size and hack settings (requires teacher role + contests:manage scope).",
     inputSchema: {
       type: "object",
       required: ["contest_id", "format", "starts_at", "ends_at", "problems"],
       properties: {
         contest_id: { type: "string" },
         title: { type: "string" },
-        format: { type: "string", enum: ["ACM", "IOI"] },
+        format: { type: "string", enum: ["ACM", "IOI", "OI"] },
         starts_at: { type: "integer", description: "Unix epoch seconds" },
         ends_at: { type: "integer", description: "Unix epoch seconds" },
         freeze_at: { type: "integer", description: "Optional scoreboard freeze Unix epoch seconds" },
         spectator_scoreboard: { type: "boolean" },
+        team_size_max: { type: "integer", minimum: 1, maximum: 5, description: "Max members per team (1 = individual, 2-5 = team contest)." },
+        allow_hacks: { type: "boolean", description: "Enable participant hacking and post-contest system test rejudge." },
         eligibility: { type: "object", description: "e.g. { kind: 'open' } or { kind: 'invited', learners: [...] }" },
         problems: {
           type: "array",
@@ -1373,6 +1375,121 @@ const TOOLS = [
       return (
         await ojRequest("POST", `/v2/moderation/reports/${enc(args.report_id)}/resolve`, {
           body: { action: args.decision, note: args.note || "" },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_contest_teams",
+    description: "List, create, join, or leave a contest team before contest start (D1).",
+    inputSchema: {
+      type: "object",
+      required: ["contest_id"],
+      properties: {
+        contest_id: { type: "string" },
+        action: { type: "string", enum: ["list", "create", "join", "leave"], default: "list" },
+        name: { type: "string" },
+        invite_code: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list";
+      const base = `/v2/contests/${enc(args.contest_id)}/teams`;
+      if (action === "list") return (await ojRequest("GET", base)).data;
+      if (action === "create") return (await ojRequest("POST", base, { body: { name: args.name } })).data;
+      if (action === "join") return (await ojRequest("POST", `${base}/join`, { body: { invite_code: args.invite_code } })).data;
+      await ojRequest("POST", `${base}/leave`);
+      return { left: true, contest_id: args.contest_id };
+    },
+  },
+  {
+    name: "oj_contest_scoreboard_replay",
+    description: "Fetch chronological scoreboard replay events for an ended and unfrozen/published contest (D3).",
+    inputSchema: {
+      type: "object",
+      required: ["contest_id"],
+      properties: { contest_id: { type: "string" } },
+      additionalProperties: false,
+    },
+    handler: async ({ contest_id }) => (await ojRequest("GET", `/v2/contests/${enc(contest_id)}/scoreboard/replay`)).data,
+  },
+  {
+    name: "oj_contest_hacks",
+    description: "List hacks, list hackable targets, submit a hack counterexample, or trigger organizer system test rejudge (confirm: true required for rejudge) (D4).",
+    inputSchema: {
+      type: "object",
+      required: ["contest_id"],
+      properties: {
+        contest_id: { type: "string" },
+        action: { type: "string", enum: ["list", "targets", "submit", "rejudge"], default: "list" },
+        problem_id: { type: "string" },
+        target_submission_id: { type: "string" },
+        hack_input: { type: "string" },
+        submission_id: { type: "string" },
+        confirm: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list";
+      const base = `/v2/contests/${enc(args.contest_id)}`;
+      if (action === "list") return (await ojRequest("GET", `${base}/hacks`)).data;
+      if (action === "targets") {
+        const q = args.problem_id ? `?problem_id=${enc(args.problem_id)}` : "";
+        return (await ojRequest("GET", `${base}/hacks/targets${q}`)).data;
+      }
+      if (action === "submit") {
+        return (
+          await ojRequest("POST", `${base}/hacks`, {
+            body: { target_submission_id: args.target_submission_id, hack_input: args.hack_input },
+          })
+        ).data;
+      }
+      requireConfirm(args, "oj_contest_hacks(rejudge)");
+      const body = {};
+      if (args.problem_id) body.problem_id = args.problem_id;
+      if (args.submission_id) body.submission_id = args.submission_id;
+      return (await ojRequest("POST", `${base}/rejudge`, { body })).data;
+    },
+  },
+  {
+    name: "oj_contest_appeals",
+    description: "List contest grade appeals, file a post-contest appeal, or arbitrate an appeal as organizer (D5).",
+    inputSchema: {
+      type: "object",
+      required: ["contest_id"],
+      properties: {
+        contest_id: { type: "string" },
+        action: { type: "string", enum: ["list", "create", "resolve"], default: "list" },
+        submission_id: { type: "string" },
+        reason: { type: "string" },
+        appeal_id: { type: "integer", minimum: 1 },
+        decision: { type: "string", enum: ["upheld", "rejected", "rejudged"] },
+        ruling_note: { type: "string" },
+        trigger_rejudge: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list";
+      const base = `/v2/contests/${enc(args.contest_id)}/appeals`;
+      if (action === "list") return (await ojRequest("GET", base)).data;
+      if (action === "create") {
+        return (
+          await ojRequest("POST", base, {
+            body: { submission_id: args.submission_id, reason: args.reason },
+          })
+        ).data;
+      }
+      if (!args.appeal_id) throw new Error("appeal_id is required");
+      return (
+        await ojRequest("POST", `${base}/${enc(args.appeal_id)}/resolve`, {
+          body: {
+            decision: args.decision,
+            ruling_note: args.ruling_note,
+            trigger_rejudge: Boolean(args.trigger_rejudge),
+          },
         })
       ).data;
     },

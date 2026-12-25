@@ -17,9 +17,9 @@ use codenexus_core::{
     roster::{ClassLabel, Grade, RosterScope},
     runtime::{
         store::{
-            ClarificationError, ContestDefinition, ContestEligibility, ContestError, ContestFormat,
-            ContestInfo, ContestOptions, ContestProblem, ContestRosterAudience,
-            ContestSubmissionReceipt, Store,
+            ClarificationError, ContestAdvancedError, ContestDefinition, ContestEligibility,
+            ContestError, ContestFormat, ContestInfo, ContestOptions, ContestProblem,
+            ContestRosterAudience, ContestSubmissionReceipt, Store,
         },
         Result,
     },
@@ -47,12 +47,21 @@ enum Resource {
     Problem,
     Submit,
     Scoreboard,
+    ScoreboardReplay,
     Unfreeze,
     Clarifications,
     ClarificationReply,
     ScoreboardCsv,
     VirtualGet,
     VirtualStart,
+    Teams,
+    TeamJoin,
+    TeamLeave,
+    Rejudge,
+    Hacks,
+    HackTargets,
+    Appeals,
+    AppealResolve,
 }
 
 pub(super) fn router() -> Router<WebState> {
@@ -83,6 +92,10 @@ pub(super) fn router() -> Router<WebState> {
         )
         .route(&format!("{CONTEST}/scoreboard"), route(M::GET, Scoreboard))
         .route(
+            &format!("{CONTEST}/scoreboard/replay"),
+            route(M::GET, ScoreboardReplay),
+        )
+        .route(
             &format!("{CONTEST}/scoreboard.csv"),
             route(M::GET, ScoreboardCsv),
         )
@@ -92,6 +105,29 @@ pub(super) fn router() -> Router<WebState> {
             route(M::POST, VirtualStart),
         )
         .route(&format!("{CONTEST}/unfreeze"), route(M::POST, Unfreeze))
+        .route(&format!("{CONTEST}/rejudge"), route(M::POST, Rejudge))
+        .route(
+            &format!("{CONTEST}/teams"),
+            route(M::GET.or(M::POST), Teams),
+        )
+        .route(&format!("{CONTEST}/teams/join"), route(M::POST, TeamJoin))
+        .route(&format!("{CONTEST}/teams/leave"), route(M::POST, TeamLeave))
+        .route(
+            &format!("{CONTEST}/hacks"),
+            route(M::GET.or(M::POST), Hacks),
+        )
+        .route(
+            &format!("{CONTEST}/hacks/targets"),
+            route(M::GET, HackTargets),
+        )
+        .route(
+            &format!("{CONTEST}/appeals"),
+            route(M::GET.or(M::POST), Appeals),
+        )
+        .route(
+            &format!("{CONTEST}/appeals/{{appeal_id}}/resolve"),
+            route(M::POST, AppealResolve),
+        )
         .route(
             &format!("{CONTEST}/clarifications"),
             route(M::GET.or(M::POST), Clarifications),
@@ -143,6 +179,20 @@ async fn serve(
             }
             Action::List(page.after, limit)
         }
+        Resource::HackTargets => {
+            let contest = path
+                .remove("contest_id")
+                .filter(|id| valid_id(id, MAX_ID_BYTES))
+                .ok_or(invalid)?;
+            let Query(q) = Query::<HackTargetsQuery>::try_from_uri(uri).map_err(|_| invalid)?;
+            if q.problem_id
+                .as_deref()
+                .is_some_and(|pid| !valid_id(pid, MAX_ID_BYTES))
+            {
+                return Err(invalid);
+            }
+            Action::Contest(contest, ContestAction::HackTargets(q.problem_id))
+        }
         _ if uri.query().is_some() => return Err(invalid),
         Resource::Directory => Action::Publish(body::<PublishInput>(&state, request).await?),
         _ => {
@@ -185,10 +235,52 @@ async fn serve(
                     ContestAction::Submit(problem, key, input)
                 }
                 Resource::Scoreboard => ContestAction::Scoreboard,
+                Resource::ScoreboardReplay => ContestAction::ScoreboardReplay,
                 Resource::ScoreboardCsv => ContestAction::ScoreboardCsv,
                 Resource::VirtualGet => ContestAction::VirtualGet,
                 Resource::VirtualStart => ContestAction::VirtualStart,
                 Resource::Unfreeze => ContestAction::Unfreeze,
+                Resource::Rejudge => {
+                    let input = optional_body::<RejudgeContestInput>(&state, request).await?;
+                    ContestAction::Rejudge(input)
+                }
+                Resource::Teams => {
+                    if request.method() == Method::GET {
+                        ContestAction::ListTeams
+                    } else {
+                        let input = body::<CreateTeamInput>(&state, request).await?;
+                        ContestAction::CreateTeam(input)
+                    }
+                }
+                Resource::TeamJoin => {
+                    let input = body::<JoinTeamInput>(&state, request).await?;
+                    ContestAction::JoinTeam(input)
+                }
+                Resource::TeamLeave => ContestAction::LeaveTeam,
+                Resource::Hacks => {
+                    if request.method() == Method::GET {
+                        ContestAction::ListHacks
+                    } else {
+                        let input = body::<CreateHackInput>(&state, request).await?;
+                        ContestAction::CreateHack(input)
+                    }
+                }
+                Resource::Appeals => {
+                    if request.method() == Method::GET {
+                        ContestAction::ListAppeals
+                    } else {
+                        let input = body::<CreateAppealInput>(&state, request).await?;
+                        ContestAction::CreateAppeal(input)
+                    }
+                }
+                Resource::AppealResolve => {
+                    let aid: i64 = take("appeal_id")?.parse().map_err(|_| invalid)?;
+                    if aid <= 0 {
+                        return Err(invalid);
+                    }
+                    let input = body::<ResolveAppealInput>(&state, request).await?;
+                    ContestAction::ResolveAppeal(aid, input)
+                }
                 Resource::Clarifications => {
                     if request.method() == Method::GET {
                         ContestAction::ListClarifications
@@ -205,7 +297,7 @@ async fn serve(
                     let input = body::<ReplyClarificationInput>(&state, request).await?;
                     ContestAction::ReplyClarification(cid, input)
                 }
-                Resource::Directory => unreachable!(),
+                Resource::Directory | Resource::HackTargets => unreachable!(),
             };
             Action::Contest(contest, action)
         }
@@ -228,6 +320,77 @@ async fn body<T: DeserializeOwned>(state: &WebState, request: Request) -> HttpRe
         StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
         status => status,
     })
+}
+
+async fn optional_body<T: DeserializeOwned + Default>(
+    state: &WebState,
+    request: Request,
+) -> HttpResult<T> {
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::Bytes::from_request(request, state),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|error| error.status())?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HackTargetsQuery {
+    problem_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTeamInput {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JoinTeamInput {
+    invite_code: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RejudgeContestInput {
+    #[serde(default)]
+    problem_id: Option<String>,
+    #[serde(default)]
+    submission_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateHackInput {
+    target_submission_id: String,
+    hack_input: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateAppealInput {
+    submission_id: String,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveAppealInput {
+    decision: String,
+    ruling_note: String,
+    #[serde(default)]
+    trigger_rejudge: bool,
+}
+
+fn default_team_size_max() -> u8 {
+    1
 }
 
 #[derive(Deserialize)]
@@ -274,6 +437,10 @@ struct PublishInput {
     registration_closes_at: Option<i64>,
     #[serde(default)]
     spectator_scoreboard: bool,
+    #[serde(default = "default_team_size_max")]
+    team_size_max: u8,
+    #[serde(default)]
+    allow_hacks: bool,
     problems: Vec<ProblemInput>,
     #[serde(default)]
     eligibility: EligibilityInput,
@@ -285,6 +452,7 @@ enum FormatInput {
     #[default]
     Acm,
     Ioi,
+    Oi,
 }
 
 #[derive(Deserialize)]
@@ -450,10 +618,13 @@ impl PublishInput {
                 format: match self.format {
                     FormatInput::Acm => ContestFormat::Acm,
                     FormatInput::Ioi => ContestFormat::Ioi,
+                    FormatInput::Oi => ContestFormat::Oi,
                 },
                 registration_opens_at: self.registration_opens_at,
                 registration_closes_at: self.registration_closes_at,
                 spectator_scoreboard: self.spectator_scoreboard,
+                team_size_max: self.team_size_max,
+                allow_hacks: self.allow_hacks,
             },
             eligibility,
         )?;
@@ -485,10 +656,22 @@ enum ContestAction {
     Problem(String),
     Submit(String, String, SubmissionInput),
     Scoreboard,
+    ScoreboardReplay,
     ScoreboardCsv,
     VirtualGet,
     VirtualStart,
     Unfreeze,
+    Rejudge(RejudgeContestInput),
+    ListTeams,
+    CreateTeam(CreateTeamInput),
+    JoinTeam(JoinTeamInput),
+    LeaveTeam,
+    ListHacks,
+    HackTargets(Option<String>),
+    CreateHack(CreateHackInput),
+    ListAppeals,
+    CreateAppeal(CreateAppealInput),
+    ResolveAppeal(i64, ResolveAppealInput),
     ListClarifications,
     CreateClarification(CreateClarificationInput),
     ReplyClarification(i64, ReplyClarificationInput),
@@ -508,6 +691,18 @@ impl Action {
         };
         match result {
             Err(error) => {
+                if let Some(ae) = error.downcast_ref::<ContestAdvancedError>() {
+                    let (status, code) = match ae {
+                        ContestAdvancedError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+                        ContestAdvancedError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+                        ContestAdvancedError::InvalidInput(c) => (StatusCode::BAD_REQUEST, *c),
+                        ContestAdvancedError::Conflict(c) => (StatusCode::CONFLICT, *c),
+                    };
+                    let mut resp = status.into_response();
+                    resp.extensions_mut()
+                        .insert(super::api_errors::ErrorCode(code));
+                    return Ok(resp);
+                }
                 if let Some(ce) = error.downcast_ref::<ClarificationError>() {
                     let status = match ce {
                         ClarificationError::NotFound => StatusCode::NOT_FOUND,
@@ -596,10 +791,19 @@ impl ContestAction {
                 submit(store, actor, contest, &problem, &key, input)?
             }
             Self::Scoreboard => found(store.contest_scoreboard(actor, contest)?),
+            Self::ScoreboardReplay => {
+                Json(store.contest_scoreboard_replay(actor, contest)?).into_response()
+            }
             Self::ScoreboardCsv => {
                 let Some(sb) = store.contest_scoreboard(actor, contest)? else {
                     return Ok(StatusCode::NOT_FOUND.into_response());
                 };
+                if sb.hidden {
+                    let mut resp = StatusCode::CONFLICT.into_response();
+                    resp.extensions_mut()
+                        .insert(super::api_errors::ErrorCode("oi_results_hidden"));
+                    return Ok(resp);
+                }
                 let probs = store.contest_problems(actor, contest)?;
                 let is_ioi = sb
                     .rows
@@ -617,7 +821,7 @@ impl ContestAction {
                         safe
                     }
                 };
-                let mut out = String::from("\u{FEFF}Rank,User,");
+                let mut out = String::from("\u{FEFF}Rank,Entrant,");
                 out.push_str(if is_ioi {
                     "Score,BasisPoints"
                 } else {
@@ -632,7 +836,9 @@ impl ContestAction {
                 for row in &sb.rows {
                     out.push_str(&row.rank.to_string());
                     out.push(',');
-                    out.push_str(&csv_cell(&row.learner_id));
+                    out.push_str(&csv_cell(
+                        row.team_name.as_deref().unwrap_or(&row.learner_id),
+                    ));
                     out.push(',');
                     if is_ioi {
                         let bp = row.total_basis_points.unwrap_or(0);
@@ -697,6 +903,70 @@ impl ContestAction {
             Self::Unfreeze => {
                 store.unfreeze_contest(actor, contest)?;
                 StatusCode::NO_CONTENT.into_response()
+            }
+            Self::Rejudge(input) => {
+                let res = store.rejudge_contest_submissions(
+                    actor,
+                    contest,
+                    input.problem_id.as_deref(),
+                    input.submission_id.as_deref(),
+                )?;
+                Json(res).into_response()
+            }
+            Self::ListTeams => Json(store.list_contest_teams(actor, contest)?).into_response(),
+            Self::CreateTeam(input) => {
+                let team = store.create_contest_team(actor, contest, &input.name)?;
+                (StatusCode::CREATED, Json(team)).into_response()
+            }
+            Self::JoinTeam(input) => {
+                let team = store.join_contest_team(actor, contest, &input.invite_code)?;
+                Json(team).into_response()
+            }
+            Self::LeaveTeam => {
+                store.leave_contest_team(actor, contest)?;
+                StatusCode::NO_CONTENT.into_response()
+            }
+            Self::ListHacks => {
+                let hacks = store.list_contest_hacks(actor, contest)?;
+                Json(json!({ "hacks": hacks })).into_response()
+            }
+            Self::HackTargets(problem_filter) => {
+                let targets =
+                    store.list_hackable_targets(actor, contest, problem_filter.as_deref())?;
+                Json(json!({ "targets": targets })).into_response()
+            }
+            Self::CreateHack(input) => {
+                let hack = store.submit_contest_hack(
+                    actor,
+                    contest,
+                    &input.target_submission_id,
+                    &input.hack_input,
+                )?;
+                (StatusCode::ACCEPTED, Json(hack)).into_response()
+            }
+            Self::ListAppeals => {
+                let appeals = store.list_contest_appeals(actor, contest)?;
+                Json(json!({ "appeals": appeals })).into_response()
+            }
+            Self::CreateAppeal(input) => {
+                let appeal = store.create_contest_appeal(
+                    actor,
+                    contest,
+                    &input.submission_id,
+                    &input.reason,
+                )?;
+                (StatusCode::CREATED, Json(appeal)).into_response()
+            }
+            Self::ResolveAppeal(aid, input) => {
+                let appeal = store.resolve_contest_appeal(
+                    actor,
+                    contest,
+                    aid,
+                    &input.decision,
+                    &input.ruling_note,
+                    input.trigger_rejudge,
+                )?;
+                Json(appeal).into_response()
             }
             Self::ListClarifications => {
                 let items = store.list_contest_clarifications(actor, contest)?;

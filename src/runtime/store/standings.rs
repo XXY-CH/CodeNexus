@@ -2,14 +2,16 @@ use std::sync::Arc;
 
 use postgres::{GenericClient, IsolationLevel, Statement};
 
-use super::contest::{ACM_PENALTY_MINUTES, MICROS_PER_SECOND};
+use super::contest::{ContestFormat, ACM_PENALTY_MINUTES, MICROS_PER_SECOND};
 use super::{ContestScoreboard, ContestScoreboardRow, Result, RunResult, Store};
 use crate::identity::{Principal, Role};
 
 const ACCESS_SQL: &str = "SELECT starts_at, standings_revision,
         CASE WHEN NOT ($3 AND organizer_id = $2) AND NOT unfrozen
               AND EXTRACT(EPOCH FROM statement_timestamp()) >= freeze_at
-             THEN freeze_at END, format = 'IOI'
+             THEN freeze_at END,
+        format,
+        (format = 'OI' AND NOT unfrozen AND NOT ($3 AND organizer_id = $2)) AS oi_hidden
      FROM public.codenexus_v2_contests
      WHERE contest_id = $1 AND (
          spectator_scoreboard OR ($3 AND organizer_id = $2) OR ($4 AND EXISTS (
@@ -19,7 +21,8 @@ const ACCESS_SQL: &str = "SELECT starts_at, standings_revision,
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Version {
     starts_at_us: i64,
-    ioi: bool,
+    format: ContestFormat,
+    oi_hidden: bool,
     revision: i64,
     cutoff_us: Option<i64>,
 }
@@ -52,8 +55,9 @@ fn authorize(
         .map(|row| Version {
             starts_at_us: row.get::<_, i64>(0) * MICROS_PER_SECOND,
             revision: row.get(1),
-            ioi: row.get(3),
             cutoff_us: row.get::<_, Option<i64>>(2).map(|t| t * MICROS_PER_SECOND),
+            format: ContestFormat::from_db(row.get::<_, &str>(3)),
+            oi_hidden: row.get(4),
         }))
 }
 
@@ -102,7 +106,9 @@ impl Store {
 /// this statement bind membership, freeze time and score revision to one snapshot.
 const BATCH_ACCESS_SQL: &str = "SELECT c.starts_at, c.standings_revision,
     CASE WHEN NOT (v.teacher AND c.organizer_id=v.id) AND NOT c.unfrozen AND extract(epoch FROM statement_timestamp()) >= c.freeze_at
-         THEN c.freeze_at END, c.format = 'IOI'
+         THEN c.freeze_at END,
+    c.format,
+    (c.format = 'OI' AND NOT c.unfrozen AND NOT (v.teacher AND c.organizer_id=v.id)) AS oi_hidden
     FROM unnest($2::text[], $3::boolean[]) WITH ORDINALITY AS v(id, teacher, ord)
     LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=$1 AND (
         c.spectator_scoreboard OR (v.teacher AND c.organizer_id=v.id) OR (NOT v.teacher AND EXISTS (
@@ -124,8 +130,9 @@ fn viewer_versions(
             row.get::<_, Option<i64>>(0).map(|start| Version {
                 starts_at_us: start * MICROS_PER_SECOND,
                 revision: row.get(1),
-                ioi: row.get(3),
                 cutoff_us: row.get::<_, Option<i64>>(2).map(|v| v * MICROS_PER_SECOND),
+                format: ContestFormat::from_db(row.get::<_, &str>(3)),
+                oi_hidden: row.get(4),
             })
         })
         .collect())
@@ -142,7 +149,9 @@ impl StandingsCache {
     fn insert(&mut self, version: Version, board: Arc<ContestScoreboard>) {
         let frozen = version.cutoff_us.is_some();
         if let Some(pos) = self.entries.iter().position(|(key, existing)| {
-            existing.contest_id == board.contest_id && (key.cutoff_us.is_some() == frozen)
+            existing.contest_id == board.contest_id
+                && (key.cutoff_us.is_some() == frozen)
+                && key.oi_hidden == version.oi_hidden
         }) {
             self.entries.remove(pos);
         } else if self.entries.len() >= MAX_CACHED_SCOREBOARDS {
@@ -218,12 +227,13 @@ pub(super) fn calculate_final_for_rating(
     transaction: &mut postgres::Transaction<'_>,
     contest_id: &str,
     starts_at: i64,
-    ioi: bool,
+    format: ContestFormat,
     revision: i64,
 ) -> Result<ContestScoreboard> {
     let version = Version {
         starts_at_us: starts_at * MICROS_PER_SECOND,
-        ioi,
+        format,
+        oi_hidden: false,
         revision,
         cutoff_us: None,
     };
@@ -235,52 +245,102 @@ fn calculate(
     contest_id: &str,
     version: &Version,
 ) -> Result<ContestScoreboard> {
+    if version.oi_hidden {
+        return Ok(ContestScoreboard {
+            contest_id: contest_id.to_owned(),
+            frozen: true,
+            hidden: true,
+            rows: Vec::new(),
+        });
+    }
     let Version {
         starts_at_us,
         cutoff_us,
+        format,
         ..
     } = version;
-    if version.ioi {
-        return calculate_ioi(transaction, contest_id, *cutoff_us);
+    match format {
+        ContestFormat::Ioi => {
+            return calculate_scored(
+                transaction,
+                contest_id,
+                *cutoff_us,
+                include_str!("standings/ioi.sql"),
+            )
+        }
+        ContestFormat::Oi => {
+            return calculate_scored(
+                transaction,
+                contest_id,
+                *cutoff_us,
+                include_str!("standings/oi.sql"),
+            )
+        }
+        ContestFormat::Acm => {}
     }
     let accepted = serde_json::to_value(RunResult::Accepted)?;
     let system_error = serde_json::to_value(RunResult::SystemError)?;
     let rows = transaction.query(
-        "WITH attempts AS (
-                 SELECT submission.id COLLATE \"C\" AS id, submission.learner_id,
+        "WITH entrants AS (
+                 SELECT t.team_id AS entrant_id,
+                        t.team_id AS team_id,
+                        t.name AS team_name,
+                        array_agg(m.learner_id ORDER BY m.joined_at ASC, m.learner_id COLLATE \"C\") AS members
+                 FROM public.codenexus_v2_contest_teams AS t
+                 JOIN public.codenexus_v2_contest_team_members AS m ON m.team_id = t.team_id
+                 JOIN public.codenexus_v2_active_contest_registrations AS r
+                   ON r.contest_id = m.contest_id AND r.learner_id = m.learner_id
+                 WHERE t.contest_id = $1
+                 GROUP BY t.team_id, t.name
+                 UNION ALL
+                 SELECT r.learner_id AS entrant_id,
+                        NULL::text AS team_id,
+                        NULL::text AS team_name,
+                        NULL::text[] AS members
+                 FROM public.codenexus_v2_active_contest_registrations AS r
+                 WHERE r.contest_id = $1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM public.codenexus_v2_contest_team_members AS m
+                       WHERE m.contest_id = r.contest_id AND m.learner_id = r.learner_id
+                   )
+             ), attempts AS (
+                 SELECT submission.id COLLATE \"C\" AS id,
+                        COALESCE(submission.team_id, tm.team_id, submission.learner_id) AS entrant_id,
                         submission.problem_id, submission.contest_received_at_us AS received_at_us,
                         task.result
                  FROM public.codenexus_v2_submissions AS submission
+                 LEFT JOIN public.codenexus_v2_contest_team_members AS tm
+                   ON tm.contest_id = submission.contest_id AND tm.learner_id = submission.learner_id
                  JOIN public.codenexus_v2_all_tasks AS task ON task.submission_id = submission.id
                  WHERE submission.contest_id = $1 AND submission.contest_official
                    AND ($3::bigint IS NULL OR submission.contest_received_at_us < $3)
                    AND task.result IS NOT NULL AND task.result <> $5
              ), ordered AS (
-                 SELECT learner_id, problem_id, received_at_us, id, result,
+                 SELECT entrant_id, problem_id, received_at_us, id, result,
                         COUNT(*) FILTER (WHERE result <> $4) OVER (
-                            PARTITION BY learner_id, problem_id ORDER BY received_at_us, id
+                            PARTITION BY entrant_id, problem_id ORDER BY received_at_us, id
                         ) AS wrong_attempts
                  FROM attempts
              ), solves AS (
-                 SELECT DISTINCT ON (learner_id, problem_id) learner_id, problem_id,
+                 SELECT DISTINCT ON (entrant_id, problem_id) entrant_id, problem_id,
                         received_at_us, id,
                         (received_at_us - $2) / 60000000 AS solve_minutes,
                         wrong_attempts,
                         (received_at_us - $2) / 60000000 + $6::bigint * wrong_attempts AS penalty_minutes
                  FROM ordered
                  WHERE result = $4
-                 ORDER BY learner_id, problem_id, received_at_us, id
+                 ORDER BY entrant_id, problem_id, received_at_us, id
              ), first_bloods AS (
-                 SELECT DISTINCT ON (problem_id) problem_id, learner_id
+                 SELECT DISTINCT ON (problem_id) problem_id, entrant_id
                  FROM solves
                  ORDER BY problem_id, received_at_us, id
              ), per_problem AS (
-                 SELECT learner_id, problem_id,
+                 SELECT entrant_id, problem_id,
                         COUNT(*) FILTER (WHERE result <> $4) AS total_wrong
                  FROM attempts
-                 GROUP BY learner_id, problem_id
+                 GROUP BY entrant_id, problem_id
              ), problem_cells AS (
-                 SELECT p.learner_id,
+                 SELECT p.entrant_id,
                         jsonb_object_agg(
                             p.problem_id,
                             CASE WHEN s.problem_id IS NOT NULL THEN
@@ -288,7 +348,7 @@ fn calculate(
                                     'solved', true,
                                     'wrong_attempts', s.wrong_attempts,
                                     'solve_minutes', s.solve_minutes,
-                                    'first_blood', (fb.learner_id IS NOT NULL)
+                                    'first_blood', (fb.entrant_id IS NOT NULL)
                                 )
                             ELSE
                                 jsonb_build_object(
@@ -298,22 +358,23 @@ fn calculate(
                             END
                         ) AS cells
                  FROM per_problem p
-                 LEFT JOIN solves s USING (learner_id, problem_id)
-                 LEFT JOIN first_bloods fb ON fb.problem_id = s.problem_id AND fb.learner_id = s.learner_id
-                 GROUP BY p.learner_id
+                 LEFT JOIN solves s USING (entrant_id, problem_id)
+                 LEFT JOIN first_bloods fb ON fb.problem_id = s.problem_id AND fb.entrant_id = s.entrant_id
+                 GROUP BY p.entrant_id
              ), totals AS (
-                 SELECT registration.learner_id, COUNT(solves.problem_id) AS solved,
+                 SELECT e.entrant_id, e.team_id, e.team_name, e.members,
+                        COUNT(solves.problem_id) AS solved,
                         COALESCE(SUM(solves.penalty_minutes), 0)::bigint AS penalty_minutes
-                 FROM public.codenexus_v2_active_contest_registrations AS registration
-                 LEFT JOIN solves USING (learner_id)
-                 WHERE registration.contest_id = $1
-                 GROUP BY registration.learner_id
+                 FROM entrants AS e
+                 LEFT JOIN solves USING (entrant_id)
+                 GROUP BY e.entrant_id, e.team_id, e.team_name, e.members
              )
-             SELECT totals.learner_id, RANK() OVER (ORDER BY totals.solved DESC, totals.penalty_minutes),
-                    totals.solved, totals.penalty_minutes, COALESCE(pc.cells, '{}'::jsonb)
+             SELECT totals.entrant_id, RANK() OVER (ORDER BY totals.solved DESC, totals.penalty_minutes),
+                    totals.solved, totals.penalty_minutes, COALESCE(pc.cells, '{}'::jsonb),
+                    totals.team_id, totals.team_name, totals.members
              FROM totals
-             LEFT JOIN problem_cells pc USING (learner_id)
-             ORDER BY totals.solved DESC, totals.penalty_minutes, totals.learner_id COLLATE \"C\"",
+             LEFT JOIN problem_cells pc USING (entrant_id)
+             ORDER BY totals.solved DESC, totals.penalty_minutes, totals.entrant_id COLLATE \"C\"",
         &[
             &contest_id,
             starts_at_us,
@@ -326,11 +387,15 @@ fn calculate(
     Ok(ContestScoreboard {
         contest_id: contest_id.to_owned(),
         frozen: cutoff_us.is_some(),
+        hidden: false,
         rows: rows
             .into_iter()
             .map(|row| {
                 Ok(ContestScoreboardRow {
                     learner_id: row.get(0),
+                    team_id: row.get(5),
+                    team_name: row.get(6),
+                    team_members: row.get(7),
                     rank: row.get(1),
                     solved: row.get(2),
                     penalty_minutes: row.get(3),
@@ -343,23 +408,25 @@ fn calculate(
     })
 }
 
-fn calculate_ioi(
+fn calculate_scored(
     transaction: &mut postgres::Transaction<'_>,
     contest_id: &str,
     cutoff_us: Option<i64>,
+    sql: &str,
 ) -> Result<ContestScoreboard> {
-    let rows = transaction.query(
-        include_str!("standings/ioi.sql"),
-        &[&contest_id, &cutoff_us],
-    )?;
+    let rows = transaction.query(sql, &[&contest_id, &cutoff_us])?;
     Ok(ContestScoreboard {
         contest_id: contest_id.to_owned(),
         frozen: cutoff_us.is_some(),
+        hidden: false,
         rows: rows
             .into_iter()
             .map(|row| {
                 Ok(ContestScoreboardRow {
                     learner_id: row.get(0),
+                    team_id: row.get(5),
+                    team_name: row.get(6),
+                    team_members: row.get(7),
                     rank: row.get(1),
                     solved: row.get(2),
                     penalty_minutes: 0,
@@ -383,6 +450,7 @@ mod cache_tests {
         Arc::new(ContestScoreboard {
             contest_id: id.to_owned(),
             frozen,
+            hidden: false,
             rows: Vec::new(),
         })
     }
@@ -392,7 +460,8 @@ mod cache_tests {
         let mut cache = StandingsCache::default();
         let v_full = Version {
             starts_at_us: 1,
-            ioi: false,
+            format: ContestFormat::Acm,
+            oi_hidden: false,
             revision: 1,
             cutoff_us: None,
         };

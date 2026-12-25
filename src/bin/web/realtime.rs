@@ -123,7 +123,7 @@ async fn submission_stream(
         if tx.send(Bytes::from(first_frame)).await.is_err() {
             return;
         }
-        if initial_status.state == "finished" {
+        if initial_status.state == "finished" || initial_status.state == "submitted" {
             let _ = tx
                 .send(Bytes::from_static(b"event: done\ndata: {}\n\n"))
                 .await;
@@ -152,7 +152,7 @@ async fn submission_stream(
                 _ => break,
             };
             let frame = format_sse_status(&outcome);
-            let finished = outcome.state == "finished";
+            let finished = outcome.state == "finished" || outcome.state == "submitted";
             if frame != last_frame || finished {
                 last_frame = frame.clone();
                 last_emit = Instant::now();
