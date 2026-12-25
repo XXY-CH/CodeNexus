@@ -132,40 +132,6 @@ async fn body<T: serde::de::DeserializeOwned>(state: &WebState, request: Request
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn promotion_preserves_an_empty_teacher_list_and_rejects_repeated_entries() {
-        let decode = |rows| {
-            serde_json::from_value::<PromotionInput>(json!({ "teachers": rows }))
-                .unwrap()
-                .assignments()
-        };
-        assert_eq!(
-            decode(json!([{ "label": "B1", "teachers": [] }])),
-            Ok(BTreeMap::from([(ClassLabel::Academic(1), BTreeSet::new())]))
-        );
-        assert_eq!(
-            decode(json!([
-                { "label": "B1", "teachers": ["t1"] },
-                { "label": "B1", "teachers": ["t2"] }
-            ])),
-            Err(StatusCode::BAD_REQUEST)
-        );
-        assert_eq!(
-            decode(json!([{ "label": "B1", "teachers": ["t1", "t1"] }])),
-            Err(StatusCode::BAD_REQUEST)
-        );
-        assert_eq!(
-            decode(json!([{ "label": "B01", "teachers": [] }])),
-            Err(StatusCode::BAD_REQUEST)
-        );
-    }
-}
-
 async fn classes(state: &WebState, request: Request) -> HttpResult<Vec<ClassRoster>> {
     body::<ClassesInput>(state, request)
         .await?
@@ -347,5 +313,39 @@ impl From<RosterSnapshot> for RosterResponse {
                 })
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn promotion_preserves_an_empty_teacher_list_and_rejects_repeated_entries() {
+        let decode = |rows| {
+            serde_json::from_value::<PromotionInput>(json!({ "teachers": rows }))
+                .unwrap()
+                .assignments()
+        };
+        assert_eq!(
+            decode(json!([{ "label": "B1", "teachers": [] }])),
+            Ok(BTreeMap::from([(ClassLabel::Academic(1), BTreeSet::new())]))
+        );
+        assert_eq!(
+            decode(json!([
+                { "label": "B1", "teachers": ["t1"] },
+                { "label": "B1", "teachers": ["t2"] }
+            ])),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            decode(json!([{ "label": "B1", "teachers": ["t1", "t1"] }])),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            decode(json!([{ "label": "B01", "teachers": [] }])),
+            Err(StatusCode::BAD_REQUEST)
+        );
     }
 }
