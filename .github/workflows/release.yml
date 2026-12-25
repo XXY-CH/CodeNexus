@@ -103,7 +103,7 @@ jobs:
             printf '# CodeNexus %s\n\nSee full commit changelog below.\n' "${GITHUB_REF_NAME}" > dist/RELEASE_NOTES.md
           fi
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           name: CodeNexus ${{ github.ref_name }}
           body_path: dist/RELEASE_NOTES.md
