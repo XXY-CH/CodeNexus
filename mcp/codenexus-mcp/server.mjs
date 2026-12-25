@@ -937,6 +937,161 @@ const TOOLS = [
     },
   },
   {
+    name: "oj_code_annotations",
+    description: "List, add, or delete line-level teacher annotations on a student's assignment submission (A1).",
+    inputSchema: {
+      type: "object",
+      required: ["class_id", "assignment_id"],
+      properties: {
+        action: { type: "string", enum: ["list", "create", "delete"], default: "list" },
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        submission_id: { type: "string" },
+        line_number: { type: "integer", minimum: 1, maximum: 100000 },
+        body: { type: "string" },
+        annotation_id: { type: "integer", minimum: 1 },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const base = `/v2/classes/${enc(args.class_id)}/assignments/${enc(args.assignment_id)}`;
+      const action = args.action || "list";
+      if (action === "delete") {
+        if (!args.annotation_id) throw new Error("annotation_id is required for delete");
+        await ojRequest("DELETE", `${base}/annotations/${enc(args.annotation_id)}`);
+        return { deleted: true, annotation_id: args.annotation_id };
+      }
+      if (!args.submission_id) throw new Error("submission_id is required");
+      const subPath = `${base}/submissions/${enc(args.submission_id)}/annotations`;
+      if (action === "list") return (await ojRequest("GET", subPath)).data;
+      return (await ojRequest("POST", subPath, { body: { line_number: args.line_number, body: args.body } })).data;
+    },
+  },
+  {
+    name: "oj_assignment_revision",
+    description: "Request a student assignment revision or review a resubmitted revision (approve/reject) (A2).",
+    inputSchema: {
+      type: "object",
+      required: ["action", "class_id", "assignment_id", "learner_id"],
+      properties: {
+        action: { type: "string", enum: ["request", "review"] },
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        learner_id: { type: "string" },
+        approved: { type: "boolean" },
+        teacher_note: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const base = `/v2/classes/${enc(args.class_id)}/assignments/${enc(args.assignment_id)}/learners/${enc(args.learner_id)}`;
+      if (args.action === "request") {
+        return (await ojRequest("POST", `${base}/revision-request`, { body: { teacher_note: args.teacher_note || "" } })).data;
+      }
+      return (
+        await ojRequest("POST", `${base}/revision-review`, {
+          body: { approved: Boolean(args.approved), teacher_note: args.teacher_note || "" },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_assignment_extension",
+    description: "Grant or revoke an individual deadline extension for one student on an assignment (A3).",
+    inputSchema: {
+      type: "object",
+      required: ["action", "class_id", "assignment_id", "learner_id"],
+      properties: {
+        action: { type: "string", enum: ["set", "delete"] },
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        learner_id: { type: "string" },
+        extended_deadline: { type: "integer" },
+        reason: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const pathStr = `/v2/classes/${enc(args.class_id)}/assignments/${enc(args.assignment_id)}/learners/${enc(args.learner_id)}/extension`;
+      if (args.action === "delete") {
+        await ojRequest("DELETE", pathStr);
+        return { deleted: true };
+      }
+      return (
+        await ojRequest("PUT", pathStr, {
+          body: { extended_deadline: args.extended_deadline, reason: args.reason || "" },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_grade_appeals",
+    description: "List, submit (student), or resolve (teacher, with optional override_score_bp) assignment grade appeals (A4).",
+    inputSchema: {
+      type: "object",
+      required: ["class_id", "assignment_id"],
+      properties: {
+        action: { type: "string", enum: ["list", "create", "resolve"], default: "list" },
+        class_id: { type: "string" },
+        assignment_id: { type: "string" },
+        submission_id: { type: "string" },
+        reason: { type: "string" },
+        appeal_id: { type: "integer", minimum: 1 },
+        approved: { type: "boolean" },
+        override_score_bp: { type: "integer", minimum: 0, maximum: 10000 },
+        teacher_reply: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const base = `/v2/classes/${enc(args.class_id)}/assignments/${enc(args.assignment_id)}/appeals`;
+      const action = args.action || "list";
+      if (action === "list") return (await ojRequest("GET", base)).data;
+      if (action === "create") {
+        return (await ojRequest("POST", base, { body: { submission_id: args.submission_id || null, reason: args.reason } })).data;
+      }
+      if (!args.appeal_id) throw new Error("appeal_id is required for resolve");
+      return (
+        await ojRequest("POST", `${base}/${enc(args.appeal_id)}/resolve`, {
+          body: {
+            approved: Boolean(args.approved),
+            override_score_bp: args.override_score_bp ?? null,
+            teacher_reply: args.teacher_reply || "",
+          },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_class_tiers",
+    description: "List or batch-update per-class student instruction tiers (foundation/standard/advanced) (A5).",
+    inputSchema: {
+      type: "object",
+      required: ["class_id"],
+      properties: {
+        action: { type: "string", enum: ["list", "set"], default: "list" },
+        class_id: { type: "string" },
+        tiers: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["learner_id", "tier"],
+            properties: {
+              learner_id: { type: "string" },
+              tier: { type: "string", enum: ["foundation", "standard", "advanced"] },
+            },
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const pathStr = `/v2/classes/${enc(args.class_id)}/tiers`;
+      if ((args.action || "list") === "list") return (await ojRequest("GET", pathStr)).data;
+      return (await ojRequest("PUT", pathStr, { body: { tiers: args.tiers || [] } })).data;
+    },
+  },
+  {
     name: "oj_ops_status",
     description: "Inspect live judge queue depths, enabled languages, and system error telemetry (requires ops:manage).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },

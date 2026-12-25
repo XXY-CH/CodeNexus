@@ -193,8 +193,17 @@ const state = {
     assignmentReport: null,
     assignmentGrade: null,
     assignmentAnalysis: null,
+    assignmentWorkflow: null,
+    assignmentWorkflowAid: "",
     analysisBusy: false,
     inspectorLearnerSubs: [],
+    inspectorAnnotations: [],
+    classTiers: [],
+    classTiersClassId: "",
+    classTiersDraft: {},
+    classTiersBusy: false,
+    classTiersNotice: "",
+    classTiersError: null,
     contests: [],
     contestsNext: null,
     contestsLoading: false,
@@ -422,6 +431,18 @@ const state = {
   classroomTab: "grading",
   highlightedEvidenceId: null,
   inspectedCell: null,
+  workflowQuestionIdx: 0,
+  annotationComposerLine: null,
+  annotationDraft: "",
+  workflowBusy: false,
+  workflowNotice: "",
+  workflowError: null,
+  appealForm: {
+    reason: "",
+    busy: false,
+    error: null,
+    notice: "",
+  },
 
   // Create Contest Form
   contestForm: {
@@ -446,6 +467,7 @@ const state = {
     deadline: "",
     publishMode: "published",
     allowUpsolving: true,
+    targetTiers: [],
     selectedProblemIds: [],
     error: "",
     createdId: null,
@@ -963,7 +985,23 @@ function clearLiveUserCaches() {
   state.live.assignmentReport = null;
   state.live.assignmentGrade = null;
   state.live.assignmentAnalysis = null;
+  state.live.assignmentWorkflow = null;
+  state.live.assignmentWorkflowAid = "";
   state.live.inspectorLearnerSubs = [];
+  state.live.inspectorAnnotations = [];
+  state.live.classTiers = [];
+  state.live.classTiersClassId = "";
+  state.live.classTiersDraft = {};
+  state.live.classTiersBusy = false;
+  state.live.classTiersNotice = "";
+  state.live.classTiersError = null;
+  state.workflowQuestionIdx = 0;
+  state.annotationComposerLine = null;
+  state.annotationDraft = "";
+  state.workflowBusy = false;
+  state.workflowNotice = "";
+  state.workflowError = null;
+  state.appealForm = { reason: "", busy: false, error: null, notice: "" };
   state.live.contests = [];
   state.live.contestsNext = null;
   state.live.contestDetail = null;
@@ -1363,11 +1401,60 @@ async function loadLiveClassesAndAssignments() {
   }
 }
 
+async function loadLiveClassTiers(classId) {
+  if (!state.live.backendOnline || !classId || state.live.viewer?.role !== "teacher") return;
+  try {
+    const res = await API.listClassTiers(classId);
+    const entries = res?.tiers || [];
+    state.live.classTiers = entries;
+    state.live.classTiersClassId = classId;
+    const draft = {};
+    for (const e of entries) draft[e.learner_id] = e.tier || "standard";
+    state.live.classTiersDraft = draft;
+    state.live.classTiersError = null;
+  } catch {
+    state.live.classTiers = [];
+    state.live.classTiersClassId = classId;
+    state.live.classTiersDraft = {};
+  }
+}
+
+async function loadLiveAssignmentWorkflow(classId, assignmentId) {
+  if (!state.live.backendOnline || !classId || !assignmentId) {
+    state.live.assignmentWorkflow = null;
+    state.live.assignmentWorkflowAid = "";
+    return;
+  }
+  try {
+    const wf = await API.getAssignmentWorkflow(classId, assignmentId);
+    state.live.assignmentWorkflow = wf || { revisions: [], extensions: [], appeals: [] };
+    state.live.assignmentWorkflowAid = assignmentId;
+  } catch {
+    state.live.assignmentWorkflow = null;
+    state.live.assignmentWorkflowAid = "";
+  }
+}
+
+async function loadLiveInspectorAnnotations(classId, assignmentId, submissionId) {
+  if (!state.live.backendOnline || !classId || !assignmentId || !submissionId) {
+    state.live.inspectorAnnotations = [];
+    return;
+  }
+  try {
+    const res = await API.listCodeAnnotations(classId, assignmentId, submissionId);
+    state.live.inspectorAnnotations = res?.annotations || [];
+  } catch {
+    state.live.inspectorAnnotations = [];
+  }
+}
+
 async function loadLiveClassItems(classId) {
   if (!state.live.backendOnline || !classId) return;
+  const isTeacher = state.live.viewer?.role === "teacher";
   const [singleRes, hwRes] = await Promise.all([
     API.listClassAssignments(classId, { limit: 50 }).catch(() => ({ assignments: [] })),
     API.listHomework(classId).catch(() => ({ homework: [] })),
+    isTeacher ? loadLiveClassTiers(classId) : Promise.resolve(),
   ]);
   const singles = (singleRes?.assignments || []).map((a) => ({
     kind: "single",
@@ -1406,6 +1493,12 @@ async function loadLiveSelectedAssignmentData(classId, itemId) {
   state.live.assignmentReport = null;
   state.live.assignmentGrade = null;
   state.live.assignmentAnalysis = null;
+  state.live.assignmentWorkflow = null;
+  state.live.assignmentWorkflowAid = "";
+  state.workflowError = null;
+  state.workflowNotice = "";
+  state.appealForm.error = null;
+  state.appealForm.notice = "";
   if (!item) return;
 
   const isTeacher = state.live.viewer?.role === "teacher";
@@ -1417,30 +1510,42 @@ async function loadLiveSelectedAssignmentData(classId, itemId) {
         item.published = Boolean(hwDetail.published);
         item.questions = hwDetail.questions || item.questions;
         item.problems = hwDetail.definition?.problems || item.problems;
+        item.raw = hwDetail;
         if (hwDetail.definition?.title) item.title = hwDetail.definition.title;
         if (hwDetail.definition?.deadline) {
           item.deadline = API.formatUnixTime(hwDetail.definition.deadline, { includeSeconds: true });
         }
       }
+      const qList = item.questions || [];
+      const wfIdx = Math.min(state.workflowQuestionIdx || 0, Math.max(0, qList.length - 1));
+      state.workflowQuestionIdx = wfIdx;
+      const wfAid = qList[wfIdx]?.assignment_id || null;
       if (isTeacher) {
         if (item.published) {
-          const qList = item.questions || [];
           const qIdx = Math.min(state.analysisQuestionIdx || 0, Math.max(0, qList.length - 1));
           state.analysisQuestionIdx = qIdx;
           const targetAid = qList[qIdx]?.assignment_id || null;
-          const [rep, ana] = await Promise.all([
+          const [rep, ana, wf] = await Promise.all([
             API.getHomeworkReport(classId, item.homeworkId).catch(() => null),
             targetAid ? API.getHomeworkAnalysis(classId, targetAid).catch(() => null) : Promise.resolve(null),
+            wfAid ? API.getAssignmentWorkflow(classId, wfAid).catch(() => null) : Promise.resolve(null),
           ]);
           if (seq !== assignmentLoadSeq) return;
           state.live.assignmentReport = rep;
           state.live.assignmentAnalysis = ana;
+          state.live.assignmentWorkflow = wf;
+          state.live.assignmentWorkflowAid = wfAid || "";
         }
       } else {
         if (item.published) {
-          const g = await API.getHomeworkGrade(classId, item.homeworkId).catch(() => null);
+          const [g, wf] = await Promise.all([
+            API.getHomeworkGrade(classId, item.homeworkId).catch(() => null),
+            wfAid ? API.getAssignmentWorkflow(classId, wfAid).catch(() => null) : Promise.resolve(null),
+          ]);
           if (seq !== assignmentLoadSeq) return;
           state.live.assignmentGrade = g;
+          state.live.assignmentWorkflow = wf;
+          state.live.assignmentWorkflowAid = wfAid || "";
         }
       }
     } else {
@@ -1449,20 +1554,29 @@ async function loadLiveSelectedAssignmentData(classId, itemId) {
       if (asgnDetail) {
         item.problemId = asgnDetail.problem_id || item.problemId;
         item.revision = asgnDetail.revision || item.revision;
+        item.raw = asgnDetail;
         if (asgnDetail.deadline) item.deadline = API.formatUnixTime(asgnDetail.deadline, { includeSeconds: true });
       }
       if (isTeacher) {
-        const [rep, ana] = await Promise.all([
+        const [rep, ana, wf] = await Promise.all([
           API.getAssignmentReport(classId, item.id).catch(() => null),
           API.getAssignmentAnalysis(classId, item.id).catch(() => null),
+          API.getAssignmentWorkflow(classId, item.id).catch(() => null),
         ]);
         if (seq !== assignmentLoadSeq) return;
         state.live.assignmentReport = rep;
         state.live.assignmentAnalysis = ana;
+        state.live.assignmentWorkflow = wf;
+        state.live.assignmentWorkflowAid = item.id;
       } else {
-        const g = await API.getAssignmentGrade(classId, item.id).catch(() => null);
+        const [g, wf] = await Promise.all([
+          API.getAssignmentGrade(classId, item.id).catch(() => null),
+          API.getAssignmentWorkflow(classId, item.id).catch(() => null),
+        ]);
         if (seq !== assignmentLoadSeq) return;
         state.live.assignmentGrade = g;
+        state.live.assignmentWorkflow = wf;
+        state.live.assignmentWorkflowAid = item.id;
       }
     }
   } catch (err) {
@@ -3933,6 +4047,123 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const wfQBtn = e.target.closest("[data-wf-q-idx]");
+  if (wfQBtn) {
+    const idx = Number(wfQBtn.dataset.wfQIdx) || 0;
+    state.workflowQuestionIdx = idx;
+    state.workflowError = null;
+    state.workflowNotice = "";
+    const clsId = state.classroomId;
+    const items = state.live.assignmentsByClass[clsId] || [];
+    const activeItem = items.find((x) => x.id === state.assignmentId) || items[0];
+    const targetAid = activeItem?.kind === "homework" ? activeItem.questions?.[idx]?.assignment_id : activeItem?.id;
+    render();
+    if (clsId && targetAid) {
+      loadLiveAssignmentWorkflow(clsId, targetAid).then(() => render());
+    }
+    return;
+  }
+
+  const selectAnnLineBtn = e.target.closest("[data-select-ann-line]");
+  if (selectAnnLineBtn) {
+    const lineNum = Number(selectAnnLineBtn.dataset.selectAnnLine) || 1;
+    state.annotationComposerLine = state.annotationComposerLine === lineNum ? null : lineNum;
+    state.annotationDraft = "";
+    state.workflowError = null;
+    render();
+    document.getElementById("ann-body-input")?.focus();
+    return;
+  }
+
+  const delAnnBtn = e.target.closest("[data-delete-annotation]");
+  if (delAnnBtn) {
+    const annId = delAnnBtn.dataset.deleteAnnotation;
+    const clsId = delAnnBtn.dataset.liveClass;
+    const asgnId = delAnnBtn.dataset.liveAssignment;
+    const subId = delAnnBtn.dataset.liveSub;
+    if (!annId || !clsId || !asgnId || state.workflowBusy) return;
+    state.workflowBusy = true;
+    state.workflowError = null;
+    render();
+    API.deleteCodeAnnotation(clsId, asgnId, annId)
+      .then(() => loadLiveInspectorAnnotations(clsId, asgnId, subId))
+      .catch((err) => { state.workflowError = formatApiErr(err); })
+      .finally(() => { state.workflowBusy = false; render(); });
+    return;
+  }
+
+  const reviewBtn = e.target.closest("[data-review-decision]");
+  if (reviewBtn) {
+    const decision = reviewBtn.dataset.reviewDecision;
+    const clsId = reviewBtn.dataset.liveClass;
+    const asgnId = reviewBtn.dataset.liveAssignment;
+    const learnerId = reviewBtn.dataset.liveLearner;
+    if (!decision || !clsId || !asgnId || !learnerId || state.workflowBusy) return;
+    const reviewerNote = document.getElementById("rev-review-note")?.value?.trim() || "";
+    state.workflowBusy = true;
+    state.workflowError = null;
+    state.workflowNotice = "";
+    render();
+    API.reviewAssignmentRevision(clsId, asgnId, learnerId, {
+      approved: decision === "approved",
+      teacher_note: reviewerNote || "",
+    })
+      .then(() => {
+        state.workflowNotice = "已完成订正复核。";
+        return loadLiveAssignmentWorkflow(clsId, asgnId);
+      })
+      .catch((err) => { state.workflowError = formatApiErr(err); })
+      .finally(() => { state.workflowBusy = false; render(); });
+    return;
+  }
+
+  const studentAnnBtn = e.target.closest("[data-student-inspect-annotations]");
+  if (studentAnnBtn) {
+    const subId = studentAnnBtn.dataset.studentInspectAnnotations;
+    const clsId = studentAnnBtn.dataset.liveClass || state.classroomId;
+    const asgnId = studentAnnBtn.dataset.liveAssignment || "";
+    const pid = studentAnnBtn.dataset.liveProblem || asgnId;
+    const items = state.live.assignmentsByClass[clsId] || [];
+    const activeItem = items.find((x) => x.id === state.assignmentId) || items[0];
+    state.annotationComposerLine = null;
+    state.workflowError = null;
+    state.workflowNotice = "";
+    Promise.all([
+      API.getSubmissionSource(subId),
+      API.listCodeAnnotations(clsId, asgnId, subId).catch(() => ({ annotations: [] })),
+    ])
+      .then(([srcRes, annRes]) => {
+        state.live.inspectorLearnerSubs = [];
+        state.live.inspectorAnnotations = annRes?.annotations || [];
+        state.inspectedCell = {
+          studentName: state.live.viewer?.id || "我",
+          handle: state.live.viewer?.id || "",
+          problemId: pid,
+          problemTitle: getProblemTitle(pid) || activeItem?.title || "",
+          deadline: activeItem?.deadline || "—",
+          liveClassId: clsId,
+          liveAssignmentId: asgnId,
+          readOnly: true,
+          cell: {
+            submissionId: subId,
+            verdict: "AC",
+            cutoffScore: API.formatBasisPoints(state.live.assignmentGrade?.on_time?.score_basis_points ?? state.live.assignmentGrade?.late?.score_basis_points) ?? "—",
+            upsolved: false,
+            receivedAt: "—",
+            language: formatLangLabel(srcRes?.language || "python3"),
+            attemptsBeforeCutoff: "—",
+            source: srcRes?.source || "",
+          },
+        };
+        render();
+      })
+      .catch((err) => {
+        state.live.classroomError = formatApiErr(err);
+        render();
+      });
+    return;
+  }
+
   const inspectLearnerEl = e.target.closest("[data-inspect-learner]");
   if (inspectLearnerEl && !e.target.closest("[data-inspect-live-sub]")) {
     const learnerId = inspectLearnerEl.dataset.inspectLearner || "";
@@ -3958,8 +4189,13 @@ document.addEventListener("click", (e) => {
         })
       : [];
 
+    state.annotationComposerLine = null;
+    state.annotationDraft = "";
+    state.workflowError = null;
+    state.workflowNotice = "";
     if (!subId) {
       state.live.inspectorLearnerSubs = [];
+      state.live.inspectorAnnotations = [];
       state.inspectedCell = {
         studentName: learnerId || "学生",
         handle: learnerId || "learner",
@@ -3972,6 +4208,9 @@ document.addEventListener("click", (e) => {
         cell: null,
         emptyMessage: "该学生尚未提交此作业。",
       };
+      if (clsId && asgnId && state.live.assignmentWorkflowAid !== asgnId) {
+        loadLiveAssignmentWorkflow(clsId, asgnId).then(() => render());
+      }
       render();
       return;
     }
@@ -3981,8 +4220,12 @@ document.addEventListener("click", (e) => {
       learnerId
         ? API.getAssignmentLearnerSubmissions(clsId, asgnId, learnerId, { limit: 15 }).catch(() => ({ entries: [] }))
         : Promise.resolve({ entries: [] }),
+      API.listCodeAnnotations(clsId, asgnId, subId).catch(() => ({ annotations: [] })),
+      clsId && asgnId && state.live.assignmentWorkflowAid !== asgnId
+        ? loadLiveAssignmentWorkflow(clsId, asgnId)
+        : Promise.resolve(),
     ])
-      .then(([srcRes, histRes]) => {
+      .then(([srcRes, histRes, annRes]) => {
         const singleRow = activeItem?.kind === "homework"
           ? (rep?.questions || [])
               .find((q) => q.assignment_id === asgnId)
@@ -3991,6 +4234,7 @@ document.addEventListener("click", (e) => {
         const scoreBp = singleRow?.on_time?.score_basis_points ?? singleRow?.late?.score_basis_points ?? null;
         const isLate = !singleRow?.on_time?.submission_id && Boolean(singleRow?.late?.submission_id);
         state.live.inspectorLearnerSubs = histRes?.entries || [];
+        state.live.inspectorAnnotations = annRes?.annotations || [];
         state.inspectedCell = {
           studentName: learnerId || "学生",
           handle: learnerId || "learner",
@@ -4030,16 +4274,25 @@ document.addEventListener("click", (e) => {
     const learnerId = inspectLiveBtn.dataset.liveLearner || row?.learner_id || "";
     const items = state.live.assignmentsByClass[clsId] || [];
     const activeItem = items.find((x) => x.id === asgnId) || items[0];
+    state.annotationComposerLine = null;
+    state.annotationDraft = "";
+    state.workflowError = null;
+    state.workflowNotice = "";
     Promise.all([
       API.getAssignmentSubmissionSource(clsId, asgnId, subId),
       learnerId
         ? API.getAssignmentLearnerSubmissions(clsId, asgnId, learnerId, { limit: 15 }).catch(() => ({ entries: [] }))
         : Promise.resolve({ entries: [] }),
+      API.listCodeAnnotations(clsId, asgnId, subId).catch(() => ({ annotations: [] })),
+      clsId && asgnId && state.live.assignmentWorkflowAid !== asgnId
+        ? loadLiveAssignmentWorkflow(clsId, asgnId)
+        : Promise.resolve(),
     ])
-      .then(([srcRes, histRes]) => {
+      .then(([srcRes, histRes, annRes]) => {
         const scoreBp = row?.on_time?.score_basis_points ?? row?.late?.score_basis_points ?? null;
         const isLate = !row?.on_time?.submission_id && Boolean(row?.late?.submission_id);
         state.live.inspectorLearnerSubs = histRes?.entries || [];
+        state.live.inspectorAnnotations = annRes?.annotations || [];
         state.inspectedCell = {
           studentName: learnerId || "学生",
           handle: learnerId || "learner",
@@ -4129,7 +4382,58 @@ document.addEventListener("click", (e) => {
   } else if (act === "close-inspector") {
     if (actionEl.classList.contains("drawer-scrim") && e.target !== actionEl) return;
     state.inspectedCell = null;
+    state.annotationComposerLine = null;
+    state.annotationDraft = "";
+    state.workflowError = null;
+    state.workflowNotice = "";
+    state.live.inspectorAnnotations = [];
     render();
+  } else if (act === "cancel-annotation") {
+    state.annotationComposerLine = null;
+    state.annotationDraft = "";
+    render();
+  } else if (act === "delete-extension") {
+    const clsId = actionEl.dataset.liveClass;
+    const asgnId = actionEl.dataset.liveAssignment;
+    const learnerId = actionEl.dataset.liveLearner;
+    if (!clsId || !asgnId || !learnerId || state.workflowBusy) return;
+    state.workflowBusy = true;
+    state.workflowError = null;
+    state.workflowNotice = "";
+    render();
+    API.deleteAssignmentExtension(clsId, asgnId, learnerId)
+      .then(() => {
+        state.workflowNotice = "已撤销该学生的个别延期。";
+        return Promise.all([
+          loadLiveAssignmentWorkflow(clsId, asgnId),
+          loadLiveSelectedAssignmentData(clsId, state.assignmentId),
+        ]);
+      })
+      .catch((err) => { state.workflowError = formatApiErr(err); })
+      .finally(() => { state.workflowBusy = false; render(); });
+  } else if (act === "save-class-tiers") {
+    const clsId = state.classroomId;
+    if (!clsId || state.live.classTiersBusy) return;
+    const entries = Object.entries(state.live.classTiersDraft || {}).map(([learner_id, tier]) => ({
+      learner_id,
+      tier,
+    }));
+    state.live.classTiersBusy = true;
+    state.live.classTiersError = null;
+    state.live.classTiersNotice = "";
+    render();
+    API.setClassTiers(clsId, entries)
+      .then((res) => {
+        const saved = res?.tiers || [];
+        state.live.classTiers = saved;
+        state.live.classTiersClassId = clsId;
+        const draft = {};
+        for (const e of saved) draft[e.learner_id] = e.tier || "standard";
+        state.live.classTiersDraft = draft;
+        state.live.classTiersNotice = "已保存本班学生分层设置。";
+      })
+      .catch((err) => { state.live.classTiersError = formatApiErr(err); })
+      .finally(() => { state.live.classTiersBusy = false; render(); });
   } else if (act === "run-sample") {
     runLiveSample();
   } else if (act === "refresh-api-audit") {
@@ -4623,12 +4927,16 @@ document.addEventListener("click", (e) => {
       const p = getProblem(pid);
       return { problem_id: pid, revision: p?.version || "v1" };
     });
-    API.saveHomeworkDraft(f.classroomId, slug, {
+    const draftPayload = {
       title: f.title.trim(),
       deadline: deadlineUnix,
       allow_late: Boolean(f.allowUpsolving),
       problems: chosen,
-    })
+    };
+    if (Array.isArray(f.targetTiers) && f.targetTiers.length > 0) {
+      draftPayload.target_tiers = [...f.targetTiers];
+    }
+    API.saveHomeworkDraft(f.classroomId, slug, draftPayload)
       .then(() => {
         f.error = "";
         f.createdId = `hw:${slug}`;
@@ -4800,6 +5108,8 @@ document.addEventListener("input", (e) => {
   else if (id === "cc-end") state.contestForm.endTime = e.target.value;
   else if (id === "ca-title") state.assignmentForm.title = e.target.value;
   else if (id === "ca-deadline") state.assignmentForm.deadline = e.target.value;
+  else if (id === "ann-body-input") state.annotationDraft = e.target.value;
+  else if (id === "appeal-reason") state.appealForm.reason = e.target.value;
   else if (id === "cp-id") state.problemForm.id = e.target.value;
   else if (id === "cp-rev") state.problemForm.revision = e.target.value;
   else if (id === "cp-judge-source") state.problemForm.judgeSource = e.target.value;
@@ -4946,8 +5256,11 @@ document.addEventListener("change", (e) => {
   if (id === "scope-class") {
     state.classroomId = e.target.value;
     state.analysisQuestionIdx = 0;
+    state.workflowQuestionIdx = 0;
     state.highlightedEvidenceId = null;
     state.inspectedCell = null;
+    state.live.classTiersNotice = "";
+    state.live.classTiersError = null;
     render();
     loadLiveClassItems(state.classroomId).then(() => render());
     return;
@@ -4955,6 +5268,7 @@ document.addEventListener("change", (e) => {
   if (id === "scope-assignment") {
     state.assignmentId = e.target.value;
     state.analysisQuestionIdx = 0;
+    state.workflowQuestionIdx = 0;
     state.highlightedEvidenceId = null;
     state.inspectedCell = null;
     render();
@@ -5061,6 +5375,34 @@ document.addEventListener("change", (e) => {
     if (!e.target.checked) state.assignmentForm.selectedProblemIds = list.filter((x) => x !== pid);
     state.assignmentForm.error = "";
     render();
+    return;
+  }
+  if (e.target.dataset.pickTargetTier) {
+    const tier = e.target.dataset.pickTargetTier;
+    const list = state.assignmentForm.targetTiers || [];
+    if (e.target.checked && !list.includes(tier)) list.push(tier);
+    if (!e.target.checked) state.assignmentForm.targetTiers = list.filter((t) => t !== tier);
+    else state.assignmentForm.targetTiers = list;
+    state.assignmentForm.error = "";
+    return;
+  }
+  if (e.target.dataset.learnerTier) {
+    const lid = e.target.dataset.learnerTier;
+    state.live.classTiersDraft[lid] = e.target.value;
+    state.live.classTiersNotice = "";
+    return;
+  }
+  if (e.target.dataset.wfQSelect) {
+    const idx = Number(e.target.value) || 0;
+    state.workflowQuestionIdx = idx;
+    const clsId = state.classroomId;
+    const items = state.live.assignmentsByClass[clsId] || [];
+    const activeItem = items.find((x) => x.id === state.assignmentId) || items[0];
+    const targetAid = activeItem?.kind === "homework" ? activeItem.questions?.[idx]?.assignment_id : activeItem?.id;
+    render();
+    if (clsId && targetAid) {
+      loadLiveAssignmentWorkflow(clsId, targetAid).then(() => render());
+    }
   }
 });
 
@@ -5196,20 +5538,192 @@ document.addEventListener("submit", async (e) => {
       f.error = "";
       // Always publish through homework API so 1-problem assignments keep their custom title,
       // allow_late setting, and CSV export cleanly.
-      await API.createHomework(f.classroomId, slug, {
+      const hwPayload = {
         title: f.title.trim(),
         deadline: deadlineUnix,
         allow_late: Boolean(f.allowUpsolving),
         problems: chosen,
-      });
+      };
+      if (Array.isArray(f.targetTiers) && f.targetTiers.length > 0) {
+        hwPayload.target_tiers = [...f.targetTiers];
+      }
+      await API.createHomework(f.classroomId, slug, hwPayload);
       await API.publishHomework(f.classroomId, slug);
       f.createdId = `hw:${slug}`;
       f.selectedProblemIds = [];
+      f.targetTiers = [];
       await loadLiveClassItems(f.classroomId);
     } catch (err) {
       f.error = formatApiErr(err).message;
     }
     render();
+    return;
+  }
+
+  if (e.target.id === "form-add-annotation") {
+    e.preventDefault();
+    if (state.workflowBusy) return;
+    const form = e.target;
+    const clsId = form.dataset.liveClass;
+    const asgnId = form.dataset.liveAssignment;
+    const subId = form.dataset.liveSub;
+    const lineNumber = Number(form.dataset.lineNum) || 1;
+    const body = (state.annotationDraft || document.getElementById("ann-body-input")?.value || "").trim();
+    if (!body) {
+      state.workflowError = { message: "请填写批注内容。", requestId: null };
+      render();
+      return;
+    }
+    state.workflowBusy = true;
+    state.workflowError = null;
+    render();
+    try {
+      await API.createCodeAnnotation(clsId, asgnId, subId, { line_number: lineNumber, body });
+      state.annotationComposerLine = null;
+      state.annotationDraft = "";
+      await loadLiveInspectorAnnotations(clsId, asgnId, subId);
+    } catch (err) {
+      state.workflowError = formatApiErr(err);
+    } finally {
+      state.workflowBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-request-revision") {
+    e.preventDefault();
+    if (state.workflowBusy) return;
+    const form = e.target;
+    const clsId = form.dataset.liveClass;
+    const asgnId = form.dataset.liveAssignment;
+    const learnerId = form.dataset.liveLearner;
+    const teacherNote = form.elements.teacher_note?.value?.trim() || "";
+    state.workflowBusy = true;
+    state.workflowError = null;
+    state.workflowNotice = "";
+    render();
+    try {
+      await API.requestAssignmentRevision(clsId, asgnId, learnerId, {
+        teacher_note: teacherNote || undefined,
+      });
+      state.workflowNotice = "已向该学生发起订正要求。";
+      await loadLiveAssignmentWorkflow(clsId, asgnId);
+    } catch (err) {
+      state.workflowError = formatApiErr(err);
+    } finally {
+      state.workflowBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-set-extension") {
+    e.preventDefault();
+    if (state.workflowBusy) return;
+    const form = e.target;
+    const clsId = form.dataset.liveClass;
+    const asgnId = form.dataset.liveAssignment;
+    const learnerId = form.dataset.liveLearner;
+    const deadlineRaw = form.elements.extended_deadline?.value?.trim() || "";
+    const reason = form.elements.reason?.value?.trim() || "";
+    const extendedUnix = parseLocalDateTimeToUnix(deadlineRaw);
+    if (extendedUnix === null) {
+      state.workflowError = { message: "延期截止时间格式无效，请使用 YYYY-MM-DD HH:MM。", requestId: null };
+      render();
+      return;
+    }
+    state.workflowBusy = true;
+    state.workflowError = null;
+    state.workflowNotice = "";
+    render();
+    try {
+      await API.setAssignmentExtension(clsId, asgnId, learnerId, {
+        extended_deadline: extendedUnix,
+        reason: reason || undefined,
+      });
+      state.workflowNotice = "已为该学生设置个别延期。";
+      await Promise.all([
+        loadLiveAssignmentWorkflow(clsId, asgnId),
+        loadLiveSelectedAssignmentData(clsId, state.assignmentId),
+      ]);
+    } catch (err) {
+      state.workflowError = formatApiErr(err);
+    } finally {
+      state.workflowBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-create-appeal") {
+    e.preventDefault();
+    if (state.appealForm.busy) return;
+    const form = e.target;
+    const clsId = form.dataset.liveClass;
+    const asgnId = form.dataset.liveAssignment;
+    const reason = (state.appealForm.reason || document.getElementById("appeal-reason")?.value || "").trim();
+    if (!reason) {
+      state.appealForm.error = { message: "请填写申诉原因。", requestId: null };
+      render();
+      return;
+    }
+    state.appealForm.busy = true;
+    state.appealForm.error = null;
+    state.appealForm.notice = "";
+    render();
+    try {
+      await API.createGradeAppeal(clsId, asgnId, { reason });
+      state.appealForm.reason = "";
+      state.appealForm.notice = "已提交成绩申诉，等待任课教师处理。";
+      await loadLiveAssignmentWorkflow(clsId, asgnId);
+    } catch (err) {
+      state.appealForm.error = formatApiErr(err);
+    } finally {
+      state.appealForm.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.dataset.resolveAppealForm) {
+    e.preventDefault();
+    if (state.workflowBusy) return;
+    const form = e.target;
+    const appealId = form.dataset.resolveAppealForm;
+    const clsId = form.dataset.liveClass;
+    const asgnId = form.dataset.liveAssignment;
+    const decision = form.elements.decision?.value || "approved";
+    const approved = decision === "approved";
+    const overrideRaw = (form.elements.override_score?.value || "").trim();
+    const teacherReply = (form.elements.teacher_reply?.value || "").trim();
+    const payload = { approved, teacher_reply: teacherReply };
+    if (approved && overrideRaw !== "") {
+      const score = Number(overrideRaw);
+      if (!Number.isFinite(score) || score < 0 || score > 100) {
+        state.workflowError = { message: "改分数值须在 0 到 100 之间。", requestId: null };
+        render();
+        return;
+      }
+      payload.override_score_bp = Math.round(score * 100);
+    }
+    state.workflowBusy = true;
+    state.workflowError = null;
+    state.workflowNotice = "";
+    render();
+    try {
+      await API.resolveGradeAppeal(clsId, asgnId, appealId, payload);
+      state.workflowNotice = "已处理该成绩申诉。";
+      await Promise.all([
+        loadLiveAssignmentWorkflow(clsId, asgnId),
+        loadLiveSelectedAssignmentData(clsId, state.assignmentId),
+      ]);
+    } catch (err) {
+      state.workflowError = formatApiErr(err);
+    } finally {
+      state.workflowBusy = false;
+      render();
+    }
     return;
   }
 

@@ -949,6 +949,28 @@ export function renderCreateAssignmentView(state, ctx) {
                   <span>允许截止后补交</span>
                 </label>
               </div>
+
+              <div class="form-field form-field--full">
+                <fieldset class="tier-fieldset">
+                  <legend>目标分层（不选则面向全班）</legend>
+                  <div class="tier-check-group">
+                    ${[
+                      ["foundation", "基础层 (foundation)"],
+                      ["standard", "标准层 (standard)"],
+                      ["advanced", "提高层 (advanced)"],
+                    ]
+                      .map(
+                        ([key, label]) => `
+                      <label class="check-row">
+                        <input type="checkbox" data-pick-target-tier="${key}" ${(f.targetTiers || []).includes(key) ? "checked" : ""}>
+                        <span>${label}</span>
+                      </label>
+                    `
+                      )
+                      .join("")}
+                  </div>
+                </fieldset>
+              </div>
             </div>
           </div>
         </section>
@@ -1702,6 +1724,163 @@ function renderProblemDraftTab(state, f, teacherProbs) {
 }
 
 // ─── View 11: Classroom & School Roster ──────────────────────────────────
+function renderTierBadge(tier) {
+  const key = tier === "foundation" || tier === "advanced" ? tier : "standard";
+  const label = key === "foundation" ? "基础" : key === "advanced" ? "提高" : "标准";
+  return `<span class="tier-badge tier-badge--${key}">${label}</span>`;
+}
+
+function renderRevisionBadge(status) {
+  if (!status) return "";
+  const map = {
+    required: ["wf-badge--required", "待订正"],
+    submitted: ["wf-badge--submitted", "已提交订正"],
+    approved: ["wf-badge--approved", "订正通过"],
+    rejected: ["wf-badge--rejected", "退回重订"],
+  };
+  const [cls, label] = map[status] || ["wf-badge--submitted", status];
+  return `<span class="wf-badge ${cls}">${escapeHtml(label)}</span>`;
+}
+
+function renderClassTiersPanelHtml(state, cls) {
+  if (!cls) return "";
+  const entries = state.live.classTiersClassId === cls.class_id ? (state.live.classTiers || []) : [];
+  const draft = state.live.classTiersDraft || {};
+  return `
+    <section class="form-section" aria-label="当前班级学生分层" style="margin-bottom: var(--space-lg);">
+      <div class="tray__head">
+        <h2 class="tray__title">当前班级学生分层</h2>
+        <button class="btn btn--primary btn--sm" type="button" data-action="save-class-tiers" ${state.live.classTiersBusy || entries.length === 0 ? "disabled" : ""}>${state.live.classTiersBusy ? "提交中…" : "保存分层设置"}</button>
+      </div>
+      <div class="form-section__card">
+        ${renderApiBanner(state.live.classTiersError)}
+        ${state.live.classTiersNotice ? renderApiBanner(state.live.classTiersNotice, "ok") : ""}
+        ${
+          entries.length === 0
+            ? `<p class="page-head__sub">暂无本班学生名册，请先在下方初始化或选择已有班级。</p>`
+            : `
+          <div class="tier-grid">
+            ${entries
+              .map((entry) => {
+                const current = draft[entry.learner_id] || entry.tier || "standard";
+                return `
+                <div class="tier-row">
+                  <span class="cell-code">${escapeHtml(entry.learner_id)}</span>
+                  <select class="field-select" aria-label="${escapeHtml(entry.learner_id)}" data-learner-tier="${escapeHtml(entry.learner_id)}" style="width: auto; min-width: 112px;">
+                    <option value="foundation" ${current === "foundation" ? "selected" : ""}>基础层</option>
+                    <option value="standard" ${current === "standard" ? "selected" : ""}>标准层</option>
+                    <option value="advanced" ${current === "advanced" ? "selected" : ""}>提高层</option>
+                  </select>
+                </div>
+              `;
+              })
+              .join("")}
+          </div>
+        `
+        }
+      </div>
+    </section>
+  `;
+}
+
+function renderAppealsTabHtml(state, ctx, cls, activeItem, wfAid) {
+  const wf = state.live.assignmentWorkflow;
+  const appeals = Array.isArray(wf?.appeals) ? wf.appeals : [];
+  const sorted = [...appeals].sort((a, b) => {
+    if (a.status === "open" && b.status !== "open") return -1;
+    if (a.status !== "open" && b.status === "open") return 1;
+    return (b.created_at || 0) - (a.created_at || 0);
+  });
+
+  return `
+    ${
+      activeItem.kind === "homework" && (activeItem.questions || []).length > 1
+        ? `
+      <div class="analytics-q-strip" role="tablist" aria-label="按题目查看申诉">
+        ${(activeItem.questions || [])
+          .map((q, idx) => {
+            const qPid = activeItem.problems?.[idx]?.problem_id || q.assignment_id;
+            const isSelected = (state.workflowQuestionIdx || 0) === idx;
+            return `
+              <button class="diff-chip" type="button" role="tab" aria-selected="${isSelected}" aria-pressed="${isSelected}" data-wf-q-idx="${idx}">
+                <span>第 ${idx + 1} 题</span>
+                <span class="cell-code">${escapeHtml(qPid)}</span>
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+    `
+        : ""
+    }
+    ${renderApiBanner(state.workflowError)}
+    ${state.workflowNotice ? renderApiBanner(state.workflowNotice, "ok") : ""}
+    ${
+      sorted.length === 0
+        ? renderStatePanel({ title: "暂无成绩申诉记录。", description: "学生发起成绩复核申诉后，将在此集中处理并永久保留裁决记录。" })
+        : `
+      <div class="appeals-stack">
+        ${sorted
+          .map((ap) => {
+            const statusBadge =
+              ap.status === "open"
+                ? `<span class="wf-badge wf-badge--appeal">待处理</span>`
+                : ap.status === "approved"
+                ? `<span class="wf-badge wf-badge--approved">已通过申诉</span>`
+                : `<span class="wf-badge wf-badge--rejected">已驳回</span>`;
+            const overrideDisp =
+              ap.override_score_bp !== null && ap.override_score_bp !== undefined
+                ? `<span class="wf-badge wf-badge--approved">改分为 ${API.formatBasisPoints(ap.override_score_bp)} 分</span>`
+                : "";
+            const createdStr = API.formatUnixTime(ap.created_at, { includeSeconds: true });
+            const resolvedStr = ap.resolved_at ? API.formatUnixTime(ap.resolved_at, { includeSeconds: true }) : "";
+            return `
+            <article class="appeal-card">
+              <div class="appeal-card__inner">
+                <div class="appeal-card__head">
+                  <div class="learner-cell-meta">
+                    <strong class="cell-code">${escapeHtml(ap.learner_id)}</strong>
+                    ${statusBadge}
+                    ${overrideDisp}
+                  </div>
+                  <span class="cell-code page-head__sub">${escapeHtml(createdStr)}</span>
+                </div>
+                <p class="appeal-card__reason">${escapeHtml(ap.reason)}</p>
+                ${
+                  ap.status === "open"
+                    ? `
+                  <form class="wf-inline-form" data-resolve-appeal-form="${escapeHtml(String(ap.id))}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(wfAid)}" novalidate>
+                    <div class="wf-inline-row">
+                      <select class="field-select" name="decision" aria-label="裁决结果">
+                        <option value="approved">通过并按需改分</option>
+                        <option value="rejected">驳回申诉</option>
+                      </select>
+                      <input class="field-input" type="number" name="override_score" min="0" max="100" step="0.01" placeholder="改分（0–100，留空维持原分）">
+                    </div>
+                    <textarea class="field-input" name="teacher_reply" rows="2" placeholder="输入裁决说明…" required></textarea>
+                    <div class="wf-inline-row" style="justify-content: flex-end;">
+                      <button class="btn btn--primary btn--sm" type="submit" ${state.workflowBusy ? "disabled" : ""}>提交裁决</button>
+                    </div>
+                  </form>
+                `
+                    : `
+                  <div class="appeal-card__reply">
+                    <div><strong>教师回复</strong>：${escapeHtml(ap.teacher_reply || "—")}</div>
+                    ${ap.handled_by ? `<div class="page-head__sub" style="margin-top: 4px;">处理人 ${escapeHtml(ap.handled_by)} · ${escapeHtml(resolvedStr)}</div>` : ""}
+                  </div>
+                `
+                }
+              </div>
+            </article>
+          `;
+          })
+          .join("")}
+      </div>
+    `
+    }
+  `;
+}
+
 export function renderSchoolRosterPanelHtml(state) {
   const rf = state.rosterForm;
   const snap = rf.snapshot;
@@ -1954,6 +2133,24 @@ export function renderClassroomView(state, ctx) {
   const lateOnlyCount = learnerSummaries.filter((x) => x.sum.isLateOnly).length;
   const faultCount = learnerSummaries.filter((x) => x.sum.hasSysErr || x.sum.hasPending).length;
 
+  const wf = state.live.assignmentWorkflow;
+  const wfAid = activeItem
+    ? activeItem.kind === "homework"
+      ? (activeItem.questions?.[state.workflowQuestionIdx || 0]?.assignment_id || activeItem.questions?.[0]?.assignment_id || "")
+      : activeItem.id
+    : "";
+  const tierByLearner = new Map(
+    (state.live.classTiersClassId === cls.class_id ? (state.live.classTiers || []) : []).map((t) => [t.learner_id, t.tier])
+  );
+  const revByLearner = new Map((wf?.revisions || []).map((r) => [r.learner_id, r]));
+  const extByLearner = new Map((wf?.extensions || []).map((x) => [x.learner_id, x]));
+  const openAppealsCount = (wf?.appeals || []).filter((a) => a.status === "open").length;
+  const activeTargetTiers = activeItem
+    ? (activeItem.kind === "homework"
+        ? activeItem.raw?.definition?.target_tiers
+        : activeItem.raw?.target_tiers) || []
+    : [];
+
   return `
     <header class="page-head">
       <div class="page-head__title">
@@ -2005,7 +2202,14 @@ export function renderClassroomView(state, ctx) {
           ? `
         <div class="scope-field" style="margin-left: auto;">
           <label>截止时间</label>
-          <div class="scope-value"><span class="cell-code">${escapeHtml(activeItem.deadline)}</span></div>
+          <div class="scope-value learner-cell-meta">
+            <span class="cell-code">${escapeHtml(activeItem.deadline)}</span>
+            ${
+              activeTargetTiers.length > 0
+                ? activeTargetTiers.map((t) => renderTierBadge(t)).join("")
+                : ""
+            }
+          </div>
         </div>
       `
           : ""
@@ -2018,6 +2222,7 @@ export function renderClassroomView(state, ctx) {
       <div class="tablist" role="tablist" aria-label="教师报告子视图">
         <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "grading"}" data-class-tab="grading">按人核分</button>
         <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "analytics"}" data-class-tab="analytics">标签分析</button>
+        <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "appeals"}" data-class-tab="appeals">成绩申诉${openAppealsCount > 0 ? `<span class="tab__count">${openAppealsCount}</span>` : ""}</button>
         <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "roster"}" data-class-tab="roster">名册管理</button>
       </div>
     `
@@ -2026,9 +2231,11 @@ export function renderClassroomView(state, ctx) {
 
     ${
       viewer.isTeacher && state.classroomTab === "roster"
-        ? renderSchoolRosterPanelHtml(state)
+        ? `${renderClassTiersPanelHtml(state, cls)}${renderSchoolRosterPanelHtml(state)}`
         : !activeItem
         ? renderStatePanel({ title: "当前班级暂无作业", description: viewer.isTeacher ? "点击右上角「新建作业」布置题目。" : "等待任课教师发布作业。" })
+        : viewer.isTeacher && state.classroomTab === "appeals"
+        ? renderAppealsTabHtml(state, ctx, cls, activeItem, wfAid)
         : viewer.isTeacher && state.classroomTab === "analytics"
         ? `
       ${
@@ -2257,13 +2464,27 @@ export function renderClassroomView(state, ctx) {
                           ? `${sum.onTimeScore} / ${sum.maxScore}`
                           : `${sum.onTimeScore}`
                         : "—";
+                      const learnerTier = tierByLearner.get(row.learner_id);
+                      const learnerRev = revByLearner.get(row.learner_id);
+                      const learnerExt = extByLearner.get(row.learner_id);
                       return `
-                      <tr class="row-clickable" data-inspect-learner="${escapeHtml(row.learner_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(sum.subAssignmentId || activeItem.id)}" data-inspect-sub="${escapeHtml(sum.subId || "")}">
-                        <td class="cell-code">${escapeHtml(row.learner_id)}</td>
-                        <td><span class="rule-badge ${statusCls}">${escapeHtml(statusText)}</span></td>
+                      <tr class="row-clickable" data-inspect-learner="${escapeHtml(row.learner_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(sum.subAssignmentId || wfAid || activeItem.id)}" data-inspect-sub="${escapeHtml(sum.subId || "")}">
+                        <td>
+                          <div class="learner-cell-meta">
+                            <span class="cell-code">${escapeHtml(row.learner_id)}</span>
+                            ${learnerTier ? renderTierBadge(learnerTier) : ""}
+                          </div>
+                        </td>
+                        <td>
+                          <div class="learner-cell-meta">
+                            <span class="rule-badge ${statusCls}">${escapeHtml(statusText)}</span>
+                            ${learnerRev ? renderRevisionBadge(learnerRev.status) : ""}
+                            ${learnerExt ? `<span class="wf-badge wf-badge--ext">已延期</span>` : ""}
+                          </div>
+                        </td>
                         <td class="num cell-code">${scoreDisp}</td>
                         <td class="num cell-code">${sum.lateScore !== null ? sum.lateScore : "—"}</td>
-                        <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-inspect-learner="${escapeHtml(row.learner_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(sum.subAssignmentId || activeItem.id)}" data-inspect-sub="${escapeHtml(sum.subId || "")}">详情</button></td>
+                        <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-inspect-learner="${escapeHtml(row.learner_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(sum.subAssignmentId || wfAid || activeItem.id)}" data-inspect-sub="${escapeHtml(sum.subId || "")}">详情</button></td>
                       </tr>
                     `;
                     })
@@ -2273,7 +2494,29 @@ export function renderClassroomView(state, ctx) {
         </table>
       </div>
     `
-        : `
+        : (() => {
+            const myId = state.live.viewer?.id || "";
+            const myRev = revByLearner.get(myId) || null;
+            const myExt = extByLearner.get(myId) || null;
+            const myAppeals = (wf?.appeals || []).filter((a) => a.learner_id === myId);
+            const singleSubId = grade?.on_time?.submission_id || grade?.late?.submission_id || null;
+            const needsRevision = myRev && (myRev.status === "required" || myRev.status === "rejected");
+            return `
+      ${
+        myExt || myRev
+          ? `
+        <div class="drawer-workflow-card" style="margin-bottom: var(--space-md);">
+          <div class="drawer-workflow-card__inner">
+            <div class="learner-cell-meta">
+              ${myExt ? `<span class="wf-badge wf-badge--ext">延期至 ${escapeHtml(API.formatUnixTime(myExt.extended_deadline, { includeSeconds: false }))}</span>` : ""}
+              ${myRev ? renderRevisionBadge(myRev.status) : ""}
+            </div>
+            ${myRev?.teacher_note ? `<p class="page-head__sub" style="margin: 0;">订正要求：${escapeHtml(myRev.teacher_note)}</p>` : ""}
+          </div>
+        </div>
+      `
+          : ""
+      }
       <div class="table-wrap">
         <table class="data-table">
           <thead>
@@ -2293,12 +2536,18 @@ export function renderClassroomView(state, ctx) {
                       const pid = qProb?.problem_id || q.assignment_id;
                       const pTitle = ctx.getProblemTitle(pid);
                       const qGrade = grade?.questions?.[idx];
+                      const qSubId = qGrade?.on_time?.submission_id || qGrade?.late?.submission_id || null;
                       return `
                       <tr>
                         <td><span class="cell-code">${escapeHtml(pid)}</span>${pTitle ? `<span class="problem-title-sub">${escapeHtml(pTitle)}</span>` : ""}</td>
                         <td class="num cell-code">${API.formatBasisPoints(qGrade?.on_time?.score_basis_points) ?? "—"}</td>
                         <td class="num cell-code">${API.formatBasisPoints(qGrade?.late?.score_basis_points) ?? "—"}</td>
-                        <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(pid)}" data-live-homework="1">作答</button></td>
+                        <td class="num">
+                          <div class="learner-cell-meta" style="justify-content: flex-end;">
+                            ${qSubId ? `<button class="btn btn--quiet btn--sm" type="button" data-student-inspect-annotations="${escapeHtml(qSubId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(q.assignment_id)}" data-live-problem="${escapeHtml(pid)}">查看批注</button>` : ""}
+                            <button class="btn btn--quiet btn--sm" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(pid)}" data-live-homework="1">作答</button>
+                          </div>
+                        </td>
                       </tr>
                     `;
                     })
@@ -2308,14 +2557,95 @@ export function renderClassroomView(state, ctx) {
                   <td><span class="cell-code">${escapeHtml(activeItem.problemId)}</span>${ctx.getProblemTitle(activeItem.problemId) ? `<span class="problem-title-sub">${escapeHtml(ctx.getProblemTitle(activeItem.problemId))}</span>` : ""}</td>
                   <td class="num cell-code">${API.formatBasisPoints(grade?.on_time?.score_basis_points) ?? "—"}</td>
                   <td class="num cell-code">${API.formatBasisPoints(grade?.late?.score_basis_points) ?? "—"}</td>
-                  <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-open-live-assignment="${escapeHtml(activeItem.id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(activeItem.problemId)}">作答</button></td>
+                  <td class="num">
+                    <div class="learner-cell-meta" style="justify-content: flex-end;">
+                      ${singleSubId ? `<button class="btn btn--quiet btn--sm" type="button" data-student-inspect-annotations="${escapeHtml(singleSubId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(activeItem.id)}" data-live-problem="${escapeHtml(activeItem.problemId)}">查看批注</button>` : ""}
+                      <button class="btn ${needsRevision ? "btn--primary" : "btn--quiet"} btn--sm" type="button" data-open-live-assignment="${escapeHtml(activeItem.id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(activeItem.problemId)}">${needsRevision ? "去订正" : "作答"}</button>
+                    </div>
+                  </td>
                 </tr>
               `
             }
           </tbody>
         </table>
       </div>
-    `
+
+      ${
+        wfAid
+          ? `
+        <section class="form-section" aria-label="成绩申诉" style="margin-top: var(--space-lg);">
+          <div class="tray__head"><h2 class="tray__title">成绩申诉</h2></div>
+          <div class="form-section__card">
+            ${renderApiBanner(state.appealForm.error)}
+            ${state.appealForm.notice ? renderApiBanner(state.appealForm.notice, "ok") : ""}
+            <form id="form-create-appeal" class="wf-inline-form" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(wfAid)}" novalidate>
+              ${
+                activeItem.kind === "homework" && (activeItem.questions || []).length > 1
+                  ? `
+                <div class="form-field">
+                  <label for="appeal-question">选择申诉题目</label>
+                  <select id="appeal-question" class="field-select" data-wf-q-select="1">
+                    ${(activeItem.questions || [])
+                      .map((q, idx) => {
+                        const qPid = activeItem.problems?.[idx]?.problem_id || q.assignment_id;
+                        return `<option value="${idx}" ${(state.workflowQuestionIdx || 0) === idx ? "selected" : ""}>第 ${idx + 1} 题 · ${escapeHtml(qPid)}</option>`;
+                      })
+                      .join("")}
+                  </select>
+                </div>
+              `
+                  : ""
+              }
+              <div class="form-field">
+                <label for="appeal-reason">申诉原因</label>
+                <textarea id="appeal-reason" class="field-input" rows="2" placeholder="请说明申诉理由（如测试用例疑义、延迟判定或人工复核诉求）…" required>${escapeHtml(state.appealForm.reason || "")}</textarea>
+              </div>
+              <div class="wf-inline-row" style="justify-content: flex-end;">
+                <button class="btn btn--primary btn--sm" type="submit" ${state.appealForm.busy ? "disabled" : ""}>提交申诉</button>
+              </div>
+            </form>
+
+            ${
+              myAppeals.length > 0
+                ? `
+              <div class="appeals-stack" style="margin-top: var(--space-md);">
+                ${myAppeals
+                  .map((ap) => {
+                    const badge =
+                      ap.status === "open"
+                        ? `<span class="wf-badge wf-badge--appeal">待处理</span>`
+                        : ap.status === "approved"
+                        ? `<span class="wf-badge wf-badge--approved">已通过申诉</span>`
+                        : `<span class="wf-badge wf-badge--rejected">已驳回</span>`;
+                    const overrideDisp =
+                      ap.override_score_bp !== null && ap.override_score_bp !== undefined
+                        ? `<span class="wf-badge wf-badge--approved">改分为 ${API.formatBasisPoints(ap.override_score_bp)} 分</span>`
+                        : "";
+                    return `
+                    <div class="appeal-card">
+                      <div class="appeal-card__inner">
+                        <div class="appeal-card__head">
+                          <div class="learner-cell-meta">${badge}${overrideDisp}</div>
+                          <span class="cell-code page-head__sub">${escapeHtml(API.formatUnixTime(ap.created_at, { includeSeconds: true }))}</span>
+                        </div>
+                        <p class="appeal-card__reason">${escapeHtml(ap.reason)}</p>
+                        ${ap.teacher_reply ? `<div class="appeal-card__reply"><strong>教师回复</strong>：${escapeHtml(ap.teacher_reply)}</div>` : ""}
+                      </div>
+                    </div>
+                  `;
+                  })
+                  .join("")}
+              </div>
+            `
+                : ""
+            }
+          </div>
+        </section>
+      `
+          : ""
+      }
+    `;
+          })()
     }
   `;
 }
@@ -2725,10 +3055,108 @@ export function renderOpsView(state, ctx) {
 }
 
 // ─── Right Floating Concentric Inspector Drawer ──────────────────────────
+function renderAnnotatedCodeHtml(state, cell, isTeacher, liveClassId, liveAssignmentId) {
+  const rawSource = cell?.source || "";
+  const lines = rawSource ? rawSource.split(/\r?\n/) : ["// 暂无源码内容"];
+  const annotations = Array.isArray(state.live.inspectorAnnotations) ? state.live.inspectorAnnotations : [];
+  const byLine = new Map();
+  for (const ann of annotations) {
+    const ln = Number(ann.line_number) || 1;
+    if (!byLine.has(ln)) byLine.set(ln, []);
+    byLine.get(ln).push(ann);
+  }
+  const activeLine = isTeacher ? state.annotationComposerLine : null;
+
+  return `
+    <div>
+      <div class="code-ann-head">
+        <h3>${isTeacher ? "提交源码" : "教师批注"}</h3>
+        <div class="learner-cell-meta">
+          ${annotations.length > 0 ? `<span class="wf-badge wf-badge--appeal">共 ${annotations.length} 条批注</span>` : ""}
+          ${isTeacher && cell?.submissionId ? `<span class="page-head__sub">点击行号添加行内批注</span>` : ""}
+        </div>
+      </div>
+      <div class="code-ann-wrap">
+        <table class="code-ann-table">
+          <tbody>
+            ${lines
+              .map((lineText, idx) => {
+                const lineNum = idx + 1;
+                const lineAnns = byLine.get(lineNum) || [];
+                const showComposer = activeLine === lineNum && Boolean(cell?.submissionId);
+                return `
+                  <tr class="code-ann-line ${lineAnns.length > 0 || showComposer ? "is-annotated" : ""}">
+                    <td class="code-ann-gutter">
+                      ${
+                        isTeacher && cell?.submissionId
+                          ? `<button class="code-ann-gutter-btn" type="button" data-select-ann-line="${lineNum}" title="第 ${lineNum} 行批注">${lineNum}</button>`
+                          : `<span class="code-ann-gutter-static">${lineNum}</span>`
+                      }
+                    </td>
+                    <td class="code-ann-code">${escapeHtml(lineText || " ")}</td>
+                  </tr>
+                  ${
+                    lineAnns.length > 0 || showComposer
+                      ? `
+                    <tr class="code-ann-row">
+                      <td colspan="2">
+                        ${lineAnns
+                          .map(
+                            (ann) => `
+                          <div class="code-ann-card">
+                            <div class="code-ann-card__meta">
+                              <span><strong class="cell-code">${escapeHtml(ann.author_id)}</strong> · L${lineNum} · ${escapeHtml(API.formatUnixTime(ann.created_at, { includeSeconds: true }))}</span>
+                              ${
+                                isTeacher
+                                  ? `<button class="btn btn--quiet btn--sm" type="button" data-delete-annotation="${escapeHtml(String(ann.id))}" data-live-class="${escapeHtml(liveClassId || "")}" data-live-assignment="${escapeHtml(liveAssignmentId || "")}" data-live-sub="${escapeHtml(cell?.submissionId || "")}">删除批注</button>`
+                                  : ""
+                              }
+                            </div>
+                            <p class="code-ann-card__body">${escapeHtml(ann.body)}</p>
+                          </div>
+                        `
+                          )
+                          .join("")}
+                        ${
+                          showComposer
+                            ? `
+                          <form id="form-add-annotation" class="code-ann-composer" data-live-class="${escapeHtml(liveClassId || "")}" data-live-assignment="${escapeHtml(liveAssignmentId || "")}" data-live-sub="${escapeHtml(cell?.submissionId || "")}" data-line-num="${lineNum}" novalidate>
+                            <label for="ann-body-input" style="font-size: var(--text-xs); font-weight: 600;">第 ${lineNum} 行批注</label>
+                            <textarea id="ann-body-input" class="field-input" rows="2" placeholder="输入针对该行代码的批注评语…" required>${escapeHtml(state.annotationDraft || "")}</textarea>
+                            <div class="wf-inline-row" style="justify-content: flex-end;">
+                              <button class="btn btn--quiet btn--sm" type="button" data-action="cancel-annotation">取消</button>
+                              <button class="btn btn--primary btn--sm" type="submit" ${state.workflowBusy ? "disabled" : ""}>发布批注</button>
+                            </div>
+                          </form>
+                        `
+                            : ""
+                        }
+                      </td>
+                    </tr>
+                  `
+                      : ""
+                  }
+                `;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
 export function renderInspectorDrawer(state) {
   if (!state.inspectedCell) return "";
-  const { studentName, handle, problemId, problemTitle, deadline, cell, liveClassId, liveAssignmentId, emptyMessage, questionRows } = state.inspectedCell;
+  const { studentName, handle, problemId, problemTitle, deadline, cell, liveClassId, liveAssignmentId, emptyMessage, questionRows, readOnly } = state.inspectedCell;
   const learnerHistory = state.live.inspectorLearnerSubs || [];
+  const isTeacher = state.live.viewer?.role === "teacher" && !readOnly;
+  const wf = state.live.assignmentWorkflow;
+  const learnerRev = (wf?.revisions || []).find((r) => r.learner_id === handle) || null;
+  const learnerExt = (wf?.extensions || []).find((x) => x.learner_id === handle) || null;
+  const defaultExtInput = learnerExt
+    ? API.formatUnixTime(learnerExt.extended_deadline, { includeSeconds: false })
+    : "";
 
   return `
     <div class="drawer-scrim" data-action="close-inspector" role="presentation">
@@ -2747,6 +3175,9 @@ export function renderInspectorDrawer(state) {
             </button>
           </header>
           <div class="drawer-panel__body">
+            ${renderApiBanner(state.workflowError)}
+            ${state.workflowNotice ? renderApiBanner(state.workflowNotice, "ok") : ""}
+
             ${
               cell
                 ? `
@@ -2754,7 +3185,7 @@ export function renderInspectorDrawer(state) {
                 <div><dt>判定</dt><dd>${renderVerdictBadge(cell.verdict)}</dd></div>
                 <div><dt>得分</dt><dd><span class="cell-code">${cell.cutoffScore}</span> ${cell.upsolved ? "（补交）" : "（按时）"}</dd></div>
                 <div><dt>接收时间</dt><dd class="cell-code">${escapeHtml(cell.receivedAt)}</dd></div>
-                <div><dt>截止时间</dt><dd class="cell-code">${escapeHtml(deadline)}</dd></div>
+                <div><dt>截止时间</dt><dd class="cell-code">${escapeHtml(learnerExt ? API.formatUnixTime(learnerExt.extended_deadline, { includeSeconds: false }) : deadline)}</dd></div>
                 <div><dt>提交语言</dt><dd>${escapeHtml(cell.language)}</dd></div>
                 <div><dt>提交次数</dt><dd><span class="cell-code">${cell.attemptsBeforeCutoff}</span></dd></div>
               </dl>
@@ -2762,10 +3193,65 @@ export function renderInspectorDrawer(state) {
                 : `
               <dl class="kv-list">
                 <div><dt>状态</dt><dd><span class="rule-badge verdict--none">未提交</span></dd></div>
-                <div><dt>截止时间</dt><dd class="cell-code">${escapeHtml(deadline || "—")}</dd></div>
+                <div><dt>截止时间</dt><dd class="cell-code">${escapeHtml(learnerExt ? API.formatUnixTime(learnerExt.extended_deadline, { includeSeconds: false }) : (deadline || "—"))}</dd></div>
               </dl>
               ${emptyMessage ? `<p class="page-head__sub">${escapeHtml(emptyMessage)}</p>` : ""}
             `
+            }
+
+            ${
+              isTeacher && liveClassId && liveAssignmentId && handle
+                ? `
+              <div class="drawer-workflow-card">
+                <div class="drawer-workflow-card__inner">
+                  <div class="drawer-workflow-card__head">
+                    <h3>作业订正</h3>
+                    ${learnerRev ? renderRevisionBadge(learnerRev.status) : `<span class="page-head__sub">无订正记录</span>`}
+                  </div>
+                  ${learnerRev?.teacher_note ? `<p class="page-head__sub" style="margin: 0;">订正要求：${escapeHtml(learnerRev.teacher_note)}</p>` : ""}
+                  <form id="form-request-revision" class="wf-inline-form" data-live-class="${escapeHtml(liveClassId)}" data-live-assignment="${escapeHtml(liveAssignmentId)}" data-live-learner="${escapeHtml(handle)}" novalidate>
+                    <div class="wf-inline-row">
+                      <input class="field-input" type="text" name="teacher_note" placeholder="订正说明（可选）" value="${escapeHtml(learnerRev?.teacher_note || "")}">
+                      <button class="btn btn--sm" type="submit" ${state.workflowBusy ? "disabled" : ""}>发起订正要求</button>
+                    </div>
+                  </form>
+                  ${
+                    learnerRev && learnerRev.status === "submitted"
+                      ? `
+                    <div class="wf-inline-form">
+                      <input id="rev-review-note" class="field-input" type="text" placeholder="复核评语（可选）">
+                      <div class="wf-inline-row">
+                        <button class="btn btn--primary btn--sm" type="button" data-review-decision="approved" data-live-class="${escapeHtml(liveClassId)}" data-live-assignment="${escapeHtml(liveAssignmentId)}" data-live-learner="${escapeHtml(handle)}" ${state.workflowBusy ? "disabled" : ""}>通过订正</button>
+                        <button class="btn btn--sm" type="button" data-review-decision="rejected" data-live-class="${escapeHtml(liveClassId)}" data-live-assignment="${escapeHtml(liveAssignmentId)}" data-live-learner="${escapeHtml(handle)}" ${state.workflowBusy ? "disabled" : ""}>退回重订</button>
+                      </div>
+                    </div>
+                  `
+                      : ""
+                  }
+                </div>
+              </div>
+
+              <div class="drawer-workflow-card">
+                <div class="drawer-workflow-card__inner">
+                  <div class="drawer-workflow-card__head">
+                    <h3>个别延期</h3>
+                    ${
+                      learnerExt
+                        ? `<div class="learner-cell-meta"><span class="wf-badge wf-badge--ext">延期至 ${escapeHtml(API.formatUnixTime(learnerExt.extended_deadline, { includeSeconds: false }))}</span><button class="btn btn--quiet btn--sm" type="button" data-action="delete-extension" data-live-class="${escapeHtml(liveClassId)}" data-live-assignment="${escapeHtml(liveAssignmentId)}" data-live-learner="${escapeHtml(handle)}" ${state.workflowBusy ? "disabled" : ""}>撤销延期</button></div>`
+                        : `<span class="page-head__sub">按作业原截止时间</span>`
+                    }
+                  </div>
+                  <form id="form-set-extension" class="wf-inline-form" data-live-class="${escapeHtml(liveClassId)}" data-live-assignment="${escapeHtml(liveAssignmentId)}" data-live-learner="${escapeHtml(handle)}" novalidate>
+                    <div class="wf-inline-row">
+                      <input class="field-input" type="text" name="extended_deadline" placeholder="YYYY-MM-DD HH:MM" value="${escapeHtml(defaultExtInput)}" required>
+                      <input class="field-input" type="text" name="reason" placeholder="延期原因（可选）" value="${escapeHtml(learnerExt?.reason || "")}">
+                      <button class="btn btn--sm" type="submit" ${state.workflowBusy ? "disabled" : ""}>保存延期</button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            `
+                : ""
             }
 
             ${
@@ -2855,12 +3341,7 @@ export function renderInspectorDrawer(state) {
 
             ${
               cell?.source !== undefined
-                ? `
-              <div>
-                <h3 style="margin-bottom: 8px;">提交源码</h3>
-                <pre class="code-block">${escapeHtml(cell.source || "// 暂无源码内容")}</pre>
-              </div>
-            `
+                ? renderAnnotatedCodeHtml(state, cell, isTeacher, liveClassId, liveAssignmentId)
                 : ""
             }
           </div>

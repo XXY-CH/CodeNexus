@@ -117,3 +117,6 @@ jobs:
 
       - name: Run verify_k1_k6 (K1-K6 & 5-Language Docker Gate)
         run: python3 scripts/verify_k1_k6.py
+
+      - name: Run verify_phase_a (Phase A Teaching Loop A1-A5)
+        run: python3 scripts/verify_phase_a.py

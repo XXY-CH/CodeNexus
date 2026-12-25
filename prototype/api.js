@@ -140,6 +140,15 @@ export function mapApiErrorMessage(status, code = null, retryAfter = null) {
     invalid_password: "新密码长度须在 8 到 128 个字符之间",
     cannot_modify_self: "不能禁用或降级当前登录的运维账号",
     invalid_announcement: "请填写有效的公告标题、正文与级别",
+    invalid_annotation: "批注行号或评语内容无效",
+    invalid_revision: "订正指令或复核结论无效",
+    invalid_extension: "延期截止时间或说明格式无效",
+    extension_must_exceed_deadline: "延期截止时间必须晚于作业原截止时间",
+    invalid_appeal: "请填写有效的成绩申诉说明",
+    invalid_appeal_resolution: "申诉裁决状态或改分数值无效（须为 0–100）",
+    appeal_already_resolved: "该成绩申诉已结案，不可重复裁决",
+    invalid_tier: "分层标识无效，仅支持 foundation / standard / advanced",
+    invalid_tier_entry: "分层名单中包含不在本班名册中的学生或无效分层",
   };
   if (code && codeMessages[code]) {
     return codeMessages[code];
@@ -1273,6 +1282,100 @@ export function getHomeworkAnalysis(classId, assignmentId, opts = {}) {
 
 export function requestHomeworkAnalysis(classId, assignmentId, opts = {}) {
   return requestAssignmentAnalysis(classId, assignmentId, opts);
+}
+
+// ============================================================================
+// Teaching Workflow: Code Annotations (A1), Revisions (A2), Extensions (A3),
+// Grade Appeals (A4), and Class Tiered Instruction (A5)
+// ============================================================================
+
+export function getAssignmentWorkflow(classId, assignmentId, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/workflow`,
+    { signal: opts.signal },
+  );
+}
+
+export function listCodeAnnotations(classId, assignmentId, submissionId, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/submissions/${seg(submissionId)}/annotations`,
+    { signal: opts.signal },
+  );
+}
+
+export function createCodeAnnotation(classId, assignmentId, submissionId, payload, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/submissions/${seg(submissionId)}/annotations`,
+    { method: "POST", json: payload, signal: opts.signal },
+  );
+}
+
+export function deleteCodeAnnotation(classId, assignmentId, annotationId, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/annotations/${seg(annotationId)}`,
+    { method: "DELETE", signal: opts.signal },
+  );
+}
+
+export function requestAssignmentRevision(classId, assignmentId, learnerId, payload = {}, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/learners/${seg(learnerId)}/revision-request`,
+    { method: "POST", json: payload, signal: opts.signal },
+  );
+}
+
+export function reviewAssignmentRevision(classId, assignmentId, learnerId, payload, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/learners/${seg(learnerId)}/revision-review`,
+    { method: "POST", json: payload, signal: opts.signal },
+  );
+}
+
+export function setAssignmentExtension(classId, assignmentId, learnerId, payload, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/learners/${seg(learnerId)}/extension`,
+    { method: "PUT", json: payload, signal: opts.signal },
+  );
+}
+
+export function deleteAssignmentExtension(classId, assignmentId, learnerId, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/learners/${seg(learnerId)}/extension`,
+    { method: "DELETE", signal: opts.signal },
+  );
+}
+
+export function listGradeAppeals(classId, assignmentId, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/appeals`,
+    { signal: opts.signal },
+  );
+}
+
+export function createGradeAppeal(classId, assignmentId, payload, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/appeals`,
+    { method: "POST", json: payload, signal: opts.signal },
+  );
+}
+
+export function resolveGradeAppeal(classId, assignmentId, appealId, payload, opts = {}) {
+  return api(
+    `/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/appeals/${seg(appealId)}/resolve`,
+    { method: "POST", json: payload, signal: opts.signal },
+  );
+}
+
+export function listClassTiers(classId, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/tiers`, { signal: opts.signal });
+}
+
+export function setClassTiers(classId, tiers, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/tiers`, {
+    method: "PUT",
+    json: { tiers },
+    signal: opts.signal,
+  });
 }
 
 // ============================================================================

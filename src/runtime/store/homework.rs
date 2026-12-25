@@ -18,6 +18,8 @@ pub struct HomeworkDefinition {
     pub deadline: i64,
     pub allow_late: bool,
     pub problems: Vec<HomeworkProblem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tiers: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -100,7 +102,11 @@ fn valid_text(value: &str, max_bytes: usize) -> bool {
 
 fn valid_definition(definition: &HomeworkDefinition) -> bool {
     let mut ids = BTreeSet::new();
-    valid_text(&definition.title, 256)
+    let tiers_ok =
+        super::teaching_workflow::normalize_target_tiers(definition.target_tiers.as_deref())
+            .is_ok();
+    tiers_ok
+        && valid_text(&definition.title, 256)
         && definition.problems.len() <= 100
         && definition.problems.iter().all(|problem| {
             valid_text(&problem.problem_id, 256)
@@ -192,6 +198,16 @@ impl Store {
             }
             members.students.sort_unstable();
             members.teachers.sort_unstable();
+            let normalized_tiers = super::teaching_workflow::normalize_target_tiers(
+                definition.target_tiers.as_deref(),
+            )
+            .map_err(|_| Error::Invalid)?;
+            members.students = super::teaching_workflow::filter_students_by_tiers(
+                &mut tx,
+                class_id,
+                &members.students,
+                normalized_tiers.as_deref(),
+            )?;
             let bindings: Vec<_> = definition
                 .problems
                 .iter()
@@ -229,8 +245,8 @@ impl Store {
                 let inserted = tx.execute(
                     "INSERT INTO public.codenexus_v2_assignments
                          (class_id, assignment_id, problem_id, revision, deadline, students,
-                          teachers, homework_id, homework_position, allow_late)
-                     SELECT $1, q.id, q.problem_id, q.revision, $5, $6, $7, $8, q.pos, $9
+                          teachers, homework_id, homework_position, allow_late, target_tiers)
+                     SELECT $1, q.id, q.problem_id, q.revision, $5, $6, $7, $8, q.pos, $9, $11
                      FROM unnest($2::text[], $3::text[], $4::text[], $10::smallint[])
                           AS q(id, problem_id, revision, pos)
                      ON CONFLICT (class_id, assignment_id) DO NOTHING",
@@ -245,6 +261,7 @@ impl Store {
                         &homework_id,
                         &definition.allow_late,
                         &positions,
+                        &normalized_tiers,
                     ],
                 )?;
                 if usize::try_from(inserted)? == definition.problems.len() {
@@ -258,13 +275,14 @@ impl Store {
                 )?;
             }
             tx.execute(
-                "UPDATE public.codenexus_v2_homework SET students = $3, teachers = $4
+                "UPDATE public.codenexus_v2_homework SET students = $3, teachers = $4, target_tiers = $5
                  WHERE class_id = $1 AND homework_id = $2",
                 &[
                     &class_id,
                     &homework_id,
                     &members.students,
                     &members.teachers,
+                    &normalized_tiers,
                 ],
             )?;
         }

@@ -2389,6 +2389,440 @@ paths:
         '204': { description: Deleted }
         '403': { description: Forbidden }
         '404': { $ref: '#/components/responses/NotFound' }
+  /v2/classes/{class_id}/tiers:
+    get:
+      operationId: listClassTiers
+      summary: List student tiers (foundation/standard/advanced) in a class
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Class student tier assignments
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tiers]
+                properties:
+                  tiers:
+                    type: array
+                    items: { $ref: '#/components/schemas/LearnerTierEntry' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      operationId: setClassTiers
+      summary: Batch assign student tiers (foundation/standard/advanced) in a class
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tiers]
+              additionalProperties: false
+              properties:
+                tiers:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items:
+                    type: object
+                    required: [learner_id, tier]
+                    additionalProperties: false
+                    properties:
+                      learner_id: { type: string }
+                      tier: { type: string, enum: [foundation, standard, advanced] }
+      responses:
+        '200':
+          description: Updated tier entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tiers]
+                properties:
+                  tiers:
+                    type: array
+                    items: { $ref: '#/components/schemas/LearnerTierEntry' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { description: Teacher role required }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/classes/{class_id}/assignments/{assignment_id}/workflow:
+    get:
+      operationId: getAssignmentWorkflow
+      summary: Fetch aggregated A1-A5 teaching workflow state (extensions, revisions, appeals, tiers) for an assignment
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Scoped assignment workflow summary
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentWorkflowSummary' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/classes/{class_id}/assignments/{assignment_id}/submissions/{submission_id}/annotations:
+    get:
+      operationId: listCodeAnnotations
+      summary: List teacher line-level annotations on an assignment submission (teacher or owning learner)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: submission_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Line-ordered code annotations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [annotations]
+                properties:
+                  annotations:
+                    type: array
+                    items: { $ref: '#/components/schemas/CodeAnnotation' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: createCodeAnnotation
+      summary: Attach a line-level teacher comment to a student assignment submission
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: submission_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [line_number, body]
+              additionalProperties: false
+              properties:
+                line_number: { type: integer, minimum: 1, maximum: 100000 }
+                body: { type: string, minLength: 1, maxLength: 4000 }
+      responses:
+        '201':
+          description: Created annotation
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CodeAnnotation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { description: Teacher role required }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/classes/{class_id}/assignments/{assignment_id}/annotations/{annotation_id}:
+    delete:
+      operationId: deleteCodeAnnotation
+      summary: Delete a teacher code annotation
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: annotation_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '204': { description: Deleted }
+        '403': { description: Teacher role required }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/classes/{class_id}/assignments/{assignment_id}/learners/{learner_id}/revision-request:
+    post:
+      operationId: requestAssignmentRevision
+      summary: Teacher requests a student to revise and resubmit an assignment
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: learner_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                teacher_note: { type: string, maxLength: 2000 }
+      responses:
+        '200':
+          description: Updated revision record (status=required)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentRevisionRecord' }
+        '403': { description: Teacher role required }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/classes/{class_id}/assignments/{assignment_id}/learners/{learner_id}/revision-review:
+    post:
+      operationId: reviewAssignmentRevision
+      summary: Teacher approves or rejects a student's resubmitted revision
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: learner_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approved]
+              additionalProperties: false
+              properties:
+                approved: { type: boolean }
+                teacher_note: { type: string, maxLength: 2000 }
+      responses:
+        '200':
+          description: Reviewed revision record
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentRevisionRecord' }
+        '403': { description: Teacher role required }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/classes/{class_id}/assignments/{assignment_id}/learners/{learner_id}/extension:
+    put:
+      operationId: setAssignmentExtension
+      summary: Grant or update an individual deadline extension for one student
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: learner_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [extended_deadline]
+              additionalProperties: false
+              properties:
+                extended_deadline: { type: integer, format: int64 }
+                reason: { type: string, maxLength: 2000 }
+      responses:
+        '200':
+          description: Saved individual deadline extension
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentExtensionRecord' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { description: Teacher role required }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteAssignmentExtension
+      summary: Revoke an individual deadline extension
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: learner_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '204': { description: Revoked }
+        '403': { description: Teacher role required }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/classes/{class_id}/assignments/{assignment_id}/appeals:
+    get:
+      operationId: listGradeAppeals
+      summary: List grade appeals for an assignment (teacher sees all; student sees own)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Grade appeal records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [appeals]
+                properties:
+                  appeals:
+                    type: array
+                    items: { $ref: '#/components/schemas/GradeAppealRecord' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      operationId: createGradeAppeal
+      summary: Enrolled student submits a grade appeal for an assignment
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              additionalProperties: false
+              properties:
+                submission_id: { type: [string, 'null'] }
+                reason: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '201':
+          description: Created appeal
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GradeAppealRecord' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { description: Student role required }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/classes/{class_id}/assignments/{assignment_id}/appeals/{appeal_id}/resolve:
+    post:
+      operationId: resolveGradeAppeal
+      summary: Teacher resolves a student grade appeal with reply and optional override_score_bp
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: class_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: assignment_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: appeal_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approved, teacher_reply]
+              additionalProperties: false
+              properties:
+                approved: { type: boolean }
+                override_score_bp: { type: [integer, 'null'], minimum: 0, maximum: 10000 }
+                teacher_reply: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '200':
+          description: Resolved appeal record
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GradeAppealRecord' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { description: Teacher role required }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v2/classes/{class_id}/homework/{homework_id}/report.csv:
     get:
       operationId: exportHomeworkReportCsv
@@ -3874,6 +4308,91 @@ components:
         penalty_minutes: { type: integer, format: int64 }
         virtual_rank: { type: [integer, 'null'], format: int64 }
         problem_results: { type: object }
+    CodeAnnotation:
+      type: object
+      required: [id, class_id, assignment_id, submission_id, line_number, author_id, body, created_at, updated_at]
+      properties:
+        id: { type: integer, format: int64 }
+        class_id: { type: string }
+        assignment_id: { type: string }
+        submission_id: { type: string }
+        line_number: { type: integer }
+        author_id: { type: string }
+        body: { type: string }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+    AssignmentRevisionRecord:
+      type: object
+      required: [class_id, assignment_id, learner_id, status, teacher_note, requested_by, requested_at]
+      properties:
+        class_id: { type: string }
+        assignment_id: { type: string }
+        learner_id: { type: string }
+        status: { type: string, enum: [required, submitted, approved, rejected] }
+        teacher_note: { type: string }
+        revision_submission_id: { type: [string, 'null'] }
+        requested_by: { type: string }
+        requested_at: { type: integer, format: int64 }
+        submitted_at: { type: [integer, 'null'], format: int64 }
+        reviewed_by: { type: [string, 'null'] }
+        reviewed_at: { type: [integer, 'null'], format: int64 }
+    AssignmentExtensionRecord:
+      type: object
+      required: [class_id, assignment_id, learner_id, extended_deadline, reason, granted_by, granted_at]
+      properties:
+        class_id: { type: string }
+        assignment_id: { type: string }
+        learner_id: { type: string }
+        extended_deadline: { type: integer, format: int64 }
+        reason: { type: string }
+        granted_by: { type: string }
+        granted_at: { type: integer, format: int64 }
+    GradeAppealRecord:
+      type: object
+      required: [id, class_id, assignment_id, learner_id, reason, status, teacher_reply, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        class_id: { type: string }
+        assignment_id: { type: string }
+        learner_id: { type: string }
+        submission_id: { type: [string, 'null'] }
+        reason: { type: string }
+        status: { type: string, enum: [open, approved, rejected] }
+        override_score_bp: { type: [integer, 'null'], minimum: 0, maximum: 10000 }
+        teacher_reply: { type: string }
+        handled_by: { type: [string, 'null'] }
+        created_at: { type: integer, format: int64 }
+        resolved_at: { type: [integer, 'null'], format: int64 }
+    LearnerTierEntry:
+      type: object
+      required: [learner_id, tier]
+      properties:
+        learner_id: { type: string }
+        tier: { type: string, enum: [foundation, standard, advanced] }
+        updated_by: { type: [string, 'null'] }
+        updated_at: { type: [integer, 'null'], format: int64 }
+    AssignmentWorkflowSummary:
+      type: object
+      required: [class_id, assignment_id, base_deadline, extensions, revisions, appeals, tiers]
+      properties:
+        class_id: { type: string }
+        assignment_id: { type: string }
+        base_deadline: { type: integer, format: int64 }
+        target_tiers:
+          type: [array, 'null']
+          items: { type: string, enum: [foundation, standard, advanced] }
+        extensions:
+          type: array
+          items: { $ref: '#/components/schemas/AssignmentExtensionRecord' }
+        revisions:
+          type: array
+          items: { $ref: '#/components/schemas/AssignmentRevisionRecord' }
+        appeals:
+          type: array
+          items: { $ref: '#/components/schemas/GradeAppealRecord' }
+        tiers:
+          type: object
+          additionalProperties: { type: string }
     DiscussionPost:
       type: object
       required: [id, problem_id, author_id, kind, title, body, created_at]

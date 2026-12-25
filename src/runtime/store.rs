@@ -74,6 +74,7 @@ pub use school::{MyClass, SchoolRosterError};
 mod homework;
 mod standings;
 mod teaching;
+mod teaching_workflow;
 mod virtual_contests;
 pub use contest::{
     AcmProblemStanding, ContestDefinition, ContestEligibility, ContestError, ContestFormat,
@@ -84,6 +85,11 @@ pub use homework::{Homework, HomeworkDefinition, HomeworkProblem, HomeworkQuesti
 pub use teaching::{
     AssignmentDefinition, AssignmentDetail, AssignmentGrade, AssignmentPage,
     AssignmentPublishError, AssignmentReport, AssignmentSubmissionSource, LearnerAssignmentReport,
+};
+pub use teaching_workflow::{
+    normalize_target_tiers, AssignmentExtensionRecord, AssignmentRevisionRecord,
+    AssignmentWorkflowSummary, CodeAnnotation, GradeAppealRecord, LearnerTierEntry,
+    TeachingWorkflowError,
 };
 pub use virtual_contests::{VirtualContestError, VirtualContestSession};
 
@@ -519,6 +525,7 @@ impl Store {
         transaction.batch_execute(include_str!("store/community.sql"))?;
         transaction.batch_execute(include_str!("store/announcements.sql"))?;
         transaction.batch_execute(include_str!("store/virtual_contests.sql"))?;
+        transaction.batch_execute(include_str!("store/teaching_workflow.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();

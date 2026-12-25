@@ -109,6 +109,7 @@ fn homework_publication_receipts_and_roster_snapshots() {
         deadline: i64::MAX,
         allow_late: false,
         problems: vec![problem("b"), problem("missing")],
+        target_tiers: None,
     };
     let draft = store
         .save_homework_draft(&owner, &class, "work", &definition)

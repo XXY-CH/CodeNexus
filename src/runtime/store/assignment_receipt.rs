@@ -5,18 +5,24 @@ use super::{language_id, practice, Principal, Result, StmtKey, Store};
 use crate::{ide::Language, identity::Role};
 
 const SUBMIT_ASSIGNMENT_SQL: &str = "WITH eligible AS (
-    SELECT class_id, assignment_id, problem_id, revision,
+    SELECT a.class_id, a.assignment_id, a.problem_id, a.revision,
            floor(extract(epoch FROM statement_timestamp()))::bigint AS received_at,
-           allow_late, deadline
-    FROM public.codenexus_v2_assignments
-    WHERE class_id = $1 AND assignment_id = $2 AND $3 = ANY(students)
+           a.allow_late,
+           GREATEST(a.deadline, COALESCE(ext.extended_deadline, a.deadline)) AS effective_deadline,
+           COALESCE(rev.status IN ('required', 'rejected'), false) AS revision_open
+    FROM public.codenexus_v2_assignments a
+    LEFT JOIN public.codenexus_v2_assignment_extensions ext
+      ON ext.class_id = a.class_id AND ext.assignment_id = a.assignment_id AND ext.learner_id = $3
+    LEFT JOIN public.codenexus_v2_assignment_revisions rev
+      ON rev.class_id = a.class_id AND rev.assignment_id = a.assignment_id AND rev.learner_id = $3
+    WHERE a.class_id = $1 AND a.assignment_id = $2 AND $3 = ANY(a.students)
  ), inserted AS (
     INSERT INTO public.codenexus_v2_submissions
         (class_id, assignment_id, learner_id, assignment_request_key, language,
          source, id, problem_id, revision, received_at)
     SELECT class_id, assignment_id, $3, $4, $5, $6, $7, problem_id, revision, received_at
     FROM eligible
-    WHERE (allow_late OR received_at <= deadline)
+    WHERE (allow_late OR revision_open OR received_at <= effective_deadline)
       AND public.codenexus_v2_language_enabled($5)
     ON CONFLICT (class_id, assignment_id, learner_id, assignment_request_key)
         WHERE assignment_request_key IS NOT NULL DO NOTHING
@@ -28,7 +34,7 @@ const SUBMIT_ASSIGNMENT_SQL: &str = "WITH eligible AS (
      INSERT INTO public.codenexus_v2_cpp_tasks (submission_id)
      SELECT id FROM inserted WHERE language <> 'python3'
  ) SELECT EXISTS (SELECT FROM inserted),
-          EXISTS (SELECT FROM eligible WHERE NOT allow_late AND received_at > deadline)";
+          EXISTS (SELECT FROM eligible WHERE NOT allow_late AND NOT revision_open AND received_at > effective_deadline)";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AssignmentReceipt {
@@ -77,6 +83,16 @@ impl Store {
         let stmt = self.prepare_cached(StmtKey::SubmitAssignment, SUBMIT_ASSIGNMENT_SQL)?;
         let inserted = self.client.query_one(&stmt, params)?;
         if inserted.get(0) {
+            // A2: If a teacher requested revision for this learner, automatically advance status to 'submitted'.
+            let _ = self.client.execute(
+                "UPDATE public.codenexus_v2_assignment_revisions
+                 SET status = 'submitted',
+                     revision_submission_id = $4,
+                     submitted_at = floor(extract(epoch FROM statement_timestamp()))::bigint
+                 WHERE class_id = $1 AND assignment_id = $2 AND learner_id = $3
+                   AND status IN ('required', 'rejected')",
+                &[&class_id, &assignment_id, &principal.id(), &id],
+            );
             return Ok(AssignmentReceipt::Queued(id));
         }
 

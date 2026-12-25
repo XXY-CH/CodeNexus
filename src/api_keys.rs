@@ -320,12 +320,12 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
         };
     }
 
-    // Classroom assignments & homework
+    // Classroom assignments, homework & Phase A teaching workflow (A1-A5)
     if path.starts_with("/v2/classes/") {
         if method == "GET" {
             return ApiRoutePolicy::Require(ApiScope::Read);
         }
-        if path.ends_with("/submissions") {
+        if path.ends_with("/submissions") || path.ends_with("/appeals") {
             return ApiRoutePolicy::Require(ApiScope::PracticeWrite);
         }
         return ApiRoutePolicy::Require(ApiScope::TeachingManage);
@@ -477,6 +477,40 @@ mod tests {
         assert_eq!(
             required_scope_for_route("GET", "/v2/submissions/sub-1/stream"),
             ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/classes/c1/assignments/a1/workflow"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route(
+                "POST",
+                "/v2/classes/c1/assignments/a1/submissions/s1/annotations"
+            ),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        );
+        assert_eq!(
+            required_scope_for_route(
+                "POST",
+                "/v2/classes/c1/assignments/a1/learners/u1/revision-request"
+            ),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        );
+        assert_eq!(
+            required_scope_for_route("PUT", "/v2/classes/c1/assignments/a1/learners/u1/extension"),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/classes/c1/assignments/a1/appeals"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/classes/c1/assignments/a1/appeals/1/resolve"),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        );
+        assert_eq!(
+            required_scope_for_route("PUT", "/v2/classes/c1/tiers"),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
         );
         assert_eq!(
             required_scope_for_route("GET", "/v2/ops/accounts"),

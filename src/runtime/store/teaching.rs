@@ -11,26 +11,26 @@ use crate::roster::{ClassLabel, RosterSnapshot};
 mod reporting;
 
 const MY_ASSIGNMENTS_STUDENT_SQL: &str =
-    "SELECT class_id, assignment_id, problem_id, revision, deadline
+    "SELECT class_id, assignment_id, problem_id, revision, deadline, target_tiers
  FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY(students)
    AND homework_id IS NULL
    AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
  ORDER BY assignment_id COLLATE \"C\" LIMIT $4";
 
 const MY_ASSIGNMENTS_TEACHER_SQL: &str =
-    "SELECT class_id, assignment_id, problem_id, revision, deadline
+    "SELECT class_id, assignment_id, problem_id, revision, deadline, target_tiers
  FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY(teachers)
    AND homework_id IS NULL
    AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
  ORDER BY assignment_id COLLATE \"C\" LIMIT $4";
 
 const ASSIGNMENT_DETAIL_STUDENT_SQL: &str =
-    "SELECT class_id, assignment_id, problem_id, revision, deadline
+    "SELECT class_id, assignment_id, problem_id, revision, deadline, target_tiers
  FROM public.codenexus_v2_assignments WHERE class_id = $1 AND assignment_id = $2
    AND $3 = ANY(students)";
 
 const ASSIGNMENT_DETAIL_TEACHER_SQL: &str =
-    "SELECT class_id, assignment_id, problem_id, revision, deadline
+    "SELECT class_id, assignment_id, problem_id, revision, deadline, target_tiers
  FROM public.codenexus_v2_assignments WHERE class_id = $1 AND assignment_id = $2
    AND $3 = ANY(teachers)";
 
@@ -106,6 +106,8 @@ pub struct AssignmentDetail {
     pub problem_id: String,
     pub revision: String,
     pub deadline: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_tiers: Option<Vec<String>>,
 }
 
 impl AssignmentDetail {
@@ -116,6 +118,7 @@ impl AssignmentDetail {
             problem_id: row.get(2),
             revision: row.get(3),
             deadline: row.get(4),
+            target_tiers: row.get(5),
         }
     }
 }
@@ -173,6 +176,18 @@ impl Store {
         class: ClassLabel,
         assignment: AssignmentDefinition<'_>,
     ) -> Result<String> {
+        self.publish_assignment_with_tiers(principal, snapshot, class, assignment, None)
+    }
+
+    /// Publish for a class with optional A5 tiered-instruction target tiers.
+    pub fn publish_assignment_with_tiers(
+        &mut self,
+        principal: &Principal,
+        snapshot: &RosterSnapshot,
+        class: ClassLabel,
+        assignment: AssignmentDefinition<'_>,
+        target_tiers: Option<&[String]>,
+    ) -> Result<String> {
         let members = snapshot.classes().get(&class);
         let Some(members) = members.filter(|members| {
             principal.role() == Role::Teacher && members.teachers.contains(principal.id())
@@ -191,9 +206,23 @@ impl Store {
         {
             return Err(AssignmentPublishError::Invalid.into());
         }
+        let normalized_tiers = super::teaching_workflow::normalize_target_tiers(target_tiers)
+            .map_err(|_| AssignmentPublishError::Invalid)?;
 
-        let students: Vec<&str> = members.students.iter().map(String::as_str).collect();
         let teachers: Vec<&str> = members.teachers.iter().map(String::as_str).collect();
+        let mut transaction = self
+            .client
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()?;
+        let all_students: Vec<String> = members.students.iter().cloned().collect();
+        let filtered_students = super::teaching_workflow::filter_students_by_tiers(
+            &mut transaction,
+            &class_id,
+            &all_students,
+            normalized_tiers.as_deref(),
+        )?;
+        let students: Vec<&str> = filtered_students.iter().map(String::as_str).collect();
         let params: &[&(dyn postgres::types::ToSql + Sync)] = &[
             &class_id,
             &assignment.assignment_id,
@@ -202,16 +231,12 @@ impl Store {
             &assignment.deadline,
             &students,
             &teachers,
+            &normalized_tiers,
         ];
-        let mut transaction = self
-            .client
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()?;
         let inserted = transaction.execute(
             "INSERT INTO public.codenexus_v2_assignments
-                 (class_id, assignment_id, problem_id, revision, deadline, students, teachers)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 (class_id, assignment_id, problem_id, revision, deadline, students, teachers, target_tiers)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (class_id, assignment_id) DO NOTHING",
             params,
         );
@@ -239,7 +264,8 @@ impl Store {
             let identical: bool = transaction
                 .query_one(
                     "SELECT problem_id = $3 AND revision = $4 AND deadline = $5
-                            AND students = $6 AND teachers = $7 AND homework_id IS NULL
+                            AND students = $6 AND teachers = $7
+                            AND target_tiers IS NOT DISTINCT FROM $8 AND homework_id IS NULL
                      FROM public.codenexus_v2_assignments
                      WHERE class_id = $1 AND assignment_id = $2",
                     params,
@@ -394,15 +420,18 @@ impl Store {
         let system_error = serde_json::to_value(RunResult::SystemError)?;
         let row = self.client.query_opt(
             "WITH target AS (
-                 SELECT class_id, assignment_id, deadline
-                 FROM public.codenexus_v2_assignments
-                 WHERE class_id = $1 AND assignment_id = $2 AND $3 = ANY(students)
+                 SELECT a.class_id, a.assignment_id,
+                        GREATEST(a.deadline, COALESCE(ext.extended_deadline, a.deadline)) AS effective_deadline
+                 FROM public.codenexus_v2_assignments a
+                 LEFT JOIN public.codenexus_v2_assignment_extensions ext
+                   ON ext.class_id = a.class_id AND ext.assignment_id = a.assignment_id AND ext.learner_id = $3
+                 WHERE a.class_id = $1 AND a.assignment_id = $2 AND $3 = ANY(a.students)
              ), attempts AS (
                  SELECT submission.id, submission.received_at, task.result,
                         CASE WHEN task.result IS NULL OR task.result = '\"system_error\"'::jsonb THEN NULL
                              WHEN task.result = '\"accepted\"'::jsonb THEN 10000
                              ELSE coalesce(task.partial_score, 0) END AS score_basis_points,
-                        submission.received_at <= target.deadline AS on_time
+                        submission.received_at <= target.effective_deadline AS on_time
                  FROM target
                  JOIN public.codenexus_v2_submissions AS submission
                    ON submission.class_id = target.class_id
@@ -426,16 +455,26 @@ impl Store {
                  FROM attempts
                  WHERE result IS NOT NULL AND result <> $4
                  ORDER BY on_time, score_basis_points DESC, received_at, id COLLATE \"C\"
+             ), appeal_override AS (
+                 SELECT override_score_bp
+                 FROM public.codenexus_v2_grade_appeals
+                 WHERE class_id = $1 AND assignment_id = $2 AND learner_id = $3
+                   AND status = 'approved' AND override_score_bp IS NOT NULL
+                 ORDER BY resolved_at DESC NULLS LAST, id DESC
+                 LIMIT 1
              )
              SELECT $3::text, activity.has_pending IS NOT NULL,
                     COALESCE(activity.has_pending, false),
                     COALESCE(activity.has_system_error, false),
-                    on_time.id, on_time.received_at, on_time.result, on_time.score_basis_points,
-                    late.id, late.received_at, late.result, late.score_basis_points
+                    on_time.id, on_time.received_at, on_time.result,
+                    CASE WHEN on_time.id IS NOT NULL THEN COALESCE(ao.override_score_bp, on_time.score_basis_points) ELSE NULL END,
+                    late.id, late.received_at, late.result,
+                    CASE WHEN late.id IS NOT NULL AND on_time.id IS NULL THEN COALESCE(ao.override_score_bp, late.score_basis_points) ELSE late.score_basis_points END
              FROM target
              LEFT JOIN activity ON true
              LEFT JOIN best AS on_time ON on_time.on_time
-             LEFT JOIN best AS late ON NOT late.on_time",
+             LEFT JOIN best AS late ON NOT late.on_time
+             LEFT JOIN appeal_override AS ao ON true",
             &[&class_id, &assignment_id, &principal.id(), &system_error],
         )?;
         row.as_ref().map(decode_learner_report).transpose()

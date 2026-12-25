@@ -128,6 +128,37 @@ impl Store {
         self.publish_assignment(actor, snapshot, label, assignment)
     }
 
+    pub fn publish_roster_assignment_with_tiers(
+        &mut self,
+        actor: &Principal,
+        scope: &RosterScope,
+        label: ClassLabel,
+        assignment: super::AssignmentDefinition<'_>,
+        target_tiers: Option<&[String]>,
+    ) -> Result<String> {
+        if actor.role() != crate::identity::Role::Teacher {
+            return Err("assignment publication requires a teacher".into());
+        }
+        let row = self
+            .client
+            .query_opt(
+                "SELECT classes FROM public.codenexus_v2_school_rosters
+                 WHERE school_id = $1 AND academic_year = $2 AND grade = $3",
+                &[
+                    &scope.school_id,
+                    &i64::from(scope.academic_year),
+                    &grade_number(scope.grade),
+                ],
+            )?
+            .ok_or("no published roster for this scope")?;
+        let mut rosters = SchoolRosters::default();
+        rosters
+            .initialize(scope.clone(), decode_classes(row.get(0))?)
+            .map_err(|error| format!("roster publication rejected: {error:?}"))?;
+        let snapshot = rosters.snapshot(scope).ok_or("missing published roster")?;
+        self.publish_assignment_with_tiers(actor, snapshot, label, assignment, target_tiers)
+    }
+
     /// Resolve an opaque class ID through the teacher's actual roster membership.
     pub fn publish_roster_assignment_in_class(
         &mut self,
@@ -135,9 +166,21 @@ impl Store {
         class_id: &str,
         assignment: super::AssignmentDefinition<'_>,
     ) -> Result<super::AssignmentDetail> {
+        self.publish_roster_assignment_in_class_with_tiers(actor, class_id, assignment, None)
+    }
+
+    pub fn publish_roster_assignment_in_class_with_tiers(
+        &mut self,
+        actor: &Principal,
+        class_id: &str,
+        assignment: super::AssignmentDefinition<'_>,
+        target_tiers: Option<&[String]>,
+    ) -> Result<super::AssignmentDetail> {
         if actor.role() != crate::identity::Role::Teacher {
             return Err(super::AssignmentPublishError::ClassNotFound.into());
         }
+        let normalized_tiers = super::teaching_workflow::normalize_target_tiers(target_tiers)
+            .map_err(|_| super::AssignmentPublishError::Invalid)?;
         let class = self
             .my_classes(actor, None)?
             .into_iter()
@@ -148,14 +191,20 @@ impl Store {
             academic_year: class.academic_year,
             grade: stored_grade(class.grade.into())?,
         };
-        let published_id =
-            self.publish_roster_assignment(actor, &scope, parse_label(&class.label)?, assignment)?;
+        let published_id = self.publish_roster_assignment_with_tiers(
+            actor,
+            &scope,
+            parse_label(&class.label)?,
+            assignment,
+            normalized_tiers.as_deref(),
+        )?;
         Ok(super::AssignmentDetail {
             class_id: published_id,
             assignment_id: assignment.assignment_id.into(),
             problem_id: assignment.problem_id.into(),
             revision: assignment.revision.into(),
             deadline: assignment.deadline,
+            target_tiers: normalized_tiers,
         })
     }
 

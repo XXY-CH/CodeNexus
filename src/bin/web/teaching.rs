@@ -287,6 +287,8 @@ struct PublishInput {
     problem_id: String,
     revision: String,
     deadline: i64,
+    #[serde(default)]
+    target_tiers: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -362,7 +364,12 @@ impl Action {
                     revision: &input.revision,
                     deadline: input.deadline,
                 };
-                match store.publish_roster_assignment_in_class(actor, &class, assignment) {
+                match store.publish_roster_assignment_in_class_with_tiers(
+                    actor,
+                    &class,
+                    assignment,
+                    input.target_tiers.as_deref(),
+                ) {
                     Ok(detail) => (StatusCode::CREATED, Json(detail)).into_response(),
                     Err(error) => {
                         let status = match error.downcast_ref::<AssignmentPublishError>() {
