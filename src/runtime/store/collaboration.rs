@@ -795,6 +795,7 @@ impl Store {
             return Err(CollaborationError::InvalidInput("invalid_group").into());
         }
         let mut tx = self.client.transaction()?;
+        super::lock_account_writes(&mut tx, actor.id())?;
         let owned_count: i64 = tx
             .query_one(
                 "SELECT count(*) FROM public.codenexus_v2_study_groups WHERE owner_id = $1",
@@ -845,7 +846,7 @@ impl Store {
         let row = tx.query_opt(
             "SELECT group_id, name, description, owner_id, invite_code, created_at
              FROM public.codenexus_v2_study_groups
-             WHERE upper(invite_code) = $1",
+             WHERE upper(invite_code) = $1 FOR UPDATE",
             &[&code],
         )?;
         let Some(g_row) = row else {
@@ -854,6 +855,16 @@ impl Store {
         let group_id: String = g_row.get(0);
         let owner_id: String = g_row.get(3);
         let group_name: String = g_row.get(1);
+        if tx
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_study_group_members
+             WHERE group_id = $1 AND account_id <> $2 OFFSET 199 LIMIT 1",
+                &[&group_id, &actor.id()],
+            )?
+            .is_some()
+        {
+            return Err(CollaborationError::Conflict("group_full").into());
+        }
         let inserted = tx.execute(
             "INSERT INTO public.codenexus_v2_study_group_members (group_id, account_id, role)
              VALUES ($1, $2, 'member')
@@ -922,7 +933,7 @@ impl Store {
             "SELECT id, group_id, title, problem_ids, created_by, created_at
              FROM public.codenexus_v2_study_group_lists
              WHERE group_id = $1
-             ORDER BY created_at DESC, id DESC",
+             ORDER BY created_at DESC, id DESC LIMIT 100",
             &[&group_id],
         )?;
         let mut all_list_problems: BTreeSet<String> = BTreeSet::new();
@@ -951,7 +962,7 @@ impl Store {
              FROM public.codenexus_v2_study_group_members m
              LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = m.account_id
              WHERE m.group_id = $1
-             ORDER BY m.joined_at ASC, m.account_id ASC",
+             ORDER BY m.joined_at ASC, m.account_id ASC LIMIT 200",
             &[&group_id],
         )?;
         let member_ids: Vec<String> = member_rows.iter().map(|r| r.get::<_, String>(0)).collect();
@@ -1049,6 +1060,10 @@ impl Store {
             }
         }
         let mut tx = self.client.transaction()?;
+        tx.query_opt(
+            "SELECT 1 FROM public.codenexus_v2_study_groups WHERE group_id = $1 FOR UPDATE",
+            &[&group_id],
+        )?;
         let is_member = tx
             .query_opt(
                 "SELECT 1 FROM public.codenexus_v2_study_group_members
@@ -1058,6 +1073,12 @@ impl Store {
             .is_some();
         if !is_member {
             return Err(CollaborationError::NotFound.into());
+        }
+        if tx.query_opt(
+            "SELECT 1 FROM public.codenexus_v2_study_group_lists WHERE group_id = $1 OFFSET 99 LIMIT 1",
+            &[&group_id],
+        )?.is_some() {
+            return Err(CollaborationError::Conflict("group_list_limit_exceeded").into());
         }
         let valid_rows = tx.query(
             "SELECT problem_id FROM public.codenexus_v2_visible_catalog
@@ -1116,6 +1137,10 @@ impl Store {
 
     pub fn leave_study_group(&mut self, actor: &Principal, group_id: &str) -> Result<bool> {
         let mut tx = self.client.transaction()?;
+        tx.query_opt(
+            "SELECT 1 FROM public.codenexus_v2_study_groups WHERE group_id = $1 FOR UPDATE",
+            &[&group_id],
+        )?;
         let role_row = tx.query_opt(
             "SELECT role FROM public.codenexus_v2_study_group_members
              WHERE group_id = $1 AND account_id = $2 FOR UPDATE",
@@ -1222,6 +1247,17 @@ impl Store {
         if !exists {
             return Err(CollaborationError::NotFound.into());
         }
+        super::lock_account_writes(&mut tx, actor.id())?;
+        if tx
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_user_follows
+             WHERE follower_id = $1 AND followee_id <> $2 OFFSET 199 LIMIT 1",
+                &[&actor.id(), &target],
+            )?
+            .is_some()
+        {
+            return Err(CollaborationError::Conflict("follow_limit_exceeded").into());
+        }
         let inserted = tx.execute(
             "INSERT INTO public.codenexus_v2_user_follows (follower_id, followee_id)
              VALUES ($1, $2)
@@ -1289,7 +1325,7 @@ impl Store {
                  SELECT followee_id FROM public.codenexus_v2_user_follows WHERE follower_id = $1
              ),
              events AS (
-                 SELECT 'public_ac'::text AS kind,
+                 (SELECT 'public_ac'::text AS kind,
                         s.learner_id AS actor_id,
                         COALESCE(NULLIF(rn.display_name, ''), s.learner_id) AS actor_name,
                         ('通过了公开题 ' || s.problem_id || ' · ' || c.title) AS title,
@@ -1304,10 +1340,11 @@ impl Store {
                  WHERE s.class_id IS NULL
                    AND s.contest_id IS NULL
                    AND t.result = '\"accepted\"'::jsonb
+                 ORDER BY created_at DESC, actor_id ASC LIMIT $2)
 
                  UNION ALL
 
-                 SELECT CASE WHEN d.kind = 'editorial' THEN 'editorial' ELSE 'discussion' END AS kind,
+                 (SELECT CASE WHEN d.kind = 'editorial' THEN 'editorial' ELSE 'discussion' END AS kind,
                         d.author_id AS actor_id,
                         COALESCE(NULLIF(rn.display_name, ''), d.author_id) AS actor_name,
                         (CASE WHEN d.kind = 'editorial' THEN '发布了题解：' ELSE '发表了讨论：' END || d.title) AS title,
@@ -1319,10 +1356,11 @@ impl Store {
                  JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = d.problem_id
                  LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = d.author_id
                  WHERE d.hidden_at IS NULL
+                 ORDER BY created_at DESC, actor_id ASC LIMIT $2)
 
                  UNION ALL
 
-                 SELECT 'contest_rating'::text AS kind,
+                 (SELECT 'contest_rating'::text AS kind,
                         h.account_id AS actor_id,
                         COALESCE(NULLIF(rn.display_name, ''), h.account_id) AS actor_name,
                         ('完成比赛 #' || h.rank::text || ' · ' || COALESCE(ct.title, h.contest_id)) AS title,
@@ -1333,6 +1371,7 @@ impl Store {
                  JOIN followed f ON f.followee_id = h.account_id
                  LEFT JOIN public.codenexus_v2_contests ct ON ct.contest_id = h.contest_id
                  LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = h.account_id
+                 ORDER BY created_at DESC, actor_id ASC LIMIT $2)
              )
              SELECT kind, actor_id, actor_name, title, detail, link_hash, created_at
              FROM events
@@ -1372,9 +1411,10 @@ impl Store {
         }
         let mut tx = self.client.transaction()?;
         let post = tx.query_opt(
-            "SELECT problem_id, author_id, title, body
-             FROM public.codenexus_v2_problem_discussions
-             WHERE id = $1 AND hidden_at IS NULL",
+            "SELECT d.problem_id, d.author_id, d.title, d.body
+             FROM public.codenexus_v2_problem_discussions d
+             JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = d.problem_id
+             WHERE d.id = $1 AND d.hidden_at IS NULL",
             &[&target_id],
         )?;
         let Some(p_row) = post else {

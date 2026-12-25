@@ -619,12 +619,15 @@ pub(super) fn assignment_grades_batch(
                     CASE WHEN task.result IS NULL OR task.result = '\"system_error\"'::jsonb THEN NULL
                          WHEN task.result = '\"accepted\"'::jsonb THEN 10000
                          ELSE coalesce(task.partial_score, 0) END AS score_basis_points,
-                    submission.received_at <= ta.deadline AS on_time
+                    submission.received_at <= GREATEST(ta.deadline, ext.extended_deadline) AS on_time
              FROM target_assignments AS ta
              JOIN public.codenexus_v2_submissions AS submission
                ON submission.class_id = $1
               AND submission.assignment_id = ta.assignment_id
               AND submission.learner_id = ANY($5::text[])
+             LEFT JOIN public.codenexus_v2_assignment_extensions ext
+               ON ext.class_id = $1 AND ext.assignment_id = ta.assignment_id
+              AND ext.learner_id = submission.learner_id
              JOIN LATERAL (
                  SELECT result, partial_score FROM public.codenexus_v2_tasks
                  WHERE submission.language = 'python3' AND submission_id = submission.id
@@ -644,12 +647,21 @@ pub(super) fn assignment_grades_batch(
              FROM attempts
              WHERE result IS NOT NULL AND result <> $4
              ORDER BY assignment_id, learner_id, on_time, score_basis_points DESC, received_at, id COLLATE \"C\"
+         ), appeal_overrides AS (
+             SELECT DISTINCT ON (assignment_id, learner_id)
+                    assignment_id, learner_id, override_score_bp
+             FROM public.codenexus_v2_grade_appeals
+             WHERE class_id = $1 AND assignment_id = ANY($2) AND learner_id = ANY($5)
+               AND status = 'approved' AND override_score_bp IS NOT NULL
+             ORDER BY assignment_id, learner_id, resolved_at DESC NULLS LAST, id DESC
          )
          SELECT student.id, activity.learner_id IS NOT NULL,
                 COALESCE(activity.has_pending, false),
                 COALESCE(activity.has_system_error, false),
-                on_time.id, on_time.received_at, on_time.result, on_time.score_basis_points,
-                late.id, late.received_at, late.result, late.score_basis_points
+                on_time.id, on_time.received_at, on_time.result,
+                CASE WHEN on_time.id IS NOT NULL THEN COALESCE(ao.override_score_bp, on_time.score_basis_points) END,
+                late.id, late.received_at, late.result,
+                CASE WHEN late.id IS NOT NULL AND on_time.id IS NULL THEN COALESCE(ao.override_score_bp, late.score_basis_points) ELSE late.score_basis_points END
          FROM target_assignments AS ta
          CROSS JOIN unnest($5::text[]) WITH ORDINALITY AS student(id, roster_order)
          LEFT JOIN activity
@@ -658,6 +670,8 @@ pub(super) fn assignment_grades_batch(
            ON on_time.assignment_id = ta.assignment_id AND on_time.learner_id = student.id AND on_time.on_time
          LEFT JOIN best AS late
            ON late.assignment_id = ta.assignment_id AND late.learner_id = student.id AND NOT late.on_time
+         LEFT JOIN appeal_overrides ao
+           ON ao.assignment_id = ta.assignment_id AND ao.learner_id = student.id
          ORDER BY ta.assignment_order, student.roster_order",
         &[&class_id, &assignment_ids, &deadlines, &system_error, &students],
     )?;

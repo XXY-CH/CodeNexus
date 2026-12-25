@@ -744,6 +744,7 @@ impl Store {
             return Err(PracticeExperienceError::InvalidInput("invalid_code_template").into());
         }
         let mut tx = self.client.transaction()?;
+        super::lock_account_writes(&mut tx, actor.id())?;
         let count: i64 = tx
             .query_one(
                 "SELECT count(*) FROM public.codenexus_v2_code_templates WHERE account_id = $1",
@@ -799,6 +800,7 @@ impl Store {
             return Err(PracticeExperienceError::InvalidInput("invalid_code_template").into());
         }
         let mut tx = self.client.transaction()?;
+        super::lock_account_writes(&mut tx, actor.id())?;
         let existing = tx.query_opt(
             "SELECT language FROM public.codenexus_v2_code_templates
              WHERE id = $1 AND account_id = $2 FOR UPDATE",

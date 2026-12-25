@@ -155,3 +155,18 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_contest_appeals (
 
 CREATE INDEX IF NOT EXISTS codenexus_v2_contest_appeals_contest
     ON public.codenexus_v2_contest_appeals (contest_id, created_at DESC, id DESC);
+
+-- Preserve prior rulings and leave legacy duplicate requests available for manual review.
+-- The submission row lock also serializes new requests on databases with duplicates.
+DO $$
+BEGIN
+    IF to_regclass('public.codenexus_v2_contest_appeals_open') IS NULL AND NOT EXISTS (
+        SELECT 1 FROM public.codenexus_v2_contest_appeals WHERE status = 'open'
+        GROUP BY contest_id, submission_id HAVING count(*) > 1
+    ) THEN
+        CREATE UNIQUE INDEX IF NOT EXISTS codenexus_v2_contest_appeals_open
+            ON public.codenexus_v2_contest_appeals (contest_id, submission_id) WHERE status = 'open';
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS codenexus_v2_hacks_by_actor
+    ON public.codenexus_v2_contest_hacks (contest_id, hacker_id, created_at DESC);

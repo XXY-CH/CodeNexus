@@ -146,6 +146,7 @@ pub struct HackableTarget {
 
 #[derive(Debug, Clone)]
 pub struct HackClaim {
+    lease_until: std::time::SystemTime,
     pub hack_id: i64,
     pub contest_id: String,
     pub problem_id: String,
@@ -197,6 +198,25 @@ fn valid_text(value: &str, max_chars: usize, allow_empty: bool) -> bool {
         return false;
     }
     allow_empty || !value.trim().is_empty()
+}
+
+fn check_results_visible(
+    organizer: bool,
+    format: &str,
+    unfrozen: bool,
+    freeze_at: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    if organizer || unfrozen {
+        return Ok(());
+    }
+    if format == "OI" {
+        return Err(ContestAdvancedError::Conflict("oi_results_hidden").into());
+    }
+    if freeze_at.is_some_and(|start| now >= start) {
+        return Err(ContestAdvancedError::Conflict("scoreboard_frozen").into());
+    }
+    Ok(())
 }
 
 fn now_epoch(client: &mut impl GenericClient) -> Result<i64> {
@@ -316,8 +336,11 @@ impl Store {
             "SELECT organizer_id, starts_at, team_size_max,
                     floor(extract(epoch FROM statement_timestamp()))::bigint AS now_ts
              FROM public.codenexus_v2_contests
-             WHERE contest_id = $1",
-            &[&contest_id],
+             WHERE contest_id = $1 AND (
+                 spectator_scoreboard OR ($3 AND organizer_id = $2)
+                 OR ($4 AND public.codenexus_v2_contest_eligible(contest_id, eligibility_policy IS NULL, $2))
+             )",
+            &[&contest_id, &viewer.id(), &(viewer.role() == Role::Teacher), &(viewer.role() == Role::Student)],
         )?
         else {
             return Err(ContestAdvancedError::NotFound.into());
@@ -362,7 +385,7 @@ impl Store {
                     floor(extract(epoch FROM statement_timestamp()))::bigint AS now_ts
              FROM public.codenexus_v2_contests
              WHERE contest_id = $1
-             FOR SHARE",
+             FOR NO KEY UPDATE",
             &[&contest_id, &actor.id()],
         )?
         else {
@@ -423,12 +446,15 @@ impl Store {
                 &now_ts,
             ],
         )?;
-        tx.execute(
+        if tx.execute(
             "INSERT INTO public.codenexus_v2_contest_team_members
                  (contest_id, team_id, learner_id, joined_at)
-             VALUES ($1, $2, $3, $4)",
+             VALUES ($1, $2, $3, $4) ON CONFLICT (contest_id, learner_id) DO NOTHING",
             &[&contest_id, &team_id, &actor.id(), &now_ts],
-        )?;
+        )? == 0
+        {
+            return Err(ContestAdvancedError::Conflict("already_in_team").into());
+        }
         let (teams, _) = load_teams_tx(&mut tx, actor, contest_id, false)?;
         tx.commit()?;
         teams
@@ -533,12 +559,15 @@ impl Store {
              VALUES ($1, $2) ON CONFLICT DO NOTHING",
             &[&contest_id, &actor.id()],
         )?;
-        tx.execute(
+        if tx.execute(
             "INSERT INTO public.codenexus_v2_contest_team_members
                  (contest_id, team_id, learner_id, joined_at)
-             VALUES ($1, $2, $3, $4)",
+             VALUES ($1, $2, $3, $4) ON CONFLICT (contest_id, learner_id) DO NOTHING",
             &[&contest_id, &team_id, &actor.id(), &now_ts],
-        )?;
+        )? == 0
+        {
+            return Err(ContestAdvancedError::Conflict("already_in_team").into());
+        }
         if captain_id != actor.id() {
             let _ = push_notification_tx(
                 &mut tx,
@@ -805,7 +834,7 @@ impl Store {
                     EXISTS (
                         SELECT 1 FROM public.codenexus_v2_active_contest_registrations
                         WHERE contest_id = $1 AND learner_id = $2
-                    ) AS registered
+                    ) AS registered, format, unfrozen, freeze_at
              FROM public.codenexus_v2_contests
              WHERE contest_id = $1",
             &[&contest_id, &viewer.id()],
@@ -822,6 +851,7 @@ impl Store {
         if !is_organizer && !registered && !spectator {
             return Err(ContestAdvancedError::NotFound.into());
         }
+        check_results_visible(is_organizer, crow.get(5), crow.get(6), crow.get(7), now_ts)?;
         let ended = now_ts >= ends_at;
 
         let rows = self.client.query(
@@ -884,7 +914,7 @@ impl Store {
                     EXISTS (
                         SELECT 1 FROM public.codenexus_v2_active_contest_registrations
                         WHERE contest_id = $1 AND learner_id = $2
-                    ) AS registered
+                    ) AS registered, freeze_at
              FROM public.codenexus_v2_contests
              WHERE contest_id = $1",
             &[&contest_id, &viewer.id()],
@@ -910,9 +940,7 @@ impl Store {
         if now_ts < starts_at {
             return Err(ContestAdvancedError::Conflict("contest_not_started").into());
         }
-        if format == "OI" && !unfrozen && !is_organizer {
-            return Err(ContestAdvancedError::Conflict("oi_results_hidden").into());
-        }
+        check_results_visible(is_organizer, &format, unfrozen, crow.get(8), now_ts)?;
 
         // Determine viewer's team (if any) so they don't target their own team's code.
         let my_team: Option<String> = self
@@ -1021,7 +1049,7 @@ impl Store {
                     EXISTS (
                         SELECT 1 FROM public.codenexus_v2_active_contest_registrations
                         WHERE contest_id = $1 AND learner_id = $2
-                    ) AS registered
+                    ) AS registered, freeze_at
              FROM public.codenexus_v2_contests
              WHERE contest_id = $1",
             &[&contest_id, &actor.id()],
@@ -1048,9 +1076,7 @@ impl Store {
         if now_ts < starts_at {
             return Err(ContestAdvancedError::Conflict("contest_not_started").into());
         }
-        if format == "OI" && !unfrozen && !is_organizer {
-            return Err(ContestAdvancedError::Conflict("oi_results_hidden").into());
-        }
+        check_results_visible(is_organizer, &format, unfrozen, crow.get(8), now_ts)?;
 
         let Some(srow) = tx.query_opt(
             "SELECT s.problem_id, COALESCE(s.judge_revision, s.revision) AS revision,
@@ -1118,6 +1144,21 @@ impl Store {
             return Err(ContestAdvancedError::InvalidInput("no_reference_solution").into());
         }
 
+        super::lock_account_writes(&mut tx, actor.id())?;
+        let recent = tx.query_one(
+            "SELECT count(*) FILTER (WHERE created_at > $3 - 60::bigint),
+                    bool_or(status IN ('queued', 'running') AND target_submission_id = $4 AND hack_input = $5)
+             FROM public.codenexus_v2_contest_hacks
+             WHERE contest_id = $1 AND hacker_id = $2
+               AND (created_at > $3 - 60::bigint OR status IN ('queued', 'running'))",
+            &[&contest_id, &actor.id(), &now_ts, &target_submission_id, &hack_input.as_bytes()],
+        )?;
+        if recent.get::<_, Option<bool>>(1) == Some(true) {
+            return Err(ContestAdvancedError::Conflict("hack_already_pending").into());
+        }
+        if recent.get::<_, i64>(0) >= 10 {
+            return Err(ContestAdvancedError::Conflict("hack_rate_limited").into());
+        }
         let row = tx.query_one(
             "INSERT INTO public.codenexus_v2_contest_hacks
                  (contest_id, problem_id, revision, hacker_id, target_submission_id,
@@ -1176,7 +1217,7 @@ impl Store {
              FROM next_hack
              WHERE h.id = next_hack.id
              RETURNING h.id, h.contest_id, h.problem_id, h.revision, h.hacker_id,
-                       h.target_submission_id, h.target_learner_id, h.hack_input",
+                       h.target_submission_id, h.target_learner_id, h.hack_input, h.lease_until",
             &[&lease_secs],
         )?
         else {
@@ -1216,6 +1257,7 @@ impl Store {
         };
         tx.commit()?;
         Ok(Some(HackClaim {
+            lease_until: row.get(8),
             hack_id,
             contest_id,
             problem_id,
@@ -1244,6 +1286,16 @@ impl Store {
     ) -> Result<()> {
         let mut tx = self.client.transaction()?;
         let now_ts = now_epoch(&mut tx)?;
+        if tx
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_contest_hacks
+             WHERE id = $1 AND status = 'running' AND lease_until = $2 FOR UPDATE",
+                &[&claim.hack_id, &claim.lease_until],
+            )?
+            .is_none()
+        {
+            return Ok(());
+        }
         let verdict_str = verdict
             .map(serde_json::to_value)
             .transpose()?
@@ -1252,6 +1304,11 @@ impl Store {
 
         if status == "succeeded" {
             if let Some(expected) = expected_output {
+                tx.query_one(
+                    "SELECT 1 FROM public.codenexus_v2_contest_problems
+                     WHERE contest_id = $1 AND problem_id = $2 AND revision = $3 FOR NO KEY UPDATE",
+                    &[&claim.contest_id, &claim.problem_id, &claim.revision],
+                )?;
                 let next_idx: i32 = tx
                     .query_one(
                         "SELECT COALESCE(MAX(case_index) + 1, 0)
@@ -1426,7 +1483,8 @@ impl Store {
                     EXISTS (
                         SELECT 1 FROM public.codenexus_v2_active_contest_registrations
                         WHERE contest_id = $1 AND learner_id = $2
-                    ) AS registered
+                    ) AS registered, format, unfrozen, freeze_at,
+                    floor(extract(epoch FROM statement_timestamp()))::bigint, ends_at
              FROM public.codenexus_v2_contests WHERE contest_id = $1",
             &[&contest_id, &viewer.id()],
         )?
@@ -1440,6 +1498,11 @@ impl Store {
             return Err(ContestAdvancedError::Forbidden.into());
         }
 
+        let now_ts: i64 = crow.get(5);
+        if !is_organizer && now_ts < crow.get::<_, i64>(6) {
+            return Ok(Vec::new());
+        }
+        check_results_visible(is_organizer, crow.get(2), crow.get(3), crow.get(4), now_ts)?;
         let my_team: Option<String> = if is_organizer {
             None
         } else {
@@ -1460,7 +1523,7 @@ impl Store {
              FROM public.codenexus_v2_contest_appeals a
              JOIN public.codenexus_v2_submissions s ON s.id = a.submission_id
              LEFT JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
-             WHERE a.contest_id = $1
+             WHERE a.contest_id = $1 AND s.contest_id = a.contest_id AND s.contest_official
                AND ($2 OR a.appellant_id = $3 OR ($4::text IS NOT NULL AND s.team_id = $4))
              ORDER BY (a.status = 'open') DESC, a.created_at DESC, a.id DESC
              LIMIT 200",
@@ -1517,8 +1580,9 @@ impl Store {
         let mut tx = self.client.transaction()?;
         let Some(crow) = tx.query_opt(
             "SELECT organizer_id, ends_at,
-                    floor(extract(epoch FROM statement_timestamp()))::bigint AS now_ts
-             FROM public.codenexus_v2_contests WHERE contest_id = $1",
+                    floor(extract(epoch FROM statement_timestamp()))::bigint AS now_ts,
+                    format, unfrozen, freeze_at
+             FROM public.codenexus_v2_contests WHERE contest_id = $1 FOR SHARE",
             &[&contest_id],
         )?
         else {
@@ -1531,6 +1595,7 @@ impl Store {
             return Err(ContestAdvancedError::Conflict("contest_not_ended").into());
         }
 
+        check_results_visible(false, crow.get(3), crow.get(4), crow.get(5), now_ts)?;
         let my_team: Option<String> = tx
             .query_opt(
                 "SELECT team_id FROM public.codenexus_v2_contest_team_members
@@ -1542,30 +1607,26 @@ impl Store {
             "SELECT s.problem_id, s.revision, s.language, s.source, t.result, t.score_basis_points::integer
              FROM public.codenexus_v2_submissions s
              LEFT JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
-             WHERE s.id = $1 AND s.contest_id = $2
-               AND (s.learner_id = $3 OR ($4::text IS NOT NULL AND s.team_id = $4))",
+             WHERE s.id = $1 AND s.contest_id = $2 AND s.contest_official
+               AND (s.learner_id = $3 OR ($4::text IS NOT NULL AND s.team_id = $4)) FOR NO KEY UPDATE OF s",
             &[&submission_id, &contest_id, &actor.id(), &my_team],
         )?
         else {
             return Err(ContestAdvancedError::NotFound.into());
         };
 
-        let existing_open = tx.query_opt(
-            "SELECT 1 FROM public.codenexus_v2_contest_appeals
-             WHERE contest_id = $1 AND submission_id = $2 AND status = 'open'",
-            &[&contest_id, &submission_id],
-        )?;
-        if existing_open.is_some() {
-            return Err(ContestAdvancedError::Conflict("appeal_already_open").into());
-        }
-
-        let row = tx.query_one(
+        let row = tx.query_opt(
             "INSERT INTO public.codenexus_v2_contest_appeals
                  (contest_id, submission_id, appellant_id, reason, status, created_at)
-             VALUES ($1, $2, $3, $4, 'open', $5)
+             SELECT $1, $2, $3, $4, 'open', $5
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM public.codenexus_v2_contest_appeals
+                 WHERE contest_id = $1 AND submission_id = $2 AND status = 'open'
+             ) ON CONFLICT DO NOTHING
              RETURNING id",
             &[&contest_id, &submission_id, &actor.id(), &reason, &now_ts],
         )?;
+        let row = row.ok_or(ContestAdvancedError::Conflict("appeal_already_open"))?;
         let appeal_id: i64 = row.get(0);
         let _ = push_notification_tx(
             &mut tx,

@@ -49,3 +49,18 @@ CREATE TABLE IF NOT EXISTS public.codenexus_v2_code_templates (
 
 CREATE INDEX IF NOT EXISTS codenexus_v2_code_templates_account_idx
     ON public.codenexus_v2_code_templates (account_id, language, is_default DESC, updated_at DESC);
+
+-- Keep the most recently updated default when upgrading an existing database.
+DO $$
+BEGIN
+    IF to_regclass('public.codenexus_v2_template_default') IS NULL THEN
+        WITH ranked AS (
+            SELECT id, row_number() OVER (PARTITION BY account_id, language ORDER BY updated_at DESC, id DESC) AS position
+            FROM public.codenexus_v2_code_templates WHERE is_default
+        )
+        UPDATE public.codenexus_v2_code_templates t SET is_default = false
+        FROM ranked r WHERE t.id = r.id AND r.position > 1;
+        CREATE UNIQUE INDEX IF NOT EXISTS codenexus_v2_template_default
+            ON public.codenexus_v2_code_templates (account_id, language) WHERE is_default;
+    END IF;
+END $$;

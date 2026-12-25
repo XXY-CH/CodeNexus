@@ -185,6 +185,9 @@ def main():
             )
             assert full_err["error"] == "team_full", full_err
 
+            duplicate_name = api("POST", f"/v2/contests/{team_cid}/teams", 409, actor=CHARLIE,
+                                 payload={"name": " aLPHa "})
+            assert duplicate_name["error"] == "team_name_taken", duplicate_name
             # Charlie creates and leaves a temporary team before start
             api("POST", f"/v2/contests/{team_cid}/teams", 201, actor=CHARLIE, payload={"name": "TempSolo"})
             api("POST", f"/v2/contests/{team_cid}/teams/leave", 204, actor=CHARLIE)
@@ -309,6 +312,10 @@ def main():
 
             # Wait for OI contest end, then organizer publishes OI results via /unfreeze
             wait_until_epoch(oi_ends)
+            api("GET", f"/v2/contests/{oi_cid}/appeals", 409, actor=ALICE)
+            masked = api("POST", f"/v2/contests/{oi_cid}/appeals", 409, actor=ALICE,
+                         payload={"submission_id": sub_oi_wa, "reason": "Before reveal"})
+            assert masked["error"] == "oi_results_hidden", masked
             api("POST", f"/v2/contests/{oi_cid}/unfreeze", 204, actor=ORGANIZER)
 
             # Now verdicts, judge details, and OI final-submission scoreboard are revealed!
@@ -404,6 +411,9 @@ def main():
                 actor=BOB,
                 payload={"target_submission_id": sub_alice_buggy, "hack_input": "2\n"},
             )
+            duplicate = api("POST", f"/v2/contests/{hack_cid}/hacks", 409, actor=BOB,
+                            payload={"target_submission_id": sub_alice_buggy, "hack_input": "2\n"})
+            assert duplicate["error"] == "hack_already_pending", duplicate
             # 2) Invalid input hack (reference crashes on non-int)
             h_inv = api(
                 "POST",
@@ -518,6 +528,22 @@ def main():
             drain_worker(database_url)
             assert api("GET", f"/v2/submissions/{sub_oi_wa}/status", 200, actor=ALICE)["state"] == "finished"
 
+            # Exercise private and frozen views with the existing contest fixtures.
+            sql("""
+                UPDATE public.codenexus_v2_contests
+                SET spectator_scoreboard = false, eligibility_policy = '{"kind":"restricted"}'
+                WHERE contest_id = 'phase-d-team-acm';
+            """)
+            api("GET", f"/v2/contests/{team_cid}/teams", 404, actor=CHARLIE)
+            api("GET", f"/v2/contests/{team_cid}/teams", 200, actor=ORGANIZER)
+            sql(f"UPDATE public.codenexus_v2_contests SET freeze_at = starts_at WHERE contest_id = '{hack_cid}'")
+            hacks_path = f"/v2/contests/{hack_cid}/hacks"
+            for path in (hacks_path, f"{hacks_path}/targets?problem_id=P-HACK"):
+                frozen = api("GET", path, 409, actor=BOB)
+                assert frozen["error"] == "scoreboard_frozen", frozen
+                api("GET", path, 200, actor=ORGANIZER)
+            api("POST", hacks_path, 409, actor=BOB,
+                payload={"target_submission_id": sub_alice_buggy, "hack_input": "4"})
             print("PHASE_D_E2E_OK")
 
 

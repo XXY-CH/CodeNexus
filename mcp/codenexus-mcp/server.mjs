@@ -501,7 +501,7 @@ const TOOLS = [
         spectator_scoreboard: { type: "boolean" },
         team_size_max: { type: "integer", minimum: 1, maximum: 5, description: "Max members per team (1 = individual, 2-5 = team contest)." },
         allow_hacks: { type: "boolean", description: "Enable participant hacking and post-contest system test rejudge." },
-        eligibility: { type: "object", description: "e.g. { kind: 'open' } or { kind: 'invited', learners: [...] }" },
+        eligibility: { type: "object", description: "e.g. { kind: 'open' } or { kind: 'restricted', invited_students: [...] }" },
         problems: {
           type: "array",
           items: {
@@ -591,6 +591,7 @@ const TOOLS = [
         assignment_id: { type: "string" },
         problem_id: { type: "string" },
         revision: { type: "string" },
+        target_tiers: { type: "array", items: { type: "string", enum: ["foundation", "standard", "advanced"] } },
         deadline: { type: "integer", description: "Unix epoch seconds" },
       },
       additionalProperties: false,

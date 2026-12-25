@@ -240,14 +240,6 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
     if matches!(path, "/v2/ai/hint" | "/v2/teacher/ai/problem-draft") && method == "POST" {
         return ApiRoutePolicy::Require(ApiScope::AiInvoke);
     }
-    if path.starts_with("/v2/classes/") && path.ends_with("/analysis") {
-        return if method == "POST" {
-            ApiRoutePolicy::Require(ApiScope::AiInvoke)
-        } else {
-            ApiRoutePolicy::Require(ApiScope::Read)
-        };
-    }
-
     // High-privilege ops routes: account mutation (role/disable/password reset) is SessionOnly
     // so a leaked ops API key cannot hijack or escalate user accounts.
     if path.starts_with("/v2/ops/accounts/") {
@@ -299,6 +291,7 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
             return ApiRoutePolicy::Require(ApiScope::Read);
         }
         if path == "/v2/contests"
+            || path.ends_with("/confirm")
             || path.ends_with("/unfreeze")
             || path.ends_with("/rejudge")
             || path.ends_with("/review-kit")
@@ -308,7 +301,6 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
             return ApiRoutePolicy::Require(ApiScope::ContestsManage);
         }
         if path.ends_with("/register")
-            || path.ends_with("/confirm")
             || path.ends_with("/submissions")
             || path.ends_with("/clarifications")
             || path.ends_with("/virtual/start")
@@ -333,14 +325,26 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
     }
 
     // Classroom assignments, homework & Phase A teaching workflow (A1-A5)
-    if path.starts_with("/v2/classes/") {
-        if method == "GET" {
-            return ApiRoutePolicy::Require(ApiScope::Read);
-        }
-        if path.ends_with("/submissions") || path.ends_with("/appeals") {
-            return ApiRoutePolicy::Require(ApiScope::PracticeWrite);
-        }
-        return ApiRoutePolicy::Require(ApiScope::TeachingManage);
+    if let Some(class_path) = path.strip_prefix("/v2/classes/") {
+        let mut segments = class_path.split('/');
+        let route = (
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+        );
+        return match (method, route) {
+            ("GET", _) => ApiRoutePolicy::Require(ApiScope::Read),
+            ("POST", (Some(_), Some("assignments"), Some(_), Some("analysis"), None)) => {
+                ApiRoutePolicy::Require(ApiScope::AiInvoke)
+            }
+            (
+                "POST",
+                (Some(_), Some("assignments"), Some(_), Some("submissions" | "appeals"), None),
+            ) => ApiRoutePolicy::Require(ApiScope::PracticeWrite),
+            _ => ApiRoutePolicy::Require(ApiScope::TeachingManage),
+        };
     }
 
     // Phase C moderation & scoped announcements (C2, C5)
@@ -426,6 +430,31 @@ mod tests {
 
     #[test]
     fn route_policy_enforces_least_privilege_and_blocks_key_escalation() {
+        for id in ["submissions", "appeals", "analysis"] {
+            assert_eq!(
+                required_scope_for_route("PUT", &format!("/v2/classes/c/homework/{id}")),
+                ApiRoutePolicy::Require(ApiScope::TeachingManage)
+            );
+        }
+        for (path, scope) in [
+            (
+                "/v2/contests/c/invitations/student/confirm",
+                ApiScope::ContestsManage,
+            ),
+            (
+                "/v2/classes/c/assignments/a/submissions",
+                ApiScope::PracticeWrite,
+            ),
+            (
+                "/v2/classes/c/assignments/a/appeals",
+                ApiScope::PracticeWrite,
+            ),
+        ] {
+            assert_eq!(
+                required_scope_for_route("POST", path),
+                ApiRoutePolicy::Require(scope)
+            );
+        }
         assert_eq!(
             required_scope_for_route("GET", "/v2/me/api-keys"),
             ApiRoutePolicy::Require(ApiScope::Read)

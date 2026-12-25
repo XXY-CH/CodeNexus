@@ -1404,10 +1404,11 @@ paths:
                   hacks: { type: array, items: { $ref: '#/components/schemas/ContestHackRecord' } }
         '401': { $ref: '#/components/responses/GatewayUnauthorized' }
         '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
         '503': { $ref: '#/components/responses/GatewayUnavailable' }
     post:
       operationId: submitContestHack
-      description: Queues a hack counterexample against an accepted submission for sandbox verification (D4).
+      description: Queues a counterexample for verification. Each participant may submit 10 per contest per minute. Identical pending inputs for the same participant and target return 409.
       security: *requiredAuth
       parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
       requestBody:
@@ -1481,10 +1482,11 @@ paths:
         '401': { $ref: '#/components/responses/GatewayUnauthorized' }
         '403': { $ref: '#/components/responses/GatewayForbidden' }
         '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
         '503': { $ref: '#/components/responses/GatewayUnavailable' }
     post:
       operationId: createContestAppeal
-      description: Files a post-contest grade appeal for an own/team submission (D5).
+      description: Files an appeal for an official own/team submission after contest end and result publication (D5).
       security: *requiredAuth
       parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
       requestBody:
@@ -1853,6 +1855,9 @@ paths:
                             title: { type: string, minLength: 1, maxLength: 256 }
                             deadline: { type: integer, format: int64, description: Deadline in Unix seconds. }
                             allow_late: { type: boolean }
+                            target_tiers: &targetTiers
+                              type: [array, 'null']
+                              items: { type: string, enum: [foundation, standard, advanced] }
                             problems:
                               type: array
                               maxItems: 100
@@ -3958,7 +3963,7 @@ paths:
   /v2/classes/{class_id}/assignments/{assignment_id}/appeals:
     get:
       operationId: listGradeAppeals
-      summary: List grade appeals for an assignment (teacher sees all; student sees own)
+      summary: List assignment appeals (teacher sees up to 1000 with open first, student sees up to 20 of their own)
       security:
         - BrowserSession: []
         - Bearer: []
@@ -5137,6 +5142,7 @@ components:
         problem_id: { type: string }
         revision: { type: string }
         deadline: { type: integer, format: int64, minimum: 0, maximum: 253402300799, description: Unix epoch seconds. }
+        target_tiers: *targetTiers
     AssignmentDetail:
       allOf:
         - $ref: '#/components/schemas/AssignmentInput'
@@ -5425,7 +5431,7 @@ components:
         submission_id: { type: string }
         problem_id: { type: string }
         revision: { type: string }
-        state: { type: string, enum: [queued, running, finished] }
+        state: { type: string, enum: [queued, running, finished, submitted] }
         result: { $ref: '#/components/schemas/NullableResult' }
         score_basis_points: { $ref: '#/components/schemas/NullableScore' }
     JudgeDetails:

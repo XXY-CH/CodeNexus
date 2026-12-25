@@ -353,6 +353,16 @@ def main():
             closed_rep = api("GET", f"{closed_base}/report", actor=TEACHER)
             adv_rep_row = next(r for r in closed_rep["learners"] if r["learner_id"] == STU_ADV)
             assert adv_rep_row["on_time"]["score_basis_points"] == 10000
+            homework = f"{cls_base}/homework/hw-closed"
+            assert api("GET", f"{homework}/grade", actor=STU_ADV)["questions"][0] == adv_closed_grade
+            appeal = api("POST", f"{closed_base}/appeals", 201, actor=STU_ADV,
+                         payload={"reason": "Review homework score"})
+            api("POST", f"{closed_base}/appeals/{appeal['id']}/resolve", actor=TEACHER,
+                payload={"approved": True, "override_score_bp": 8750, "teacher_reply": "Reviewed"})
+            updated = api("GET", f"{homework}/grade", actor=STU_ADV)["questions"][0]
+            assert updated["on_time"]["score_basis_points"] == 8750 and updated["late"] is None
+            report = api("GET", f"{homework}/report", actor=TEACHER)["questions"][0]
+            assert updated in report["learners"], report
             # Delete extension and confirm removed from workflow
             api("DELETE", f"{closed_base}/learners/{STU_ADV}/extension", 204, actor=TEACHER)
             wf_after_del = api("GET", f"{closed_base}/workflow", actor=TEACHER)
@@ -369,6 +379,8 @@ def main():
                 payload={"teacher_note": "Fix edge case and resubmit"},
             )
             assert rev_req["status"] == "required"
+            api("POST", f"{closed_base}/learners/{STU_FND}/revision-review", 404,
+                actor=TEACHER, payload={"approved": True, "teacher_note": "Premature"})
             # Revision open unlocks resubmission even when allow_late=false and deadline passed
             rev_sub_1 = api(
                 "POST",

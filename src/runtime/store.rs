@@ -239,6 +239,15 @@ fn limits_from_row(row: &postgres::Row) -> Result<ExecutionLimits> {
     )
 }
 
+// Serialize per-account quota checks and replacements before reading dependent rows.
+fn lock_account_writes(tx: &mut postgres::Transaction<'_>, account_id: &str) -> Result<()> {
+    tx.query_one(
+        "SELECT id FROM public.codenexus_v2_accounts WHERE id = $1 FOR NO KEY UPDATE",
+        &[&account_id],
+    )?;
+    Ok(())
+}
+
 fn language_id(language: Language) -> &'static str {
     language.as_str()
 }

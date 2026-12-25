@@ -16,6 +16,7 @@ Verifies:
       and unsolved attempted tags (including weak cap on unsolved tags).
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from http.cookies import SimpleCookie
 import json
 from time import sleep
@@ -214,6 +215,16 @@ def main():
             by_id = {t["id"]: t for t in cpp_tpls}
             assert by_id[t1["id"]]["is_default"] is False
             assert by_id[t2["id"]]["is_default"] is True
+            def create_default(index):
+                return api("POST", "/v2/me/templates", 201, actor=ALICE, payload={
+                    "language": "python3", "name": f"Template {index}", "source": "pass", "is_default": True,
+                })
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                created = list(pool.map(create_default, range(4)))
+            templates = api("GET", "/v2/me/templates?language=python3", actor=ALICE)["templates"]
+            assert {t["id"] for t in templates} == {t["id"] for t in created}
+            assert sum(t["is_default"] for t in templates) == 1
             # Owner isolation on list / update / delete
             assert api("GET", "/v2/me/templates", 200, actor=BOB)["templates"] == []
             api("PUT", f"/v2/me/templates/{t1['id']}", 404, actor=BOB, payload={"name": "Hijack", "source": "x", "is_default": False})

@@ -21,7 +21,7 @@ const COMPILATION_DIAGNOSTIC_SQL: &str = "SELECT d.message, d.truncated
  LEFT JOIN public.codenexus_v2_contests c ON c.contest_id=s.contest_id
  WHERE s.id=$1 AND s.learner_id=$2 AND t.result='\"compilation_error\"'::jsonb
    AND (NOT $3 OR s.contest_id IS NULL OR (extract(epoch from statement_timestamp()) >= c.ends_at
-        AND (c.freeze_at IS NULL OR c.unfrozen)))";
+        AND ((c.freeze_at IS NULL AND c.format <> 'OI') OR c.unfrozen)))";
 
 pub struct SampleRequest<'a> {
     pub problem_id: &'a str,

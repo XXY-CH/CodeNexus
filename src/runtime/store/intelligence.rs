@@ -554,15 +554,16 @@ fn build_cluster_diagnosis(
     }
 }
 
+fn rate_bp(count: usize, total: usize, empty: u16) -> u16 {
+    (count as u128 * 10_000)
+        .checked_div(total as u128)
+        .map_or(empty, |rate| rate.min(10_000) as u16)
+}
+
 /// Pure-CPU deterministic error clustering (run inside `spawn_blocking`).
 pub fn compute_error_clusters(set: &ErrorClusterSnapshotSet) -> ErrorClusterReport {
     let failing_student_count = set.failing_students.len();
-    let pass_rate_bp = if set.submitted_count > 0 {
-        u16::try_from(((set.accepted_count * 10_000) / set.submitted_count).min(10_000))
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let pass_rate_bp = rate_bp(set.accepted_count, set.submitted_count, 0);
     let summary = ErrorClusterSummary {
         enrolled_count: set.enrolled_count,
         submitted_count: set.submitted_count,
@@ -1769,14 +1770,7 @@ impl Store {
 
         let solved_with_attempts_count = solved_problems.len();
         let first_try_solved_count = solved_problems.values().filter(|(_, _, ft)| *ft).count();
-        let first_try_ac_rate_bp = if solved_with_attempts_count > 0 {
-            u16::try_from(
-                ((first_try_solved_count * 10_000) / solved_with_attempts_count).min(10_000),
-            )
-            .unwrap_or(0)
-        } else {
-            0
-        };
+        let first_try_ac_rate_bp = rate_bp(first_try_solved_count, solved_with_attempts_count, 0);
 
         // Wrong book stats (private study state: only exposed under full_visibility)
         let (wrong_book_active, wrong_book_mastered) = if full_visibility {
@@ -1893,12 +1887,7 @@ impl Store {
                 }
                 score_sum += i64::from(best_bp.unwrap_or(0).clamp(0, 10_000));
             }
-            let on_time_rate_bp = if total_assignments > 0 {
-                u16::try_from(((on_time_assignments * 10_000) / total_assignments).min(10_000))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+            let on_time_rate_bp = rate_bp(on_time_assignments, total_assignments, 0);
             let avg_score_bp = if submitted_assignments > 0 {
                 u16::try_from((score_sum / submitted_assignments as i64).clamp(0, 10_000))
                     .unwrap_or(0)
@@ -1917,12 +1906,7 @@ impl Store {
             )?;
             let revisions_requested = usize::try_from(rev_row.get::<_, i64>(0)).unwrap_or(0);
             let revisions_approved = usize::try_from(rev_row.get::<_, i64>(1)).unwrap_or(0);
-            let revision_closure_rate_bp = if revisions_requested > 0 {
-                u16::try_from(((revisions_approved * 10_000) / revisions_requested).min(10_000))
-                    .unwrap_or(0)
-            } else {
-                10_000
-            };
+            let revision_closure_rate_bp = rate_bp(revisions_approved, revisions_requested, 10_000);
             let annotations_received: i64 = self
                 .client
                 .query_one(

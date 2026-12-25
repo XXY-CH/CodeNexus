@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::time::timeout;
 
-use super::{browser, WebState};
+use super::{api_errors::ErrorCode, browser, WebState};
 
 const MAX_BODY_BYTES: usize = 8 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,6 +86,7 @@ async fn create_key(
     if token.starts_with(API_KEY_PREFIX) {
         return Ok((
             StatusCode::FORBIDDEN,
+            axum::Extension(ErrorCode("forbidden")),
             Json(json!({
                 "error": "forbidden",
                 "message": "API 密钥不允许创建其他密钥，请使用登录会话操作",
@@ -122,6 +123,7 @@ async fn create_key(
                         };
                         return Ok((
                             status,
+                            axum::Extension(ErrorCode("invalid_api_key_request")),
                             Json(json!({
                                 "error": "invalid_api_key_request",
                                 "message": api_err.to_string(),
@@ -153,6 +155,7 @@ async fn revoke_key(
     if token.starts_with(API_KEY_PREFIX) {
         return Ok((
             StatusCode::FORBIDDEN,
+            axum::Extension(ErrorCode("forbidden")),
             Json(json!({
                 "error": "forbidden",
                 "message": "API 密钥不允许吊销密钥，请使用登录会话操作",

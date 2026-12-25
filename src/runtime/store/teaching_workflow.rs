@@ -285,7 +285,7 @@ impl Store {
             "SELECT id, class_id, assignment_id, submission_id, line_number, author_id, body, created_at, updated_at
              FROM public.codenexus_v2_code_annotations
              WHERE class_id = $1 AND assignment_id = $2 AND submission_id = $3
-             ORDER BY line_number ASC, id ASC",
+             ORDER BY line_number ASC, id ASC LIMIT 200",
             &[&class_id, &assignment_id, &submission_id],
         )?;
         Ok(Some(rows.iter().map(decode_annotation).collect()))
@@ -319,13 +319,19 @@ impl Store {
                ON s.class_id = a.class_id
               AND s.assignment_id = a.assignment_id
               AND s.id = $3
-             WHERE a.class_id = $1 AND a.assignment_id = $2 AND $4 = ANY(a.teachers)",
+             WHERE a.class_id = $1 AND a.assignment_id = $2 AND $4 = ANY(a.teachers) FOR NO KEY UPDATE OF s",
             &[&class_id, &assignment_id, &submission_id, &teacher.id()],
         )?;
         let Some(owner_row) = owner_row else {
             return Err(TeachingWorkflowError::NotFound.into());
         };
         let learner_id: String = owner_row.get(0);
+        if tx.query_opt(
+            "SELECT 1 FROM public.codenexus_v2_code_annotations WHERE submission_id = $1 OFFSET 199 LIMIT 1",
+            &[&submission_id],
+        )?.is_some() {
+            return Err(TeachingWorkflowError::InvalidInput("annotation_limit_exceeded").into());
+        }
         let trimmed = body.trim();
         let row = tx.query_one(
             "INSERT INTO public.codenexus_v2_code_annotations
@@ -464,7 +470,7 @@ impl Store {
                  reviewed_by = $4,
                  reviewed_at = floor(extract(epoch FROM statement_timestamp()))::bigint
              FROM public.codenexus_v2_assignments a
-             WHERE r.class_id = $1 AND r.assignment_id = $2 AND r.learner_id = $3
+             WHERE r.class_id = $1 AND r.assignment_id = $2 AND r.learner_id = $3 AND r.status = 'submitted'
                AND a.class_id = r.class_id AND a.assignment_id = r.assignment_id
                AND $4 = ANY(a.teachers)
              RETURNING r.class_id, r.assignment_id, r.learner_id, r.status, r.teacher_note,
@@ -623,7 +629,7 @@ impl Store {
                         override_score_bp, teacher_reply, handled_by, created_at, resolved_at
                  FROM public.codenexus_v2_grade_appeals
                  WHERE class_id = $1 AND assignment_id = $2
-                 ORDER BY (status = 'open') DESC, created_at DESC, id DESC",
+                 ORDER BY (status = 'open') DESC, created_at DESC, id DESC LIMIT 1000",
                 &[&class_id, &assignment_id],
             )?
         } else {
@@ -632,7 +638,7 @@ impl Store {
                         override_score_bp, teacher_reply, handled_by, created_at, resolved_at
                  FROM public.codenexus_v2_grade_appeals
                  WHERE class_id = $1 AND assignment_id = $2 AND learner_id = $3
-                 ORDER BY created_at DESC, id DESC",
+                 ORDER BY created_at DESC, id DESC LIMIT 20",
                 &[&class_id, &assignment_id, &actor.id()],
             )?
         };
@@ -679,6 +685,17 @@ impl Store {
             if !owned {
                 return Err(TeachingWorkflowError::NotFound.into());
             }
+        }
+        super::lock_account_writes(&mut tx, learner.id())?;
+        if tx
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_grade_appeals
+             WHERE class_id = $1 AND assignment_id = $2 AND learner_id = $3 OFFSET 19 LIMIT 1",
+                &[&class_id, &assignment_id, &learner.id()],
+            )?
+            .is_some()
+        {
+            return Err(TeachingWorkflowError::InvalidInput("appeal_limit_exceeded").into());
         }
         let reason_trimmed = reason.trim();
         let row = tx.query_one(

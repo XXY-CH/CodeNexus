@@ -606,11 +606,17 @@ impl Action {
                         &input.body,
                         &input.severity,
                     )
-                    .map(|ann| (StatusCode::CREATED, Json(ann))),
+                    .map(|ann| {
+                        if ann.scope_kind == "site" {
+                            super::community::invalidate_announcements_cache();
+                        }
+                        (StatusCode::CREATED, Json(ann))
+                    }),
             ),
             Self::ScopedAnnouncementsDelete { id } => {
                 map_collab_result(store.deactivate_scoped_announcement(actor, id).map(|ok| {
                     if ok {
+                        super::community::invalidate_announcements_cache();
                         StatusCode::NO_CONTENT
                     } else {
                         StatusCode::NOT_FOUND
