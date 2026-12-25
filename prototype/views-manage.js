@@ -2170,6 +2170,77 @@ export function renderClassroomView(state, ctx) {
 
     ${renderApiBanner(state.live.classroomError)}
 
+    ${(() => {
+      const gradeScope = cls ? `${cls.school_id}:${cls.academic_year}:${cls.grade}` : "";
+      const scopedAnns = (state.live.scopedAnnouncements || []).filter(
+        (a) =>
+          (a.scope_kind === "class" && a.scope_id === cls.class_id) ||
+          (a.scope_kind === "grade" && a.scope_id === gradeScope)
+      );
+      if (scopedAnns.length === 0 && !viewer.isTeacher) return "";
+      return `
+      <div class="scoped-ann-stack" aria-label="班级 / 年级公告">
+        ${scopedAnns
+          .map(
+            (a) => `
+          <div class="drawer-workflow-card">
+            <div class="drawer-workflow-card__inner">
+              <div class="drawer-workflow-card__head">
+                <div class="learner-cell-meta">
+                  <span class="wf-badge ${a.scope_kind === "grade" ? "wf-badge--appeal" : "wf-badge--ext"}">${a.scope_kind === "grade" ? "年级公告" : "班级公告"}</span>
+                  <strong>${escapeHtml(a.title)}</strong>
+                </div>
+                <div class="learner-cell-meta">
+                  <span class="cell-code page-head__sub">${escapeHtml(a.created_by)} · ${escapeHtml(API.formatUnixTime(a.created_at, { includeYear: false }))}</span>
+                  ${viewer.isTeacher ? `<button class="btn btn--quiet btn--sm" type="button" data-deactivate-scoped-ann="${a.id}">下线公告</button>` : ""}
+                </div>
+              </div>
+              <p class="page-head__sub" style="margin: 0; white-space: pre-wrap;">${escapeHtml(a.body)}</p>
+            </div>
+          </div>
+        `
+          )
+          .join("")}
+        ${
+          viewer.isTeacher
+            ? `
+          <details class="drawer-workflow-card" ${state.scopedAnnOpen ? "open" : ""}>
+            <summary class="drawer-workflow-card__inner" style="cursor: pointer; list-style: none;">
+              <div class="drawer-workflow-card__head">
+                <strong>发布班级 / 年级公告</strong>
+                <span class="page-head__sub">自动推送通知至学生消息中心</span>
+              </div>
+            </summary>
+            <div class="drawer-workflow-card__inner" style="margin-top: 6px;">
+              ${renderApiBanner(state.scopedAnnForm?.error)}
+              ${state.scopedAnnForm?.notice ? renderApiBanner(state.scopedAnnForm.notice, "ok") : ""}
+              <form id="form-scoped-announcement" class="wf-inline-form" data-class-id="${escapeHtml(cls.class_id)}" data-grade-scope="${escapeHtml(gradeScope)}" novalidate>
+                <div class="wf-inline-row">
+                  <select class="field-select" name="scope_kind" aria-label="公告范围">
+                    <option value="class">当前班级公告</option>
+                    <option value="grade">当前年级公告</option>
+                  </select>
+                  <select class="field-select" name="severity" aria-label="公告级别">
+                    <option value="info">通知</option>
+                    <option value="warning">提醒</option>
+                    <option value="maintenance">重要</option>
+                  </select>
+                  <input class="field-input" type="text" name="title" placeholder="公告标题" required>
+                </div>
+                <textarea class="field-input" name="body" rows="2" placeholder="输入公告正文…" required></textarea>
+                <div class="wf-inline-row" style="justify-content: flex-end;">
+                  <button class="btn btn--primary btn--sm" type="submit" ${state.scopedAnnForm?.busy ? "disabled" : ""}>发布公告</button>
+                </div>
+              </form>
+            </div>
+          </details>
+        `
+            : ""
+        }
+      </div>
+      `;
+    })()}
+
     <div class="scope-bar" role="region" aria-label="班级与作业选择">
       <div class="scope-field">
         <label for="scope-class">学年与班级</label>

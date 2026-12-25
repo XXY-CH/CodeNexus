@@ -1220,6 +1220,164 @@ const TOOLS = [
     handler: async () => (await ojRequest("GET", "/v2/me/mastery")).data,
   },
   {
+    name: "oj_notifications_and_messages",
+    description: "Inspect or mark read unified notifications, or list/send direct messages (C1).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list_notifications", "mark_all_read", "list_messages", "send_message"], default: "list_notifications" },
+        unread_only: { type: "boolean" },
+        peer: { type: "string" },
+        recipient_id: { type: "string" },
+        body: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list_notifications";
+      if (action === "list_notifications") {
+        const q = args.unread_only ? "?unread_only=true" : "";
+        return (await ojRequest("GET", `/v2/me/notifications${q}`)).data;
+      }
+      if (action === "mark_all_read") {
+        return (await ojRequest("POST", "/v2/me/notifications/read", { body: { all: true } })).data;
+      }
+      if (action === "list_messages") {
+        const q = args.peer ? `?peer=${enc(args.peer)}` : "";
+        return (await ojRequest("GET", `/v2/me/messages${q}`)).data;
+      }
+      return (await ojRequest("POST", "/v2/me/messages", { body: { recipient_id: args.recipient_id, body: args.body } })).data;
+    },
+  },
+  {
+    name: "oj_scoped_announcements",
+    description: "List, publish, or deactivate class/grade announcements (C2).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "create", "delete"], default: "list" },
+        scope_kind: { type: "string", enum: ["class", "grade", "site"] },
+        scope_id: { type: "string" },
+        title: { type: "string" },
+        body: { type: "string" },
+        severity: { type: "string", enum: ["info", "warning", "maintenance"] },
+        announcement_id: { type: "integer", minimum: 1 },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list";
+      if (action === "list") return (await ojRequest("GET", "/v2/scoped-announcements")).data;
+      if (action === "delete") {
+        if (!args.announcement_id) throw new Error("announcement_id is required");
+        await ojRequest("DELETE", `/v2/scoped-announcements/${enc(args.announcement_id)}`);
+        return { deleted: true };
+      }
+      return (
+        await ojRequest("POST", "/v2/scoped-announcements", {
+          body: {
+            scope_kind: args.scope_kind,
+            scope_id: args.scope_id || "",
+            title: args.title,
+            body: args.body,
+            severity: args.severity || "info",
+          },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_study_groups",
+    description: "List, create, join, inspect, or add shared problem lists to study groups (C3).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "create", "join", "detail", "create_list"], default: "list" },
+        group_id: { type: "string" },
+        name: { type: "string" },
+        description: { type: "string" },
+        invite_code: { type: "string" },
+        title: { type: "string" },
+        problem_ids: { type: "array", items: { type: "string" } },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list";
+      if (action === "list") return (await ojRequest("GET", "/v2/groups")).data;
+      if (action === "create") {
+        return (await ojRequest("POST", "/v2/groups", { body: { name: args.name, description: args.description || "" } })).data;
+      }
+      if (action === "join") {
+        return (await ojRequest("POST", "/v2/groups/join", { body: { invite_code: args.invite_code } })).data;
+      }
+      if (!args.group_id) throw new Error("group_id is required");
+      if (action === "detail") return (await ojRequest("GET", `/v2/groups/${enc(args.group_id)}`)).data;
+      return (
+        await ojRequest("POST", `/v2/groups/${enc(args.group_id)}/lists`, {
+          body: { title: args.title, problem_ids: args.problem_ids || [] },
+        })
+      ).data;
+    },
+  },
+  {
+    name: "oj_follows_and_feed",
+    description: "Follow/unfollow users, list followed accounts, or read the public following activity feed (C4).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["feed", "list_following", "follow", "unfollow"], default: "feed" },
+        account_id: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "feed";
+      if (action === "feed") return (await ojRequest("GET", "/v2/me/feed")).data;
+      if (action === "list_following") return (await ojRequest("GET", "/v2/me/following")).data;
+      if (!args.account_id) throw new Error("account_id is required");
+      const method = action === "follow" ? "PUT" : "DELETE";
+      return (await ojRequest(method, `/v2/me/following/${enc(args.account_id)}`)).data;
+    },
+  },
+  {
+    name: "oj_content_moderation",
+    description: "Submit a discussion report or list/resolve moderation reports (teacher/operator) (C5).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["report", "list_reports", "resolve"], default: "list_reports" },
+        target_id: { type: "integer", minimum: 1 },
+        reason: { type: "string" },
+        status: { type: "string", enum: ["open", "all", "hidden", "dismissed"] },
+        report_id: { type: "integer", minimum: 1 },
+        decision: { type: "string", enum: ["hide", "dismiss"] },
+        note: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const action = args.action || "list_reports";
+      if (action === "report") {
+        return (
+          await ojRequest("POST", "/v2/reports", {
+            body: { target_kind: "discussion", target_id: args.target_id, reason: args.reason },
+          })
+        ).data;
+      }
+      if (action === "list_reports") {
+        const q = args.status ? `?status=${enc(args.status)}` : "";
+        return (await ojRequest("GET", `/v2/moderation/reports${q}`)).data;
+      }
+      if (!args.report_id) throw new Error("report_id is required");
+      return (
+        await ojRequest("POST", `/v2/moderation/reports/${enc(args.report_id)}/resolve`, {
+          body: { action: args.decision, note: args.note || "" },
+        })
+      ).data;
+    },
+  },
+  {
     name: "oj_ops_status",
     description: "Inspect live judge queue depths, enabled languages, and system error telemetry (requires ops:manage).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },

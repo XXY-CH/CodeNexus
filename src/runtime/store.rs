@@ -24,6 +24,13 @@ mod clarifications;
 pub use clarifications::{ClarificationError, ContestClarification};
 mod collections;
 pub use collections::{PersonalList, PersonalListsPage, ProblemShelf};
+mod collaboration;
+pub use collaboration::{
+    CollaborationError, ContentReportRecord, DirectMessage, DirectMessagesResponse, FollowStatus,
+    FollowedUserEntry, FollowingFeedItem, MessagePeerSummary, NotificationItem,
+    NotificationsResponse, ScopedAnnouncement, StudyGroupDetail, StudyGroupList, StudyGroupMember,
+    StudyGroupSummary,
+};
 mod community;
 pub use community::{
     ActivityDay, CommunityError, DiscussionPost, PublicUserProfile, RecentPublicSubmission,
@@ -532,6 +539,7 @@ impl Store {
         transaction.batch_execute(include_str!("store/virtual_contests.sql"))?;
         transaction.batch_execute(include_str!("store/teaching_workflow.sql"))?;
         transaction.batch_execute(include_str!("store/practice_experience.sql"))?;
+        transaction.batch_execute(include_str!("store/collaboration.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();

@@ -35,7 +35,7 @@ CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root
 - **ACM / IOI 竞赛、虚拟参赛与独立 Elo 排名**：锁定赛题版本、无重绘 1 秒实时倒计时、居中对齐的 `A / B / C` 逐题矩阵榜单（含一血 `★` 高亮）、防公式注入 CSV 榜单导出、已结束比赛的个人虚拟参赛模式（独立倒计时与模拟名次，严格隔离正式榜与 Elo）、封榜冻结与组织者赛后解榜、赛中公告与答疑、按赛事隔离的「我的提交」、赛中自动隐藏逐点详情/提示/讨论，并仅对已结束且解榜的正式比赛独立结算 Elo Rating。
 - **班级教学、校级名册与学生两两查重**：按学年与年级管理校级名册（高一数字班初始化、高一→高二 A/B 分班重组、高二→高三升年级指派教师）；支持单题与多题作业草稿/发布、按服务端接收时间区分按时与补交、个别学生延期、作业订正与复核闭环、逐行教师代码批注、不可篡改的成绩申诉与改分审计、按班分层教学（基础/标准/提高）、CSV 成绩导出、侧滑源码核对抽屉、标签通过统计，以及基于 Tree-sitter AST 的课堂作业与赛题学生代码两两查重与并排源码对比。
 - **教师出题、多格式导题与站点运维**：多版本题目草稿与公开发布/定时公开/私有权限控制，支持标准文本比对、Python Checker 与交互题 Interactor；纯前端导入 Hydro/UOJ `.zip`、FPS `.xml`、CodeNexus `.json`、Markdown 及 `.in/.out/.ans` 批量配对；Tree-sitter 参考解 AST 结构查重；支持用户自助改密（自动吊销其他设备会话）、站级运维账号管理（启停、教师/学生角色切换、重设密码）、全站公告横幅管理、实时队列健康条、提交诊断（含逐点耗时/内存）与单条/按范围批量重判。
-- **社区、受限 API 密钥与可选辅助**：脱敏全站公开评测记录（严格过滤源码、作业与赛中提交）、题目讨论与 AC 门槛题解；遵循最小权限原则的 `cn_ak_...` 受限 API 密钥与调用审计日志、官方 MCP Server（`mcp/codenexus-mcp`），以及默认克制、可按需开启的辅助能力（赛中禁用的 L1–L3 思路提示、默认折叠的辅助起草、班级教学参考）。
+- **社区协作、受限 API 密钥与可选辅助**：统一消息中心与防骚扰站内私信、班级与年级范围公告（自动推送通知）、邀请码学习小组（共享题单与小组打卡排行）、用户关注与仅聚合公开信号的动态流、讨论举报与教师/运维内容审核队列、脱敏全站公开评测记录（严格过滤源码、作业与赛中提交）、题目讨论与 AC 门槛题解；遵循最小权限原则的 `cn_ak_...` 受限 API 密钥与调用审计日志、官方 MCP Server（`mcp/codenexus-mcp`），以及默认克制、可按需开启的辅助能力（赛中禁用的 L1–L3 思路提示、默认折叠的辅助起草、班级教学参考）。
 - **高并发缓存与环境兼容**：热点读接口（`/v2/problems/{id}`、`/v2/judge/languages`、`/v2/submissions/recent`）内置并发有界 `RwLock` TTL 缓存，赛事榜单采用 `StandingsCache`，查分轮询由 `PollDispatcher` 合批，静态 `.js`/`.css` 启用 `Cache-Control`；前端兼容 Chrome 109+ 及非 HTTPS 校园局域网。
 
 ---
@@ -156,6 +156,7 @@ python3 scripts/verify_web_phase4.py
 python3 scripts/verify_k1_k6.py
 python3 scripts/verify_phase_a.py
 python3 scripts/verify_phase_b.py
+python3 scripts/verify_phase_c.py
 python3 scripts/verify_core.py
 ```
 

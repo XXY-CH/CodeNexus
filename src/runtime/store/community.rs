@@ -200,7 +200,7 @@ impl Store {
                     d.author_role, d.kind, d.title, d.body, d.created_at
              FROM public.codenexus_v2_problem_discussions d
              LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = d.author_id
-             WHERE d.problem_id = $1
+             WHERE d.problem_id = $1 AND d.hidden_at IS NULL
              ORDER BY (d.kind = 'editorial') DESC, d.id DESC
              LIMIT $2",
             &[&canonical, &clamped],

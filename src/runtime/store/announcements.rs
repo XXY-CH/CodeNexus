@@ -47,7 +47,7 @@ impl Store {
         let rows = self.client.query(
             "SELECT id, title, body, severity, active, created_by, created_at
              FROM public.codenexus_v2_announcements
-             WHERE active = true
+             WHERE active = true AND scope_kind = 'site'
              ORDER BY created_at DESC, id DESC
              LIMIT 10",
             &[],
@@ -64,6 +64,7 @@ impl Store {
         let rows = tx.query(
             "SELECT id, title, body, severity, active, created_by, created_at
              FROM public.codenexus_v2_announcements
+             WHERE scope_kind = 'site'
              ORDER BY active DESC, created_at DESC, id DESC
              LIMIT 50",
             &[],

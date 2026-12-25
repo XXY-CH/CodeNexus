@@ -156,6 +156,19 @@ export function mapApiErrorMessage(status, code = null, retryAfter = null) {
     invalid_draft_scope: "草稿作用域标识无效",
     invalid_code_template: "模板名称或代码内容无效（最长 32 KiB）",
     template_limit_exceeded: "个人代码模板数量已达上限（最多 50 个）",
+    invalid_direct_message: "私信对象无效（不能给自己发私信）或正文超过 2000 字",
+    invalid_grade_scope: "年级公告范围格式无效，须为 学校ID:学年:年级",
+    invalid_group: "小组名称或简介格式无效",
+    group_limit_exceeded: "个人创建的学习小组数量已达上限（最多 20 个）",
+    invalid_invite_code: "小组邀请码格式无效",
+    invalid_group_list: "共享题单标题或题号列表无效",
+    invalid_group_list_problems: "共享题单中包含不存在或未公开的题号",
+    owner_cannot_leave_nonempty_group: "小组尚有其他成员，组长无法直接退出",
+    cannot_follow_target: "无法关注自己或目标账号无效",
+    invalid_report: "请填写有效的举报理由",
+    report_already_open: "你已举报过该条内容，请等待审核处理",
+    invalid_moderation_action: "审核动作或备注无效",
+    report_already_resolved: "该举报已处理完毕，不可重复操作",
   };
   if (code && codeMessages[code]) {
     return codeMessages[code];
@@ -1467,6 +1480,165 @@ export function deleteCodeTemplate(id, opts = {}) {
 
 export function getKnowledgeMastery(opts = {}) {
   return api("/v2/me/mastery", { signal: opts.signal });
+}
+
+// ============================================================================
+// Phase C: Notifications & DMs (C1), Scoped Announcements (C2), Study Groups (C3),
+// User Follows & Feed (C4), Discussion Moderation Reports (C5)
+// ============================================================================
+
+export function listNotifications(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/me/notifications", {
+      unread_only: params.unread_only ? "true" : undefined,
+      limit: params.limit,
+    }),
+    { signal: opts.signal },
+  );
+}
+
+export function markNotificationsRead(payload, opts = {}) {
+  return api("/v2/me/notifications/read", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function listDirectMessages(params = {}, opts = {}) {
+  return api(
+    withQuery("/v2/me/messages", { peer: params.peer, limit: params.limit }),
+    { signal: opts.signal },
+  );
+}
+
+export function sendDirectMessage(recipientId, body, opts = {}) {
+  return api("/v2/me/messages", {
+    method: "POST",
+    json: { recipient_id: recipientId, body },
+    signal: opts.signal,
+  });
+}
+
+export function markDirectMessagesRead(peerId, opts = {}) {
+  return api(`/v2/me/messages/${seg(peerId)}/read`, {
+    method: "POST",
+    signal: opts.signal,
+  });
+}
+
+export function listScopedAnnouncements(includeSite = false, opts = {}) {
+  return api(
+    withQuery("/v2/scoped-announcements", { include_site: includeSite ? "true" : undefined }),
+    { signal: opts.signal },
+  );
+}
+
+export function createScopedAnnouncement(payload, opts = {}) {
+  return api("/v2/scoped-announcements", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function deactivateScopedAnnouncement(id, opts = {}) {
+  return api(`/v2/scoped-announcements/${seg(id)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+export function listStudyGroups(opts = {}) {
+  return api("/v2/groups", { signal: opts.signal });
+}
+
+export function createStudyGroup(payload, opts = {}) {
+  return api("/v2/groups", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function joinStudyGroup(inviteCode, opts = {}) {
+  return api("/v2/groups/join", {
+    method: "POST",
+    json: { invite_code: inviteCode },
+    signal: opts.signal,
+  });
+}
+
+export function getStudyGroupDetail(groupId, opts = {}) {
+  return api(`/v2/groups/${seg(groupId)}`, { signal: opts.signal });
+}
+
+export function createStudyGroupList(groupId, payload, opts = {}) {
+  return api(`/v2/groups/${seg(groupId)}/lists`, {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function deleteStudyGroupList(groupId, listId, opts = {}) {
+  return api(`/v2/groups/${seg(groupId)}/lists/${seg(listId)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+export function leaveStudyGroup(groupId, opts = {}) {
+  return api(`/v2/groups/${seg(groupId)}/members/me`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+export function getFollowStatus(accountId, opts = {}) {
+  return api(`/v2/users/${seg(accountId)}/follow-status`, { signal: opts.signal });
+}
+
+export function listFollowing(opts = {}) {
+  return api("/v2/me/following", { signal: opts.signal });
+}
+
+export function followUser(accountId, opts = {}) {
+  return api(`/v2/me/following/${seg(accountId)}`, {
+    method: "PUT",
+    signal: opts.signal,
+  });
+}
+
+export function unfollowUser(accountId, opts = {}) {
+  return api(`/v2/me/following/${seg(accountId)}`, {
+    method: "DELETE",
+    signal: opts.signal,
+  });
+}
+
+export function getFollowingFeed(limit = 40, opts = {}) {
+  return api(withQuery("/v2/me/feed", { limit }), { signal: opts.signal });
+}
+
+export function createContentReport(payload, opts = {}) {
+  return api("/v2/reports", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function listModerationReports(status = "open", opts = {}) {
+  return api(withQuery("/v2/moderation/reports", { status }), { signal: opts.signal });
+}
+
+export function resolveModerationReport(id, payload, opts = {}) {
+  return api(`/v2/moderation/reports/${seg(id)}/resolve`, {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
 }
 
 // ============================================================================

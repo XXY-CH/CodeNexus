@@ -37,6 +37,8 @@ mod api_keys;
 mod authoring;
 #[path = "web/browser.rs"]
 mod browser;
+#[path = "web/collaboration.rs"]
+mod collaboration;
 #[path = "web/community.rs"]
 mod community;
 #[path = "web/contests.rs"]
@@ -585,6 +587,7 @@ async fn main() -> Result<()> {
         .merge(api_keys::router())
         .merge(ai::router())
         .merge(community::router())
+        .merge(collaboration::router())
         .merge(homework::router())
         .merge(problem_similarity::router())
         .merge(authoring::router())

@@ -312,21 +312,20 @@ impl Store {
             return Err(TeachingWorkflowError::InvalidInput("invalid_annotation").into());
         }
         let mut tx = self.client.transaction()?;
-        let ok = tx
-            .query_opt(
-                "SELECT 1
-                 FROM public.codenexus_v2_assignments a
-                 JOIN public.codenexus_v2_submissions s
-                   ON s.class_id = a.class_id
-                  AND s.assignment_id = a.assignment_id
-                  AND s.id = $3
-                 WHERE a.class_id = $1 AND a.assignment_id = $2 AND $4 = ANY(a.teachers)",
-                &[&class_id, &assignment_id, &submission_id, &teacher.id()],
-            )?
-            .is_some();
-        if !ok {
+        let owner_row = tx.query_opt(
+            "SELECT s.learner_id
+             FROM public.codenexus_v2_assignments a
+             JOIN public.codenexus_v2_submissions s
+               ON s.class_id = a.class_id
+              AND s.assignment_id = a.assignment_id
+              AND s.id = $3
+             WHERE a.class_id = $1 AND a.assignment_id = $2 AND $4 = ANY(a.teachers)",
+            &[&class_id, &assignment_id, &submission_id, &teacher.id()],
+        )?;
+        let Some(owner_row) = owner_row else {
             return Err(TeachingWorkflowError::NotFound.into());
-        }
+        };
+        let learner_id: String = owner_row.get(0);
         let trimmed = body.trim();
         let row = tx.query_one(
             "INSERT INTO public.codenexus_v2_code_annotations
@@ -334,6 +333,15 @@ impl Store {
              VALUES ($1, $2, $3, $4, $5, $6)
              RETURNING id, class_id, assignment_id, submission_id, line_number, author_id, body, created_at, updated_at",
             &[&class_id, &assignment_id, &submission_id, &line_number, &teacher.id(), &trimmed],
+        )?;
+        let notif_title = format!("教师在第 {line_number} 行添加了代码批注");
+        super::collaboration::push_notification_tx(
+            &mut tx,
+            &learner_id,
+            "code_annotation",
+            &notif_title,
+            trimmed,
+            "#view=classroom",
         )?;
         tx.commit()?;
         Ok(decode_annotation(&row))
@@ -415,6 +423,14 @@ impl Store {
                        reviewed_by, reviewed_at",
             &[&class_id, &assignment_id, &learner_id, &note, &teacher.id()],
         )?;
+        super::collaboration::push_notification_tx(
+            &mut tx,
+            learner_id,
+            "revision_request",
+            "收到作业订正要求",
+            note,
+            "#view=classroom",
+        )?;
         tx.commit()?;
         Ok(decode_revision(&row))
     }
@@ -466,6 +482,19 @@ impl Store {
         let Some(row) = row else {
             return Err(TeachingWorkflowError::NotFound.into());
         };
+        let rev_title = if approved {
+            "作业订正已通过复核"
+        } else {
+            "作业订正被退回，请重新订正"
+        };
+        super::collaboration::push_notification_tx(
+            &mut tx,
+            learner_id,
+            "revision_review",
+            rev_title,
+            note,
+            "#view=classroom",
+        )?;
         tx.commit()?;
         Ok(decode_revision(&row))
     }
@@ -526,6 +555,14 @@ impl Store {
                 &reason_trimmed,
                 &teacher.id(),
             ],
+        )?;
+        super::collaboration::push_notification_tx(
+            &mut tx,
+            learner_id,
+            "extension_granted",
+            "教师已为你设置作业个别延期",
+            reason_trimmed,
+            "#view=classroom",
         )?;
         tx.commit()?;
         Ok(decode_extension(&row))
@@ -730,8 +767,22 @@ impl Store {
                 &reply,
             ],
         )?;
+        let appeal = decode_appeal(&row);
+        let ap_title = if approved {
+            "成绩申诉已通过"
+        } else {
+            "成绩申诉已复核驳回"
+        };
+        super::collaboration::push_notification_tx(
+            &mut tx,
+            &appeal.learner_id,
+            "appeal_resolved",
+            ap_title,
+            reply,
+            "#view=classroom",
+        )?;
         tx.commit()?;
-        Ok(decode_appeal(&row))
+        Ok(appeal)
     }
 
     // ── A5: Per-Class Student Tiers ─────────────────────────────────────────

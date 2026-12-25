@@ -111,6 +111,13 @@
             <span>快速跳转</span>
             <kbd class="kbd">⌘K</kbd>
           </button>
+          <button class="btn btn--quiet btn--icon notif-bell-btn" type="button" id="notif-bell-btn" data-nav="community" aria-label="消息中心" title="消息中心" hidden>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M4.2 6.5a3.8 3.8 0 0 1 7.6 0c0 2.7.9 3.8 1.4 4.3H2.8c.5-.5 1.4-1.6 1.4-4.3Z"/>
+              <path d="M6.5 12.6a1.6 1.6 0 0 0 3 0"/>
+            </svg>
+            <span class="notif-bell-btn__dot" id="notif-bell-badge" hidden>0</span>
+          </button>
           <button class="btn btn--quiet btn--sm locale-toggle" type="button" id="locale-toggle" data-action="toggle-locale" aria-label="Switch to English" title="Switch UI language to English">EN</button>
           <button class="btn btn--quiet btn--icon" type="button" id="theme-toggle" data-action="toggle-theme" aria-label="切换深色主题" title="切换深色主题">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">

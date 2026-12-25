@@ -46,6 +46,7 @@ import {
   renderOpsView,
   renderInspectorDrawer,
 } from "./views-manage.js";
+import { renderCommunityView } from "./views-community.js";
 
 // Apply persisted light/dark theme mode before initial render (CSP-safe)
 try {
@@ -71,6 +72,7 @@ const VALID_VIEWS = [
   "contests",
   "contest-room",
   "leaderboard",
+  "community",
   "profile",
   "user",
   "classroom",
@@ -213,6 +215,22 @@ const state = {
     mastery: null,
     draftSyncStatus: "idle",
     cloudDraftConflict: null,
+    notifications: null,
+    directMessages: null,
+    dmBusy: false,
+    dmError: null,
+    scopedAnnouncements: [],
+    studyGroups: [],
+    activeGroupDetail: null,
+    groupsError: null,
+    groupsNotice: "",
+    followingUsers: [],
+    followingFeed: [],
+    publicUserFollow: null,
+    moderationReports: [],
+    moderationBusy: false,
+    moderationError: null,
+    moderationNotice: "",
     contests: [],
     contestsNext: null,
     contestsLoading: false,
@@ -475,6 +493,16 @@ const state = {
     error: null,
     result: null,
   },
+  communityTab: "notifications",
+  dmPeer: "",
+  dmNewPeer: "",
+  dmDraft: "",
+  activeGroupId: "",
+  groupForm: { name: "", description: "", inviteCode: "", busy: false },
+  moderationFilter: "open",
+  reportDiscId: 0,
+  scopedAnnOpen: false,
+  scopedAnnForm: { busy: false, error: null, notice: "" },
 
   // Create Contest Form
   contestForm: {
@@ -563,7 +591,13 @@ function readUrlState() {
     state.publicUserId = params.get("id");
   }
   if (params.get("class")) state.classroomId = params.get("class");
-  if (["grading", "analytics", "roster"].includes(params.get("tab"))) {
+  if (state.view === "community") {
+    if (["notifications", "messages", "groups", "feed", "moderation"].includes(params.get("tab"))) {
+      state.communityTab = params.get("tab");
+    }
+    if (params.get("peer")) state.dmPeer = params.get("peer");
+    if (params.get("group")) state.activeGroupId = params.get("group");
+  } else if (["grading", "analytics", "appeals", "roster"].includes(params.get("tab"))) {
     state.classroomTab = params.get("tab");
   }
   if (params.get("q")) state.search = params.get("q");
@@ -584,6 +618,11 @@ function writeUrlState() {
   if (state.view === "classroom") {
     if (state.classroomId) params.set("class", state.classroomId);
     params.set("tab", state.classroomTab);
+  }
+  if (state.view === "community") {
+    params.set("tab", state.communityTab || "notifications");
+    if (state.communityTab === "messages" && state.dmPeer) params.set("peer", state.dmPeer);
+    if (state.communityTab === "groups" && state.activeGroupId) params.set("group", state.activeGroupId);
   }
   if (state.view === "problems") {
     if (state.search) params.set("q", state.search);
@@ -1109,6 +1148,96 @@ async function loadLiveMastery() {
   }
 }
 
+async function loadLiveNotifications() {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    state.live.notifications = await API.listNotifications({ limit: 50 });
+  } catch {
+    // ignore
+  }
+}
+
+async function loadLiveDirectMessages(peer = state.dmPeer) {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    const res = await API.listDirectMessages({ peer: peer || undefined, limit: 60 });
+    state.live.directMessages = res;
+    state.live.dmError = null;
+    if (!state.dmPeer && res?.peers?.length > 0) {
+      state.dmPeer = res.peers[0].peer_id;
+      const thread = await API.listDirectMessages({ peer: state.dmPeer, limit: 60 }).catch(() => null);
+      if (thread) state.live.directMessages = thread;
+    }
+    if (state.dmPeer) {
+      await API.markDirectMessagesRead(state.dmPeer).catch(() => {});
+    }
+  } catch (err) {
+    state.live.dmError = formatApiErr(err);
+  }
+}
+
+async function loadLiveScopedAnnouncements() {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    const res = await API.listScopedAnnouncements(false);
+    state.live.scopedAnnouncements = res?.announcements || [];
+  } catch {
+    state.live.scopedAnnouncements = [];
+  }
+}
+
+async function loadLiveStudyGroups() {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  try {
+    const res = await API.listStudyGroups();
+    state.live.studyGroups = res?.groups || [];
+    state.live.groupsError = null;
+    if (state.live.studyGroups.length > 0 && !state.live.studyGroups.some((g) => g.group_id === state.activeGroupId)) {
+      state.activeGroupId = state.live.studyGroups[0].group_id;
+    }
+    if (state.activeGroupId) {
+      await loadLiveStudyGroupDetail(state.activeGroupId);
+    } else {
+      state.live.activeGroupDetail = null;
+    }
+  } catch (err) {
+    state.live.groupsError = formatApiErr(err);
+  }
+}
+
+async function loadLiveStudyGroupDetail(groupId) {
+  if (!state.live.backendOnline || !state.live.viewer || !groupId) {
+    state.live.activeGroupDetail = null;
+    return;
+  }
+  try {
+    state.live.activeGroupDetail = await API.getStudyGroupDetail(groupId);
+  } catch {
+    state.live.activeGroupDetail = null;
+  }
+}
+
+async function loadLiveFollowingAndFeed() {
+  if (!state.live.backendOnline || !state.live.viewer) return;
+  const [fRes, feedRes] = await Promise.all([
+    API.listFollowing().catch(() => ({ following: [] })),
+    API.getFollowingFeed(40).catch(() => ({ items: [] })),
+  ]);
+  state.live.followingUsers = fRes?.following || [];
+  state.live.followingFeed = feedRes?.items || [];
+}
+
+async function loadLiveModerationReports(status = state.moderationFilter || "open") {
+  if (!state.live.backendOnline || state.live.viewer?.role !== "teacher") return;
+  try {
+    const res = await API.listModerationReports(status);
+    state.live.moderationReports = res?.reports || [];
+    state.live.moderationError = null;
+  } catch (err) {
+    state.live.moderationError = formatApiErr(err);
+  }
+}
+
 async function runSubmissionDiff(scope, leftId, rightId) {
   if (!leftId || !rightId || leftId === rightId) {
     state.subDiff = {
@@ -1297,6 +1426,28 @@ function clearLiveUserCaches() {
   state.ideTemplateDefault = false;
   state.templateForm = { id: null, language: "cpp", name: "", source: "", isDefault: false, busy: false, error: null, notice: "" };
   state.subDiff = { scope: "", leftId: "", rightId: "", mode: "unified", busy: false, error: null, result: null };
+  state.live.notifications = null;
+  state.live.directMessages = null;
+  state.live.dmBusy = false;
+  state.live.dmError = null;
+  state.live.scopedAnnouncements = [];
+  state.live.studyGroups = [];
+  state.live.activeGroupDetail = null;
+  state.live.groupsError = null;
+  state.live.groupsNotice = "";
+  state.live.followingUsers = [];
+  state.live.followingFeed = [];
+  state.live.publicUserFollow = null;
+  state.live.moderationReports = [];
+  state.live.moderationBusy = false;
+  state.live.moderationError = null;
+  state.live.moderationNotice = "";
+  state.dmPeer = "";
+  state.dmNewPeer = "";
+  state.dmDraft = "";
+  state.activeGroupId = "";
+  state.reportDiscId = 0;
+  state.scopedAnnForm = { busy: false, error: null, notice: "" };
   if (cloudDraftSyncTimer) {
     clearTimeout(cloudDraftSyncTimer);
     cloudDraftSyncTimer = null;
@@ -1423,6 +1574,7 @@ async function hydrateLiveInitialData() {
     if (state.live.entries.includes("contests")) {
       tasks.push(loadLiveContests({ append: false, silent: true }));
     }
+    tasks.push(loadLiveNotifications());
   }
 
   await Promise.all(tasks);
@@ -2072,9 +2224,15 @@ async function loadLivePublicUser(userId = state.publicUserId) {
   state.live.publicUserLoading = true;
   state.live.publicUserError = null;
   state.live.publicUser = null;
+  state.live.publicUserFollow = null;
   render();
   try {
-    state.live.publicUser = await API.getPublicUserProfile(userId);
+    const [profileRes, followRes] = await Promise.all([
+      API.getPublicUserProfile(userId),
+      API.getFollowStatus(userId).catch(() => null),
+    ]);
+    state.live.publicUser = profileRes;
+    state.live.publicUserFollow = followRes;
   } catch (err) {
     state.live.publicUserError = formatApiErr(err);
   } finally {
@@ -2188,7 +2346,17 @@ async function loadLiveDataForCurrentView() {
   } else if (state.view === "contest-room") {
     await loadLiveContestRoom(state.activeContestId);
   } else if (state.view === "classroom" || state.view === "create-assignment" || state.view === "create-contest") {
-    await loadLiveClassesAndAssignments();
+    await Promise.all([loadLiveClassesAndAssignments(), loadLiveScopedAnnouncements()]);
+    render();
+  } else if (state.view === "community" && state.live.viewer) {
+    await Promise.all([
+      loadLiveNotifications(),
+      loadLiveDirectMessages(state.dmPeer),
+      state.communityTab === "groups" ? loadLiveStudyGroups() : Promise.resolve(),
+      state.communityTab === "feed" ? loadLiveFollowingAndFeed() : Promise.resolve(),
+      state.live.viewer.role === "teacher" ? loadLiveModerationReports(state.moderationFilter || "open") : Promise.resolve(),
+    ]);
+    render();
   } else if (state.view === "create-problem") {
     await Promise.all([loadLiveTeacherProblems(), loadLiveAiStatus({ silent: true })]);
     render();
@@ -3085,6 +3253,18 @@ function syncShellChrome() {
     themeBtn.innerHTML = mode === "dark" ? ICONS.sun : ICONS.moon;
   }
 
+  const bellBtn = document.getElementById("notif-bell-btn");
+  const bellBadge = document.getElementById("notif-bell-badge");
+  if (bellBtn) {
+    const signedIn = Boolean(state.live.viewer);
+    bellBtn.hidden = !signedIn;
+    if (bellBadge) {
+      const totalUnread = (state.live.notifications?.unread_count || 0) + (state.live.directMessages?.unread_messages || 0);
+      bellBadge.hidden = !signedIn || totalUnread <= 0;
+      bellBadge.textContent = totalUnread > 99 ? "99+" : String(totalUnread);
+    }
+  }
+
   syncStaticShellLocale();
   renderAccountPopover();
 }
@@ -3190,7 +3370,10 @@ function buildCommandGroups(query) {
     { id: "nav:leaderboard", title: "排名", meta: "", kbd: "", keywords: "leaderboard 排名 排行", run: () => goView("leaderboard") },
   ];
   if (viewer.canSubmit) {
-    navItems.push({ id: "nav:profile", title: "个人主页", meta: `@${viewer.handle}`, kbd: "", keywords: "profile 个人", run: () => goView("profile") });
+    navItems.push(
+      { id: "nav:community", title: "社区协作", meta: "", kbd: "", keywords: "community notifications messages groups feed 社区 消息 私信 小组 动态", run: () => goView("community") },
+      { id: "nav:profile", title: "个人主页", meta: `@${viewer.handle}`, kbd: "", keywords: "profile 个人", run: () => goView("profile") }
+    );
   }
   if (viewer.hasClassroom) {
     navItems.push({ id: "nav:classroom", title: viewer.isTeacher ? "班级作业" : "我的作业", meta: "", kbd: "", keywords: "classroom 班级 作业", run: () => goView("classroom") });
@@ -3494,6 +3677,11 @@ function render() {
       ${
         viewer.canSubmit
           ? `
+        <button class="nav-item" type="button" data-nav="community" aria-current="${state.view === "community" ? "page" : "false"}" title="社区协作">
+          ${ICONS.activity}
+          <span class="nav-item__label">社区协作</span>
+          ${(state.live.notifications?.unread_count || 0) > 0 ? `<span class="nav-item__count">${state.live.notifications.unread_count}</span>` : ""}
+        </button>
         <button class="nav-item" type="button" data-nav="profile" aria-current="${state.view === "profile" ? "page" : "false"}" title="个人">
           ${ICONS.user}
           <span class="nav-item__label">个人</span>
@@ -3577,6 +3765,7 @@ function render() {
     contests: "竞赛",
     "contest-room": state.activeContestId ? `竞赛 / ${state.activeContestId}` : "竞赛",
     leaderboard: "排名",
+    community: "社区协作",
     profile: "个人主页",
     user: state.publicUserId ? `选手 / ${state.publicUserId}` : "选手主页",
     classroom: viewer.isTeacher ? "班级作业" : "我的作业",
@@ -3614,6 +3803,7 @@ function render() {
     else if (state.view === "contests") mainEl.innerHTML = renderContestsView(state, viewCtx);
     else if (state.view === "contest-room") mainEl.innerHTML = renderContestRoomView(state, viewCtx);
     else if (state.view === "leaderboard") mainEl.innerHTML = renderLeaderboardView(state, viewCtx);
+    else if (state.view === "community") mainEl.innerHTML = renderCommunityView(state, viewCtx);
     else if (state.view === "profile") mainEl.innerHTML = renderProfileView(state, viewCtx);
     else if (state.view === "user") mainEl.innerHTML = renderPublicUserView(state, viewCtx);
     else if (state.view === "classroom") mainEl.innerHTML = renderClassroomView(state, viewCtx);
@@ -3947,6 +4137,135 @@ document.addEventListener("click", (e) => {
     render();
     loadLiveApiKeys();
     loadLiveApiKeyAudit();
+    return;
+  }
+
+  const commTabBtn = e.target.closest("[data-comm-tab]");
+  if (commTabBtn) {
+    state.communityTab = commTabBtn.dataset.commTab || "notifications";
+    writeUrlState();
+    render();
+    if (state.communityTab === "notifications") loadLiveNotifications().then(() => render());
+    else if (state.communityTab === "messages") loadLiveDirectMessages(state.dmPeer).then(() => render());
+    else if (state.communityTab === "groups") loadLiveStudyGroups().then(() => render());
+    else if (state.communityTab === "feed") loadLiveFollowingAndFeed().then(() => render());
+    else if (state.communityTab === "moderation") loadLiveModerationReports(state.moderationFilter || "open").then(() => render());
+    return;
+  }
+
+  const markNotifBtn = e.target.closest("[data-mark-notif-read]");
+  if (markNotifBtn) {
+    const id = Number(markNotifBtn.dataset.markNotifRead);
+    if (id > 0) {
+      API.markNotificationsRead({ ids: [id] })
+        .then(() => loadLiveNotifications())
+        .finally(() => render());
+    }
+    return;
+  }
+
+  const openNotifLink = e.target.closest("[data-open-notif-id]");
+  if (openNotifLink) {
+    const id = Number(openNotifLink.dataset.openNotifId);
+    if (id > 0) {
+      API.markNotificationsRead({ ids: [id] }).then(() => loadLiveNotifications()).catch(() => {});
+    }
+  }
+
+  const selectDmPeerBtn = e.target.closest("[data-select-dm-peer]");
+  if (selectDmPeerBtn) {
+    state.dmPeer = selectDmPeerBtn.dataset.selectDmPeer || "";
+    writeUrlState();
+    render();
+    loadLiveDirectMessages(state.dmPeer).then(() => render());
+    return;
+  }
+
+  const openDmBtn = e.target.closest("[data-open-dm]");
+  if (openDmBtn) {
+    state.dmPeer = openDmBtn.dataset.openDm || "";
+    state.view = "community";
+    state.communityTab = "messages";
+    writeUrlState();
+    render();
+    loadLiveDirectMessages(state.dmPeer).then(() => render());
+    return;
+  }
+
+  const selectGroupBtn = e.target.closest("[data-select-group]");
+  if (selectGroupBtn) {
+    state.activeGroupId = selectGroupBtn.dataset.selectGroup || "";
+    writeUrlState();
+    render();
+    loadLiveStudyGroupDetail(state.activeGroupId).then(() => render());
+    return;
+  }
+
+  const delGroupListBtn = e.target.closest("[data-delete-group-list]");
+  if (delGroupListBtn) {
+    const lid = Number(delGroupListBtn.dataset.deleteGroupList);
+    const gid = delGroupListBtn.dataset.groupId;
+    if (lid > 0 && gid) {
+      API.deleteStudyGroupList(gid, lid)
+        .then(() => loadLiveStudyGroupDetail(gid))
+        .catch((err) => { state.live.groupsError = formatApiErr(err); })
+        .finally(() => render());
+    }
+    return;
+  }
+
+  const toggleFollowBtn = e.target.closest("[data-toggle-follow]");
+  if (toggleFollowBtn) {
+    const target = toggleFollowBtn.dataset.toggleFollow;
+    const isFollowing = toggleFollowBtn.dataset.following === "1";
+    if (!target) return;
+    const req = isFollowing ? API.unfollowUser(target) : API.followUser(target);
+    req
+      .then((res) => { state.live.publicUserFollow = res; })
+      .catch(() => {})
+      .finally(() => render());
+    return;
+  }
+
+  const unfollowBtn = e.target.closest("[data-unfollow-user]");
+  if (unfollowBtn) {
+    const target = unfollowBtn.dataset.unfollowUser;
+    if (target) {
+      API.unfollowUser(target)
+        .then(() => loadLiveFollowingAndFeed())
+        .finally(() => render());
+    }
+    return;
+  }
+
+  const openReportBtn = e.target.closest("[data-open-report-disc]");
+  if (openReportBtn) {
+    const pid = Number(openReportBtn.dataset.openReportDisc) || 0;
+    state.reportDiscId = state.reportDiscId === pid ? 0 : pid;
+    render();
+    return;
+  }
+
+  const modFilterBtn = e.target.closest("[data-mod-filter]");
+  if (modFilterBtn) {
+    state.moderationFilter = modFilterBtn.dataset.modFilter || "open";
+    render();
+    loadLiveModerationReports(state.moderationFilter).then(() => render());
+    return;
+  }
+
+  const deactScopedBtn = e.target.closest("[data-deactivate-scoped-ann]");
+  if (deactScopedBtn) {
+    const id = Number(deactScopedBtn.dataset.deactivateScopedAnn);
+    if (id > 0) {
+      API.deactivateScopedAnnouncement(id)
+        .then(() => {
+          state.scopedAnnForm.notice = "已下线该公告。";
+          return loadLiveScopedAnnouncements();
+        })
+        .catch((err) => { state.scopedAnnForm.error = formatApiErr(err); })
+        .finally(() => render());
+    }
     return;
   }
 
@@ -5436,6 +5755,21 @@ document.addEventListener("click", (e) => {
     state.subDiff.result = null;
     state.subDiff.error = null;
     render();
+  } else if (act === "mark-all-notifs-read") {
+    API.markNotificationsRead({ all: true })
+      .then(() => loadLiveNotifications())
+      .finally(() => render());
+  } else if (act === "leave-group") {
+    const gid = actionEl.dataset.groupId;
+    if (!gid) return;
+    API.leaveStudyGroup(gid)
+      .then(() => {
+        state.activeGroupId = "";
+        state.live.groupsNotice = "已退出学习小组。";
+        return loadLiveStudyGroups();
+      })
+      .catch((err) => { state.live.groupsError = formatApiErr(err); })
+      .finally(() => render());
   } else if (act === "download-ide-code") {
     const problem = getProblem(state.problemId);
     if (!problem) return;
@@ -5601,6 +5935,11 @@ document.addEventListener("input", (e) => {
   else if (id === "ide-tpl-name") state.ideTemplateName = e.target.value;
   else if (id === "tpl-name") state.templateForm.name = e.target.value;
   else if (id === "tpl-source") state.templateForm.source = e.target.value;
+  else if (id === "dm-new-peer") state.dmNewPeer = e.target.value;
+  else if (id === "dm-body-input") state.dmDraft = e.target.value;
+  else if (id === "grp-join-code") state.groupForm.inviteCode = e.target.value;
+  else if (id === "grp-name") state.groupForm.name = e.target.value;
+  else if (id === "grp-desc") state.groupForm.description = e.target.value;
   else if (id === "cp-id") state.problemForm.id = e.target.value;
   else if (id === "cp-rev") state.problemForm.revision = e.target.value;
   else if (id === "cp-judge-source") state.problemForm.judgeSource = e.target.value;
@@ -6209,6 +6548,182 @@ document.addEventListener("submit", async (e) => {
       state.appealForm.error = formatApiErr(err);
     } finally {
       state.appealForm.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-dm-start-peer") {
+    e.preventDefault();
+    const peer = (state.dmNewPeer || "").trim();
+    if (!peer) return;
+    state.dmPeer = peer;
+    state.dmNewPeer = "";
+    writeUrlState();
+    render();
+    loadLiveDirectMessages(peer).then(() => render());
+    return;
+  }
+
+  if (e.target.id === "form-send-dm") {
+    e.preventDefault();
+    if (state.live.dmBusy) return;
+    const peer = e.target.dataset.dmPeer || state.dmPeer;
+    const body = (state.dmDraft || document.getElementById("dm-body-input")?.value || "").trim();
+    if (!peer || !body) return;
+    state.live.dmBusy = true;
+    state.live.dmError = null;
+    render();
+    try {
+      await API.sendDirectMessage(peer, body);
+      state.dmDraft = "";
+      await loadLiveDirectMessages(peer);
+    } catch (err) {
+      state.live.dmError = formatApiErr(err);
+    } finally {
+      state.live.dmBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-create-group") {
+    e.preventDefault();
+    if (state.groupForm.busy) return;
+    const name = (state.groupForm.name || "").trim();
+    const description = (state.groupForm.description || "").trim();
+    if (!name) return;
+    state.groupForm.busy = true;
+    state.live.groupsError = null;
+    state.live.groupsNotice = "";
+    render();
+    try {
+      const created = await API.createStudyGroup({ name, description });
+      state.groupForm.name = "";
+      state.groupForm.description = "";
+      state.activeGroupId = created.group_id;
+      state.live.groupsNotice = "已创建学习小组。";
+      await loadLiveStudyGroups();
+    } catch (err) {
+      state.live.groupsError = formatApiErr(err);
+    } finally {
+      state.groupForm.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-join-group") {
+    e.preventDefault();
+    if (state.groupForm.busy) return;
+    const code = (state.groupForm.inviteCode || "").trim();
+    if (!code) return;
+    state.groupForm.busy = true;
+    state.live.groupsError = null;
+    state.live.groupsNotice = "";
+    render();
+    try {
+      const joined = await API.joinStudyGroup(code);
+      state.groupForm.inviteCode = "";
+      state.activeGroupId = joined.group_id;
+      state.live.groupsNotice = "已加入学习小组。";
+      await loadLiveStudyGroups();
+    } catch (err) {
+      state.live.groupsError = formatApiErr(err);
+    } finally {
+      state.groupForm.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-create-group-list") {
+    e.preventDefault();
+    if (state.groupForm.busy) return;
+    const gid = e.target.dataset.groupId;
+    const title = (e.target.elements.title?.value || "").trim();
+    const rawIds = (e.target.elements.problem_ids?.value || "").trim();
+    const problemIds = rawIds.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    if (!gid || !title || problemIds.length === 0) return;
+    state.groupForm.busy = true;
+    state.live.groupsError = null;
+    state.live.groupsNotice = "";
+    render();
+    try {
+      await API.createStudyGroupList(gid, { title, problem_ids: problemIds });
+      state.live.groupsNotice = "已添加小组共享题单。";
+      await loadLiveStudyGroupDetail(gid);
+    } catch (err) {
+      state.live.groupsError = formatApiErr(err);
+    } finally {
+      state.groupForm.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.dataset.submitReportForm) {
+    e.preventDefault();
+    const postId = Number(e.target.dataset.submitReportForm);
+    const reason = (e.target.elements.reason?.value || "").trim();
+    if (!postId || !reason) return;
+    try {
+      await API.createContentReport({ target_kind: "discussion", target_id: postId, reason });
+      state.reportDiscId = 0;
+      state.discussionForm.error = null;
+      state.live.problemNotice = "已提交内容举报，感谢反馈。";
+    } catch (err) {
+      state.discussionForm.error = formatApiErr(err);
+    }
+    render();
+    return;
+  }
+
+  if (e.target.dataset.resolveReportForm) {
+    e.preventDefault();
+    if (state.live.moderationBusy) return;
+    const rid = Number(e.target.dataset.resolveReportForm);
+    const action = e.target.elements.action?.value || "dismiss";
+    const note = (e.target.elements.note?.value || "").trim();
+    state.live.moderationBusy = true;
+    state.live.moderationError = null;
+    state.live.moderationNotice = "";
+    render();
+    try {
+      await API.resolveModerationReport(rid, { action, note });
+      state.live.moderationNotice = "已完成内容审核处理。";
+      await loadLiveModerationReports(state.moderationFilter || "open");
+    } catch (err) {
+      state.live.moderationError = formatApiErr(err);
+    } finally {
+      state.live.moderationBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-scoped-announcement") {
+    e.preventDefault();
+    if (state.scopedAnnForm.busy) return;
+    const scopeKind = e.target.elements.scope_kind?.value || "class";
+    const scopeId = scopeKind === "grade" ? e.target.dataset.gradeScope : e.target.dataset.classId;
+    const severity = e.target.elements.severity?.value || "info";
+    const title = (e.target.elements.title?.value || "").trim();
+    const body = (e.target.elements.body?.value || "").trim();
+    if (!title || !body) return;
+    state.scopedAnnForm.busy = true;
+    state.scopedAnnForm.error = null;
+    state.scopedAnnForm.notice = "";
+    render();
+    try {
+      await API.createScopedAnnouncement({ scope_kind: scopeKind, scope_id: scopeId, severity, title, body });
+      state.scopedAnnForm.notice = "已发布班级/年级公告并推送通知。";
+      state.scopedAnnOpen = false;
+      await loadLiveScopedAnnouncements();
+    } catch (err) {
+      state.scopedAnnForm.error = formatApiErr(err);
+    } finally {
+      state.scopedAnnForm.busy = false;
       render();
     }
     return;

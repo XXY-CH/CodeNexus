@@ -1155,6 +1155,11 @@ export function renderIdeLeftPaneInner(state, vm) {
                         <button class="user-link" type="button" data-open-user="${escapeHtml(post.author_id)}">${escapeHtml(post.author_name || post.author_id)}</button>${post.author_role === "teacher" ? "<span> · 教师</span>" : ""}
                         <span class="cell-code">${escapeHtml(API.formatUnixTime(post.created_at, { includeYear: false }))}</span>
                         ${
+                          viewer.canSubmit && post.author_id !== viewer.handle
+                            ? `<button class="btn btn--quiet btn--sm" type="button" data-open-report-disc="${post.id}">举报</button>`
+                            : ""
+                        }
+                        ${
                           canDelete
                             ? `<button class="btn btn--quiet btn--sm" type="button" data-delete-disc="${post.id}" data-disc-pid="${escapeHtml(problem.id)}">删除</button>`
                             : ""
@@ -1162,6 +1167,19 @@ export function renderIdeLeftPaneInner(state, vm) {
                       </div>
                     </div>
                     <div class="statement-body">${renderMarkdownCached(post.body)}</div>
+                    ${
+                      state.reportDiscId === post.id
+                        ? `
+                      <form class="report-inline-form" data-submit-report-form="${post.id}" novalidate>
+                        <input class="field-input" type="text" name="reason" placeholder="填写举报理由（如剧透答案、广告或不友善言论）…" required>
+                        <div class="wf-inline-row" style="justify-content: flex-end;">
+                          <button class="btn btn--quiet btn--sm" type="button" data-open-report-disc="0">取消</button>
+                          <button class="btn btn--primary btn--sm" type="submit">提交举报</button>
+                        </div>
+                      </form>
+                    `
+                        : ""
+                    }
                   </article>
                 `;
                   })
@@ -3053,14 +3071,27 @@ export function renderPublicUserView(state, ctx) {
   const maxBar = Math.max(...breakdown.map((b) => b.count), 1);
   const subs = user.recent_submissions || [];
   const tierInfo = user.contest_rating != null ? resolveContestTier(user.contest_rating) : null;
+  const viewer = ctx.getViewer();
+  const follow = state.live.publicUserFollow && state.live.publicUserFollow.account_id === user.user_id
+    ? state.live.publicUserFollow
+    : null;
+  const canSocial = viewer.canSubmit && viewer.handle && viewer.handle !== user.user_id;
 
   return `
     <header class="page-head">
       <div class="page-head__title">
         <h1>${renderUserLevel(user.display_name || user.user_id, practiceScore)}</h1>
-        <p class="page-head__sub">@${escapeHtml(user.user_id)} · ${user.role === "teacher" ? "教师" : "学生"}${tierInfo ? ` · ${escapeHtml(tierInfo.name)} (${user.contest_rating})` : ""}</p>
+        <p class="page-head__sub">@${escapeHtml(user.user_id)} · ${user.role === "teacher" ? "教师" : "学生"}${tierInfo ? ` · ${escapeHtml(tierInfo.name)} (${user.contest_rating})` : ""}${follow ? ` · 粉丝 ${follow.follower_count} · 关注 ${follow.following_count}` : ""}</p>
       </div>
       <div class="page-head__actions">
+        ${
+          canSocial
+            ? `
+          <button class="btn ${follow?.is_following ? "" : "btn--primary"}" type="button" data-toggle-follow="${escapeHtml(user.user_id)}" data-following="${follow?.is_following ? "1" : "0"}">${follow?.is_following ? "已关注" : "关注"}</button>
+          <button class="btn" type="button" data-open-dm="${escapeHtml(user.user_id)}">发私信</button>
+        `
+            : ""
+        }
         <button class="btn" type="button" data-nav="submissions">公开评测记录</button>
         <button class="btn" type="button" data-nav="leaderboard">返回排名</button>
       </div>

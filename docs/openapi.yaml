@@ -2642,6 +2642,507 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/MasteryReport' }
+  /v2/me/notifications:
+    get:
+      operationId: listNotifications
+      summary: List unified system & message notifications for the current user (C1)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: unread_only
+          in: query
+          schema: { type: boolean }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100 }
+      responses:
+        '200':
+          description: Notifications and unread counter
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationsResponse' }
+  /v2/me/notifications/read:
+    post:
+      operationId: markNotificationsRead
+      summary: Mark specific notifications or all notifications as read (C1)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                ids:
+                  type: array
+                  items: { type: integer, format: int64 }
+                all: { type: boolean }
+      responses:
+        '200':
+          description: Updated unread count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [unread_count]
+                properties:
+                  unread_count: { type: integer, minimum: 0 }
+  /v2/me/messages:
+    get:
+      operationId: listDirectMessages
+      summary: List direct message peers and thread history with an optional peer (C1)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: peer
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100 }
+      responses:
+        '200':
+          description: Peer summaries and message thread
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectMessagesResponse' }
+    post:
+      operationId: sendDirectMessage
+      summary: Send a direct message to another enabled user (rate-limited, C1)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recipient_id, body]
+              additionalProperties: false
+              properties:
+                recipient_id: { type: string, minLength: 1 }
+                body: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '201':
+          description: Sent message
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DirectMessage' }
+        '400': { description: Invalid input }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { description: Rate limited }
+  /v2/me/messages/{peer}/read:
+    post:
+      operationId: markDirectMessagesRead
+      summary: Mark incoming direct messages from a peer as read (C1)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: peer
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '204': { description: Marked read }
+  /v2/scoped-announcements:
+    get:
+      operationId: listScopedAnnouncements
+      summary: List active class and grade announcements relevant to the current user (C2)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: include_site
+          in: query
+          schema: { type: boolean }
+      responses:
+        '200':
+          description: Active scoped announcements
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [announcements]
+                properties:
+                  announcements:
+                    type: array
+                    items: { $ref: '#/components/schemas/ScopedAnnouncement' }
+    post:
+      operationId: createScopedAnnouncement
+      summary: Publish a class, grade, or site announcement with automatic C1 notification delivery (C2)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope_kind, title, body]
+              additionalProperties: false
+              properties:
+                scope_kind: { type: string, enum: [site, grade, class] }
+                scope_id: { type: string }
+                title: { type: string, minLength: 1, maxLength: 160 }
+                body: { type: string, minLength: 1, maxLength: 2000 }
+                severity: { type: string, enum: [info, warning, maintenance] }
+      responses:
+        '201':
+          description: Published scoped announcement
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScopedAnnouncement' }
+        '400': { description: Invalid input }
+        '403': { description: Forbidden }
+  /v2/scoped-announcements/{announcement_id}:
+    delete:
+      operationId: deactivateScopedAnnouncement
+      summary: Deactivate an active class, grade, or site announcement (C2)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: announcement_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '204': { description: Deactivated }
+        '403': { description: Forbidden }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/groups:
+    get:
+      operationId: listStudyGroups
+      summary: List study groups the current user belongs to (C3)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      responses:
+        '200':
+          description: User's study groups
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [groups]
+                properties:
+                  groups:
+                    type: array
+                    items: { $ref: '#/components/schemas/StudyGroupSummary' }
+    post:
+      operationId: createStudyGroup
+      summary: Create a new study group with a generated invite code (C3)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 1, maxLength: 80 }
+                description: { type: string, maxLength: 500 }
+      responses:
+        '201':
+          description: Created study group
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StudyGroupSummary' }
+  /v2/groups/join:
+    post:
+      operationId: joinStudyGroup
+      summary: Join a study group by invite code (C3)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invite_code]
+              additionalProperties: false
+              properties:
+                invite_code: { type: string, minLength: 1, maxLength: 32 }
+      responses:
+        '200':
+          description: Joined group summary
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StudyGroupSummary' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/groups/{group_id}:
+    get:
+      operationId: getStudyGroupDetail
+      summary: View study group members, shared problem lists, and checkin leaderboard (C3)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Study group detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StudyGroupDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/groups/{group_id}/lists:
+    post:
+      operationId: createStudyGroupList
+      summary: Create a shared problem list inside a study group (C3)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, problem_ids]
+              additionalProperties: false
+              properties:
+                title: { type: string, minLength: 1, maxLength: 120 }
+                problem_ids:
+                  type: array
+                  minItems: 1
+                  items: { type: string }
+      responses:
+        '201':
+          description: Created shared list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StudyGroupList' }
+  /v2/groups/{group_id}/lists/{list_id}:
+    delete:
+      operationId: deleteStudyGroupList
+      summary: Delete a shared problem list from a study group (C3)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: list_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/groups/{group_id}/members/me:
+    delete:
+      operationId: leaveStudyGroup
+      summary: Leave a study group (deletes group if sole owner leaves, C3)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '204': { description: Left group }
+        '409': { description: Owner cannot leave non-empty group }
+  /v2/users/{account_id}/follow-status:
+    get:
+      operationId: getFollowStatus
+      summary: Get follower/following counts and viewer follow status for a user (C4)
+      parameters:
+        - name: account_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Follow status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FollowStatus' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v2/me/following:
+    get:
+      operationId: listFollowing
+      summary: List users followed by the current user (C4)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      responses:
+        '200':
+          description: Followed accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [following]
+                properties:
+                  following:
+                    type: array
+                    items: { $ref: '#/components/schemas/FollowedUserEntry' }
+  /v2/me/following/{account_id}:
+    put:
+      operationId: followUser
+      summary: Follow an account (C4)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: account_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Updated follow status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FollowStatus' }
+    delete:
+      operationId: unfollowUser
+      summary: Unfollow an account (C4)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: account_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Updated follow status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FollowStatus' }
+  /v2/me/feed:
+    get:
+      operationId: getFollowingFeed
+      summary: Get public activity feed (public AC, discussions, rated contests) from followed users (C4)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50 }
+      responses:
+        '200':
+          description: Activity feed items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/FollowingFeedItem' }
+  /v2/reports:
+    post:
+      operationId: createContentReport
+      summary: Report a discussion or editorial for moderation review (C5)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_kind, target_id, reason]
+              additionalProperties: false
+              properties:
+                target_kind: { type: string, enum: [discussion] }
+                target_id: { type: integer, format: int64, minimum: 1 }
+                reason: { type: string, minLength: 1, maxLength: 1000 }
+      responses:
+        '201':
+          description: Created report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContentReportRecord' }
+        '409': { description: Duplicate open report }
+  /v2/moderation/reports:
+    get:
+      operationId: listModerationReports
+      summary: List reported discussions for teacher/operator moderation review (C5)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [open, all, hidden, dismissed] }
+      responses:
+        '200':
+          description: Content moderation reports
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reports]
+                properties:
+                  reports:
+                    type: array
+                    items: { $ref: '#/components/schemas/ContentReportRecord' }
+        '403': { description: Forbidden }
+  /v2/moderation/reports/{report_id}/resolve:
+    post:
+      operationId: resolveModerationReport
+      summary: Hide reported content or dismiss a report with an immutable audit trail (C5)
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      parameters:
+        - name: report_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              additionalProperties: false
+              properties:
+                action: { type: string, enum: [hide, dismiss] }
+                note: { type: string, maxLength: 1000 }
+      responses:
+        '200':
+          description: Resolved report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ContentReportRecord' }
+        '400': { description: Already resolved or invalid action }
+        '403': { description: Forbidden }
   /v2/classes/{class_id}/tiers:
     get:
       operationId: listClassTiers
@@ -4723,6 +5224,161 @@ components:
         tags:
           type: array
           items: { $ref: '#/components/schemas/TagMasteryItem' }
+    NotificationItem:
+      type: object
+      required: [id, kind, title, body, link_hash, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        kind: { type: string }
+        title: { type: string }
+        body: { type: string }
+        link_hash: { type: string }
+        read_at: { type: [integer, 'null'], format: int64 }
+        created_at: { type: integer, format: int64 }
+    NotificationsResponse:
+      type: object
+      required: [unread_count, notifications]
+      properties:
+        unread_count: { type: integer, minimum: 0 }
+        notifications:
+          type: array
+          items: { $ref: '#/components/schemas/NotificationItem' }
+    DirectMessage:
+      type: object
+      required: [id, sender_id, recipient_id, body, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        sender_id: { type: string }
+        recipient_id: { type: string }
+        body: { type: string }
+        read_at: { type: [integer, 'null'], format: int64 }
+        created_at: { type: integer, format: int64 }
+    MessagePeerSummary:
+      type: object
+      required: [peer_id, display_name, last_message, last_at, unread_count]
+      properties:
+        peer_id: { type: string }
+        display_name: { type: string }
+        last_message: { type: string }
+        last_at: { type: integer, format: int64 }
+        unread_count: { type: integer, minimum: 0 }
+    DirectMessagesResponse:
+      type: object
+      required: [unread_messages, peers, messages]
+      properties:
+        unread_messages: { type: integer, minimum: 0 }
+        peers:
+          type: array
+          items: { $ref: '#/components/schemas/MessagePeerSummary' }
+        messages:
+          type: array
+          items: { $ref: '#/components/schemas/DirectMessage' }
+    ScopedAnnouncement:
+      type: object
+      required: [id, scope_kind, scope_id, title, body, severity, active, created_by, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        scope_kind: { type: string, enum: [site, grade, class] }
+        scope_id: { type: string }
+        title: { type: string }
+        body: { type: string }
+        severity: { type: string, enum: [info, warning, maintenance] }
+        active: { type: boolean }
+        created_by: { type: string }
+        created_at: { type: integer, format: int64 }
+    StudyGroupSummary:
+      type: object
+      required: [group_id, name, description, owner_id, invite_code, my_role, member_count, list_count, created_at]
+      properties:
+        group_id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        owner_id: { type: string }
+        invite_code: { type: string }
+        my_role: { type: string }
+        member_count: { type: integer, minimum: 0 }
+        list_count: { type: integer, minimum: 0 }
+        created_at: { type: integer, format: int64 }
+    StudyGroupMember:
+      type: object
+      required: [account_id, display_name, role, joined_at, public_solved, practice_score, list_solved]
+      properties:
+        account_id: { type: string }
+        display_name: { type: string }
+        role: { type: string }
+        joined_at: { type: integer, format: int64 }
+        public_solved: { type: integer, minimum: 0 }
+        practice_score: { type: integer, minimum: 0 }
+        list_solved: { type: integer, minimum: 0 }
+    StudyGroupList:
+      type: object
+      required: [id, group_id, title, problem_ids, created_by, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        group_id: { type: string }
+        title: { type: string }
+        problem_ids:
+          type: array
+          items: { type: string }
+        created_by: { type: string }
+        created_at: { type: integer, format: int64 }
+    StudyGroupDetail:
+      type: object
+      required: [group, members, lists, total_list_problems]
+      properties:
+        group: { $ref: '#/components/schemas/StudyGroupSummary' }
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/StudyGroupMember' }
+        lists:
+          type: array
+          items: { $ref: '#/components/schemas/StudyGroupList' }
+        total_list_problems: { type: integer, minimum: 0 }
+    FollowStatus:
+      type: object
+      required: [account_id, follower_count, following_count, is_following]
+      properties:
+        account_id: { type: string }
+        follower_count: { type: integer, minimum: 0 }
+        following_count: { type: integer, minimum: 0 }
+        is_following: { type: boolean }
+    FollowedUserEntry:
+      type: object
+      required: [account_id, display_name, role, followed_at]
+      properties:
+        account_id: { type: string }
+        display_name: { type: string }
+        role: { type: string }
+        followed_at: { type: integer, format: int64 }
+    FollowingFeedItem:
+      type: object
+      required: [kind, actor_id, actor_name, title, detail, link_hash, created_at]
+      properties:
+        kind: { type: string }
+        actor_id: { type: string }
+        actor_name: { type: string }
+        title: { type: string }
+        detail: { type: string }
+        link_hash: { type: string }
+        created_at: { type: integer, format: int64 }
+    ContentReportRecord:
+      type: object
+      required: [id, target_kind, target_id, reporter_id, reason, status, action_taken, created_at]
+      properties:
+        id: { type: integer, format: int64 }
+        target_kind: { type: string }
+        target_id: { type: integer, format: int64 }
+        reporter_id: { type: string }
+        reason: { type: string }
+        status: { type: string, enum: [open, hidden, dismissed] }
+        handled_by: { type: [string, 'null'] }
+        action_taken: { type: string }
+        created_at: { type: integer, format: int64 }
+        resolved_at: { type: [integer, 'null'], format: int64 }
+        target_problem_id: { type: [string, 'null'] }
+        target_author_id: { type: [string, 'null'] }
+        target_title: { type: [string, 'null'] }
+        target_body: { type: [string, 'null'] }
     DiscussionPost:
       type: object
       required: [id, problem_id, author_id, kind, title, body, created_at]

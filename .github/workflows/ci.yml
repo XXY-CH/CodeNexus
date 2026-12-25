@@ -123,3 +123,6 @@ jobs:
 
       - name: Run verify_phase_b (Phase B Student Practice Experience B1-B5)
         run: python3 scripts/verify_phase_b.py
+
+      - name: Run verify_phase_c (Phase C Community & Collaboration C1-C5)
+        run: python3 scripts/verify_phase_c.py

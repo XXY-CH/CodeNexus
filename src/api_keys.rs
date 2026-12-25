@@ -331,17 +331,37 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
         return ApiRoutePolicy::Require(ApiScope::TeachingManage);
     }
 
-    // Personal practice, sample runs, favorites, lists, ranking preferences, wrong book, drafts, templates
+    // Phase C moderation & scoped announcements (C2, C5)
+    if path.starts_with("/v2/moderation/") {
+        return ApiRoutePolicy::Require(ApiScope::TeachingManage);
+    }
+    if path == "/v2/scoped-announcements" || path.starts_with("/v2/scoped-announcements/") {
+        return if method == "GET" {
+            ApiRoutePolicy::Require(ApiScope::Read)
+        } else {
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        };
+    }
+
+    // Personal practice, sample runs, favorites, lists, ranking preferences, wrong book, drafts, templates, and Phase C personal collaboration
     if matches!(
         path,
         "/v2/practice/submissions"
             | "/v2/sample-runs"
             | "/v2/me/ranking-preferences"
             | "/v2/me/drafts"
+            | "/v2/me/notifications/read"
+            | "/v2/me/messages"
+            | "/v2/reports"
+            | "/v2/groups"
+            | "/v2/groups/join"
     ) || path.starts_with("/v2/me/favorites")
         || path.starts_with("/v2/me/problem-lists")
         || path.starts_with("/v2/me/wrong-book")
         || path.starts_with("/v2/me/templates")
+        || path.starts_with("/v2/me/messages/")
+        || path.starts_with("/v2/me/following")
+        || path.starts_with("/v2/groups/")
     {
         return if method == "GET" {
             ApiRoutePolicy::Require(ApiScope::Read)
@@ -560,6 +580,50 @@ mod tests {
         assert_eq!(
             required_scope_for_route("GET", "/v2/me/mastery"),
             ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/me/notifications"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/me/notifications/read"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/me/messages"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/scoped-announcements"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/scoped-announcements"),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/groups"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("PUT", "/v2/me/following/alice"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/me/feed"),
+            ApiRoutePolicy::Require(ApiScope::Read)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/reports"),
+            ApiRoutePolicy::Require(ApiScope::PracticeWrite)
+        );
+        assert_eq!(
+            required_scope_for_route("GET", "/v2/moderation/reports"),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        );
+        assert_eq!(
+            required_scope_for_route("POST", "/v2/moderation/reports/1/resolve"),
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
         );
         assert_eq!(
             required_scope_for_route("GET", "/v2/ops/accounts"),
