@@ -733,8 +733,42 @@ function copyTextSafe(text) {
 }
 
 const copyFeedbackTimers = typeof WeakMap === "function" ? new WeakMap() : null;
+const confirmArmTimers = typeof WeakMap === "function" ? new WeakMap() : null;
 let lastAnnouncedMessage = "";
 let activePrintCleanupTimer = null;
+let lastRenderedView = null;
+
+function armConfirmButton(btn, confirmLabel = "确认删除？") {
+  if (!btn) return true;
+  if (btn.dataset.confirmArmed === "1") {
+    if (confirmArmTimers?.has(btn)) {
+      clearTimeout(confirmArmTimers.get(btn));
+      confirmArmTimers.delete(btn);
+    }
+    btn.removeAttribute("data-confirm-armed");
+    btn.classList.remove("is-confirm-armed");
+    if (btn.dataset.confirmOrigLabel) {
+      btn.textContent = tr(btn.dataset.confirmOrigLabel);
+    }
+    return true;
+  }
+  const orig = btn.dataset.confirmOrigLabel || btn.textContent.trim();
+  btn.dataset.confirmOrigLabel = orig;
+  btn.dataset.confirmArmed = "1";
+  btn.classList.add("is-confirm-armed");
+  btn.textContent = tr(confirmLabel);
+  announceLive(confirmLabel);
+  const tid = setTimeout(() => {
+    if (btn.isConnected && btn.dataset.confirmArmed === "1") {
+      btn.removeAttribute("data-confirm-armed");
+      btn.classList.remove("is-confirm-armed");
+      btn.textContent = tr(orig);
+    }
+    confirmArmTimers?.delete(btn);
+  }, 3500);
+  confirmArmTimers?.set(btn, tid);
+  return false;
+}
 
 function announceLive(message) {
   const clean = tr(String(message || "")).trim();
@@ -3004,6 +3038,8 @@ async function runLiveSubmission() {
           ? { ...s, state: "submitted", verdict: "SUBMITTED", score: null, note: "已提交（赛后统一公布成绩）" }
           : s
       );
+      state.drawerCollapsed = false;
+      showToast("已提交（赛后统一公布成绩）", "info");
       return;
     }
 
@@ -3044,6 +3080,12 @@ async function runLiveSubmission() {
         ? { ...s, state: finalStatus.state, rawResult: finalStatus.result, verdict: finalVerdict, score: state.live.activeSubmission.score, scoreBasisPoints: finalStatus.score_basis_points }
         : s
     );
+    state.drawerCollapsed = false;
+    if (finalVerdict === "AC") {
+      showToast(`已通过 · ${state.live.activeSubmission.score ?? 100} / 100`, "ok");
+    } else if (finalVerdict && finalVerdict !== "NONE") {
+      showToast(state.live.activeSubmission.note || finalVerdict, "info");
+    }
     refreshLiveProblemStatuses();
 
     Promise.all([
@@ -3492,6 +3534,9 @@ function mountOrSyncIdeEditor() {
       onSubmit: () => {
         runLiveSubmission();
       },
+      onRunSample: () => {
+        runLiveSample();
+      },
       onReset: () => {
         const curProb = getProblem(state.problemId);
         if (!curProb) return "";
@@ -3580,6 +3625,8 @@ function updateIdeInPlace() {
   const leftPane = document.getElementById("ide-left-pane");
   const editorBar = document.getElementById("ide-editor-bar");
   const judgeDrawer = document.getElementById("ide-judge-drawer");
+  const prevLeftScroll = leftPane?.querySelector(".ide-left__body")?.scrollTop ?? 0;
+  const prevDrawerScroll = judgeDrawer?.querySelector(".judge-drawer__body")?.scrollTop ?? 0;
   if (ctxSlot) {
     ctxSlot.innerHTML = renderIdeContextBannerHtml(state, vm);
     translateDomTree(ctxSlot);
@@ -3587,6 +3634,8 @@ function updateIdeInPlace() {
   if (leftPane) {
     leftPane.innerHTML = renderIdeLeftPaneInner(state, vm);
     translateDomTree(leftPane);
+    const nextLeftBody = leftPane.querySelector(".ide-left__body");
+    if (nextLeftBody && prevLeftScroll > 0) nextLeftBody.scrollTop = prevLeftScroll;
   }
   if (editorBar) {
     editorBar.innerHTML = renderIdeEditorBarInner(state, vm, viewCtx);
@@ -3612,6 +3661,8 @@ function updateIdeInPlace() {
   if (judgeDrawer) {
     judgeDrawer.innerHTML = renderIdeJudgeDrawerInner(state, vm);
     translateDomTree(judgeDrawer);
+    const nextDrawerBody = judgeDrawer.querySelector(".judge-drawer__body");
+    if (nextDrawerBody && prevDrawerScroll > 0) nextDrawerBody.scrollTop = prevDrawerScroll;
   }
   applyIdeSplitLayout();
   mountOrSyncIdeEditor();
@@ -4018,14 +4069,23 @@ function copySampleText(btn, which) {
   const idx = idxStr !== undefined && /^\d+$/.test(idxStr) ? Number(idxStr) : 0;
   const sample = Array.isArray(problem.samples) ? problem.samples[idx] : null;
   const text = kind === "out" ? (sample?.expected ?? "") : (sample?.input ?? "");
-  const markCopied = () => {
-    btn.textContent = tr("已复制");
-    clearTimeout(btn._copyTimer);
-    btn._copyTimer = setTimeout(() => {
-      if (btn.isConnected) btn.textContent = tr("复制");
-    }, 1500);
-  };
-  copyTextSafe(text).then(markCopied).catch(markCopied);
+  clearTimeout(btn._copyTimer);
+  btn.removeAttribute("data-copied");
+  btn.removeAttribute("data-failed");
+  copyTextSafe(text).then((ok) => {
+    if (btn.isConnected) {
+      btn.setAttribute(ok ? "data-copied" : "data-failed", "");
+      btn.textContent = tr(ok ? "已复制 ✓" : "复制失败");
+      btn._copyTimer = setTimeout(() => {
+        if (btn.isConnected) {
+          btn.removeAttribute("data-copied");
+          btn.removeAttribute("data-failed");
+          btn.textContent = tr("复制");
+        }
+      }, 1600);
+    }
+    showToast(ok ? (kind === "out" ? "已复制样例输出" : "已复制样例输入") : "复制失败", ok ? "ok" : "error");
+  });
 }
 
 function renderSiteAnnouncements() {
@@ -4219,6 +4279,9 @@ function render() {
   translateDomTree(footEl);
 
   const mainEl = document.getElementById("app-main");
+  const sameView = lastRenderedView === state.view;
+  const prevWinY = sameView ? (window.scrollY || 0) : 0;
+  const prevMainScroll = sameView ? (mainEl.scrollTop || 0) : 0;
   const focusSnap = captureFocusSnapshot(mainEl);
   mainEl.classList.toggle("is-ide", state.view === "ide");
 
@@ -4252,7 +4315,17 @@ function render() {
     else if (state.view === "ops") mainEl.innerHTML = renderOpsView(state, viewCtx);
     else if (state.view === "auth") mainEl.innerHTML = renderAuthView(state);
     translateDomTree(mainEl);
+    if (sameView) {
+      if (prevMainScroll > 0) mainEl.scrollTop = prevMainScroll;
+      if (prevWinY > 0 && Math.abs((window.scrollY || 0) - prevWinY) > 4) {
+        window.scrollTo(0, prevWinY);
+      }
+    } else {
+      mainEl.scrollTop = 0;
+      if ((window.scrollY || 0) > 0) window.scrollTo(0, 0);
+    }
   }
+  lastRenderedView = state.view;
 
   restoreFocusSnapshot(focusSnap);
 
@@ -4299,6 +4372,24 @@ document.addEventListener("click", (e) => {
   const copySampleBtn = e.target.closest("[data-copy-sample]");
   if (copySampleBtn) {
     copySampleText(copySampleBtn, copySampleBtn.dataset.copySample);
+    return;
+  }
+
+  const loadSampleCustomBtn = e.target.closest("[data-load-sample-custom]");
+  if (loadSampleCustomBtn) {
+    const idx = Number(loadSampleCustomBtn.dataset.loadSampleCustom) || 0;
+    const problem = getProblem(state.problemId);
+    const sample = Array.isArray(problem?.samples) ? problem.samples[idx] : null;
+    if (sample) {
+      state.live.selectedSampleId = "__custom__";
+      state.live.customSampleInput = sample.input ?? "";
+      state.live.customSampleExpected = sample.expected ?? "";
+      state.live.drawerMode = "sample";
+      state.drawerCollapsed = false;
+      render();
+      document.getElementById("ide-custom-input")?.focus();
+      showToast(`已载入样例 #${idx + 1} 到自测区`, "info");
+    }
     return;
   }
 
@@ -4835,6 +4926,7 @@ document.addEventListener("click", (e) => {
   if (delTplBtn) {
     const id = Number(delTplBtn.dataset.deleteTemplate);
     if (!id || state.templateForm.busy) return;
+    if (!armConfirmButton(delTplBtn, "确认删除？")) return;
     state.templateForm.busy = true;
     state.templateForm.error = null;
     render();
@@ -4842,6 +4934,7 @@ document.addEventListener("click", (e) => {
       .then(() => {
         if (state.templateForm.id === id) state.templateForm.id = null;
         state.templateForm.notice = "已删除代码模板。";
+        showToast("已删除代码模板。", "info");
         return loadLiveCodeTemplates();
       })
       .catch((err) => { state.templateForm.error = formatApiErr(err); })
@@ -4860,6 +4953,7 @@ document.addEventListener("click", (e) => {
   if (revokeKeyBtn) {
     const keyId = revokeKeyBtn.dataset.revokeApiKey;
     if (!keyId) return;
+    if (!armConfirmButton(revokeKeyBtn, "确认吊销？")) return;
     state.live.apiKeysError = null;
     state.live.apiKeysNotice = "";
     API.revokeApiKey(keyId)
@@ -4868,6 +4962,7 @@ document.addEventListener("click", (e) => {
           state.live.apiKeyCreated = null;
         }
         state.live.apiKeysNotice = `已吊销 API 密钥 ${keyId}。`;
+        showToast(`已吊销 API 密钥 ${keyId}。`, "info");
         return loadLiveApiKeys();
       })
       .catch((err) => {
@@ -4882,8 +4977,12 @@ document.addEventListener("click", (e) => {
     const postId = Number(delDiscBtn.dataset.deleteDisc);
     const pid = delDiscBtn.dataset.discPid || state.problemId;
     if (!postId || !pid) return;
+    if (!armConfirmButton(delDiscBtn, "确认删除？")) return;
     API.deleteProblemDiscussion(pid, postId)
-      .then(() => loadLiveDiscussions(pid))
+      .then(() => {
+        showToast("已删除讨论。", "info");
+        return loadLiveDiscussions(pid);
+      })
       .catch((err) => {
         state.live.discussionsError = formatApiErr(err);
         render();
@@ -5326,11 +5425,15 @@ document.addEventListener("click", (e) => {
     const asgnId = delAnnBtn.dataset.liveAssignment;
     const subId = delAnnBtn.dataset.liveSub;
     if (!annId || !clsId || !asgnId || state.workflowBusy) return;
+    if (!armConfirmButton(delAnnBtn, "确认删除？")) return;
     state.workflowBusy = true;
     state.workflowError = null;
     render();
     API.deleteCodeAnnotation(clsId, asgnId, annId)
-      .then(() => loadLiveInspectorAnnotations(clsId, asgnId, subId))
+      .then(() => {
+        showToast("已删除代码批注。", "info");
+        return loadLiveInspectorAnnotations(clsId, asgnId, subId);
+      })
       .catch((err) => { state.workflowError = formatApiErr(err); })
       .finally(() => { state.workflowBusy = false; render(); });
     return;
@@ -5921,12 +6024,14 @@ document.addEventListener("click", (e) => {
   } else if (act === "leave-contest-team") {
     const cid = actionEl.dataset.contestId || state.activeContestId;
     if (!cid || state.contestTeamForm.busy) return;
+    if (!armConfirmButton(actionEl, "确认退队？")) return;
     state.contestTeamForm.busy = true;
     state.contestTeamForm.error = null;
     render();
     API.leaveContestTeam(cid)
       .then(() => {
         state.live.contestRoomNotice = "已退出队伍。";
+        showToast("已退出队伍。", "info");
         return loadLiveContestRoom(cid);
       })
       .catch((err) => {
@@ -8207,6 +8312,42 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
+  // WAI-ARIA arrow-key navigation across [role="tablist"] tabs
+  if (
+    (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") &&
+    !e.ctrlKey && !e.metaKey && !e.altKey &&
+    e.target instanceof HTMLElement &&
+    e.target.getAttribute("role") === "tab"
+  ) {
+    const tablist = e.target.closest('[role="tablist"]');
+    if (tablist) {
+      const tabs = Array.from(tablist.querySelectorAll('[role="tab"]:not(:disabled)'));
+      const curIdx = tabs.indexOf(e.target);
+      if (tabs.length > 1 && curIdx !== -1) {
+        e.preventDefault();
+        let nextIdx = curIdx;
+        if (e.key === "ArrowRight") nextIdx = (curIdx + 1) % tabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabs.length - 1;
+        const targetTab = tabs[nextIdx];
+        if (targetTab) {
+          const tabAttr = Array.from(targetTab.attributes).find((a) => /^data-[a-z0-9-]+-tab$/.test(a.name));
+          targetTab.focus({ preventScroll: true });
+          targetTab.click();
+          if (tabAttr) {
+            const selector = `[role="tab"][${tabAttr.name}="${String(tabAttr.value).replace(/["\\]/g, "\\$&")}"]`;
+            const refreshed = document.querySelector(selector);
+            if (refreshed && document.activeElement !== refreshed) {
+              try { refreshed.focus({ preventScroll: true }); } catch { refreshed.focus(); }
+            }
+          }
+        }
+        return;
+      }
+    }
+  }
+
   // Quick search focus via '/' when not editing text
   if (
     e.key === "/" &&
@@ -8346,10 +8487,12 @@ document.addEventListener("dblclick", (e) => {
     state.ideDrawerHeight = IDE_DRAWER_DEFAULT;
     updateIdeInPlace();
     saveIdeSplitPreference();
+    showToast("已重置分栏比例", "info");
     return;
   }
   applyIdeSplitLayout();
   saveIdeSplitPreference();
+  showToast("已重置分栏比例", "info");
 });
 
 document.addEventListener("keydown", (e) => {

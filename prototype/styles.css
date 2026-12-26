@@ -312,6 +312,18 @@ strong, b {
   display: flex;
   flex-direction: column;
   gap: var(--tray-pad);
+  transform-origin: bottom left;
+  animation: popoverIn 160ms var(--ease-out) both;
+}
+@keyframes popoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 .persona-popover__surface {
   padding: 6px;
@@ -1905,6 +1917,19 @@ button.home-row:active {
   font-size: 0.6875rem;
   font-weight: 500;
   white-space: nowrap;
+}
+button.tag-chip--link {
+  border: var(--rule-hair) solid transparent;
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out), transform 120ms var(--ease-out);
+}
+button.tag-chip--link:hover {
+  background: var(--color-accent-wash);
+  border-color: var(--color-accent);
+  color: var(--color-accent-text);
+}
+button.tag-chip--link:active {
+  transform: scale(0.96);
 }
 
 /* ─── Distinct Semantic Badges: Bar for Difficulty, Pill for Verdicts ─ */
@@ -5520,15 +5545,16 @@ body.is-resizing-y * {
   border: var(--rule-hair) solid var(--color-rule-2);
   box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
   opacity: 0;
-  transform: translateY(8px);
-  transition: opacity 0.16s ease, transform 0.18s ease;
+  transform: translateY(6px) scale(0.96);
+  transform-origin: bottom right;
+  transition: opacity 160ms var(--ease-out), transform 180ms var(--ease-out);
 }
 [data-mode="dark"] .toast-card {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 .toast-card.is-visible {
   opacity: 1;
-  transform: translateY(0);
+  transform: translateY(0) scale(1);
 }
 .toast-card__inner {
   display: flex;
@@ -5582,26 +5608,83 @@ body.is-resizing-y * {
   color: var(--color-ink);
 }
 
-.copy-id-btn[data-copied] {
+.copy-id-btn[data-copied],
+.sample-copy-btn[data-copied] {
   border-color: rgba(22, 163, 74, 0.45);
   background: rgba(22, 163, 74, 0.1);
   color: #15803d;
 }
-[data-mode="dark"] .copy-id-btn[data-copied] {
+[data-mode="dark"] .copy-id-btn[data-copied],
+[data-mode="dark"] .sample-copy-btn[data-copied] {
   border-color: rgba(74, 222, 128, 0.45);
   background: rgba(22, 163, 74, 0.18);
   color: #86efac;
 }
-.copy-id-btn[data-failed] {
+.copy-id-btn[data-failed],
+.sample-copy-btn[data-failed] {
   border-color: rgba(220, 38, 38, 0.45);
   background: rgba(220, 38, 38, 0.1);
   color: #b91c1c;
 }
-[data-mode="dark"] .copy-id-btn[data-failed] {
+[data-mode="dark"] .copy-id-btn[data-failed],
+[data-mode="dark"] .sample-copy-btn[data-failed] {
   color: #fca5a5;
 }
 
+/* Inline 2-step confirmation arming for destructive actions */
+.is-confirm-armed {
+  border-color: rgba(220, 38, 38, 0.65) !important;
+  background: rgba(220, 38, 38, 0.1) !important;
+  color: #b91c1c !important;
+  font-weight: 600;
+}
+[data-mode="dark"] .is-confirm-armed {
+  border-color: rgba(248, 113, 113, 0.65) !important;
+  background: rgba(220, 38, 38, 0.22) !important;
+  color: #fca5a5 !important;
+}
+
+/* Subtle keyboard hint pills inside action buttons */
+.btn__kbd {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-family: var(--font-outlier);
+  font-size: 0.6875rem;
+  line-height: 1.25;
+  opacity: 0.78;
+  background: rgba(15, 23, 42, 0.07);
+}
+.btn--primary .btn__kbd {
+  background: rgba(255, 255, 255, 0.18);
+  opacity: 0.92;
+}
+[data-mode="dark"] .btn__kbd {
+  background: rgba(255, 255, 255, 0.1);
+}
+.sample-box__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tab:active,
+.copy-id-btn:active {
+  transform: scale(0.97);
+}
+
+@media (max-width: 720px) {
+  .btn__kbd {
+    display: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .persona-popover {
+    animation: none;
+  }
   .toast-card {
     transform: none;
     transition: opacity 0.08s linear;

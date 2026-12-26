@@ -17,7 +17,14 @@ const FOCUSABLE_SELECTOR = [
 export function captureFocusSnapshot(root) {
   if (!root || typeof document === "undefined") return null;
   const active = document.activeElement;
-  if (!active || !active.id || !root.contains(active)) return null;
+  if (!active || !root.contains(active)) return null;
+  if (active.getAttribute("role") === "tab") {
+    const tabAttr = Array.from(active.attributes).find((a) => /^data-[a-z0-9-]+-tab$/.test(a.name));
+    if (tabAttr) {
+      return { tabAttr: tabAttr.name, tabVal: tabAttr.value };
+    }
+  }
+  if (!active.id) return null;
   const tag = active.tagName;
   if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return null;
   let selectionStart = null;
@@ -44,6 +51,18 @@ export function captureFocusSnapshot(root) {
  */
 export function restoreFocusSnapshot(snapshot) {
   if (!snapshot || typeof document === "undefined") return;
+  if (snapshot.tabAttr && snapshot.tabVal !== undefined) {
+    const selector = `[role="tab"][${snapshot.tabAttr}="${String(snapshot.tabVal).replace(/["\\]/g, "\\$&")}"]`;
+    const tabEl = document.querySelector(selector);
+    if (tabEl && typeof tabEl.focus === "function") {
+      try {
+        tabEl.focus({ preventScroll: true });
+      } catch {
+        tabEl.focus();
+      }
+    }
+    return;
+  }
   const el = document.getElementById(snapshot.id);
   if (!el || typeof el.focus !== "function") return;
   try {

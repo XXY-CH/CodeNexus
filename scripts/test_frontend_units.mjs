@@ -10,6 +10,13 @@ import { setLocale, tr } from "../prototype/i18n.js";
 import { computeLineDiff, buildSideBySideRows } from "../prototype/diff.js";
 import { computeReplaySnapshot, formatReplayClock } from "../prototype/contest-replay.js";
 import {
+  toggleLineComment,
+  moveSelectedLines,
+  duplicateSelectedLines,
+  applyAutoPairInput,
+  applySmartBackspace,
+} from "../prototype/ide-editor.js";
+import {
   api,
   clearApiCache,
   createRequestId,
@@ -54,6 +61,14 @@ assert.equal(tr("已提交内容举报，感谢反馈。"), "Content report subm
 assert.equal(tr("每队人数上限：2"), "Max team size: 2");
 assert.equal(tr("邀请码 "), "Invite Code ");
 assert.equal(tr("邀请码 TM8ZQ3PGGQ"), "Invite TM8ZQ3PGGQ");
+assert.equal(tr("已载入样例 #1 到自测区"), "Loaded Sample #1 into custom test");
+assert.equal(tr("已通过 · 100 / 100"), "Accepted · 100 / 100");
+assert.equal(tr("确认删除？"), "Confirm delete?");
+assert.equal(tr("已重置分栏比例"), "Split layout reset to default");
+assert.equal(tr("标准输入"), "Sample Input");
+assert.equal(tr("标准输出 #2"), "Sample Output #2");
+assert.equal(tr("同知识点「dp」 · 同档难度"), 'Same topic "dp" · Same difficulty');
+assert.equal(tr("同知识点「dp、math」 · 难度进阶 +1"), 'Same topic "dp、math" · Stretch +1');
 setLocale("zh-CN");
 assert.equal(tr("我的排名 #2"), "我的排名 #2");
 
@@ -207,5 +222,37 @@ assert.equal(computeReplaySnapshot(oiReplay, 300).rows[0].total_basis_points, 20
 assert.equal(computeReplaySnapshot({ ...oiReplay, format: "IOI" }, 300).rows[0].total_basis_points, 10000);
 assert.equal(formatReplayClock(3665), "1:01:05");
 assert.equal(formatReplayClock(95), "01:35");
+
+// 6. IDE editor ergonomics helpers (toggleLineComment, moveSelectedLines, duplicateSelectedLines)
+const pyCommented = toggleLineComment("a = 1\n  b = 2\nprint(a + b)", 0, 13, "python");
+assert.equal(pyCommented.value, "# a = 1\n  # b = 2\nprint(a + b)");
+const pyUncommented = toggleLineComment(pyCommented.value, pyCommented.start, pyCommented.end, "python");
+assert.equal(pyUncommented.value, "a = 1\n  b = 2\nprint(a + b)");
+const cppCommented = toggleLineComment("int x = 1;\nint y = 2;", 0, 10, "cpp");
+assert.equal(cppCommented.value, "// int x = 1;\nint y = 2;");
+
+const movedDown = moveSelectedLines("line1\nline2\nline3", 0, 5, 1);
+assert.equal(movedDown.value, "line2\nline1\nline3");
+const movedUp = moveSelectedLines(movedDown.value, movedDown.start, movedDown.end, -1);
+assert.equal(movedUp.value, "line1\nline2\nline3");
+assert.equal(moveSelectedLines("only", 0, 4, -1), null);
+assert.equal(moveSelectedLines("only", 0, 4, 1), null);
+
+const duped = duplicateSelectedLines("x = 1\ny = 2", 0, 5);
+assert.equal(duped.value, "x = 1\nx = 1\ny = 2");
+
+const paired = applyAutoPairInput("", 0, 0, "(");
+assert.equal(paired.value, "()");
+assert.equal(paired.start, 1);
+const skipped = applyAutoPairInput("()", 1, 1, ")");
+assert.equal(skipped.skipOnly, true);
+assert.equal(skipped.start, 2);
+const wrapped = applyAutoPairInput("foo", 0, 3, '"');
+assert.equal(wrapped.value, '"foo"');
+assert.equal(wrapped.start, 1);
+assert.equal(wrapped.end, 4);
+const smartBs = applySmartBackspace("()", 1, 1);
+assert.equal(smartBs.value, "");
+assert.equal(smartBs.start, 0);
 
 console.log("FRONTEND_UNIT_TESTS_OK");

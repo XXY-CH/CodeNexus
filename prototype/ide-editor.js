@@ -136,6 +136,163 @@ export function normalizeLanguage(lang) {
   return "python";
 }
 
+function getLineCommentPrefix(lang) {
+  return normalizeLanguage(lang) === "python" ? "#" : "//";
+}
+
+/** Pure helper: toggle line comments across the selected line range, preserving selection. */
+export function toggleLineComment(val, start, end, lang) {
+  const prefix = getLineCommentPrefix(lang);
+  const blockStart = val.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  let blockEnd = end;
+  if (end > start && val[end - 1] === "\n") blockEnd = end - 1;
+  const lineEndIdx = val.indexOf("\n", blockEnd);
+  const sliceEnd = lineEndIdx === -1 ? val.length : lineEndIdx;
+  const lines = val.slice(blockStart, sliceEnd).split("\n");
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  const allCommented = nonEmpty.length > 0 && nonEmpty.every((l) => l.trimStart().startsWith(prefix));
+
+  let firstDelta = 0;
+  let totalDelta = 0;
+  const updated = lines.map((line, idx) => {
+    if (allCommented) {
+      const m = /^([ \t]*)/.exec(line);
+      const indent = m ? m[1] : "";
+      const rest = line.slice(indent.length);
+      if (rest.startsWith(`${prefix} `)) {
+        const d = -(prefix.length + 1);
+        if (idx === 0) firstDelta = d;
+        totalDelta += d;
+        return indent + rest.slice(prefix.length + 1);
+      }
+      if (rest.startsWith(prefix)) {
+        const d = -prefix.length;
+        if (idx === 0) firstDelta = d;
+        totalDelta += d;
+        return indent + rest.slice(prefix.length);
+      }
+      return line;
+    }
+    if (line.trim().length === 0 && lines.length > 1) return line;
+    const m = /^([ \t]*)/.exec(line);
+    const indent = m ? m[1] : "";
+    const d = prefix.length + 1;
+    if (idx === 0) firstDelta = d;
+    totalDelta += d;
+    return `${indent}${prefix} ${line.slice(indent.length)}`;
+  });
+
+  const next = val.slice(0, blockStart) + updated.join("\n") + val.slice(sliceEnd);
+  const nextStart = Math.max(blockStart, start + firstDelta);
+  const nextEnd = Math.max(nextStart, end + totalDelta);
+  return { value: next, start: nextStart, end: nextEnd };
+}
+
+/** Pure helper: move selected line block up (-1) or down (+1). */
+export function moveSelectedLines(val, start, end, dir) {
+  const lines = val.split("\n");
+  const lineStarts = [];
+  let pos = 0;
+  for (let i = 0; i < lines.length; i++) {
+    lineStarts.push(pos);
+    pos += lines[i].length + 1;
+  }
+  let firstLine = 0;
+  while (firstLine + 1 < lines.length && lineStarts[firstLine + 1] <= start) firstLine++;
+  const adjEnd = end > start && val[end - 1] === "\n" ? end - 1 : end;
+  let lastLine = firstLine;
+  while (lastLine + 1 < lines.length && lineStarts[lastLine + 1] <= adjEnd) lastLine++;
+
+  if (dir < 0 && firstLine === 0) return null;
+  if (dir > 0 && lastLine >= lines.length - 1) return null;
+
+  const swapped = lines.slice();
+  let shift = 0;
+  if (dir < 0) {
+    const above = swapped[firstLine - 1];
+    swapped.splice(firstLine - 1, 1);
+    swapped.splice(lastLine, 0, above);
+    shift = -(above.length + 1);
+  } else {
+    const below = swapped[lastLine + 1];
+    swapped.splice(lastLine + 1, 1);
+    swapped.splice(firstLine, 0, below);
+    shift = below.length + 1;
+  }
+  return {
+    value: swapped.join("\n"),
+    start: Math.max(0, start + shift),
+    end: Math.max(0, end + shift),
+  };
+}
+
+const AUTO_PAIRS = { "(": ")", "[": "]", "{": "}", '"': '"', "'": "'" };
+const CLOSING_CHARS = new Set([")", "]", "}", '"', "'"]);
+
+/** Pure helper: auto-pair, wrap selection, or skip-over closing delimiter on single-char insert. */
+export function applyAutoPairInput(val, start, end, ch) {
+  if (!ch || ch.length !== 1) return null;
+  if (start === end && CLOSING_CHARS.has(ch) && val[start] === ch) {
+    if ((ch !== '"' && ch !== "'") || val[start - 1] !== "\\") {
+      return { value: val, start: start + 1, end: start + 1, skipOnly: true };
+    }
+  }
+  const closeCh = AUTO_PAIRS[ch];
+  if (!closeCh) return null;
+  if (start !== end) {
+    const selected = val.slice(start, end);
+    return {
+      value: val.slice(0, start) + ch + selected + closeCh + val.slice(end),
+      start: start + 1,
+      end: end + 1,
+      skipOnly: false,
+    };
+  }
+  const nextCh = val[start] || "";
+  const prevCh = val[start - 1] || "";
+  const canPair = !nextCh || /[\s)\]}:,;]/.test(nextCh);
+  const quoteGuard = (ch !== '"' && ch !== "'") || (!isIdentPart(prevCh) && prevCh !== "\\");
+  if (!canPair || !quoteGuard) return null;
+  return {
+    value: val.slice(0, start) + ch + closeCh + val.slice(end),
+    start: start + 1,
+    end: start + 1,
+    skipOnly: false,
+  };
+}
+
+/** Pure helper: delete both characters when pressing Backspace inside an empty auto-closed pair. */
+export function applySmartBackspace(val, start, end) {
+  if (start !== end || start <= 0) return null;
+  const prev = val[start - 1];
+  const nextCh = val[start];
+  if (AUTO_PAIRS[prev] && AUTO_PAIRS[prev] === nextCh) {
+    return {
+      value: val.slice(0, start - 1) + val.slice(start + 1),
+      start: start - 1,
+      end: start - 1,
+    };
+  }
+  return null;
+}
+
+/** Pure helper: duplicate selected line block immediately below. */
+export function duplicateSelectedLines(val, start, end) {
+  const blockStart = val.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  let blockEnd = end;
+  if (end > start && val[end - 1] === "\n") blockEnd = end - 1;
+  const lineEndIdx = val.indexOf("\n", blockEnd);
+  const sliceEnd = lineEndIdx === -1 ? val.length : lineEndIdx;
+  const block = val.slice(blockStart, sliceEnd);
+  const insertion = `\n${block}`;
+  const next = val.slice(0, sliceEnd) + insertion + val.slice(sliceEnd);
+  return {
+    value: next,
+    start: start + insertion.length,
+    end: end + insertion.length,
+  };
+}
+
 function getLanguageLabel(lang) {
   const n = normalizeLanguage(lang);
   if (n === "cpp") return "C++20";
@@ -730,6 +887,7 @@ export function mountCodeEditor(container, options = {}) {
     value = "",
     onChange = null,
     onSubmit = null,
+    onRunSample = null,
     onReset = null,
     id = "code-editor",
     ariaLabel = "源码输入区",
@@ -741,6 +899,8 @@ export function mountCodeEditor(container, options = {}) {
   let renderedLineCount = 0;
   let activeLine = 1;
   let copyTimer = null;
+  let resetArmTimer = null;
+  let resetArmed = false;
   let scrollRafId = null;
   let cachedMetrics = null;
   let lastHighlightedCode = null;
@@ -789,6 +949,7 @@ export function mountCodeEditor(container, options = {}) {
         <span class="cn-editor__lang-badge">${escapeHtml(getLanguageLabel(currentLang))}</span>
       </div>
       <div class="cn-editor__status-right">
+        ${showSubmitHint && typeof onRunSample === "function" ? `<span class="cn-editor__shortcut"><kbd class="cn-editor__kbd">⌘'</kbd><span class="cn-editor__run-label">${escapeHtml(tr("试跑"))}</span></span>` : ""}
         ${showSubmitHint ? `<span class="cn-editor__shortcut"><kbd class="cn-editor__kbd">⌘↵</kbd><span class="cn-editor__submit-label">${escapeHtml(tr("提交"))}</span></span>` : ""}
         <button class="cn-editor__btn cn-editor__btn--copy" type="button" data-editor-action="copy">${escapeHtml(tr("复制"))}</button>
         <button class="cn-editor__btn cn-editor__btn--reset" type="button" data-editor-action="reset">${escapeHtml(tr("重置"))}</button>
@@ -808,6 +969,7 @@ export function mountCodeEditor(container, options = {}) {
   const cursorStatEl = root.querySelector(".cn-editor__cursor");
   const linesStatEl = root.querySelector(".cn-editor__lines");
   const indentStatEl = root.querySelector(".cn-editor__indent");
+  const runLabelEl = root.querySelector(".cn-editor__run-label");
   const submitLabelEl = root.querySelector(".cn-editor__submit-label");
   const langBadgeEl = root.querySelector(".cn-editor__lang-badge");
   const copyBtn = root.querySelector('[data-editor-action="copy"]');
@@ -1023,7 +1185,19 @@ export function mountCodeEditor(container, options = {}) {
   let tabMovesFocus = false;
 
   function onTextareaKeyDown(e) {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key === "Enter") {
+      e.preventDefault();
+      if (typeof onRunSample === "function") onRunSample(textarea.value);
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === "'") {
+      e.preventDefault();
+      if (typeof onRunSample === "function") onRunSample(textarea.value);
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === "Enter") {
       e.preventDefault();
       if (typeof onSubmit === "function") {
         onSubmit(textarea.value);
@@ -1044,6 +1218,35 @@ export function mountCodeEditor(container, options = {}) {
 
     if (textarea.readOnly) return;
 
+    // Toggle line comment (Cmd/Ctrl + /)
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === "/") {
+      e.preventDefault();
+      const res = toggleLineComment(textarea.value, textarea.selectionStart, textarea.selectionEnd, currentLang);
+      applyEdit(res.value, res.start, res.end);
+      return;
+    }
+
+    // Duplicate line(s) (Cmd/Ctrl + Shift + D)
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "d") {
+      e.preventDefault();
+      const res = duplicateSelectedLines(textarea.value, textarea.selectionStart, textarea.selectionEnd);
+      applyEdit(res.value, res.start, res.end);
+      return;
+    }
+
+    // Move line(s) up / down (Alt + ArrowUp / ArrowDown)
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      const res = moveSelectedLines(
+        textarea.value,
+        textarea.selectionStart,
+        textarea.selectionEnd,
+        e.key === "ArrowUp" ? -1 : 1,
+      );
+      if (res) applyEdit(res.value, res.start, res.end);
+      return;
+    }
+
     if (e.key === "Tab") {
       if (escapeTabOnce || tabMovesFocus) {
         escapeTabOnce = false;
@@ -1058,6 +1261,28 @@ export function mountCodeEditor(container, options = {}) {
     if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       handleEnter();
+    }
+  }
+
+  function onTextareaBeforeInput(e) {
+    if (textarea.readOnly || e.isComposing) return;
+    if (e.inputType === "insertText" && typeof e.data === "string" && e.data.length === 1) {
+      const res = applyAutoPairInput(textarea.value, textarea.selectionStart, textarea.selectionEnd, e.data);
+      if (!res) return;
+      e.preventDefault();
+      if (res.skipOnly) {
+        textarea.setSelectionRange(res.start, res.end);
+        updateCursorStatus();
+      } else {
+        applyEdit(res.value, res.start, res.end);
+      }
+      return;
+    }
+    if (e.inputType === "deleteContentBackward") {
+      const res = applySmartBackspace(textarea.value, textarea.selectionStart, textarea.selectionEnd);
+      if (!res) return;
+      e.preventDefault();
+      applyEdit(res.value, res.start, res.end);
     }
   }
 
@@ -1104,20 +1329,41 @@ export function mountCodeEditor(container, options = {}) {
     copyToClipboard(text).then(markCopied);
   }
 
+  function disarmResetBtn() {
+    resetArmed = false;
+    if (resetArmTimer) {
+      window.clearTimeout(resetArmTimer);
+      resetArmTimer = null;
+    }
+    if (!destroyed) {
+      resetBtn.classList.remove("is-confirm-armed");
+      resetBtn.textContent = tr("重置");
+    }
+  }
+
   function onResetClick() {
-    if (typeof onReset === "function") {
-      const result = onReset();
-      if (typeof result === "string") {
-        textarea.value = result.replace(/\r\n?/g, "\n");
-        textarea.setSelectionRange(0, 0);
-        textarea.scrollTop = 0;
-        textarea.scrollLeft = 0;
-        emitChange();
-      }
+    if (typeof onReset !== "function") return;
+    if (!resetArmed && textarea.value.trim().length > 0) {
+      resetArmed = true;
+      resetBtn.classList.add("is-confirm-armed");
+      resetBtn.textContent = tr("确认重置？");
+      if (resetArmTimer) window.clearTimeout(resetArmTimer);
+      resetArmTimer = window.setTimeout(disarmResetBtn, 3200);
+      return;
+    }
+    disarmResetBtn();
+    const result = onReset();
+    if (typeof result === "string") {
+      textarea.value = result.replace(/\r\n?/g, "\n");
+      textarea.setSelectionRange(0, 0);
+      textarea.scrollTop = 0;
+      textarea.scrollLeft = 0;
+      emitChange();
     }
   }
 
   textarea.addEventListener("keydown", onTextareaKeyDown);
+  textarea.addEventListener("beforeinput", onTextareaBeforeInput);
   textarea.addEventListener("input", onTextareaInput);
   textarea.addEventListener("scroll", onTextareaScroll, { passive: true });
   textarea.addEventListener("keyup", onCursorActivity);
@@ -1157,9 +1403,10 @@ export function mountCodeEditor(container, options = {}) {
       const lineCount = countLines(textarea.value.replace(/\r\n?/g, "\n"));
       linesStatEl.textContent = tr(`${lineCount} 行`);
       if (indentStatEl) indentStatEl.textContent = tr("4 空格");
+      if (runLabelEl) runLabelEl.textContent = tr("试跑");
       if (submitLabelEl) submitLabelEl.textContent = tr("提交");
       copyBtn.textContent = copyBtn.classList.contains("is-copied") ? tr("已复制") : tr("复制");
-      resetBtn.textContent = tr("重置");
+      resetBtn.textContent = resetArmed ? tr("确认重置？") : tr("重置");
       textarea.setAttribute("aria-label", tr(ariaLabel));
     },
 
@@ -1200,6 +1447,10 @@ export function mountCodeEditor(container, options = {}) {
         window.clearTimeout(copyTimer);
         copyTimer = null;
       }
+      if (resetArmTimer) {
+        window.clearTimeout(resetArmTimer);
+        resetArmTimer = null;
+      }
       if (scrollRafId !== null && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(scrollRafId);
         scrollRafId = null;
@@ -1210,6 +1461,7 @@ export function mountCodeEditor(container, options = {}) {
       }
       window.removeEventListener("resize", invalidateMetrics);
       textarea.removeEventListener("keydown", onTextareaKeyDown);
+      textarea.removeEventListener("beforeinput", onTextareaBeforeInput);
       textarea.removeEventListener("input", onTextareaInput);
       textarea.removeEventListener("scroll", onTextareaScroll);
       textarea.removeEventListener("keyup", onCursorActivity);

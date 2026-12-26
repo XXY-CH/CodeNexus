@@ -1094,7 +1094,13 @@ export function renderIdeLeftPaneInner(state, vm) {
 
         ${
           problem.tags.length > 0
-            ? `<div class="tag-list">${problem.tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("")}</div>`
+            ? `<div class="tag-list">${problem.tags
+                .map((t) =>
+                  state.ideContext === "public"
+                    ? `<button class="tag-chip tag-chip--link" type="button" data-jump-tag="${escapeHtml(t)}" title="按标签 ${escapeHtml(t)} 筛选题库">${escapeHtml(t)}</button>`
+                    : `<span class="tag-chip">${escapeHtml(t)}</span>`
+                )
+                .join("")}</div>`
             : ""
         }
 
@@ -1117,7 +1123,10 @@ export function renderIdeLeftPaneInner(state, vm) {
                 <div class="sample-box">
                   <div class="sample-box__head">
                     <span>标准输入${samples.length > 1 ? ` #${idx + 1}` : ""}</span>
-                    <button class="sample-copy-btn" type="button" data-copy-sample="in:${idx}">复制</button>
+                    <div class="sample-box__actions">
+                      ${viewer.canSubmit ? `<button class="sample-copy-btn" type="button" data-load-sample-custom="${idx}" title="载入到自定义自测区">载入自测</button>` : ""}
+                      <button class="sample-copy-btn" type="button" data-copy-sample="in:${idx}">复制</button>
+                    </div>
                   </div>
                   <pre>${escapeHtml(s.input)}</pre>
                 </div>
@@ -1456,14 +1465,16 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
           type="button"
           id="btn-run-sample"
           data-action="run-sample"
+          title="运行样例或自定义自测 (⌘')"
           ${state.live.sampleRunBusy ? 'aria-busy="true" disabled' : ""}
-        >${state.live.sampleRunBusy ? "试跑中…" : activeSampleId === "__custom__" ? "运行自测" : "运行样例"}</button>
+        >${state.live.sampleRunBusy ? "试跑中…" : activeSampleId === "__custom__" ? "运行自测" : "运行样例"}${!state.live.sampleRunBusy ? `<kbd class="btn__kbd" aria-hidden="true">⌘'</kbd>` : ""}</button>
         <button
           class="btn btn--primary"
           type="button"
           id="btn-submit-code"
+          title="提交代码评测 (⌘↵)"
           ${state.isJudging ? 'aria-busy="true" disabled' : ""}
-        >${state.isJudging ? "判题中…" : "提交"}</button>
+        >${state.isJudging ? "判题中…" : "提交"}${!state.isJudging ? `<kbd class="btn__kbd" aria-hidden="true">⌘↵</kbd>` : ""}</button>
       `
       }
     </div>
