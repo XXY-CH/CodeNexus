@@ -151,6 +151,31 @@ export function formatRelativeTime(unixSec) {
   return API.formatUnixTime(ts, { includeYear: false }).slice(0, 11);
 }
 
+export function formatDeadlineStatus(unixSec, nowSec = Math.floor(Date.now() / 1000)) {
+  const ts = Number(unixSec);
+  if (!Number.isFinite(ts) || ts <= 0) {
+    return { state: "open", label: "进行中", countdown: "—" };
+  }
+  const diff = ts - nowSec;
+  if (diff <= 0) {
+    return { state: "ended", label: "已截止", countdown: "已截止" };
+  }
+  if (diff < 3600) {
+    return { state: "soon", label: "即将截止", countdown: `剩 ${Math.max(1, Math.ceil(diff / 60))} 分钟` };
+  }
+  if (diff < 86400) {
+    return { state: "soon", label: "即将截止", countdown: `剩 ${Math.floor(diff / 3600)} 小时` };
+  }
+  return { state: "open", label: "进行中", countdown: `剩 ${Math.floor(diff / 86400)} 天` };
+}
+
+export function formatLocalDateTimeOffset(daysFromNow, hour = 23, minute = 59) {
+  const d = new Date(Date.now() + Number(daysFromNow || 0) * 86400000);
+  d.setHours(hour, minute, 0, 0);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function renderBrandLogo(extraClass = "") {
   const cls = extraClass ? `brand__logo ${extraClass}` : "brand__logo";
   return `<svg class="${cls}" viewBox="0 0 120 80" fill="none" aria-hidden="true"><path fill="currentColor" d="M30 20V30.2L20.2 40L30 49.8V60L11.8 41.8A2.55 2.55 0 0 1 11.8 38.2Z"/><path fill="currentColor" d="M90 20V30.2L99.8 40L90 49.8V60L108.2 41.8A2.55 2.55 0 0 0 108.2 38.2Z"/><path fill="currentColor" d="M47 20H57.8L75.6 46.8V26.5H83V60H74.4L53.4 27.4H47A2.6 2.6 0 0 0 44.4 30V50A2.6 2.6 0 0 0 47 52.6H54.5L49.8 60H47A10 10 0 0 1 37 50V30A10 10 0 0 1 47 20Z"/><path stroke="currentColor" stroke-width="3.6" stroke-linecap="butt" d="M43 64.5L58.6 43.7M69.4 29.3L79 16.5"/><circle cx="43" cy="64.5" r="5.6" fill="currentColor"/><circle cx="79" cy="16.5" r="5.6" fill="currentColor"/></svg>`;

@@ -14,6 +14,7 @@ import {
   resolveContestTier,
   escapeHtml,
   formatLangLabel,
+  formatLocalDateTimeOffset,
 } from "./data.js";
 import {
   importFiles,
@@ -512,6 +513,15 @@ const state = {
   classroomId: "",
   assignmentId: "",
   classroomTab: "grading",
+  hwListSearch: "",
+  hwListFilter: "all",
+  hwLearnerSearch: "",
+  hwLearnerFilter: "all",
+  hwLearnerTierFilter: "all",
+  hwAppealsFilter: "all",
+  appealComposerOpen: false,
+  caProbSearch: "",
+  caProbDiff: "all",
   highlightedEvidenceId: null,
   inspectedCell: null,
   workflowQuestionIdx: 0,
@@ -5455,6 +5465,101 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const pickClassBtn = e.target.closest("[data-pick-class]");
+  if (pickClassBtn) {
+    const nextClassId = pickClassBtn.dataset.pickClass || "";
+    if (nextClassId && nextClassId !== state.classroomId) {
+      state.classroomId = nextClassId;
+      state.analysisQuestionIdx = 0;
+      state.workflowQuestionIdx = 0;
+      state.highlightedEvidenceId = null;
+      state.inspectedCell = null;
+      state.hwListSearch = "";
+      state.hwLearnerSearch = "";
+      state.hwLearnerFilter = "all";
+      state.hwLearnerTierFilter = "all";
+      state.live.classTiersNotice = "";
+      state.live.classTiersError = null;
+      render();
+      loadLiveClassItems(state.classroomId).then(() => render());
+    }
+    return;
+  }
+
+  const selectAssignBtn = e.target.closest("[data-select-assignment]");
+  if (selectAssignBtn) {
+    const nextAid = selectAssignBtn.dataset.selectAssignment || "";
+    if (nextAid && nextAid !== state.assignmentId) {
+      state.assignmentId = nextAid;
+      state.analysisQuestionIdx = 0;
+      state.workflowQuestionIdx = 0;
+      state.highlightedEvidenceId = null;
+      state.inspectedCell = null;
+      state.hwLearnerFilter = "all";
+      state.hwLearnerSearch = "";
+      state.appealComposerOpen = false;
+      render();
+      loadLiveSelectedAssignmentData(state.classroomId, state.assignmentId).then(() => render());
+    }
+    return;
+  }
+
+  const hwListFilterBtn = e.target.closest("[data-hw-list-filter]");
+  if (hwListFilterBtn) {
+    state.hwListFilter = hwListFilterBtn.dataset.hwListFilter || "all";
+    render();
+    return;
+  }
+
+  const hwLearnerFilterBtn = e.target.closest("[data-hw-learner-filter]");
+  if (hwLearnerFilterBtn) {
+    state.hwLearnerFilter = hwLearnerFilterBtn.dataset.hwLearnerFilter || "all";
+    render();
+    return;
+  }
+
+  const hwAppealsFilterBtn = e.target.closest("[data-hw-appeals-filter]");
+  if (hwAppealsFilterBtn) {
+    state.hwAppealsFilter = hwAppealsFilterBtn.dataset.hwAppealsFilter || "all";
+    render();
+    return;
+  }
+
+  const caPresetBtn = e.target.closest("[data-ca-deadline-preset]");
+  if (caPresetBtn) {
+    const days = Number(caPresetBtn.dataset.caDeadlinePreset || 1);
+    state.assignmentForm.deadline = formatLocalDateTimeOffset(days, 23, 59);
+    render();
+    return;
+  }
+
+  const caDiffBtn = e.target.closest("[data-ca-diff]");
+  if (caDiffBtn) {
+    state.caProbDiff = caDiffBtn.dataset.caDiff || "all";
+    render();
+    return;
+  }
+
+  const removeCaProbBtn = e.target.closest("[data-remove-ca-problem]");
+  if (removeCaProbBtn) {
+    const pid = removeCaProbBtn.dataset.removeCaProblem;
+    state.assignmentForm.selectedProblemIds = (state.assignmentForm.selectedProblemIds || []).filter((x) => x !== pid);
+    render();
+    return;
+  }
+
+  const extPresetBtn = e.target.closest("[data-ext-preset]");
+  if (extPresetBtn) {
+    const days = Number(extPresetBtn.dataset.extPreset || 1);
+    const input = document.getElementById("ext-deadline-input");
+    const val = formatLocalDateTimeOffset(days, 23, 59);
+    if (input) {
+      input.value = val;
+      input.focus();
+    }
+    return;
+  }
+
   const evBtn = e.target.closest("[data-evidence]");
   if (evBtn) {
     state.highlightedEvidenceId = evBtn.dataset.evidence;
@@ -5658,9 +5763,12 @@ document.addEventListener("click", (e) => {
     const clsId = inspectLearnerEl.dataset.liveClass || state.classroomId;
     const asgnId = inspectLearnerEl.dataset.liveAssignment || "";
     const subId = inspectLearnerEl.dataset.inspectSub || "";
+    const explicitPid = inspectLearnerEl.dataset.inspectProblemId || "";
     const items = state.live.assignmentsByClass[clsId] || [];
     const activeItem = items.find((x) => x.id === state.assignmentId) || items[0];
     const rep = state.live.assignmentReport;
+    const drawerPid = explicitPid || (activeItem?.kind === "homework" ? activeItem.title : (activeItem?.problemId || asgnId));
+    const drawerPTitle = explicitPid ? getProblemTitle(explicitPid) : (activeItem?.kind === "homework" ? "多题作业" : getProblemTitle(activeItem?.problemId));
 
     const questionRows = activeItem?.kind === "homework"
       ? (rep?.questions || []).map((q, idx) => {
@@ -5687,14 +5795,14 @@ document.addEventListener("click", (e) => {
       state.inspectedCell = {
         studentName: learnerId || "学生",
         handle: learnerId || "learner",
-        problemId: activeItem?.kind === "homework" ? activeItem.title : (activeItem?.problemId || asgnId),
-        problemTitle: activeItem?.kind === "homework" ? "多题作业" : getProblemTitle(activeItem?.problemId),
+        problemId: drawerPid,
+        problemTitle: drawerPTitle,
         deadline: activeItem?.deadline || "—",
         liveClassId: clsId,
         liveAssignmentId: asgnId,
         questionRows,
         cell: null,
-        emptyMessage: "该学生尚未提交此作业。",
+        emptyMessage: explicitPid ? `该学生尚未提交 ${explicitPid}。` : "该学生尚未提交此作业。",
       };
       if (clsId && asgnId && state.live.assignmentWorkflowAid !== asgnId) {
         loadLiveAssignmentWorkflow(clsId, asgnId).then(() => render());
@@ -5726,8 +5834,8 @@ document.addEventListener("click", (e) => {
         state.inspectedCell = {
           studentName: learnerId || "学生",
           handle: learnerId || "learner",
-          problemId: activeItem?.kind === "homework" ? activeItem.title : (activeItem?.problemId || asgnId),
-          problemTitle: activeItem?.kind === "homework" ? "多题作业" : getProblemTitle(activeItem?.problemId),
+          problemId: drawerPid,
+          problemTitle: drawerPTitle,
           deadline: activeItem?.deadline || "—",
           liveClassId: clsId,
           liveAssignmentId: asgnId,
@@ -5881,6 +5989,12 @@ document.addEventListener("click", (e) => {
   } else if (act === "cancel-annotation") {
     state.annotationComposerLine = null;
     state.annotationDraft = "";
+    render();
+  } else if (act === "toggle-scoped-ann") {
+    state.scopedAnnOpen = !state.scopedAnnOpen;
+    render();
+  } else if (act === "toggle-appeal-form") {
+    state.appealComposerOpen = !state.appealComposerOpen;
     render();
   } else if (act === "delete-extension") {
     const clsId = actionEl.dataset.liveClass;
@@ -6819,6 +6933,20 @@ document.addEventListener("input", (e) => {
     }, 150);
     return;
   }
+  if (id === "hw-list-search" || id === "hw-learner-search" || id === "ca-prob-search") {
+    const val = e.target.value;
+    const caret = e.target.selectionStart ?? val.length;
+    if (id === "hw-list-search") state.hwListSearch = val;
+    else if (id === "hw-learner-search") state.hwLearnerSearch = val;
+    else state.caProbSearch = val;
+    render();
+    const input = document.getElementById(id);
+    if (input) {
+      input.focus();
+      try { input.setSelectionRange(caret, caret); } catch {}
+    }
+    return;
+  }
   if (id === "lb-pref-input") state.live.rankingPrefInput = e.target.value;
   else if (e.target.dataset.hcIn !== undefined) {
     const idx = Number(e.target.dataset.hcIn);
@@ -7079,9 +7207,10 @@ document.addEventListener("change", (e) => {
     return;
   }
   if (id === "ca-sub-id") { state.contestAppealForm.submissionId = e.target.value; return; }
-  if (id === "ca-class") { state.assignmentForm.classroomId = e.target.value; return; }
+  if (id === "hw-learner-tier") { state.hwLearnerTierFilter = e.target.value; render(); return; }
+  if (id === "ca-class") { state.assignmentForm.classroomId = e.target.value; render(); return; }
   if (id === "ca-publish") { state.assignmentForm.publishMode = e.target.value; return; }
-  if (id === "ca-upsolve") { state.assignmentForm.allowUpsolving = e.target.checked; return; }
+  if (id === "ca-upsolve") { state.assignmentForm.allowUpsolving = e.target.checked; render(); return; }
   if (id === "cp-vis") {
     state.problemForm.visibility = e.target.value;
     if (!state.problemForm.id.trim()) {

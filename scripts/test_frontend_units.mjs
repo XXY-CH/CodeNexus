@@ -16,7 +16,13 @@ import {
   applyAutoPairInput,
   applySmartBackspace,
 } from "../prototype/ide-editor.js";
-import { avatarToneIndex, getAvatarInitials, formatRelativeTime } from "../prototype/data.js";
+import {
+  avatarToneIndex,
+  getAvatarInitials,
+  formatRelativeTime,
+  formatDeadlineStatus,
+  formatLocalDateTimeOffset,
+} from "../prototype/data.js";
 import {
   api,
   clearApiCache,
@@ -269,10 +275,19 @@ const nowSec = Math.floor(Date.now() / 1000);
 assert.equal(formatRelativeTime(nowSec - 15), "刚刚");
 assert.equal(formatRelativeTime(nowSec - 180), "3 分钟前");
 assert.equal(formatRelativeTime(nowSec - 7200), "2 小时前");
+assert.equal(formatDeadlineStatus(nowSec - 60, nowSec).state, "ended");
+assert.equal(formatDeadlineStatus(nowSec + 1800, nowSec).state, "soon");
+assert.equal(formatDeadlineStatus(nowSec + 3 * 86400 + 60, nowSec).countdown, "剩 3 天");
+assert.match(formatLocalDateTimeOffset(3, 23, 59), /^\d{4}-\d{2}-\d{2} 23:59$/);
 
 // 8. EN i18n dynamic rules for level progress & E3 recommendation reasons
 setLocale("en");
 assert.equal(tr("晋级 Practitioner · 差 17 分"), "Next: Practitioner · 17 pts to go");
+assert.equal(tr("剩 3 天"), "3d left");
+assert.equal(tr("按时满分 (2)"), "Full (2)");
+assert.equal(tr("100 / 200 分 · 1/2 题满分"), "100 / 200 pts · 1/2 solved");
+assert.equal(tr("1 题"), "1 problem");
+assert.equal(tr("3 题"), "3 problems");
 assert.equal(
   tr("错题本待复习题，知识点「math」当前掌握度 50%，建议优先攻克。"),
   'Due in Wrong Book · "math" mastery at 50%, recommended next.'

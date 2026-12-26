@@ -17,6 +17,9 @@ import {
   renderContestStatusBadge,
   renderStatePanel,
   computeContestProgress,
+  renderUserAvatar,
+  formatRelativeTime,
+  formatDeadlineStatus,
 } from "./data.js";
 
 function renderOfflineBanner(state) {
@@ -1410,8 +1413,8 @@ export function renderCreateAssignmentView(state, ctx) {
   }
 
   const f = state.assignmentForm;
-  const availableProblems = state.live.problems;
-  const availableClasses = state.live.classes.map((c) => ({
+  const availableProblems = state.live.problems || [];
+  const availableClasses = (state.live.classes || []).map((c) => ({
     id: c.class_id,
     label: `${c.academic_year || ""} ${c.grade ? `${c.grade}年级` : ""} ${c.label || c.class_id}`.trim(),
   }));
@@ -1422,26 +1425,53 @@ export function renderCreateAssignmentView(state, ctx) {
     .map((id) => availableProblems.find((p) => p.id === id))
     .filter(Boolean);
 
+  const caSearch = (state.caProbSearch || "").trim().toLowerCase();
+  const caDiff = state.caProbDiff || "all";
+  const hardSet = new Set(["advanced", "challenge", "elite", "extreme"]);
+  const filteredProblems = availableProblems.filter((p) => {
+    if (caDiff !== "all") {
+      if (caDiff === "hard") {
+        if (!hardSet.has(p.difficulty)) return false;
+      } else if (p.difficulty !== caDiff) {
+        return false;
+      }
+    }
+    if (!caSearch) return true;
+    return (
+      String(p.id || "").toLowerCase().includes(caSearch) ||
+      String(p.title || "").toLowerCase().includes(caSearch) ||
+      (p.tags || []).some((t) => String(t).toLowerCase().includes(caSearch))
+    );
+  });
+
   const tagMap = new Map();
   for (const p of selectedProblems) {
-    for (const t of new Set(p.tags)) {
+    for (const t of new Set(p.tags || [])) {
       tagMap.set(t, (tagMap.get(t) || 0) + 1);
     }
   }
-  const tagRows = Array.from(tagMap.entries()).map(([tag, count]) => ({ tag, count }));
+  const tagRows = Array.from(tagMap.entries())
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => b.count - a.count);
+  const currentClassObj = availableClasses.find((c) => c.id === f.classroomId);
 
   return `
-    <header class="page-head">
-      <div class="page-head__title"><h1>新建作业</h1></div>
-      <div class="page-head__actions">
-        <button class="btn" type="button" data-nav="classroom">班级作业</button>
+    <header class="hw-topbar" aria-label="新建作业顶部栏">
+      <div class="hw-topbar__inner">
+        <div class="hw-topbar__left">
+          <h1 class="hw-topbar__title">新建作业</h1>
+          <span class="cell-code page-head__sub">已选 ${selectedProblems.length} 题 · 满分 ${selectedProblems.length * 100} 分</span>
+        </div>
+        <div class="hw-topbar__right">
+          <button class="btn btn--sm" type="button" data-nav="classroom">返回班级作业</button>
+        </div>
       </div>
     </header>
 
     <div class="form-layout">
       <form id="form-create-assignment" class="form-stack" novalidate>
         <section class="form-section">
-          <div class="tray__head"><h2 class="tray__title">作业信息</h2></div>
+          <div class="tray__head"><h2 class="tray__title">作业配置</h2></div>
           <div class="form-section__card">
             <div class="form-grid">
               <div class="form-field">
@@ -1460,14 +1490,19 @@ export function renderCreateAssignmentView(state, ctx) {
               <div class="form-field">
                 <label for="ca-deadline">截止时间</label>
                 <input id="ca-deadline" class="field-input" type="text" value="${escapeHtml(f.deadline)}" placeholder="YYYY-MM-DD HH:MM">
+                <div class="ca-preset-row">
+                  <button class="home-seg-pill" type="button" data-ca-deadline-preset="1">明天 23:59</button>
+                  <button class="home-seg-pill" type="button" data-ca-deadline-preset="3">3 天后</button>
+                  <button class="home-seg-pill" type="button" data-ca-deadline-preset="7">7 天后</button>
+                </div>
               </div>
 
               <div class="form-field form-field--full">
                 <label for="ca-title">作业标题</label>
-                <input id="ca-title" class="field-input" type="text" required value="${escapeHtml(f.title)}" placeholder="输入作业标题">
+                <input id="ca-title" class="field-input" type="text" required value="${escapeHtml(f.title)}" placeholder="例如：第 4 周 动态规划与贪心训练">
               </div>
 
-              <div class="form-field form-field--full">
+              <div class="form-field">
                 <label>补交规则</label>
                 <label class="check-row">
                   <input id="ca-upsolve" type="checkbox" ${f.allowUpsolving ? "checked" : ""}>
@@ -1475,14 +1510,14 @@ export function renderCreateAssignmentView(state, ctx) {
                 </label>
               </div>
 
-              <div class="form-field form-field--full">
+              <div class="form-field">
                 <fieldset class="tier-fieldset">
-                  <legend>目标分层（不选则面向全班）</legend>
+                  <legend>目标分层（不选面向全班）</legend>
                   <div class="tier-check-group">
                     ${[
-                      ["foundation", "基础层 (foundation)"],
-                      ["standard", "标准层 (standard)"],
-                      ["advanced", "提高层 (advanced)"],
+                      ["foundation", "基础层"],
+                      ["standard", "标准层"],
+                      ["advanced", "提高层"],
                     ]
                       .map(
                         ([key, label]) => `
@@ -1501,18 +1536,57 @@ export function renderCreateAssignmentView(state, ctx) {
         </section>
 
         <section class="form-section">
-          <div class="tray__head"><h2 class="tray__title">选择题目 (${selectedProblems.length})</h2></div>
+          <div class="tray__head">
+            <h2 class="tray__title">选择题目 (${selectedProblems.length})</h2>
+            <span class="cell-code page-head__sub">显示 ${filteredProblems.length} / ${availableProblems.length}</span>
+          </div>
           <div class="form-section__card">
             ${
-              availableProblems.length === 0
-                ? `<p class="page-head__sub">暂无可选题目。</p>`
+              selectedProblems.length > 0
+                ? `
+              <div class="ca-selected-chips" aria-label="已选题目顺序">
+                ${selectedProblems
+                  .map(
+                    (p, idx) => `
+                  <span class="ca-selected-chip">
+                    <span class="cell-code">#${idx + 1} ${escapeHtml(p.id)}</span>
+                    <span>${escapeHtml(p.title)}</span>
+                    <button type="button" data-remove-ca-problem="${escapeHtml(p.id)}" aria-label="移除 ${escapeHtml(p.id)}">×</button>
+                  </span>
+                `
+                  )
+                  .join("")}
+              </div>
+            `
+                : ""
+            }
+            <div class="hw-filter-bar" style="margin-bottom: 10px;">
+              <input id="ca-prob-search" class="field-input hw-search-input" type="search" value="${escapeHtml(state.caProbSearch || "")}" placeholder="筛选题号 / 标题 / 标签…">
+              <div class="home-seg-pills" role="group" aria-label="按难度筛选题目">
+                ${[
+                  ["all", "全部"],
+                  ["introductory", "入门"],
+                  ["basic", "基础"],
+                  ["intermediate", "进阶"],
+                  ["hard", "提高+"],
+                ]
+                  .map(
+                    ([k, lbl]) =>
+                      `<button class="home-seg-pill" type="button" aria-pressed="${caDiff === k}" data-ca-diff="${k}">${lbl}</button>`
+                  )
+                  .join("")}
+              </div>
+            </div>
+            ${
+              filteredProblems.length === 0
+                ? `<p class="page-head__sub">当前筛选下暂无可选题目。</p>`
                 : `
               <div class="picker-list">
-                ${availableProblems
+                ${filteredProblems
                   .map((p) => {
                     const checked = f.selectedProblemIds.includes(p.id);
                     return `
-                      <div class="picker-item">
+                      <div class="picker-item ${checked ? "is-picked" : ""}">
                         <div class="picker-item__left">
                           <label class="check-row">
                             <input type="checkbox" data-pick-assignment-problem="${escapeHtml(p.id)}" ${checked ? "checked" : ""}>
@@ -1521,7 +1595,7 @@ export function renderCreateAssignmentView(state, ctx) {
                           </label>
                         </div>
                         <div class="picker-item__right">
-                          ${p.tags.length > 0 ? `<span class="tag-chip hide-sm">${escapeHtml(p.tags.join(" / "))}</span>` : ""}
+                          ${(p.tags || []).length > 0 ? `<span class="tag-chip hide-sm">${escapeHtml(p.tags.slice(0, 2).join(" / "))}</span>` : ""}
                           <span class="picker-diff-slot">${renderDifficultyBadge(p.difficulty)}</span>
                         </div>
                       </div>
@@ -1548,9 +1622,17 @@ export function renderCreateAssignmentView(state, ctx) {
         </div>
       </form>
 
-      <aside class="insight-panel" aria-label="标签分布预览">
-        <div class="tray__head"><h2 class="tray__title">标签分布</h2></div>
+      <aside class="insight-panel" aria-label="作业预览与标签分布">
+        <div class="tray__head"><h2 class="tray__title">作业预览</h2></div>
         <div class="insight-panel__inner">
+          <dl class="home-spec-list" style="margin-bottom: 12px;">
+            <div><dt>目标班级</dt><dd>${escapeHtml(currentClassObj?.label || "—")}</dd></div>
+            <div><dt>截止时间</dt><dd class="cell-code">${escapeHtml(f.deadline || "未设置")}</dd></div>
+            <div><dt>截止后补交</dt><dd>${f.allowUpsolving ? "允许" : "禁止"}</dd></div>
+            <div><dt>面向对象</dt><dd>${(f.targetTiers || []).length > 0 ? (f.targetTiers || []).map((t) => renderTierBadge(t)).join(" ") : "全班"}</dd></div>
+            <div><dt>题目 / 满分</dt><dd class="cell-code">${selectedProblems.length} 题 · ${selectedProblems.length * 100} 分</dd></div>
+          </dl>
+          <h3 style="margin: 0 0 8px; font-size: var(--text-xs); color: var(--color-muted);">标签覆盖</h3>
           ${
             tagRows.length === 0
               ? `<p class="page-head__sub">勾选题目后显示标签覆盖分布。</p>`
@@ -1566,15 +1648,16 @@ export function renderCreateAssignmentView(state, ctx) {
                 </thead>
                 <tbody>
                   ${tagRows
-                    .map(
-                      (r) => `
+                    .map((r) => {
+                      const pct = Math.round((r.count / Math.max(selectedProblems.length, 1)) * 100);
+                      return `
                     <tr>
                       <td>${escapeHtml(r.tag)}</td>
                       <td class="num">${r.count}</td>
-                      <td class="num cell-code">${Math.round((r.count / Math.max(selectedProblems.length, 1)) * 100)}%</td>
+                      <td class="num cell-code">${pct}%</td>
                     </tr>
-                  `
-                    )
+                  `;
+                    })
                     .join("")}
                 </tbody>
               </table>
@@ -2391,38 +2474,48 @@ function renderClassTiersPanelHtml(state, cls) {
 function renderAppealsTabHtml(state, ctx, cls, activeItem, wfAid) {
   const wf = state.live.assignmentWorkflow;
   const appeals = Array.isArray(wf?.appeals) ? wf.appeals : [];
-  const sorted = [...appeals].sort((a, b) => {
-    if (a.status === "open" && b.status !== "open") return -1;
-    if (a.status !== "open" && b.status === "open") return 1;
-    return (b.created_at || 0) - (a.created_at || 0);
-  });
+  const openCount = appeals.filter((a) => a.status === "open").length;
+  const filter = state.hwAppealsFilter || "all";
+  const sorted = [...appeals]
+    .filter((a) => (filter === "open" ? a.status === "open" : true))
+    .sort((a, b) => {
+      if (a.status === "open" && b.status !== "open") return -1;
+      if (a.status !== "open" && b.status === "open") return 1;
+      return (b.created_at || 0) - (a.created_at || 0);
+    });
 
   return `
-    ${
-      activeItem.kind === "homework" && (activeItem.questions || []).length > 1
-        ? `
-      <div class="analytics-q-strip" role="tablist" aria-label="按题目查看申诉">
-        ${(activeItem.questions || [])
-          .map((q, idx) => {
-            const qPid = activeItem.problems?.[idx]?.problem_id || q.assignment_id;
-            const isSelected = (state.workflowQuestionIdx || 0) === idx;
-            return `
-              <button class="diff-chip" type="button" role="tab" aria-selected="${isSelected}" aria-pressed="${isSelected}" data-wf-q-idx="${idx}">
-                <span>第 ${idx + 1} 题</span>
-                <span class="cell-code">${escapeHtml(qPid)}</span>
-              </button>
-            `;
-          })
-          .join("")}
+    <div class="hw-filter-bar" style="margin-bottom: 12px;">
+      <div class="home-seg-pills" role="group" aria-label="申诉状态筛选">
+        <button class="home-seg-pill" type="button" aria-pressed="${filter === "all"}" data-hw-appeals-filter="all">全部 (${appeals.length})</button>
+        <button class="home-seg-pill" type="button" aria-pressed="${filter === "open"}" data-hw-appeals-filter="open">待处理 (${openCount})</button>
       </div>
-    `
-        : ""
-    }
+      ${
+        activeItem.kind === "homework" && (activeItem.questions || []).length > 1
+          ? `
+        <div class="analytics-q-strip" role="tablist" aria-label="按题目查看申诉" style="margin: 0;">
+          ${(activeItem.questions || [])
+            .map((q, idx) => {
+              const qPid = activeItem.problems?.[idx]?.problem_id || q.assignment_id;
+              const isSelected = (state.workflowQuestionIdx || 0) === idx;
+              return `
+                <button class="diff-chip" type="button" role="tab" aria-selected="${isSelected}" aria-pressed="${isSelected}" data-wf-q-idx="${idx}">
+                  <span>第 ${idx + 1} 题</span>
+                  <span class="cell-code">${escapeHtml(qPid)}</span>
+                </button>
+              `;
+            })
+            .join("")}
+        </div>
+      `
+          : ""
+      }
+    </div>
     ${renderApiBanner(state.workflowError)}
     ${state.workflowNotice ? renderApiBanner(state.workflowNotice, "ok") : ""}
     ${
       sorted.length === 0
-        ? renderStatePanel({ title: "暂无成绩申诉记录。", description: "学生发起成绩复核申诉后，将在此集中处理并永久保留裁决记录。" })
+        ? renderStatePanel({ title: filter === "open" ? "暂无待处理申诉" : "暂无成绩申诉记录。", description: "学生发起成绩复核后将在此集中处理并保留记录。" })
         : `
       <div class="appeals-stack">
         ${sorted
@@ -2444,11 +2537,12 @@ function renderAppealsTabHtml(state, ctx, cls, activeItem, wfAid) {
               <div class="appeal-card__inner">
                 <div class="appeal-card__head">
                   <div class="learner-cell-meta">
+                    ${renderUserAvatar(ap.learner_id, ap.learner_id, "xs")}
                     <strong class="cell-code">${escapeHtml(ap.learner_id)}</strong>
                     ${statusBadge}
                     ${overrideDisp}
                   </div>
-                  <span class="cell-code page-head__sub">${escapeHtml(createdStr)}</span>
+                  <span class="cell-code page-head__sub" title="${escapeHtml(createdStr)}">${escapeHtml(formatRelativeTime(ap.created_at))}</span>
                 </div>
                 <p class="appeal-card__reason">${escapeHtml(ap.reason)}</p>
                 ${
@@ -2663,6 +2757,18 @@ export function renderClassroomView(state, ctx) {
   const grade = state.live.assignmentGrade;
   const ana = state.live.assignmentAnalysis;
 
+  const getItemMeta = (it) => {
+    const isDraft = it.kind === "homework" && !it.published;
+    const deadlineTs = Number(it.raw?.definition?.deadline ?? it.raw?.deadline ?? 0);
+    const allowUpsolving = Boolean(it.raw?.definition?.allow_upsolving ?? it.raw?.allow_upsolving);
+    const targetTiers = (it.kind === "homework" ? it.raw?.definition?.target_tiers : it.raw?.target_tiers) || [];
+    const qCount = it.kind === "homework" ? (it.questions?.length || it.problems?.length || 0) : 1;
+    const dl = isDraft
+      ? { state: "draft", label: "草稿", countdown: "未发布" }
+      : formatDeadlineStatus(deadlineTs);
+    return { isDraft, deadlineTs, allowUpsolving, targetTiers, qCount, dl };
+  };
+
   const modelStatusLabel = {
     not_requested: "尚未生成",
     disabled: "暂未启用",
@@ -2680,17 +2786,16 @@ export function renderClassroomView(state, ctx) {
     : null;
 
   const learners = rep?.learners || [];
+  const qReports = activeItem?.kind === "homework" && Array.isArray(rep?.questions) ? rep.questions : [];
   const summarizeLearner = (row) => {
     if (activeItem && activeItem.kind === "homework") {
-      const qReports = Array.isArray(rep?.questions) ? rep.questions : [];
-      const qEntries = qReports
-        .map((q) => (q.learners || []).find((l) => l.learner_id === row.learner_id))
-        .filter(Boolean);
-      const hasSubmission = qEntries.some((l) => l.has_submission || l.on_time || l.late);
-      const hasOnTime = qEntries.some((l) => Boolean(l.on_time));
-      const hasLate = qEntries.some((l) => Boolean(l.late));
-      const hasPending = qEntries.some((l) => l.has_pending);
-      const hasSysErr = qEntries.some((l) => l.has_system_error);
+      const qEntries = qReports.map((q) => (q.learners || []).find((l) => l.learner_id === row.learner_id) || null);
+      const present = qEntries.filter(Boolean);
+      const hasSubmission = present.some((l) => l.has_submission || l.on_time || l.late);
+      const hasOnTime = present.some((l) => Boolean(l.on_time));
+      const hasLate = present.some((l) => Boolean(l.late));
+      const hasPending = present.some((l) => l.has_pending);
+      const hasSysErr = present.some((l) => l.has_system_error);
       const isLateOnly = !hasOnTime && hasLate;
       const maxBp = row.totals?.max_basis_points ?? 0;
       const onTimeBp = row.totals?.on_time_basis_points ?? 0;
@@ -2699,9 +2804,20 @@ export function renderClassroomView(state, ctx) {
       const lateScore = hasLate ? API.formatBasisPoints(lateBp) : null;
       const maxScore = maxBp > 0 ? API.formatBasisPoints(maxBp) : null;
       const isFullOnTime = hasOnTime && maxBp > 0 && onTimeBp >= maxBp;
-      const firstSub = qEntries.find((l) => l.on_time?.submission_id || l.late?.submission_id);
+      const pct = maxBp > 0 ? Math.min(100, Math.round((onTimeBp / maxBp) * 100)) : 0;
+      const firstSub = present.find((l) => l.on_time?.submission_id || l.late?.submission_id);
       const firstQIdx = firstSub ? qEntries.indexOf(firstSub) : -1;
       const firstQ = firstQIdx >= 0 ? qReports[firstQIdx] : null;
+      const qCells = qReports.map((q, idx) => {
+        const entry = qEntries[idx];
+        const pid = q.problem_id || activeItem.problems?.[idx]?.problem_id || q.assignment_id;
+        const otBp = entry?.on_time?.score_basis_points ?? null;
+        const ltBp = entry?.late?.score_basis_points ?? null;
+        const otScore = otBp !== null ? API.formatBasisPoints(otBp) : null;
+        const ltScore = ltBp !== null ? API.formatBasisPoints(ltBp) : null;
+        const subId = entry?.on_time?.submission_id || entry?.late?.submission_id || "";
+        return { assignmentId: q.assignment_id, problemId: pid, otBp, ltBp, otScore, ltScore, subId, hasPending: Boolean(entry?.has_pending), hasSysErr: Boolean(entry?.has_system_error) };
+      });
       return {
         hasSubmission,
         isLateOnly,
@@ -2711,15 +2827,19 @@ export function renderClassroomView(state, ctx) {
         lateScore,
         maxScore,
         isFullOnTime,
+        pct,
+        qCells,
         subId: firstSub?.on_time?.submission_id || firstSub?.late?.submission_id || null,
         subAssignmentId: firstQ?.assignment_id || null,
       };
     }
-    const onTimeScore = API.formatBasisPoints(row.on_time?.score_basis_points);
+    const onTimeBp = row.on_time?.score_basis_points ?? null;
+    const onTimeScore = API.formatBasisPoints(onTimeBp);
     const lateScore = API.formatBasisPoints(row.late?.score_basis_points);
     const hasOnTime = Boolean(row.on_time);
     const hasLate = Boolean(row.late);
     const hasSubmission = Boolean(row.has_submission || hasOnTime || hasLate);
+    const pct = onTimeBp !== null ? Math.min(100, Math.round(onTimeBp / 100)) : 0;
     return {
       hasSubmission,
       isLateOnly: !hasOnTime && hasLate,
@@ -2729,14 +2849,12 @@ export function renderClassroomView(state, ctx) {
       lateScore,
       maxScore: 100,
       isFullOnTime: onTimeScore === 100,
+      pct,
+      qCells: [],
       subId: row.on_time?.submission_id || row.late?.submission_id || null,
       subAssignmentId: activeItem?.id || null,
     };
   };
-  const learnerSummaries = learners.map((r) => ({ row: r, sum: summarizeLearner(r) }));
-  const submittedCount = learnerSummaries.filter((x) => x.sum.hasSubmission).length;
-  const lateOnlyCount = learnerSummaries.filter((x) => x.sum.isLateOnly).length;
-  const faultCount = learnerSummaries.filter((x) => x.sum.hasSysErr || x.sum.hasPending).length;
 
   const wf = state.live.assignmentWorkflow;
   const wfAid = activeItem
@@ -2750,106 +2868,83 @@ export function renderClassroomView(state, ctx) {
   const revByLearner = new Map((wf?.revisions || []).map((r) => [r.learner_id, r]));
   const extByLearner = new Map((wf?.extensions || []).map((x) => [x.learner_id, x]));
   const openAppealsCount = (wf?.appeals || []).filter((a) => a.status === "open").length;
-  const activeTargetTiers = activeItem
-    ? (activeItem.kind === "homework"
-        ? activeItem.raw?.definition?.target_tiers
-        : activeItem.raw?.target_tiers) || []
-    : [];
 
-  return `
-    <header class="page-head">
-      <div class="page-head__title">
-        <h1>${viewer.isTeacher ? "班级作业" : "我的作业"}</h1>
-        <p class="page-head__sub">${escapeHtml(cls.academic_year)} ${escapeHtml(cls.grade)}年级 ${escapeHtml(cls.label)}班${(cls.teachers || []).length ? ` · ${escapeHtml(cls.teachers.join("、"))}` : ""}</p>
-      </div>
-      <div class="page-head__actions">
-        ${csvUrl && viewer.isTeacher ? `<a class="btn" href="${safeHref(csvUrl)}" download>导出 CSV</a>` : ""}
-        ${
-          viewer.isTeacher && activeItem && activeItem.kind === "homework" && !activeItem.published
-            ? `<button class="btn" type="button" data-action="publish-homework" data-class-id="${escapeHtml(cls.class_id)}" data-homework-id="${escapeHtml(activeItem.homeworkId)}">发布作业</button>`
-            : ""
-        }
-        ${viewer.isTeacher ? `<button class="btn btn--primary" type="button" data-nav="create-assignment">${ICONS.plus}<span>新建作业</span></button>` : ""}
-      </div>
-    </header>
+  const learnerSummaries = learners.map((r) => ({
+    row: r,
+    sum: summarizeLearner(r),
+    tier: tierByLearner.get(r.learner_id) || "",
+    rev: revByLearner.get(r.learner_id) || null,
+    ext: extByLearner.get(r.learner_id) || null,
+  }));
+  const submittedCount = learnerSummaries.filter((x) => x.sum.hasSubmission).length;
+  const fullOnTimeCount = learnerSummaries.filter((x) => x.sum.isFullOnTime).length;
+  const lateOnlyCount = learnerSummaries.filter((x) => x.sum.isLateOnly).length;
+  const revNeededCount = learnerSummaries.filter((x) => x.rev && (x.rev.status === "required" || x.rev.status === "rejected" || x.rev.status === "submitted")).length;
+  const extCount = learnerSummaries.filter((x) => Boolean(x.ext)).length;
+  const faultCount = learnerSummaries.filter((x) => x.sum.hasSysErr || x.sum.hasPending).length;
+  const submitPct = learners.length > 0 ? Math.round((submittedCount / learners.length) * 100) : 0;
 
-    ${renderApiBanner(state.live.classroomError)}
+  // Class & grade scoped announcements
+  const gradeScope = cls ? `${cls.school_id}:${cls.academic_year}:${cls.grade}` : "";
+  const scopedAnns = (state.live.scopedAnnouncements || []).filter(
+    (a) =>
+      (a.scope_kind === "class" && a.scope_id === cls.class_id) ||
+      (a.scope_kind === "grade" && a.scope_id === gradeScope)
+  );
 
-    ${(() => {
-      const gradeScope = cls ? `${cls.school_id}:${cls.academic_year}:${cls.grade}` : "";
-      const scopedAnns = (state.live.scopedAnnouncements || []).filter(
-        (a) =>
-          (a.scope_kind === "class" && a.scope_id === cls.class_id) ||
-          (a.scope_kind === "grade" && a.scope_id === gradeScope)
-      );
-      if (scopedAnns.length === 0 && !viewer.isTeacher) return "";
-      return `
-      <div class="scoped-ann-stack" aria-label="班级 / 年级公告">
-        ${scopedAnns
-          .map(
-            (a) => `
-          <div class="drawer-workflow-card">
-            <div class="drawer-workflow-card__inner">
-              <div class="drawer-workflow-card__head">
-                <div class="learner-cell-meta">
-                  <span class="wf-badge ${a.scope_kind === "grade" ? "wf-badge--appeal" : "wf-badge--ext"}">${a.scope_kind === "grade" ? "年级公告" : "班级公告"}</span>
-                  <strong>${escapeHtml(a.title)}</strong>
-                </div>
-                <div class="learner-cell-meta">
-                  <span class="cell-code page-head__sub">${escapeHtml(a.created_by)} · ${escapeHtml(API.formatUnixTime(a.created_at, { includeYear: false }))}</span>
-                  ${viewer.isTeacher ? `<button class="btn btn--quiet btn--sm" type="button" data-deactivate-scoped-ann="${a.id}">下线公告</button>` : ""}
-                </div>
-              </div>
-              <p class="page-head__sub" style="margin: 0; white-space: pre-wrap;">${escapeHtml(a.body)}</p>
-            </div>
-          </div>
-        `
-          )
-          .join("")}
-        ${
-          viewer.isTeacher
-            ? `
-          <details class="drawer-workflow-card" ${state.scopedAnnOpen ? "open" : ""}>
-            <summary class="drawer-workflow-card__inner" style="cursor: pointer; list-style: none;">
-              <div class="drawer-workflow-card__head">
-                <strong>发布班级 / 年级公告</strong>
-                <span class="page-head__sub">自动推送通知至学生消息中心</span>
-              </div>
-            </summary>
-            <div class="drawer-workflow-card__inner" style="margin-top: 6px;">
-              ${renderApiBanner(state.scopedAnnForm?.error)}
-              ${state.scopedAnnForm?.notice ? renderApiBanner(state.scopedAnnForm.notice, "ok") : ""}
-              <form id="form-scoped-announcement" class="wf-inline-form" data-class-id="${escapeHtml(cls.class_id)}" data-grade-scope="${escapeHtml(gradeScope)}" novalidate>
-                <div class="wf-inline-row">
-                  <select class="field-select" name="scope_kind" aria-label="公告范围">
-                    <option value="class">当前班级公告</option>
-                    <option value="grade">当前年级公告</option>
-                  </select>
-                  <select class="field-select" name="severity" aria-label="公告级别">
-                    <option value="info">通知</option>
-                    <option value="warning">提醒</option>
-                    <option value="maintenance">重要</option>
-                  </select>
-                  <input class="field-input" type="text" name="title" placeholder="公告标题" required>
-                </div>
-                <textarea class="field-input" name="body" rows="2" placeholder="输入公告正文…" required></textarea>
-                <div class="wf-inline-row" style="justify-content: flex-end;">
-                  <button class="btn btn--primary btn--sm" type="submit" ${state.scopedAnnForm?.busy ? "disabled" : ""}>发布公告</button>
-                </div>
-              </form>
-            </div>
-          </details>
-        `
-            : ""
-        }
-      </div>
-      `;
-    })()}
+  // Filter left assignment directory
+  const listSearch = (state.hwListSearch || "").trim().toLowerCase();
+  const listFilter = state.hwListFilter || "all";
+  const visibleItems = items.filter((it) => {
+    const m = getItemMeta(it);
+    if (listFilter === "open" && (m.isDraft || m.dl.state === "ended")) return false;
+    if (listFilter === "ended" && m.dl.state !== "ended") return false;
+    if (listFilter === "draft" && !m.isDraft) return false;
+    if (!listSearch) return true;
+    return (
+      String(it.title || "").toLowerCase().includes(listSearch) ||
+      String(it.problemId || "").toLowerCase().includes(listSearch) ||
+      (it.problems || []).some((p) => String(p.problem_id || "").toLowerCase().includes(listSearch))
+    );
+  });
 
-    <div class="scope-bar" role="region" aria-label="班级与作业选择">
-      <div class="scope-field">
-        <label for="scope-class">学年与班级</label>
-        <select id="scope-class" class="field-select">
+  const activeMeta = activeItem ? getItemMeta(activeItem) : null;
+  const showMatrixCols = activeItem?.kind === "homework" && qReports.length > 0 && qReports.length <= 6;
+
+  // Filter grading rows
+  const learnerFilter = state.hwLearnerFilter || "all";
+  const learnerTierFilter = state.hwLearnerTierFilter || "all";
+  const learnerSearch = (state.hwLearnerSearch || "").trim().toLowerCase();
+  const visibleLearners = learnerSummaries.filter(({ row, sum, tier, rev, ext }) => {
+    if (learnerFilter === "unsubmitted" && sum.hasSubmission) return false;
+    if (learnerFilter === "not_full" && sum.isFullOnTime) return false;
+    if (learnerFilter === "full" && !sum.isFullOnTime) return false;
+    if (learnerFilter === "late" && !sum.isLateOnly) return false;
+    if (learnerFilter === "revision" && !(rev && rev.status !== "approved")) return false;
+    if (learnerFilter === "extended" && !ext) return false;
+    if (learnerTierFilter !== "all" && (tier || "standard") !== learnerTierFilter) return false;
+    if (learnerSearch && !String(row.learner_id || "").toLowerCase().includes(learnerSearch)) return false;
+    return true;
+  });
+
+  // Top Command Bar
+  const classSwitcherHtml =
+    classes.length <= 3
+      ? `
+        <div class="hw-class-pills" role="group" aria-label="切换班级">
+          ${classes
+            .map(
+              (c) => `
+            <button class="hw-class-pill" type="button" aria-pressed="${c.class_id === cls.class_id}" data-pick-class="${escapeHtml(c.class_id)}">
+              ${escapeHtml(`${c.academic_year} ${c.grade}年级 ${c.label}班`)}
+            </button>
+          `
+            )
+            .join("")}
+        </div>
+      `
+      : `
+        <select id="scope-class" class="field-select hw-class-select" aria-label="选择学年与班级">
           ${classes
             .map(
               (c) =>
@@ -2857,63 +2952,166 @@ export function renderClassroomView(state, ctx) {
             )
             .join("")}
         </select>
-      </div>
-      <div class="scope-field">
-        <label for="scope-assignment">当前作业</label>
-        <select id="scope-assignment" class="field-select">
-          ${
-            items.length === 0
-              ? `<option value="">暂无作业</option>`
-              : items
-                  .map(
-                    (a) =>
-                      `<option value="${escapeHtml(a.id)}" ${activeItem && a.id === activeItem.id ? "selected" : ""}>${escapeHtml(a.title)}${a.kind === "homework" && !a.published ? "（草稿）" : ""}</option>`
-                  )
-                  .join("")
-          }
-        </select>
-      </div>
-      ${
-        activeItem
-          ? `
-        <div class="scope-field" style="margin-left: auto;">
-          <label>截止时间</label>
-          <div class="scope-value learner-cell-meta">
-            <span class="cell-code">${escapeHtml(activeItem.deadline)}</span>
-            ${
-              activeTargetTiers.length > 0
-                ? activeTargetTiers.map((t) => renderTierBadge(t)).join("")
-                : ""
-            }
+      `;
+
+  const topBarHtml = `
+    <header class="hw-topbar" aria-label="班级作业状态栏">
+      <div class="hw-topbar__inner">
+        <div class="hw-topbar__left">
+          <h1 class="hw-topbar__title">${viewer.isTeacher ? "班级作业" : "我的作业"}</h1>
+          ${classSwitcherHtml}
+          <div class="home-stat-chips">
+            <span class="home-stat-chip"><span>作业</span><strong>${items.length}</strong></span>
+            ${viewer.isTeacher && learners.length > 0 ? `<span class="home-stat-chip"><span>名册</span><strong>${learners.length}</strong></span>` : ""}
+            ${viewer.isTeacher && openAppealsCount > 0 ? `<button class="home-stat-chip is-accent" type="button" data-class-tab="appeals"><span>待申诉</span><strong>${openAppealsCount}</strong></button>` : ""}
+            ${scopedAnns.length > 0 ? `<span class="home-stat-chip"><span>公告</span><strong>${scopedAnns.length}</strong></span>` : ""}
           </div>
         </div>
-      `
-          : ""
-      }
-    </div>
-
-    ${
-      viewer.isTeacher
-        ? `
-      <div class="tablist" role="tablist" aria-label="教师报告子视图">
-        <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "grading"}" data-class-tab="grading">按人核分</button>
-        <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "analytics"}" data-class-tab="analytics">标签分析</button>
-        <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "appeals"}" data-class-tab="appeals">成绩申诉${openAppealsCount > 0 ? `<span class="tab__count">${openAppealsCount}</span>` : ""}</button>
-        <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "roster"}" data-class-tab="roster">名册管理</button>
+        <div class="hw-topbar__right">
+          ${
+            viewer.isTeacher
+              ? `
+            <button class="btn btn--sm ${state.scopedAnnOpen ? "btn--primary" : ""}" type="button" data-action="toggle-scoped-ann">${ICONS.megaphone}<span>公告</span></button>
+            ${csvUrl ? `<a class="btn btn--sm" href="${safeHref(csvUrl)}" download>导出 CSV</a>` : ""}
+            ${
+              activeItem && activeItem.kind === "homework" && !activeItem.published
+                ? `<button class="btn btn--sm" type="button" data-action="publish-homework" data-class-id="${escapeHtml(cls.class_id)}" data-homework-id="${escapeHtml(activeItem.homeworkId)}">发布作业</button>`
+                : ""
+            }
+            <button class="btn btn--sm btn--primary" type="button" data-nav="create-assignment">${ICONS.plus}<span>新建作业</span></button>
+          `
+              : ""
+          }
+        </div>
       </div>
-    `
-        : ""
-    }
+    </header>
+  `;
 
-    ${
-      viewer.isTeacher && state.classroomTab === "roster"
-        ? `${renderClassTiersPanelHtml(state, cls)}${renderSchoolRosterPanelHtml(state)}`
-        : !activeItem
-        ? renderStatePanel({ title: "当前班级暂无作业", description: viewer.isTeacher ? "点击右上角「新建作业」布置题目。" : "等待任课教师发布作业。" })
-        : viewer.isTeacher && state.classroomTab === "appeals"
-        ? renderAppealsTabHtml(state, ctx, cls, activeItem, wfAid)
-        : viewer.isTeacher && state.classroomTab === "analytics"
-        ? `
+  // Scoped Announcements Strip (compact, only shown when notices exist or teacher opens composer)
+  const annStripHtml =
+    scopedAnns.length > 0 || (viewer.isTeacher && state.scopedAnnOpen)
+      ? `
+      <section class="hw-ann-strip" aria-label="班级 / 年级公告">
+        ${scopedAnns
+          .map(
+            (a) => `
+          <div class="hw-ann-row">
+            <span class="wf-badge ${a.scope_kind === "grade" ? "wf-badge--appeal" : "wf-badge--ext"}">${a.scope_kind === "grade" ? "年级公告" : "班级公告"}</span>
+            <strong class="hw-ann-row__title">${escapeHtml(a.title)}</strong>
+            <span class="hw-ann-row__body">${escapeHtml(a.body)}</span>
+            <span class="cell-code hw-ann-row__meta" title="${escapeHtml(API.formatUnixTime(a.created_at, { includeYear: false }))}">${escapeHtml(a.created_by)} · ${escapeHtml(formatRelativeTime(a.created_at))}</span>
+            ${viewer.isTeacher ? `<button class="btn btn--quiet btn--sm" type="button" data-deactivate-scoped-ann="${a.id}">下线</button>` : ""}
+          </div>
+        `
+          )
+          .join("")}
+        ${
+          viewer.isTeacher && state.scopedAnnOpen
+            ? `
+          <div class="hw-ann-composer">
+            ${renderApiBanner(state.scopedAnnForm?.error)}
+            ${state.scopedAnnForm?.notice ? renderApiBanner(state.scopedAnnForm.notice, "ok") : ""}
+            <form id="form-scoped-announcement" class="wf-inline-form" data-class-id="${escapeHtml(cls.class_id)}" data-grade-scope="${escapeHtml(gradeScope)}" novalidate>
+              <div class="wf-inline-row">
+                <select class="field-select" name="scope_kind" aria-label="公告范围">
+                  <option value="class">当前班级公告</option>
+                  <option value="grade">当前年级公告</option>
+                </select>
+                <select class="field-select" name="severity" aria-label="公告级别">
+                  <option value="info">通知</option>
+                  <option value="warning">提醒</option>
+                  <option value="maintenance">重要</option>
+                </select>
+                <input class="field-input" type="text" name="title" placeholder="公告标题" required>
+              </div>
+              <textarea class="field-input" name="body" rows="2" placeholder="输入公告正文…" required></textarea>
+              <div class="wf-inline-row" style="justify-content: flex-end;">
+                <button class="btn btn--quiet btn--sm" type="button" data-action="toggle-scoped-ann">收起</button>
+                <button class="btn btn--primary btn--sm" type="submit" ${state.scopedAnnForm?.busy ? "disabled" : ""}>发布公告</button>
+              </div>
+            </form>
+          </div>
+        `
+            : ""
+        }
+      </section>
+    `
+      : "";
+
+  // Left Assignment Directory Rail
+  const assignmentRailHtml = `
+    <aside class="hw-rail" aria-label="作业目录">
+      <div class="hw-rail__card">
+        <div class="hw-rail__head">
+          <div class="hw-rail__head-top">
+            <h2>作业目录</h2>
+            <span class="cell-code page-head__sub">${visibleItems.length}/${items.length}</span>
+          </div>
+          <input id="hw-list-search" class="field-input hw-rail__search" type="search" value="${escapeHtml(state.hwListSearch || "")}" placeholder="筛选作业或题号…">
+          <div class="home-seg-pills hw-rail__filters" role="group" aria-label="作业状态筛选">
+            <button class="home-seg-pill" type="button" aria-pressed="${listFilter === "all"}" data-hw-list-filter="all">全部</button>
+            <button class="home-seg-pill" type="button" aria-pressed="${listFilter === "open"}" data-hw-list-filter="open">进行中</button>
+            <button class="home-seg-pill" type="button" aria-pressed="${listFilter === "ended"}" data-hw-list-filter="ended">已截止</button>
+            ${viewer.isTeacher ? `<button class="home-seg-pill" type="button" aria-pressed="${listFilter === "draft"}" data-hw-list-filter="draft">草稿</button>` : ""}
+          </div>
+        </div>
+        <div class="hw-rail__list">
+          ${
+            visibleItems.length === 0
+              ? `<p class="page-head__sub" style="padding: 12px 10px; margin: 0;">${items.length === 0 ? "当前班级暂无作业。" : "无匹配作业。"}</p>`
+              : visibleItems
+                  .map((it) => {
+                    const m = getItemMeta(it);
+                    const isActive = activeItem && activeItem.id === it.id;
+                    const badgeCls =
+                      m.dl.state === "draft"
+                        ? "verdict--partial"
+                        : m.dl.state === "soon"
+                        ? "verdict--tle"
+                        : m.dl.state === "ended"
+                        ? "verdict--none"
+                        : "verdict--ac";
+                    return `
+                    <button
+                      class="hw-nav-item ${isActive ? "is-active" : ""}"
+                      type="button"
+                      aria-current="${isActive ? "true" : "false"}"
+                      data-select-assignment="${escapeHtml(it.id)}"
+                    >
+                      <span class="hw-nav-item__top">
+                        <span class="rule-badge ${badgeCls}">${escapeHtml(m.dl.label)}</span>
+                        <span class="cell-code hw-nav-item__cd">${escapeHtml(m.dl.countdown)}</span>
+                      </span>
+                      <strong class="hw-nav-item__title">${escapeHtml(it.title)}</strong>
+                      <span class="hw-nav-item__meta">
+                        <span class="cell-code">${m.qCount} 题</span>
+                        ${m.allowUpsolving ? `<span class="hw-nav-item__flag">可补交</span>` : ""}
+                        ${m.targetTiers.map((t) => renderTierBadge(t)).join("")}
+                      </span>
+                    </button>
+                  `;
+                  })
+                  .join("")
+          }
+        </div>
+      </div>
+    </aside>
+  `;
+
+  // Right Main Detail Body
+  let detailBodyHtml = "";
+  if (viewer.isTeacher && state.classroomTab === "roster") {
+    detailBodyHtml = `${renderClassTiersPanelHtml(state, cls)}${renderSchoolRosterPanelHtml(state)}`;
+  } else if (!activeItem) {
+    detailBodyHtml = renderStatePanel({
+      title: "当前班级暂无作业",
+      description: viewer.isTeacher ? "点击右上角「新建作业」布置题目。" : "等待任课教师发布作业。",
+      actionsHtml: viewer.isTeacher ? `<button class="btn btn--primary" type="button" data-nav="create-assignment">新建作业</button>` : "",
+    });
+  } else if (viewer.isTeacher && state.classroomTab === "appeals") {
+    detailBodyHtml = renderAppealsTabHtml(state, ctx, cls, activeItem, wfAid);
+  } else if (viewer.isTeacher && state.classroomTab === "analytics") {
+    detailBodyHtml = `
       ${
         activeItem.kind === "homework" && (activeItem.questions || []).length > 1
           ? `
@@ -3007,10 +3205,10 @@ export function renderClassroomView(state, ctx) {
                     modelStatus === "disabled"
                       ? "当前未开启学情参考服务，仅展示上方聚合标签统计。"
                       : modelStatus === "no_evidence"
-                      ? "当前班级的有效作答与重试样本尚不足，待更多学生提交后即可生成针对性教学参考。"
+                      ? "当前班级的有效作答与重试样本尚不足。"
                       : modelStatus === "failed"
                       ? `参考生成失败（${escapeHtml(JSON.stringify(ana?.model?.error || ""))}）。`
-                      : "点击「生成建议」结合上方标签统计生成教学参考。"
+                      : "点击「生成建议」基于标签统计生成教学参考。"
                   }</p>`
             }
           </div>
@@ -3035,8 +3233,8 @@ export function renderClassroomView(state, ctx) {
           <section class="tray" data-print-target="review-kit" style="margin-top: var(--space-md);" aria-label="错误聚类与自动讲评教案">
             <div class="tray__head">
               <div>
-                <h2 class="tray__title">错误聚类与自动讲评教案</h2>
-                <p class="page-head__sub">按首个失败测试点、判定类型、规范化编译签名与 AST 结构相似度自动聚类学生高频错因，一键生成结构化 Markdown 讲评教案。</p>
+                <h2 class="tray__title">错误聚类与讲评教案</h2>
+                <p class="page-head__sub">按失败测试点、判定类型、编译签名与 AST 结构聚类高频错因，生成 Markdown 教案。</p>
               </div>
               <div data-print-hide="1" style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                 ${
@@ -3111,259 +3309,440 @@ export function renderClassroomView(state, ctx) {
           title: "班级作业两两查重（AST 结构比对）",
         });
       })()}
-    `
-        : viewer.isTeacher && activeItem.kind === "homework" && !activeItem.published
-        ? renderStatePanel({
-            title: "该作业处于草稿状态",
-            description: "尚未向班级学生发布。发布后学生可见题面，并在此统计按人核分与标签分析。",
-            actionsHtml: `<button class="btn btn--primary" type="button" data-action="publish-homework" data-class-id="${escapeHtml(cls.class_id)}" data-homework-id="${escapeHtml(activeItem.homeworkId)}">立即发布作业</button>`,
-          })
-        : viewer.isTeacher
-        ? `
+    `;
+  } else if (viewer.isTeacher && activeItem.kind === "homework" && !activeItem.published) {
+    detailBodyHtml = renderStatePanel({
+      title: "该作业处于草稿状态",
+      description: "尚未向班级学生发布。发布后学生可见题面，并开始统计核分与错因分析。",
+      actionsHtml: `<button class="btn btn--primary" type="button" data-action="publish-homework" data-class-id="${escapeHtml(cls.class_id)}" data-homework-id="${escapeHtml(activeItem.homeworkId)}">立即发布作业</button>`,
+    });
+  } else if (viewer.isTeacher) {
+    // Teacher Grading Matrix
+    detailBodyHtml = `
       ${
         learners.length > 0
           ? `
-        <div class="stat-strip" aria-label="作业提交汇总">
-          <div class="stat-cell">
-            <span class="stat-cell__label">班级名册</span>
-            <span class="stat-cell__value">${learners.length}</span>
+        <div class="hw-summary-bar" aria-label="作业提交汇总">
+          <div class="hw-summary-bar__prog">
+            <span class="hw-summary-bar__label">提交进度</span>
+            <strong class="cell-code">${submittedCount} / ${learners.length} (${submitPct}%)</strong>
+            <div class="meter-track hw-summary-bar__track" role="progressbar" aria-valuenow="${submitPct}" aria-valuemin="0" aria-valuemax="100" aria-label="作业提交率">
+              <div class="meter-fill" style="width: ${submitPct}%;"></div>
+            </div>
           </div>
-          <div class="stat-cell">
-            <span class="stat-cell__label">已提交</span>
-            <span class="stat-cell__value">${submittedCount}</span>
-          </div>
-          <div class="stat-cell">
-            <span class="stat-cell__label">仅截止后补交</span>
-            <span class="stat-cell__value">${lateOnlyCount}</span>
-          </div>
-          <div class="stat-cell">
-            <span class="stat-cell__label">待判 / 异常</span>
-            <span class="stat-cell__value">${faultCount}</span>
+          <div class="hw-summary-bar__nums">
+            <span class="home-stat-chip"><span>按时满分</span><strong>${fullOnTimeCount}</strong></span>
+            <span class="home-stat-chip"><span>仅补交</span><strong>${lateOnlyCount}</strong></span>
+            <span class="home-stat-chip ${revNeededCount > 0 ? "is-accent" : ""}"><span>待订正</span><strong>${revNeededCount}</strong></span>
+            ${extCount > 0 ? `<span class="home-stat-chip"><span>已延期</span><strong>${extCount}</strong></span>` : ""}
+            ${faultCount > 0 ? `<span class="home-stat-chip is-accent"><span>异常/待判</span><strong>${faultCount}</strong></span>` : ""}
           </div>
         </div>
       `
           : ""
       }
+
       ${
         activeItem.kind === "homework" && (activeItem.questions || []).length > 0
           ? `
-        <div class="table-wrap" style="margin-bottom: var(--space-md);">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>题序</th>
-                <th>题目</th>
-                <th class="hide-sm">版本</th>
-                <th class="num">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${(activeItem.questions || [])
-                .map((q, idx) => {
-                  const qProb = activeItem.problems?.[idx];
-                  const pid = qProb?.problem_id || q.assignment_id;
-                  const pTitle = ctx.getProblemTitle(pid);
-                  return `
-                  <tr>
-                    <td class="cell-code">#${q.position ?? idx + 1}</td>
-                    <td><span class="cell-code">${escapeHtml(pid)}</span>${pTitle ? `<span class="problem-title-sub">${escapeHtml(pTitle)}</span>` : ""}</td>
-                    <td class="cell-code hide-sm">${escapeHtml(qProb?.revision || "v1")}</td>
-                    <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(pid)}" data-live-homework="1">查看题面</button></td>
-                  </tr>
-                `;
-                })
-                .join("")}
-            </tbody>
-          </table>
+        <div class="hw-q-pills" aria-label="作业包含题目">
+          ${(activeItem.questions || [])
+            .map((q, idx) => {
+              const qProb = activeItem.problems?.[idx];
+              const pid = qProb?.problem_id || q.assignment_id;
+              const pTitle = ctx.getProblemTitle(pid);
+              return `
+              <button class="hw-q-pill" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(pid)}" data-live-homework="1" title="查看题面：${escapeHtml(pid)}">
+                <span class="cell-code">Q${q.position ?? idx + 1}</span>
+                <strong>${escapeHtml(pid)}</strong>
+                ${pTitle ? `<span>${escapeHtml(pTitle)}</span>` : ""}
+              </button>
+            `;
+            })
+            .join("")}
         </div>
       `
           : ""
       }
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>学生</th>
-              <th>状态</th>
-              <th class="num">按时成绩</th>
-              <th class="num">迟交 / 补交</th>
-              <th class="num">核对</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${
-              learnerSummaries.length === 0
-                ? `<tr><td colspan="5">暂无学生核分数据。</td></tr>`
-                : learnerSummaries
-                    .map(({ row, sum }) => {
-                      let statusText = "未交";
-                      let statusCls = "verdict--none";
-                      if (sum.hasSysErr) {
-                        statusText = "系统异常";
-                        statusCls = "verdict--sys";
-                      } else if (sum.hasPending) {
-                        statusText = "评测中";
-                        statusCls = "verdict--running";
-                      } else if (sum.isLateOnly) {
-                        statusText = "截止后补交";
-                        statusCls = "verdict--upsolve";
-                      } else if (sum.isFullOnTime) {
-                        statusText = "按时通过";
-                        statusCls = "verdict--ac";
-                      } else if (sum.hasSubmission) {
-                        statusText = "已提交";
-                        statusCls = "verdict--partial";
-                      }
-                      const scoreDisp = sum.onTimeScore !== null
-                        ? activeItem.kind === "homework" && sum.maxScore
-                          ? `${sum.onTimeScore} / ${sum.maxScore}`
-                          : `${sum.onTimeScore}`
-                        : "—";
-                      const learnerTier = tierByLearner.get(row.learner_id);
-                      const learnerRev = revByLearner.get(row.learner_id);
-                      const learnerExt = extByLearner.get(row.learner_id);
-                      return `
-                      <tr class="row-clickable" data-inspect-learner="${escapeHtml(row.learner_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(sum.subAssignmentId || wfAid || activeItem.id)}" data-inspect-sub="${escapeHtml(sum.subId || "")}">
-                        <td>
-                          <div class="learner-cell-meta">
-                            <span class="cell-code">${escapeHtml(row.learner_id)}</span>
-                            ${learnerTier ? renderTierBadge(learnerTier) : ""}
-                          </div>
-                        </td>
-                        <td>
-                          <div class="learner-cell-meta">
-                            <span class="rule-badge ${statusCls}">${escapeHtml(statusText)}</span>
-                            ${learnerRev ? renderRevisionBadge(learnerRev.status) : ""}
-                            ${learnerExt ? `<span class="wf-badge wf-badge--ext">已延期</span>` : ""}
-                          </div>
-                        </td>
-                        <td class="num cell-code">${scoreDisp}</td>
-                        <td class="num cell-code">${sum.lateScore !== null ? sum.lateScore : "—"}</td>
-                        <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-inspect-learner="${escapeHtml(row.learner_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(sum.subAssignmentId || wfAid || activeItem.id)}" data-inspect-sub="${escapeHtml(sum.subId || "")}">详情</button></td>
-                      </tr>
-                    `;
-                    })
-                    .join("")
-            }
-          </tbody>
-        </table>
+
+      <div class="hw-filter-bar" role="region" aria-label="学生筛选">
+        <div class="home-seg-pills" role="group" aria-label="按状态筛选学生">
+          ${[
+            ["all", `全部 (${learners.length})`],
+            ["unsubmitted", `未交 (${learners.length - submittedCount})`],
+            ["not_full", `未满分 (${learners.length - fullOnTimeCount})`],
+            ["full", `按时满分 (${fullOnTimeCount})`],
+            ["late", `补交 (${lateOnlyCount})`],
+            ["revision", `订正 (${revNeededCount})`],
+            ["extended", `延期 (${extCount})`],
+          ]
+            .map(
+              ([k, lbl]) =>
+                `<button class="home-seg-pill" type="button" aria-pressed="${learnerFilter === k}" data-hw-learner-filter="${k}">${lbl}</button>`
+            )
+            .join("")}
+        </div>
+        <div class="hw-filter-bar__right">
+          ${
+            tierByLearner.size > 0
+              ? `
+            <select id="hw-learner-tier" class="field-select hw-tier-select" aria-label="按分层筛选">
+              <option value="all" ${learnerTierFilter === "all" ? "selected" : ""}>全部层级</option>
+              <option value="foundation" ${learnerTierFilter === "foundation" ? "selected" : ""}>基础层</option>
+              <option value="standard" ${learnerTierFilter === "standard" ? "selected" : ""}>标准层</option>
+              <option value="advanced" ${learnerTierFilter === "advanced" ? "selected" : ""}>提高层</option>
+            </select>
+          `
+              : ""
+          }
+          <input id="hw-learner-search" class="field-input hw-search-input" type="search" value="${escapeHtml(state.hwLearnerSearch || "")}" placeholder="搜索学生账号…">
+        </div>
       </div>
-    `
-        : (() => {
-            const myId = state.live.viewer?.id || "";
-            const myRev = revByLearner.get(myId) || null;
-            const myExt = extByLearner.get(myId) || null;
-            const myAppeals = (wf?.appeals || []).filter((a) => a.learner_id === myId);
-            const singleSubId = grade?.on_time?.submission_id || grade?.late?.submission_id || null;
-            const needsRevision = myRev && (myRev.status === "required" || myRev.status === "rejected");
-            return `
-      ${
-        myExt || myRev
-          ? `
-        <div class="drawer-workflow-card" style="margin-bottom: var(--space-md);">
-          <div class="drawer-workflow-card__inner">
-            <div class="learner-cell-meta">
-              ${myExt ? `<span class="wf-badge wf-badge--ext">延期至 ${escapeHtml(API.formatUnixTime(myExt.extended_deadline, { includeSeconds: false }))}</span>` : ""}
-              ${myRev ? renderRevisionBadge(myRev.status) : ""}
-            </div>
-            ${myRev?.teacher_note ? `<p class="page-head__sub" style="margin: 0;">订正要求：${escapeHtml(myRev.teacher_note)}</p>` : ""}
+
+      <section class="home-panel" aria-label="按人核分矩阵">
+        <div class="home-panel__body home-panel__body--table">
+          <div class="home-table-wrap">
+            <table class="home-table hw-matrix-table">
+              <thead>
+                <tr>
+                  <th style="min-width: 148px;">学生</th>
+                  <th style="min-width: 132px;">状态与流程</th>
+                  ${
+                    showMatrixCols
+                      ? qReports
+                          .map((q, idx) => {
+                            const pid = q.problem_id || activeItem.problems?.[idx]?.problem_id || `Q${idx + 1}`;
+                            return `<th class="num" style="width: 78px;" title="${escapeHtml(pid)}">Q${idx + 1} · ${escapeHtml(pid)}</th>`;
+                          })
+                          .join("")
+                      : ""
+                  }
+                  <th class="num" style="width: 132px;">按时成绩</th>
+                  <th class="num hide-sm" style="width: 82px;">补交</th>
+                  <th class="num" style="width: 72px;">核对</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  visibleLearners.length === 0
+                    ? `<tr><td colspan="${showMatrixCols ? 5 + qReports.length : 5}" class="home-empty-inline">${learners.length === 0 ? "暂无学生核分数据。" : "当前筛选条件下无匹配学生。"}</td></tr>`
+                    : visibleLearners
+                        .map(({ row, sum, tier, rev, ext }) => {
+                          let statusText = "未交";
+                          let statusCls = "verdict--none";
+                          if (sum.hasSysErr) {
+                            statusText = "系统异常";
+                            statusCls = "verdict--sys";
+                          } else if (sum.hasPending) {
+                            statusText = "评测中";
+                            statusCls = "verdict--running";
+                          } else if (sum.isLateOnly) {
+                            statusText = "截止后补交";
+                            statusCls = "verdict--upsolve";
+                          } else if (sum.isFullOnTime) {
+                            statusText = "按时通过";
+                            statusCls = "verdict--ac";
+                          } else if (sum.hasSubmission) {
+                            statusText = "已提交";
+                            statusCls = "verdict--partial";
+                          }
+                          const scoreDisp = sum.onTimeScore !== null
+                            ? activeItem.kind === "homework" && sum.maxScore
+                              ? `${sum.onTimeScore}/${sum.maxScore}`
+                              : `${sum.onTimeScore}`
+                            : "—";
+                          return `
+                          <tr class="row-clickable" data-inspect-learner="${escapeHtml(row.learner_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(sum.subAssignmentId || wfAid || activeItem.id)}" data-inspect-sub="${escapeHtml(sum.subId || "")}">
+                            <td>
+                              <div class="learner-cell-meta">
+                                ${renderUserAvatar(row.learner_id, row.learner_id, "xs")}
+                                <span class="cell-code">${escapeHtml(row.learner_id)}</span>
+                                ${tier ? renderTierBadge(tier) : ""}
+                              </div>
+                            </td>
+                            <td>
+                              <div class="learner-cell-meta">
+                                <span class="rule-badge ${statusCls}">${escapeHtml(statusText)}</span>
+                                ${rev ? renderRevisionBadge(rev.status) : ""}
+                                ${ext ? `<span class="wf-badge wf-badge--ext">已延期</span>` : ""}
+                              </div>
+                            </td>
+                            ${
+                              showMatrixCols
+                                ? sum.qCells
+                                    .map((qc) => {
+                                      let pillCls = "hw-cell-pill--empty";
+                                      let pillText = "—";
+                                      if (qc.hasSysErr) {
+                                        pillCls = "hw-cell-pill--err";
+                                        pillText = "ERR";
+                                      } else if (qc.hasPending) {
+                                        pillCls = "hw-cell-pill--warn";
+                                        pillText = "…";
+                                      } else if (qc.otBp !== null) {
+                                        pillCls = qc.otBp >= 10000 ? "hw-cell-pill--ac" : "hw-cell-pill--warn";
+                                        pillText = String(qc.otScore);
+                                      } else if (qc.ltBp !== null) {
+                                        pillCls = "hw-cell-pill--late";
+                                        pillText = `补${qc.ltScore}`;
+                                      }
+                                      return `
+                                      <td class="num">
+                                        <button
+                                          class="hw-cell-pill ${pillCls}"
+                                          type="button"
+                                          data-inspect-learner="${escapeHtml(row.learner_id)}"
+                                          data-live-class="${escapeHtml(cls.class_id)}"
+                                          data-live-assignment="${escapeHtml(qc.assignmentId)}"
+                                          data-inspect-sub="${escapeHtml(qc.subId)}"
+                                          data-inspect-problem-id="${escapeHtml(qc.problemId)}"
+                                          title="核对 ${escapeHtml(row.learner_id)} · ${escapeHtml(qc.problemId)}"
+                                        >${escapeHtml(pillText)}</button>
+                                      </td>
+                                    `;
+                                    })
+                                    .join("")
+                                : ""
+                            }
+                            <td class="num">
+                              <div class="hw-score-cell">
+                                <span class="cell-code">${scoreDisp}</span>
+                                <span class="home-mini-meter" aria-hidden="true"><span style="width: ${sum.pct}%;"></span></span>
+                              </div>
+                            </td>
+                            <td class="num cell-code hide-sm">${sum.lateScore !== null ? sum.lateScore : "—"}</td>
+                            <td class="num">
+                              <button class="btn btn--quiet btn--sm" type="button" data-inspect-learner="${escapeHtml(row.learner_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(sum.subAssignmentId || wfAid || activeItem.id)}" data-inspect-sub="${escapeHtml(sum.subId || "")}">详情</button>
+                            </td>
+                          </tr>
+                        `;
+                        })
+                        .join("")
+                }
+              </tbody>
+            </table>
           </div>
         </div>
+      </section>
+    `;
+  } else {
+    // Student View
+    const myId = state.live.viewer?.id || "";
+    const myRev = revByLearner.get(myId) || null;
+    const myExt = extByLearner.get(myId) || null;
+    const myAppeals = (wf?.appeals || []).filter((a) => a.learner_id === myId);
+    const needsRevision = myRev && (myRev.status === "required" || myRev.status === "rejected");
+
+    const studentRows =
+      activeItem.kind === "homework"
+        ? (activeItem.questions || []).map((q, idx) => {
+            const qProb = activeItem.problems?.[idx];
+            const pid = qProb?.problem_id || q.assignment_id;
+            const probObj = (state.live.problems || []).find((p) => p.id === pid);
+            const qGrade = grade?.questions?.[idx];
+            const otBp = qGrade?.on_time?.score_basis_points ?? null;
+            const ltBp = qGrade?.late?.score_basis_points ?? null;
+            return {
+              pos: q.position ?? idx + 1,
+              assignmentId: q.assignment_id,
+              problemId: pid,
+              title: ctx.getProblemTitle(pid) || probObj?.title || "",
+              difficulty: probObj?.difficulty || "",
+              tags: probObj?.tags || [],
+              otBp,
+              ltBp,
+              otScore: otBp !== null ? API.formatBasisPoints(otBp) : null,
+              ltScore: ltBp !== null ? API.formatBasisPoints(ltBp) : null,
+              subId: qGrade?.on_time?.submission_id || qGrade?.late?.submission_id || null,
+              isHomework: true,
+            };
+          })
+        : [
+            (() => {
+              const pid = activeItem.problemId;
+              const probObj = (state.live.problems || []).find((p) => p.id === pid);
+              const otBp = grade?.on_time?.score_basis_points ?? null;
+              const ltBp = grade?.late?.score_basis_points ?? null;
+              return {
+                pos: 1,
+                assignmentId: activeItem.id,
+                problemId: pid,
+                title: ctx.getProblemTitle(pid) || probObj?.title || "",
+                difficulty: probObj?.difficulty || "",
+                tags: probObj?.tags || [],
+                otBp,
+                ltBp,
+                otScore: otBp !== null ? API.formatBasisPoints(otBp) : null,
+                ltScore: ltBp !== null ? API.formatBasisPoints(ltBp) : null,
+                subId: grade?.on_time?.submission_id || grade?.late?.submission_id || null,
+                isHomework: false,
+              };
+            })(),
+          ];
+
+    const totalPossibleBp = studentRows.length * 10000;
+    const bestEarnedBp = studentRows.reduce((acc, r) => acc + Math.max(r.otBp ?? 0, r.ltBp ?? 0), 0);
+    const fullSolvedCount = studentRows.filter((r) => (r.otBp ?? 0) >= 10000 || (r.ltBp ?? 0) >= 10000).length;
+    const studentPct = totalPossibleBp > 0 ? Math.min(100, Math.round((bestEarnedBp / totalPossibleBp) * 100)) : 0;
+    const showAppealForm = Boolean(state.appealComposerOpen || state.appealForm.error || state.appealForm.notice || state.appealForm.reason);
+
+    detailBodyHtml = `
+      <div class="hw-summary-bar" aria-label="我的完成进度">
+        <div class="hw-summary-bar__prog">
+          <span class="hw-summary-bar__label">完成进度</span>
+          <strong class="cell-code">${API.formatBasisPoints(bestEarnedBp) ?? 0} / ${studentRows.length * 100} 分 · ${fullSolvedCount}/${studentRows.length} 题满分</strong>
+          <div class="meter-track hw-summary-bar__track" role="progressbar" aria-valuenow="${studentPct}" aria-valuemin="0" aria-valuemax="100" aria-label="作业完成进度">
+            <div class="meter-fill" style="width: ${studentPct}%;"></div>
+          </div>
+        </div>
+        <div class="hw-summary-bar__nums">
+          ${myExt ? `<span class="wf-badge wf-badge--ext">已延期至 ${escapeHtml(API.formatUnixTime(myExt.extended_deadline, { includeSeconds: false }))}</span>` : ""}
+          ${myRev ? renderRevisionBadge(myRev.status) : ""}
+        </div>
+      </div>
+
+      ${
+        needsRevision
+          ? `
+        <div class="hw-revision-alert" role="status">
+          <div class="hw-revision-alert__left">
+            ${renderRevisionBadge(myRev.status)}
+            <strong>${myRev.status === "rejected" ? "订正被退回，请继续修改后重新提交" : "教师已发起作业订正要求"}</strong>
+            ${myRev.teacher_note ? `<span class="page-head__sub">${escapeHtml(myRev.teacher_note)}</span>` : ""}
+          </div>
+          ${
+            studentRows[0]
+              ? `<button class="btn btn--primary btn--sm" type="button" data-open-live-assignment="${escapeHtml(studentRows[0].assignmentId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(studentRows[0].problemId)}" ${studentRows[0].isHomework ? 'data-live-homework="1"' : ""}>去订正</button>`
+              : ""
+          }
+        </div>
       `
           : ""
       }
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>题目</th>
-              <th class="num">按时成绩</th>
-              <th class="num">迟交成绩</th>
-              <th class="num">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${
-              activeItem.kind === "homework"
-                ? (activeItem.questions || [])
-                    .map((q, idx) => {
-                      const qProb = activeItem.problems?.[idx];
-                      const pid = qProb?.problem_id || q.assignment_id;
-                      const pTitle = ctx.getProblemTitle(pid);
-                      const qGrade = grade?.questions?.[idx];
-                      const qSubId = qGrade?.on_time?.submission_id || qGrade?.late?.submission_id || null;
-                      return `
-                      <tr>
-                        <td><span class="cell-code">${escapeHtml(pid)}</span>${pTitle ? `<span class="problem-title-sub">${escapeHtml(pTitle)}</span>` : ""}</td>
-                        <td class="num cell-code">${API.formatBasisPoints(qGrade?.on_time?.score_basis_points) ?? "—"}</td>
-                        <td class="num cell-code">${API.formatBasisPoints(qGrade?.late?.score_basis_points) ?? "—"}</td>
-                        <td class="num">
-                          <div class="learner-cell-meta" style="justify-content: flex-end;">
-                            ${qSubId ? `<button class="btn btn--quiet btn--sm" type="button" data-student-inspect-annotations="${escapeHtml(qSubId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(q.assignment_id)}" data-live-problem="${escapeHtml(pid)}">查看批注</button>` : ""}
-                            <button class="btn btn--quiet btn--sm" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(pid)}" data-live-homework="1">作答</button>
-                          </div>
-                        </td>
-                      </tr>
-                    `;
-                    })
-                    .join("")
-                : `
+
+      <section class="home-panel" aria-label="作业题目列表">
+        <div class="home-panel__body home-panel__body--table">
+          <div class="home-table-wrap">
+            <table class="home-table">
+              <thead>
                 <tr>
-                  <td><span class="cell-code">${escapeHtml(activeItem.problemId)}</span>${ctx.getProblemTitle(activeItem.problemId) ? `<span class="problem-title-sub">${escapeHtml(ctx.getProblemTitle(activeItem.problemId))}</span>` : ""}</td>
-                  <td class="num cell-code">${API.formatBasisPoints(grade?.on_time?.score_basis_points) ?? "—"}</td>
-                  <td class="num cell-code">${API.formatBasisPoints(grade?.late?.score_basis_points) ?? "—"}</td>
-                  <td class="num">
-                    <div class="learner-cell-meta" style="justify-content: flex-end;">
-                      ${singleSubId ? `<button class="btn btn--quiet btn--sm" type="button" data-student-inspect-annotations="${escapeHtml(singleSubId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(activeItem.id)}" data-live-problem="${escapeHtml(activeItem.problemId)}">查看批注</button>` : ""}
-                      <button class="btn ${needsRevision ? "btn--primary" : "btn--quiet"} btn--sm" type="button" data-open-live-assignment="${escapeHtml(activeItem.id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(activeItem.problemId)}">${needsRevision ? "去订正" : "作答"}</button>
-                    </div>
-                  </td>
+                  <th style="width: 52px;">#</th>
+                  <th>题目与难度</th>
+                  <th style="width: 108px;">状态</th>
+                  <th class="num" style="width: 120px;">按时成绩</th>
+                  <th class="num hide-sm" style="width: 82px;">迟交分</th>
+                  <th class="num" style="width: 158px;">操作</th>
                 </tr>
-              `
-            }
-          </tbody>
-        </table>
-      </div>
+              </thead>
+              <tbody>
+                ${studentRows
+                  .map((r) => {
+                    let sLabel = "未作答";
+                    let sCls = "verdict--none";
+                    if ((r.otBp ?? 0) >= 10000) {
+                      sLabel = "按时满分";
+                      sCls = "verdict--ac";
+                    } else if (r.otBp !== null) {
+                      sLabel = "部分得分";
+                      sCls = "verdict--partial";
+                    } else if ((r.ltBp ?? 0) >= 10000) {
+                      sLabel = "补交满分";
+                      sCls = "verdict--upsolve";
+                    } else if (r.ltBp !== null) {
+                      sLabel = "已补交";
+                      sCls = "verdict--upsolve";
+                    }
+                    const rowPct = r.otBp !== null ? Math.min(100, Math.round(r.otBp / 100)) : 0;
+                    const ctaLabel = needsRevision ? "去订正" : r.subId ? "继续作答" : "开始作答";
+                    return `
+                    <tr>
+                      <td class="cell-code">#${r.pos}</td>
+                      <td>
+                        <div class="home-table__title-cell">
+                          <span class="cell-code">${escapeHtml(r.problemId)}</span>
+                          <button class="home-table__title" type="button" data-open-live-assignment="${escapeHtml(r.assignmentId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(r.problemId)}" ${r.isHomework ? 'data-live-homework="1"' : ""}>${escapeHtml(r.title || r.problemId)}</button>
+                          ${r.difficulty ? renderDifficultyBadge(r.difficulty) : ""}
+                          ${(r.tags || []).slice(0, 1).map((t) => `<span class="tag-chip hide-sm">${escapeHtml(t)}</span>`).join("")}
+                        </div>
+                      </td>
+                      <td><span class="rule-badge ${sCls}">${escapeHtml(sLabel)}</span></td>
+                      <td class="num">
+                        <div class="hw-score-cell">
+                          <span class="cell-code">${r.otScore !== null ? r.otScore : "—"}</span>
+                          <span class="home-mini-meter" aria-hidden="true"><span style="width: ${rowPct}%;"></span></span>
+                        </div>
+                      </td>
+                      <td class="num cell-code hide-sm">${r.ltScore !== null ? r.ltScore : "—"}</td>
+                      <td class="num">
+                        <div class="learner-cell-meta" style="justify-content: flex-end;">
+                          ${r.subId ? `<button class="btn btn--quiet btn--sm" type="button" data-student-inspect-annotations="${escapeHtml(r.subId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(r.assignmentId)}" data-live-problem="${escapeHtml(r.problemId)}">查看批注</button>` : ""}
+                          <button class="btn ${needsRevision || !r.subId ? "btn--primary" : "btn--sm"} btn--sm" type="button" data-open-live-assignment="${escapeHtml(r.assignmentId)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-problem="${escapeHtml(r.problemId)}" ${r.isHomework ? 'data-live-homework="1"' : ""}>${ctaLabel}</button>
+                        </div>
+                      </td>
+                    </tr>
+                  `;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
 
       ${
         wfAid
           ? `
-        <section class="form-section" aria-label="成绩申诉" style="margin-top: var(--space-lg);">
-          <div class="tray__head"><h2 class="tray__title">成绩申诉</h2></div>
-          <div class="form-section__card">
-            ${renderApiBanner(state.appealForm.error)}
-            ${state.appealForm.notice ? renderApiBanner(state.appealForm.notice, "ok") : ""}
-            <form id="form-create-appeal" class="wf-inline-form" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(wfAid)}" novalidate>
-              ${
-                activeItem.kind === "homework" && (activeItem.questions || []).length > 1
-                  ? `
-                <div class="form-field">
-                  <label for="appeal-question">选择申诉题目</label>
-                  <select id="appeal-question" class="field-select" data-wf-q-select="1">
-                    ${(activeItem.questions || [])
-                      .map((q, idx) => {
-                        const qPid = activeItem.problems?.[idx]?.problem_id || q.assignment_id;
-                        return `<option value="${idx}" ${(state.workflowQuestionIdx || 0) === idx ? "selected" : ""}>第 ${idx + 1} 题 · ${escapeHtml(qPid)}</option>`;
-                      })
-                      .join("")}
-                  </select>
-                </div>
-              `
-                  : ""
-              }
-              <div class="form-field">
-                <label for="appeal-reason">申诉原因</label>
-                <textarea id="appeal-reason" class="field-input" rows="2" placeholder="请说明申诉理由（如测试用例疑义、延迟判定或人工复核诉求）…" required>${escapeHtml(state.appealForm.reason || "")}</textarea>
+        <section class="home-panel" aria-label="成绩申诉" style="margin-top: var(--space-md);">
+          <div class="home-panel__head">
+            <div class="home-panel__head-left">
+              <h2 class="home-panel__title">成绩申诉</h2>
+              ${myAppeals.length > 0 ? `<span class="cell-code home-panel__count">${myAppeals.length}</span>` : ""}
+            </div>
+            <button class="btn btn--sm ${showAppealForm ? "btn--quiet" : ""}" type="button" data-action="toggle-appeal-form">${showAppealForm ? "收起表单" : "发起成绩申诉"}</button>
+          </div>
+          <div class="home-panel__body">
+            ${
+              showAppealForm
+                ? `
+              <div style="margin-bottom: ${myAppeals.length > 0 ? "12px" : "0"};">
+                ${renderApiBanner(state.appealForm.error)}
+                ${state.appealForm.notice ? renderApiBanner(state.appealForm.notice, "ok") : ""}
+                <form id="form-create-appeal" class="wf-inline-form" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(wfAid)}" novalidate>
+                  ${
+                    activeItem.kind === "homework" && (activeItem.questions || []).length > 1
+                      ? `
+                    <div class="form-field">
+                      <label for="appeal-question">选择申诉题目</label>
+                      <select id="appeal-question" class="field-select" data-wf-q-select="1">
+                        ${(activeItem.questions || [])
+                          .map((q, idx) => {
+                            const qPid = activeItem.problems?.[idx]?.problem_id || q.assignment_id;
+                            return `<option value="${idx}" ${(state.workflowQuestionIdx || 0) === idx ? "selected" : ""}>第 ${idx + 1} 题 · ${escapeHtml(qPid)}</option>`;
+                          })
+                          .join("")}
+                      </select>
+                    </div>
+                  `
+                      : ""
+                  }
+                  <div class="form-field">
+                    <label for="appeal-reason">申诉原因</label>
+                    <textarea id="appeal-reason" class="field-input" rows="2" placeholder="说明申诉理由（测试用例疑义、延迟判定或人工复核诉求）…" required>${escapeHtml(state.appealForm.reason || "")}</textarea>
+                  </div>
+                  <div class="wf-inline-row" style="justify-content: flex-end;">
+                    <button class="btn btn--primary btn--sm" type="submit" ${state.appealForm.busy ? "disabled" : ""}>提交申诉</button>
+                  </div>
+                </form>
               </div>
-              <div class="wf-inline-row" style="justify-content: flex-end;">
-                <button class="btn btn--primary btn--sm" type="submit" ${state.appealForm.busy ? "disabled" : ""}>提交申诉</button>
-              </div>
-            </form>
-
+            `
+                : myAppeals.length === 0
+                ? `<p class="page-head__sub" style="margin: 0;">对自动判分或截止判定有异议时，可点击右上角发起复核申诉。</p>`
+                : ""
+            }
             ${
               myAppeals.length > 0
                 ? `
-              <div class="appeals-stack" style="margin-top: var(--space-md);">
+              <div class="appeals-stack">
                 ${myAppeals
                   .map((ap) => {
                     const badge =
@@ -3381,7 +3760,7 @@ export function renderClassroomView(state, ctx) {
                       <div class="appeal-card__inner">
                         <div class="appeal-card__head">
                           <div class="learner-cell-meta">${badge}${overrideDisp}</div>
-                          <span class="cell-code page-head__sub">${escapeHtml(API.formatUnixTime(ap.created_at, { includeSeconds: true }))}</span>
+                          <span class="cell-code page-head__sub" title="${escapeHtml(API.formatUnixTime(ap.created_at, { includeSeconds: true }))}">${escapeHtml(formatRelativeTime(ap.created_at))}</span>
                         </div>
                         <p class="appeal-card__reason">${escapeHtml(ap.reason)}</p>
                         ${ap.teacher_reply ? `<div class="appeal-card__reply"><strong>教师回复</strong>：${escapeHtml(ap.teacher_reply)}</div>` : ""}
@@ -3400,8 +3779,60 @@ export function renderClassroomView(state, ctx) {
           : ""
       }
     `;
-          })()
-    }
+  }
+
+  return `
+    ${topBarHtml}
+    ${renderApiBanner(state.live.classroomError)}
+    ${annStripHtml}
+
+    <div class="hw-shell">
+      ${assignmentRailHtml}
+      <div class="hw-main">
+        ${
+          activeItem || viewer.isTeacher
+            ? `
+          <div class="hw-detail-head">
+            <div class="hw-detail-head__info">
+              ${
+                activeItem && activeMeta
+                  ? `
+                <div class="hw-detail-head__title-row">
+                  <h2>${escapeHtml(activeItem.title)}</h2>
+                  <span class="rule-badge ${activeMeta.dl.state === "draft" ? "verdict--partial" : activeMeta.dl.state === "soon" ? "verdict--tle" : activeMeta.dl.state === "ended" ? "verdict--none" : "verdict--ac"}">${escapeHtml(activeMeta.dl.label)}</span>
+                  ${activeMeta.allowUpsolving ? `<span class="metric-pill">允许补交</span>` : ""}
+                  ${activeMeta.targetTiers.map((t) => renderTierBadge(t)).join("")}
+                </div>
+                <div class="hw-detail-head__meta">
+                  <span>截止 <code class="cell-code">${escapeHtml(activeItem.deadline)}</code></span>
+                  <span>·</span>
+                  <span>${escapeHtml(activeMeta.dl.countdown)}</span>
+                  <span>·</span>
+                  <span>${activeMeta.qCount} 题</span>
+                </div>
+              `
+                  : `<div class="hw-detail-head__title-row"><h2>${escapeHtml(`${cls.academic_year} ${cls.grade}年级 ${cls.label}班`)}</h2></div>`
+              }
+            </div>
+            ${
+              viewer.isTeacher
+                ? `
+              <div class="tablist hw-tablist" role="tablist" aria-label="教师报告子视图">
+                <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "grading"}" data-class-tab="grading">按人核分</button>
+                <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "analytics"}" data-class-tab="analytics">错因与分析</button>
+                <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "appeals"}" data-class-tab="appeals">成绩申诉${openAppealsCount > 0 ? `<span class="tab__count">${openAppealsCount}</span>` : ""}</button>
+                <button class="tab" type="button" role="tab" aria-selected="${state.classroomTab === "roster"}" data-class-tab="roster">分层与名册</button>
+              </div>
+            `
+                : ""
+            }
+          </div>
+        `
+            : ""
+        }
+        ${detailBodyHtml}
+      </div>
+    </div>
   `;
 }
 
@@ -3918,12 +4349,18 @@ export function renderInspectorDrawer(state) {
       <section class="drawer-panel" role="dialog" aria-modal="true" aria-label="提交核对详情">
         <div class="drawer-panel__surface">
           <header class="drawer-panel__head">
-            <div style="min-width: 0;">
-              <h2>${escapeHtml(studentName)} · ${escapeHtml(problemId)}</h2>
-              <p class="page-head__sub">
-                ${cell?.submissionId ? `<button class="copy-id-btn" type="button" data-copy-text="${escapeHtml(cell.submissionId)}" title="点击复制：${escapeHtml(cell.submissionId)}">${escapeHtml(shortId(cell.submissionId))}</button> ` : ""}
-                ${escapeHtml(problemTitle || "")}
-              </p>
+            <div class="drawer-panel__who">
+              ${renderUserAvatar(handle || studentName, studentName, "sm")}
+              <div style="min-width: 0;">
+                <div class="learner-cell-meta">
+                  <h2>${escapeHtml(studentName)} · ${escapeHtml(problemId)}</h2>
+                  ${cell ? renderVerdictBadge(cell.verdict) : ""}
+                </div>
+                <p class="page-head__sub">
+                  ${cell?.submissionId ? `<button class="copy-id-btn" type="button" data-copy-text="${escapeHtml(cell.submissionId)}" title="点击复制：${escapeHtml(cell.submissionId)}">${escapeHtml(shortId(cell.submissionId))}</button> ` : ""}
+                  ${escapeHtml(problemTitle || "")}
+                </p>
+              </div>
             </div>
             <button class="btn btn--quiet btn--icon" type="button" data-action="close-inspector" aria-label="关闭">
               ${ICONS.close}
@@ -3997,8 +4434,13 @@ export function renderInspectorDrawer(state) {
                     }
                   </div>
                   <form id="form-set-extension" class="wf-inline-form" data-live-class="${escapeHtml(liveClassId)}" data-live-assignment="${escapeHtml(liveAssignmentId)}" data-live-learner="${escapeHtml(handle)}" novalidate>
+                    <div class="ca-preset-row">
+                      <button class="home-seg-pill" type="button" data-ext-preset="1">+24 小时</button>
+                      <button class="home-seg-pill" type="button" data-ext-preset="3">+3 天</button>
+                      <button class="home-seg-pill" type="button" data-ext-preset="7">+7 天</button>
+                    </div>
                     <div class="wf-inline-row">
-                      <input class="field-input" type="text" name="extended_deadline" placeholder="YYYY-MM-DD HH:MM" value="${escapeHtml(defaultExtInput)}" required>
+                      <input id="ext-deadline-input" class="field-input" type="text" name="extended_deadline" placeholder="YYYY-MM-DD HH:MM" value="${escapeHtml(defaultExtInput)}" required>
                       <input class="field-input" type="text" name="reason" placeholder="延期原因（可选）" value="${escapeHtml(learnerExt?.reason || "")}">
                       <button class="btn btn--sm" type="submit" ${state.workflowBusy ? "disabled" : ""}>保存延期</button>
                     </div>
