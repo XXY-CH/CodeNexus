@@ -24,6 +24,8 @@ import {
   renderUserLevel,
   renderContestTier,
   renderStatePanel,
+  renderUserAvatar,
+  formatRelativeTime,
 } from "./data.js";
 
 function renderSubmissionDiffSectionHtml(state, subs, scopeTag) {
@@ -466,7 +468,7 @@ function renderActivityHeatmapHtml(days) {
   `;
 }
 
-// ─── View 0: Home ────────────────────────────────────────────────────────
+// ─── View 0: Home (Editorial Command Deck & Personalized Launchpad) ──────
 export function renderHomeView(state, ctx) {
   const viewer = ctx.getViewer();
   const lvl = resolveUserLevel(viewer.practiceScore);
@@ -475,42 +477,346 @@ export function renderHomeView(state, ctx) {
   const problems = state.live.problems;
   const contests = state.live.contests;
   const submissions = state.live.submissions;
+  const recs = Array.isArray(state.live.recommendations?.recommendations)
+    ? state.live.recommendations.recommendations
+    : [];
   const nextUnsolved = problems.find((p) => p.status !== "AC") || problems[0] || null;
+  const focalProblem = recs[0]
+    ? {
+        id: recs[0].problem_id,
+        title: recs[0].title,
+        difficulty: recs[0].difficulty,
+        reason: recs[0].reason,
+        tag: recs[0].target_tag,
+        inWrongBook: Boolean(recs[0].in_wrong_book),
+      }
+    : nextUnsolved
+    ? {
+        id: nextUnsolved.id,
+        title: nextUnsolved.title,
+        difficulty: nextUnsolved.difficulty,
+        reason: nextUnsolved.status === "WA" ? "上次尝试尚未通过，建议继续攻克" : "从题库精选下一题开始今日练习",
+        tag: nextUnsolved.tags?.[0] || "",
+        inWrongBook: false,
+      }
+    : null;
   const diffCounts = ctx.getCatalogDiffCounts();
+  const totalCatalog = ctx.getCatalogTotal() || problems.length;
+  const dueWrongCount = state.live.wrongBook?.due_count || 0;
+  const unreadNotifs = state.live.notifications?.unread_count || 0;
+  const myGroupsCount = (state.live.studyGroups || []).length;
+  const followingCount = (state.live.followingUsers || []).length;
+  const myRankIdx = learners.findIndex((e) => e.handle === viewer.handle || e.name === state.live.rankingDisplayName);
+  const myRank = myRankIdx >= 0 ? `#${learners[myRankIdx].rank}` : "—";
+  const promoPct = lvl.next ? Math.min(100, Math.round((viewer.practiceScore / lvl.next) * 100)) : 100;
+  const nextTier = lvl.next ? USER_LEVELS.find((u) => u.tier === lvl.tier + 1) : null;
+  const cTier = viewer.contestRating !== null ? resolveContestTier(viewer.contestRating) : null;
 
-  let heading = "CodeNexus";
-  let subtitle = "算法训练与在线评测";
-  let headActions = `
-    <button class="btn" type="button" data-nav="auth">登录 / 注册</button>
-    <button class="btn btn--primary" type="button" data-nav="problems">浏览题库</button>
-  `;
-
+  // 1) Role-Aware Concentric Editorial Hero
+  let heroHtml = "";
   if (viewer.isTeacher) {
-    heading = `欢迎回来，${viewer.username}`;
-    subtitle = viewer.classLabel || "教师工作台";
-    headActions = `
-      <button class="btn" type="button" data-nav="create-problem">出题管理</button>
-      <button class="btn btn--primary" type="button" data-open-classroom-tab="grading">班级作业</button>
+    const classes = state.live.classes || [];
+    const activeContests = contests.filter((c) => c.status !== "ended").length;
+    heroHtml = `
+      <section class="home-hero" aria-label="教师工作台概览">
+        <div class="home-hero__grid">
+          <div class="home-hero__lead">
+            <div class="home-hero__eyebrow">
+              ${renderUserAvatar(viewer.handle, viewer.username, "md")}
+              <div>
+                <span class="home-hero__kicker">教师教研工作台</span>
+                <h1 class="home-hero__title">欢迎回来，${escapeHtml(viewer.username)}</h1>
+              </div>
+            </div>
+            <p class="home-hero__desc">一站式管理班级名册、分层作业与代码批注，基于学生高频错因自动生成 Markdown 讲评教案，并统筹竞赛与社区审核。</p>
+            <div class="home-hero__actions">
+              <button class="btn btn--primary" type="button" data-open-classroom-tab="grading">进入班级作业</button>
+              <button class="btn" type="button" data-open-classroom-tab="analytics">错因聚类与讲评</button>
+              <button class="btn" type="button" data-nav="create-problem">出题与变式</button>
+              <button class="btn btn--quiet" type="button" data-open-community-tab="moderation">内容审核</button>
+            </div>
+          </div>
+
+          <div class="home-hero__panel">
+            <div class="home-kpi-grid">
+              <button class="home-kpi-card" type="button" data-open-classroom-tab="grading">
+                <span class="home-kpi-card__label">任课班级</span>
+                <strong class="home-kpi-card__val">${classes.length}</strong>
+                <span class="home-kpi-card__sub">名册与分层教学</span>
+              </button>
+              <button class="home-kpi-card" type="button" data-nav="problems">
+                <span class="home-kpi-card__label">公开题库</span>
+                <strong class="home-kpi-card__val">${totalCatalog}</strong>
+                <span class="home-kpi-card__sub">多语言沙箱评测</span>
+              </button>
+              <button class="home-kpi-card" type="button" data-nav="contests">
+                <span class="home-kpi-card__label">活跃竞赛</span>
+                <strong class="home-kpi-card__val">${activeContests}</strong>
+                <span class="home-kpi-card__sub">ACM / IOI / OI</span>
+              </button>
+              <button class="home-kpi-card" type="button" data-open-community-tab="notifications">
+                <span class="home-kpi-card__label">未读通知</span>
+                <strong class="home-kpi-card__val">${unreadNotifs}</strong>
+                <span class="home-kpi-card__sub">申诉与私信提醒</span>
+              </button>
+            </div>
+            ${
+              classes.length > 0
+                ? `
+              <div class="home-class-pills">
+                ${classes
+                  .slice(0, 4)
+                  .map(
+                    (c) => `
+                  <button class="home-class-pill" type="button" data-open-class-id="${escapeHtml(c.class_id)}">
+                    <span>${escapeHtml(`${c.academic_year} ${c.grade}年级 ${c.label}班`)}</span>
+                    ${ICONS.arrowRight}
+                  </button>
+                `
+                  )
+                  .join("")}
+              </div>
+            `
+                : ""
+            }
+          </div>
+        </div>
+      </section>
     `;
   } else if (viewer.canSubmit) {
-    heading = `欢迎回来，${viewer.username}`;
-    subtitle = viewer.classLabel ? `${viewer.classLabel} · ${lvl.name}` : `公开练习 · ${lvl.name}`;
-    headActions = `
-      <button class="btn" type="button" data-nav="contests">进入竞赛</button>
-      ${
-        nextUnsolved
-          ? `<button class="btn btn--primary" type="button" data-open-problem="${escapeHtml(nextUnsolved.id)}" data-context="public">开始做题</button>`
-          : `<button class="btn btn--primary" type="button" data-nav="problems">浏览题库</button>`
-      }
+    heroHtml = `
+      <section class="home-hero" aria-label="今日学习概览">
+        <div class="home-hero__grid">
+          <div class="home-hero__lead">
+            <div class="home-hero__eyebrow">
+              ${renderUserAvatar(viewer.handle, viewer.username, "md")}
+              <div>
+                <span class="home-hero__kicker">${escapeHtml(viewer.classLabel ? `${viewer.classLabel} · ${lvl.name}` : `个人训练空间 · ${lvl.name}`)}</span>
+                <h1 class="home-hero__title">欢迎回来，${escapeHtml(viewer.username)}</h1>
+              </div>
+            </div>
+
+            ${
+              focalProblem
+                ? `
+              <div class="home-focus-card">
+                <div class="home-focus-card__head">
+                  <span class="home-focus-card__tag">${focalProblem.inWrongBook ? "错题巩固优先" : "推荐下一题"}</span>
+                  ${renderDifficultyBadge(focalProblem.difficulty)}
+                  ${focalProblem.tag ? `<span class="tag-chip">${escapeHtml(focalProblem.tag)}</span>` : ""}
+                </div>
+                <div class="home-focus-card__body">
+                  <div>
+                    <div class="home-focus-card__title"><span class="cell-code">${escapeHtml(focalProblem.id)}</span> ${escapeHtml(focalProblem.title)}</div>
+                    <p class="home-focus-card__reason">${escapeHtml(focalProblem.reason)}</p>
+                  </div>
+                  <button class="btn btn--primary" type="button" data-open-problem="${escapeHtml(focalProblem.id)}" data-context="public">开始做题</button>
+                </div>
+              </div>
+            `
+                : `
+              <p class="home-hero__desc">打开公开题库开始刷题，系统将自动跟踪你的知识点掌握度、错题复习节奏与长期成长档案。</p>
+            `
+            }
+
+            <div class="home-hero__actions">
+              <button class="btn" type="button" data-nav="problems">全部题库</button>
+              <button class="btn" type="button" data-nav="contests">进入竞赛</button>
+              <button class="btn btn--quiet" type="button" data-open-profile-tab="portfolio">成长档案</button>
+              <button class="btn btn--quiet" type="button" data-open-community-tab="feed">社区广场</button>
+            </div>
+          </div>
+
+          <div class="home-hero__panel">
+            <div class="home-kpi-grid">
+              <button class="home-kpi-card" type="button" data-nav="leaderboard">
+                <span class="home-kpi-card__label">练习积分</span>
+                <strong class="home-kpi-card__val">${viewer.practiceScore}</strong>
+                <span class="home-kpi-card__sub">排名 ${escapeHtml(myRank)} · ${viewer.publicSolved} AC</span>
+              </button>
+              <button class="home-kpi-card" type="button" data-open-profile-tab="portfolio">
+                <span class="home-kpi-card__label">比赛 Rating</span>
+                <strong class="home-kpi-card__val">${viewer.contestRating !== null ? viewer.contestRating : "—"}</strong>
+                <span class="home-kpi-card__sub">${cTier ? escapeHtml(cTier.name) : "等待定级赛"}</span>
+              </button>
+              <button class="home-kpi-card" type="button" data-open-profile-tab="wrong-book">
+                <span class="home-kpi-card__label">待复习错题</span>
+                <strong class="home-kpi-card__val ${dueWrongCount > 0 ? "is-highlight" : ""}">${dueWrongCount}</strong>
+                <span class="home-kpi-card__sub">间隔复习计划</span>
+              </button>
+              <button class="home-kpi-card" type="button" data-open-community-tab="feed">
+                <span class="home-kpi-card__label">社区与消息</span>
+                <strong class="home-kpi-card__val ${unreadNotifs > 0 ? "is-highlight" : ""}">${unreadNotifs}</strong>
+                <span class="home-kpi-card__sub">${followingCount} 关注 · ${myGroupsCount} 小组</span>
+              </button>
+            </div>
+            ${
+              nextTier
+                ? `
+              <div class="home-promo-bar">
+                <div class="home-promo-bar__row">
+                  <span class="home-promo-bar__target">晋级 ${escapeHtml(nextTier.name)} · 差 ${Math.max(0, lvl.next - viewer.practiceScore)} 分</span>
+                  <span class="cell-code">${viewer.practiceScore} / ${lvl.next}</span>
+                </div>
+                <div class="meter-track" role="progressbar" aria-valuenow="${promoPct}" aria-valuemin="0" aria-valuemax="100" aria-label="等级晋级进度">
+                  <div class="meter-fill" style="width: ${promoPct}%;"></div>
+                </div>
+              </div>
+            `
+                : ""
+            }
+          </div>
+        </div>
+      </section>
+    `;
+  } else {
+    const langs = (state.live.languages || ["python3", "cpp"]).map(formatLangLabel);
+    const activeRecentIds = new Set((state.live.recentFeed || []).map((r) => r.learner_id).filter(Boolean));
+    const activeLearnerCount = Math.max(learners.length, activeRecentIds.size);
+    heroHtml = `
+      <section class="home-hero home-hero--guest" aria-label="CodeNexus 平台介绍">
+        <div class="home-hero__grid">
+          <div class="home-hero__lead">
+            <div class="home-hero__kicker">CODE · JUDGE · TEACH · COMPETE</div>
+            <h1 class="home-hero__title home-hero__title--display">写下代码，立即验证每一步成长</h1>
+            <p class="home-hero__desc">面向自主刷题、班级教学与编程竞赛的开源在线评测平台。内置隔离多语言沙箱、智能错题与变式训练、ACM/IOI/OI 赛事及现代化学习社区。</p>
+            <div class="home-hero__actions">
+              <button class="btn btn--primary" type="button" data-nav="problems">浏览公开题库</button>
+              <button class="btn" type="button" data-nav="auth">登录 / 注册</button>
+              <button class="btn btn--quiet" type="button" data-nav="leaderboard">查看排名榜</button>
+            </div>
+            <div class="home-lang-strip" aria-label="支持评测语言">
+              ${langs.map((l) => `<span class="inline-code-pill">${escapeHtml(l)}</span>`).join("")}
+            </div>
+          </div>
+
+          <div class="home-hero__panel">
+            <div class="home-kpi-grid">
+              <div class="home-kpi-card">
+                <span class="home-kpi-card__label">公开题目</span>
+                <strong class="home-kpi-card__val">${totalCatalog}</strong>
+                <span class="home-kpi-card__sub">8 档阶梯难度</span>
+              </div>
+              <div class="home-kpi-card">
+                <span class="home-kpi-card__label">活跃选手</span>
+                <strong class="home-kpi-card__val">${activeLearnerCount}</strong>
+                <span class="home-kpi-card__sub">公开练习榜单</span>
+              </div>
+              <div class="home-kpi-card">
+                <span class="home-kpi-card__label">评测语言</span>
+                <strong class="home-kpi-card__val">${langs.length}</strong>
+                <span class="home-kpi-card__sub">无网络隔离沙箱</span>
+              </div>
+              <div class="home-kpi-card">
+                <span class="home-kpi-card__label">赛制支持</span>
+                <strong class="home-kpi-card__val">3</strong>
+                <span class="home-kpi-card__sub">ACM · IOI · OI</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
     `;
   }
+
+  // 2) Quick Launch Dock (Signed-in shortcuts)
+  const dockHtml = viewer.canSubmit
+    ? `
+      <nav class="home-dock" aria-label="快捷入口">
+        ${
+          viewer.isTeacher
+            ? `
+          <button class="home-dock-tile" type="button" data-open-classroom-tab="analytics">
+            <span class="home-dock-tile__icon">${ICONS.book}</span>
+            <span class="home-dock-tile__text"><strong>讲评与错因聚类</strong><span>一键生成课堂 Markdown 教案</span></span>
+          </button>
+          <button class="home-dock-tile" type="button" data-nav="create-problem">
+            <span class="home-dock-tile__icon">${ICONS.code}</span>
+            <span class="home-dock-tile__text"><strong>出题与变式草稿</strong><span>多格式导入与同专题变式</span></span>
+          </button>
+          <button class="home-dock-tile" type="button" data-open-community-tab="feed">
+            <span class="home-dock-tile__icon">${ICONS.users}</span>
+            <span class="home-dock-tile__text"><strong>社区与内容审核</strong><span>动态广场、私信与举报队列</span></span>
+          </button>
+          <button class="home-dock-tile" type="button" data-nav="ops">
+            <span class="home-dock-tile__icon">${ICONS.wrench}</span>
+            <span class="home-dock-tile__text"><strong>判题运维监控</strong><span>队列健康、重判与站点公告</span></span>
+          </button>
+        `
+            : `
+          <button class="home-dock-tile" type="button" data-open-profile-tab="wrong-book">
+            <span class="home-dock-tile__icon">${ICONS.book}</span>
+            <span class="home-dock-tile__text"><strong>自动错题本</strong><span>${dueWrongCount > 0 ? `${dueWrongCount} 道待复习` : "间隔复习计划"}</span></span>
+          </button>
+          <button class="home-dock-tile" type="button" data-open-profile-tab="portfolio">
+            <span class="home-dock-tile__icon">${ICONS.activity}</span>
+            <span class="home-dock-tile__text"><strong>长期成长档案</strong><span>月度趋势、Elo 与掌握图谱</span></span>
+          </button>
+          <button class="home-dock-tile" type="button" data-open-community-tab="feed">
+            <span class="home-dock-tile__icon">${ICONS.chat}</span>
+            <span class="home-dock-tile__text"><strong>社区广场与私信</strong><span>关注动态、学习小组打卡</span></span>
+          </button>
+          ${
+            viewer.hasClassroom
+              ? `
+            <button class="home-dock-tile" type="button" data-nav="classroom">
+              <span class="home-dock-tile__icon">${ICONS.school}</span>
+              <span class="home-dock-tile__text"><strong>我的班级作业</strong><span>批注、订正与成绩复核</span></span>
+            </button>
+          `
+              : `
+            <button class="home-dock-tile" type="button" data-nav="submissions">
+              <span class="home-dock-tile__icon">${ICONS.list}</span>
+              <span class="home-dock-tile__text"><strong>全站评测记录</strong><span>实时公开提交与判定流</span></span>
+            </button>
+          `
+          }
+        `
+        }
+      </nav>
+    `
+    : "";
+
+  // 3) Personalized Recommendations + Public Problems
+  const recsStripHtml =
+    viewer.canSubmit && recs.length > 1
+      ? `
+      <section class="home-section" aria-label="为你精选练习">
+        <div class="home-section__head">
+          <h2>为你精选练习</h2>
+          <button class="home-link" type="button" data-nav="problems">更多推荐</button>
+        </div>
+        <div class="home-rec-grid">
+          ${recs
+            .slice(0, 3)
+            .map(
+              (r) => `
+            <button class="home-rec-card" type="button" data-open-problem="${escapeHtml(r.problem_id)}" data-context="public">
+              <div class="home-rec-card__top">
+                <span class="cell-code">${escapeHtml(r.problem_id)}</span>
+                ${renderDifficultyBadge(r.difficulty)}
+              </div>
+              <strong class="home-rec-card__title">${escapeHtml(r.title)}</strong>
+              <div class="home-rec-card__meta">
+                <span class="metric-pill">${escapeHtml(r.target_tag)} · 掌握度 ${r.target_tag_score}%</span>
+                ${r.in_wrong_book ? `<span class="rule-badge verdict--partial">错题本关联</span>` : ""}
+              </div>
+              <p class="home-rec-card__reason">${escapeHtml(r.reason)}</p>
+            </button>
+          `
+            )
+            .join("")}
+        </div>
+      </section>
+    `
+      : "";
 
   const featuredProbs = problems.slice(0, 6);
   const problemsSectionHtml = `
     <section class="home-section" aria-label="公开题库">
       <div class="home-section__head">
-        <h2>公开题库</h2>
-        <button class="home-link" type="button" data-nav="problems">全部题库</button>
+        <h2>精选公开题库</h2>
+        <button class="home-link" type="button" data-nav="problems">全部题库 (${totalCatalog})</button>
       </div>
       ${
         state.live.problemsLoading && featuredProbs.length === 0
@@ -526,8 +832,14 @@ export function renderHomeView(state, ctx) {
               <span class="home-row__left">
                 <span class="cell-code">${escapeHtml(p.id)}</span>
                 <span class="home-row__title">${escapeHtml(p.title)}</span>
+                ${
+                  p.tags?.length
+                    ? `<span class="tag-chip hide-sm">${escapeHtml(p.tags[0])}</span>`
+                    : ""
+                }
               </span>
               <span class="home-row__right">
+                ${p.submissionCount > 0 ? `<span class="hide-sm">${formatPassRateCell(p.acceptedCount, p.submissionCount)}</span>` : ""}
                 ${renderDifficultyBadge(p.difficulty)}
                 ${viewer.canSubmit ? renderVerdictBadge(p.status) : `<span class="cell-code hide-sm">${escapeHtml(p.version)}</span>`}
               </span>
@@ -541,6 +853,7 @@ export function renderHomeView(state, ctx) {
     </section>
   `;
 
+  // 4) Spotlight Contests Grid
   const contestsSectionHtml = viewer.canSubmit
     ? `
     <section class="home-section" aria-label="近期竞赛">
@@ -552,26 +865,27 @@ export function renderHomeView(state, ctx) {
         contests.length === 0
           ? `<div class="home-empty-card">当前暂无进行中或可报名的竞赛。</div>`
           : `
-        <div class="home-list">
+        <div class="home-contest-grid">
           ${contests
             .slice(0, 3)
             .map((c) => {
               const actionBtn =
                 c.registrationOpen && c.registrationEligible && !c.isRegistered
-                  ? `<button class="btn btn--sm btn--primary" type="button" data-register-contest="${escapeHtml(c.id)}">报名</button>`
-                  : `<button class="btn btn--sm" type="button" data-open-contest="${escapeHtml(c.id)}">${c.status === "ended" ? "补题" : "进入"}</button>`;
+                  ? `<button class="btn btn--sm btn--primary" type="button" data-register-contest="${escapeHtml(c.id)}">立即报名</button>`
+                  : `<button class="btn btn--sm" type="button" data-open-contest="${escapeHtml(c.id)}">${c.status === "ended" ? "赛后补题" : "进入赛场"}</button>`;
               return `
-                <div class="home-row">
-                  <div class="home-row__left">
+                <article class="home-contest-card">
+                  <div class="home-contest-card__head">
                     ${renderContestStatusBadge(c.status, c.statusLabel)}
-                    ${c.title && c.title !== c.id ? `<span class="cell-code hide-sm">${escapeHtml(c.id)}</span>` : ""}
-                    <a class="problem-link home-row__title" href="${safeHref(`#view=contest-room&contest=${encodeURIComponent(c.id)}`)}" data-open-contest="${escapeHtml(c.id)}">${escapeHtml(c.title || c.id)}</a>
+                    <span class="inline-code-pill">${escapeHtml(c.format || "ACM")}</span>
+                    ${c.teamSizeMax > 1 ? `<span class="metric-pill">团队赛（≤${c.teamSizeMax}人）</span>` : ""}
                   </div>
-                  <div class="home-row__right">
-                    <span class="cell-code hide-sm">${escapeHtml(String(c.startTime).slice(5, 16))}</span>
+                  <a class="home-contest-card__title" href="${safeHref(`#view=contest-room&contest=${encodeURIComponent(c.id)}`)}" data-open-contest="${escapeHtml(c.id)}">${escapeHtml(c.title || c.id)}</a>
+                  <div class="home-contest-card__foot">
+                    <span class="cell-code">${escapeHtml(String(c.startTime).slice(5, 16))}</span>
                     ${actionBtn}
                   </div>
-                </div>
+                </article>
               `;
             })
             .join("")}
@@ -582,11 +896,12 @@ export function renderHomeView(state, ctx) {
   `
     : "";
 
+  // 5) Recent Submissions
   const recentSubsSectionHtml = viewer.canSubmit
     ? `
     <section class="home-section" aria-label="最近提交">
       <div class="home-section__head">
-        <h2>最近提交</h2>
+        <h2>我的近期提交</h2>
         <button class="home-link" type="button" data-nav="profile">全部记录</button>
       </div>
       ${
@@ -620,87 +935,65 @@ export function renderHomeView(state, ctx) {
   `
     : "";
 
-  // Right Rail Panel 1 (only when signed in — no redundant guest explainer box)
-  let railPanel1Html = "";
-  if (viewer.isTeacher) {
-    const classes = state.live.classes || [];
-    railPanel1Html = `
-      <section class="home-panel" aria-label="任课班级">
-        <div class="home-panel__head">
-          <h2 class="home-panel__title">任课班级</h2>
-          <button class="home-link" type="button" data-open-classroom-tab="grading">管理</button>
-        </div>
-        <div class="home-panel__body home-panel__body--list">
-          ${
-            classes.length === 0
-              ? `<p class="home-panel__copy" style="padding: 10px;">暂无关联班级，可在名册管理中初始化。</p>`
-              : `
-            <div class="home-quick-list">
-              ${classes
-                .slice(0, 5)
-                .map(
-                  (c) => `
-                <button class="home-quick-btn" type="button" data-open-class-id="${escapeHtml(c.class_id)}">
-                  <span>${escapeHtml(`${c.academic_year} ${c.grade}年级 ${c.label}班`)}</span>
-                  <span class="cell-code">${escapeHtml(c.school_id || "")}</span>
-                </button>
-              `
-                )
-                .join("")}
-            </div>
-          `
-          }
-        </div>
-      </section>
-    `;
-  } else if (viewer.canSubmit) {
-    const promoPct = lvl.next ? Math.min(100, Math.round((viewer.practiceScore / lvl.next) * 100)) : 100;
-    const nextTier = lvl.next ? USER_LEVELS.find((u) => u.tier === lvl.tier + 1) : null;
-    const cTier = viewer.contestRating !== null ? resolveContestTier(viewer.contestRating) : null;
-    const myRankIdx = learners.findIndex((e) => e.handle === viewer.handle || e.name === state.live.rankingDisplayName);
-    railPanel1Html = `
-      <section class="home-panel" aria-label="个人成长">
-        <div class="home-panel__head">
-          <h2 class="home-panel__title">个人成长 · ${escapeHtml(lvl.name)}</h2>
-          <button class="home-link" type="button" data-nav="profile">详情</button>
-        </div>
-        <div class="home-panel__body">
-          <div class="lb-inspector__stats lb-inspector__stats--three">
-            <div class="lb-stat">
-              <span class="lb-stat__label">练习排名</span>
-              <span class="lb-stat__value">${myRankIdx >= 0 ? `#${learners[myRankIdx].rank}` : "—"}</span>
-            </div>
-            <div class="lb-stat">
-              <span class="lb-stat__label">练习积分</span>
-              <span class="lb-stat__value">${viewer.practiceScore}</span>
-            </div>
-            <div class="lb-stat">
-              <span class="lb-stat__label">比赛 Rating</span>
-              <span class="lb-stat__value">${viewer.contestRating !== null ? viewer.contestRating : "—"}</span>
-              ${cTier ? `<span class="lb-stat__sub ctier--${cTier.tier}">${escapeHtml(cTier.name)}</span>` : ""}
-            </div>
-          </div>
-          ${
-            nextTier
-              ? `
-            <div class="lb-inspector__promo">
-              <div class="lb-inspector__promo-row">
-                <span>晋级 ${escapeHtml(nextTier.name)} · 差 ${Math.max(0, lvl.next - viewer.practiceScore)} 分</span>
-                <span class="cell-code">${viewer.practiceScore} / ${lvl.next} 分</span>
-              </div>
-              <div class="meter-track" role="progressbar" aria-valuenow="${promoPct}" aria-valuemin="0" aria-valuemax="100" aria-label="等级晋级进度">
-                <div class="meter-fill" style="width: ${promoPct}%;"></div>
-              </div>
-            </div>
-          `
-              : ""
-          }
-        </div>
-      </section>
-    `;
+  // 6) Right Rail: Live Community Pulse + Top 5 Leaderboard + Difficulty Explorer
+  const pulseItems = [];
+  if (viewer.canSubmit && (state.live.followingFeed || []).length > 0) {
+    for (const f of state.live.followingFeed.slice(0, 4)) {
+      pulseItems.push({
+        actorId: f.actor_id,
+        actorName: f.actor_name || f.actor_id,
+        summary: f.title,
+        ts: f.created_at,
+        linkHash: f.link_hash || `#view=user&id=${encodeURIComponent(f.actor_id)}`,
+      });
+    }
+  } else {
+    for (const r of (state.live.recentFeed || []).slice(0, 4)) {
+      const verdict = API.mapBackendVerdict(r.result, r.score_basis_points);
+      pulseItems.push({
+        actorId: r.learner_id,
+        actorName: r.display_name || r.learner_id,
+        summary: `${verdict === "AC" ? "通过了" : "尝试了"} ${r.problem_id}${r.problem_title ? ` ${r.problem_title}` : ""}`,
+        ts: r.received_at,
+        linkHash: `#view=ide&problem=${encodeURIComponent(r.problem_id)}`,
+      });
+    }
   }
 
-  const railPanel2Html = `
+  const railPulseHtml = `
+    <section class="home-panel" aria-label="社区动态脉搏">
+      <div class="home-panel__head">
+        <h2 class="home-panel__title">社区动态</h2>
+        <button class="home-link" type="button" ${viewer.canSubmit ? 'data-open-community-tab="feed"' : 'data-nav="submissions"'}>进入社区</button>
+      </div>
+      <div class="home-panel__body home-panel__body--list">
+        ${
+          pulseItems.length === 0
+            ? `<p class="home-panel__copy" style="padding: 10px;">暂无最新动态，完成首次提交或关注同学后即可看到实时脉搏。</p>`
+            : `
+          <div class="home-pulse-list">
+            ${pulseItems
+              .map(
+                (p) => `
+              <a class="home-pulse-row" href="${safeHref(p.linkHash)}">
+                ${renderUserAvatar(p.actorId, p.actorName, "sm")}
+                <span class="home-pulse-row__body">
+                  <strong>${escapeHtml(p.actorName)}</strong>
+                  <span>${escapeHtml(p.summary)}</span>
+                </span>
+                <span class="home-pulse-row__time" title="${escapeHtml(API.formatUnixTime(p.ts, { includeYear: false }))}">${escapeHtml(formatRelativeTime(p.ts))}</span>
+              </a>
+            `
+              )
+              .join("")}
+          </div>
+        `
+        }
+      </div>
+    </section>
+  `;
+
+  const railLeaderboardHtml = `
     <section class="home-panel" aria-label="公开练习榜">
       <div class="home-panel__head">
         <h2 class="home-panel__title">公开练习榜 Top 5</h2>
@@ -717,6 +1010,7 @@ export function renderHomeView(state, ctx) {
                 (entry) => `
               <button class="home-top-row" type="button" data-open-learner="${escapeHtml(entry.handle)}">
                 <span class="rank-num ${entry.rank <= 3 ? "is-top" : ""}">#${entry.rank}</span>
+                ${renderUserAvatar(entry.handle, entry.name, "xs")}
                 ${renderUserLevel(entry.name, entry.score)}
                 <span class="home-top-row__ac" title="通过 ${entry.publicSolved} 题">${entry.score} 分</span>
               </button>
@@ -730,7 +1024,7 @@ export function renderHomeView(state, ctx) {
     </section>
   `;
 
-  const railPanel3Html = `
+  const railDiffHtml = `
     <section class="home-panel" aria-label="按难度浏览">
       <div class="home-panel__head">
         <h2 class="home-panel__title">按难度浏览</h2>
@@ -753,26 +1047,21 @@ export function renderHomeView(state, ctx) {
   `;
 
   return `
-    <header class="page-head">
-      <div class="page-head__title">
-        <h1>${escapeHtml(heading)}</h1>
-        <p class="page-head__sub">${escapeHtml(subtitle)}</p>
-      </div>
-      <div class="page-head__actions">${headActions}</div>
-    </header>
-
     ${renderOfflineBanner(state) || renderApiBanner(state.live.globalError)}
+    ${heroHtml}
+    ${dockHtml}
 
     <div class="home-grid">
       <div class="home-main">
+        ${recsStripHtml}
         ${problemsSectionHtml}
         ${contestsSectionHtml}
         ${recentSubsSectionHtml}
       </div>
-      <aside class="home-rail" aria-label="榜单与难度索引">
-        ${railPanel1Html}
-        ${railPanel2Html}
-        ${railPanel3Html}
+      <aside class="home-rail" aria-label="社区脉搏、榜单与难度索引">
+        ${railPulseHtml}
+        ${railLeaderboardHtml}
+        ${railDiffHtml}
       </aside>
     </div>
   `;

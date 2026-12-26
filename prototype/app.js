@@ -546,7 +546,12 @@ const state = {
     error: null,
     result: null,
   },
-  communityTab: "notifications",
+  communityTab: "feed",
+  communityFeedScope: "all",
+  communityFeedKind: "all",
+  socialFollowInput: "",
+  notifFilter: "all",
+  groupPanelMode: "",
   dmPeer: "",
   dmNewPeer: "",
   dmDraft: "",
@@ -1836,6 +1841,7 @@ async function hydrateLiveInitialData() {
     loadLiveProblems({ append: false, silent: true }),
     loadLiveRankings({ append: false, silent: true, skipPref: true }),
     loadLiveContestRankings({ append: false, silent: true }),
+    loadLiveRecentFeed({ silent: true }),
   ];
 
   if (state.live.viewer) {
@@ -1864,7 +1870,10 @@ async function hydrateLiveInitialData() {
           state.live.rankingDisplayName = res?.display_name ?? null;
           state.live.rankingPrefInput = state.live.rankingDisplayName || state.live.viewer?.id || "";
         })
-        .catch(() => {})
+        .catch(() => {}),
+      loadLiveWrongBook("all"),
+      loadLiveFollowingAndFeed(),
+      loadLiveStudyGroups()
     );
     if (state.live.entries.includes("classroom")) {
       tasks.push(
@@ -2765,11 +2774,14 @@ async function loadLiveDataForCurrentView() {
     await Promise.all([
       loadLiveNotifications(),
       loadLiveDirectMessages(state.dmPeer),
-      state.communityTab === "groups" ? loadLiveStudyGroups() : Promise.resolve(),
-      state.communityTab === "feed" ? loadLiveFollowingAndFeed() : Promise.resolve(),
+      loadLiveStudyGroups(),
+      loadLiveFollowingAndFeed(),
+      loadLiveRecentFeed({ silent: true }),
+      state.live.rankings.length === 0 ? loadLiveRankings({ append: false, silent: true, skipPref: true }) : Promise.resolve(),
       state.live.viewer.role === "teacher" ? loadLiveModerationReports(state.moderationFilter || "open") : Promise.resolve(),
     ]);
     render();
+    scrollChatMessagesToBottom();
   } else if (state.view === "create-problem") {
     await Promise.all([loadLiveTeacherProblems(), loadLiveAiStatus({ silent: true })]);
     render();
@@ -4123,6 +4135,11 @@ function renderSiteAnnouncements() {
   translateDomTree(el);
 }
 
+function scrollChatMessagesToBottom() {
+  const el = document.getElementById("chat-messages-scroll");
+  if (el) el.scrollTop = el.scrollHeight;
+}
+
 // ─── Master Shell Render ─────────────────────────────────────────────────
 function render() {
   renderSiteAnnouncements();
@@ -4176,9 +4193,9 @@ function render() {
       ${
         viewer.canSubmit
           ? `
-        <button class="nav-item" type="button" data-nav="community" aria-current="${state.view === "community" ? "page" : "false"}" title="社区协作">
-          ${ICONS.activity}
-          <span class="nav-item__label">社区协作</span>
+        <button class="nav-item" type="button" data-nav="community" aria-current="${state.view === "community" ? "page" : "false"}" title="社区广场">
+          ${ICONS.compass}
+          <span class="nav-item__label">社区广场</span>
           ${(state.live.notifications?.unread_count || 0) > 0 ? `<span class="nav-item__count">${state.live.notifications.unread_count}</span>` : ""}
         </button>
         <button class="nav-item" type="button" data-nav="profile" aria-current="${state.view === "profile" ? "page" : "false"}" title="个人">
@@ -4264,7 +4281,7 @@ function render() {
     contests: "竞赛",
     "contest-room": state.activeContestId ? `竞赛 / ${state.activeContestId}` : "竞赛",
     leaderboard: "排名",
-    community: "社区协作",
+    community: "社区广场",
     profile: "个人主页",
     user: state.publicUserId ? `选手 / ${state.publicUserId}` : "选手主页",
     classroom: viewer.isTeacher ? "班级作业" : "我的作业",
@@ -4327,6 +4344,12 @@ function render() {
   }
   lastRenderedView = state.view;
 
+  if (state.live.viewer) {
+    const dmScroll = document.getElementById("chat-messages-scroll");
+    if (dmScroll && state.view === "community" && state.communityTab === "messages") {
+      dmScroll.scrollTop = dmScroll.scrollHeight;
+    }
+  }
   restoreFocusSnapshot(focusSnap);
 
   const drawerRoot = document.getElementById("drawer-root");
@@ -4670,16 +4693,101 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const openCommTabBtn = e.target.closest("[data-open-community-tab]");
+  if (openCommTabBtn) {
+    state.view = "community";
+    state.communityTab = openCommTabBtn.dataset.openCommunityTab || "feed";
+    state.mobileMenuOpen = false;
+    syncSidebarForView();
+    writeUrlState();
+    render();
+    loadLiveDataForCurrentView();
+    return;
+  }
+
+  const openProfileTabBtn = e.target.closest("[data-open-profile-tab]");
+  if (openProfileTabBtn) {
+    state.view = "profile";
+    state.profileTab = openProfileTabBtn.dataset.openProfileTab || "overview";
+    state.mobileMenuOpen = false;
+    syncSidebarForView();
+    writeUrlState();
+    render();
+    loadLiveDataForCurrentView();
+    return;
+  }
+
   const commTabBtn = e.target.closest("[data-comm-tab]");
   if (commTabBtn) {
-    state.communityTab = commTabBtn.dataset.commTab || "notifications";
+    state.communityTab = commTabBtn.dataset.commTab || "feed";
+    if (commTabBtn.dataset.feedScope) {
+      state.communityFeedScope = commTabBtn.dataset.feedScope;
+    }
     writeUrlState();
     render();
     if (state.communityTab === "notifications") loadLiveNotifications().then(() => render());
-    else if (state.communityTab === "messages") loadLiveDirectMessages(state.dmPeer).then(() => render());
+    else if (state.communityTab === "messages") loadLiveDirectMessages(state.dmPeer).then(() => { render(); scrollChatMessagesToBottom(); });
     else if (state.communityTab === "groups") loadLiveStudyGroups().then(() => render());
-    else if (state.communityTab === "feed") loadLiveFollowingAndFeed().then(() => render());
+    else if (state.communityTab === "feed") Promise.all([loadLiveFollowingAndFeed(), loadLiveRecentFeed({ silent: true })]).then(() => render());
     else if (state.communityTab === "moderation") loadLiveModerationReports(state.moderationFilter || "open").then(() => render());
+    return;
+  }
+
+  const feedScopeBtn = e.target.closest("[data-feed-scope]");
+  if (feedScopeBtn) {
+    state.communityFeedScope = feedScopeBtn.dataset.feedScope || "all";
+    render();
+    return;
+  }
+
+  const feedKindBtn = e.target.closest("[data-feed-kind]");
+  if (feedKindBtn) {
+    state.communityFeedKind = feedKindBtn.dataset.feedKind || "all";
+    render();
+    return;
+  }
+
+  const notifFilterBtn = e.target.closest("[data-notif-filter]");
+  if (notifFilterBtn) {
+    state.notifFilter = notifFilterBtn.dataset.notifFilter || "all";
+    render();
+    return;
+  }
+
+  const toggleGroupPanelBtn = e.target.closest("[data-toggle-group-panel]");
+  if (toggleGroupPanelBtn) {
+    const next = toggleGroupPanelBtn.dataset.toggleGroupPanel || "";
+    state.groupPanelMode = state.groupPanelMode === next ? "" : next;
+    render();
+    if (state.groupPanelMode === "join") document.getElementById("grp-join-code")?.focus();
+    else if (state.groupPanelMode === "create") document.getElementById("grp-name")?.focus();
+    return;
+  }
+
+  const openGroupFromRailBtn = e.target.closest("[data-open-group-from-rail]");
+  if (openGroupFromRailBtn) {
+    const gid = openGroupFromRailBtn.dataset.openGroupFromRail || "";
+    state.communityTab = "groups";
+    if (gid) state.activeGroupId = gid;
+    writeUrlState();
+    render();
+    loadLiveStudyGroupDetail(state.activeGroupId).then(() => render());
+    return;
+  }
+
+  const quickFollowBtn = e.target.closest("[data-quick-follow]");
+  if (quickFollowBtn) {
+    const target = quickFollowBtn.dataset.quickFollow;
+    const isFollowing = quickFollowBtn.dataset.following === "1";
+    if (!target) return;
+    const req = isFollowing ? API.unfollowUser(target) : API.followUser(target);
+    req
+      .then(() => {
+        showToast(isFollowing ? `已取消关注 @${target}` : `已关注 @${target}`, isFollowing ? "info" : "ok");
+        return loadLiveFollowingAndFeed();
+      })
+      .catch((err) => showToast(formatApiErr(err).message, "error"))
+      .finally(() => render());
     return;
   }
 
@@ -4736,8 +4844,12 @@ document.addEventListener("click", (e) => {
     const lid = Number(delGroupListBtn.dataset.deleteGroupList);
     const gid = delGroupListBtn.dataset.groupId;
     if (lid > 0 && gid) {
+      if (!armConfirmButton(delGroupListBtn, "确认删除？")) return;
       API.deleteStudyGroupList(gid, lid)
-        .then(() => loadLiveStudyGroupDetail(gid))
+        .then(() => {
+          showToast("已删除共享题单。", "info");
+          return loadLiveStudyGroupDetail(gid);
+        })
         .catch((err) => { state.live.groupsError = formatApiErr(err); })
         .finally(() => render());
     }
@@ -6409,15 +6521,20 @@ document.addEventListener("click", (e) => {
     render();
   } else if (act === "mark-all-notifs-read") {
     API.markNotificationsRead({ all: true })
-      .then(() => loadLiveNotifications())
+      .then(() => {
+        showToast("已将全部通知标为已读", "ok");
+        return loadLiveNotifications();
+      })
       .finally(() => render());
   } else if (act === "leave-group") {
     const gid = actionEl.dataset.groupId;
     if (!gid) return;
+    if (!armConfirmButton(actionEl, "确认退组？")) return;
     API.leaveStudyGroup(gid)
       .then(() => {
         state.activeGroupId = "";
         state.live.groupsNotice = "已退出学习小组。";
+        showToast("已退出学习小组。", "info");
         return loadLiveStudyGroups();
       })
       .catch((err) => { state.live.groupsError = formatApiErr(err); })
@@ -6705,6 +6822,7 @@ document.addEventListener("input", (e) => {
   else if (id === "tpl-name") state.templateForm.name = e.target.value;
   else if (id === "tpl-source") state.templateForm.source = e.target.value;
   else if (id === "dm-new-peer") state.dmNewPeer = e.target.value;
+  else if (id === "social-follow-input") state.socialFollowInput = e.target.value;
   else if (id === "dm-body-input") state.dmDraft = e.target.value;
   else if (id === "grp-join-code") state.groupForm.inviteCode = e.target.value;
   else if (id === "grp-name") state.groupForm.name = e.target.value;
@@ -7352,6 +7470,23 @@ document.addEventListener("submit", async (e) => {
     return;
   }
 
+  if (e.target.id === "form-social-follow") {
+    e.preventDefault();
+    const raw = (state.socialFollowInput || document.getElementById("social-follow-input")?.value || "").trim();
+    const target = raw.replace(/^@+/, "").trim();
+    if (!target) return;
+    try {
+      await API.followUser(target);
+      state.socialFollowInput = "";
+      showToast(`已关注 @${target}`, { tone: "success" });
+      await loadLiveFollowingAndFeed();
+      render();
+    } catch (err) {
+      showToast(formatApiErr(err), { tone: "error" });
+    }
+    return;
+  }
+
   if (e.target.id === "form-dm-start-peer") {
     e.preventDefault();
     const peer = (state.dmNewPeer || "").trim();
@@ -7382,6 +7517,8 @@ document.addEventListener("submit", async (e) => {
     } finally {
       state.live.dmBusy = false;
       render();
+      scrollChatMessagesToBottom();
+      document.getElementById("dm-body-input")?.focus();
     }
     return;
   }
@@ -7400,8 +7537,10 @@ document.addEventListener("submit", async (e) => {
       const created = await API.createStudyGroup({ name, description });
       state.groupForm.name = "";
       state.groupForm.description = "";
+      state.groupPanelMode = "";
       state.activeGroupId = created.group_id;
       state.live.groupsNotice = "已创建学习小组。";
+      showToast("已创建学习小组。", "ok");
       await loadLiveStudyGroups();
     } catch (err) {
       state.live.groupsError = formatApiErr(err);
@@ -7424,8 +7563,10 @@ document.addEventListener("submit", async (e) => {
     try {
       const joined = await API.joinStudyGroup(code);
       state.groupForm.inviteCode = "";
+      state.groupPanelMode = "";
       state.activeGroupId = joined.group_id;
       state.live.groupsNotice = "已加入学习小组。";
+      showToast("已加入学习小组。", "ok");
       await loadLiveStudyGroups();
     } catch (err) {
       state.live.groupsError = formatApiErr(err);
@@ -8309,6 +8450,22 @@ document.addEventListener("keydown", (e) => {
       executeCommandItem(state.cmdActiveIndex);
       return;
     }
+    return;
+  }
+
+  // Enter sends DM (Shift+Enter inserts newline)
+  if (
+    e.key === "Enter" &&
+    !e.shiftKey &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !e.isComposing &&
+    e.target instanceof HTMLElement &&
+    e.target.id === "dm-body-input"
+  ) {
+    e.preventDefault();
+    submitFormSafe(document.getElementById("form-send-dm"));
     return;
   }
 

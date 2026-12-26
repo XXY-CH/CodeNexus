@@ -16,6 +16,7 @@ import {
   applyAutoPairInput,
   applySmartBackspace,
 } from "../prototype/ide-editor.js";
+import { avatarToneIndex, getAvatarInitials, formatRelativeTime } from "../prototype/data.js";
 import {
   api,
   clearApiCache,
@@ -69,6 +70,10 @@ assert.equal(tr("标准输入"), "Sample Input");
 assert.equal(tr("标准输出 #2"), "Sample Output #2");
 assert.equal(tr("同知识点「dp」 · 同档难度"), 'Same topic "dp" · Same difficulty');
 assert.equal(tr("同知识点「dp、math」 · 难度进阶 +1"), 'Same topic "dp、math" · Stretch +1');
+assert.equal(tr("5 分钟前"), "5m ago");
+assert.equal(tr("仅看关注 (3)"), "Following (3)");
+assert.equal(tr("已关注 @bob"), "Followed @bob");
+assert.equal(tr("社区广场"), "Community");
 setLocale("zh-CN");
 assert.equal(tr("我的排名 #2"), "我的排名 #2");
 
@@ -254,5 +259,28 @@ assert.equal(wrapped.end, 4);
 const smartBs = applySmartBackspace("()", 1, 1);
 assert.equal(smartBs.value, "");
 assert.equal(smartBs.start, 0);
+
+// 7. Social platform pure helpers (avatar tone, initials, relative timestamps)
+assert.ok(avatarToneIndex("alice") >= 0 && avatarToneIndex("alice") < 8);
+assert.equal(avatarToneIndex("alice"), avatarToneIndex("alice"));
+assert.equal(getAvatarInitials("alice", "Alice Chen"), "AC");
+assert.equal(getAvatarInitials("u1", "张同学"), "张");
+const nowSec = Math.floor(Date.now() / 1000);
+assert.equal(formatRelativeTime(nowSec - 15), "刚刚");
+assert.equal(formatRelativeTime(nowSec - 180), "3 分钟前");
+assert.equal(formatRelativeTime(nowSec - 7200), "2 小时前");
+
+// 8. EN i18n dynamic rules for level progress & E3 recommendation reasons
+setLocale("en");
+assert.equal(tr("晋级 Practitioner · 差 17 分"), "Next: Practitioner · 17 pts to go");
+assert.equal(
+  tr("错题本待复习题，知识点「math」当前掌握度 50%，建议优先攻克。"),
+  'Due in Wrong Book · "math" mastery at 50%, recommended next.'
+);
+assert.equal(
+  tr("知识点「dp」掌握度 40%，难度略高于当前舒适区（+1 档），推荐作为下一题突破。"),
+  '"dp" mastery at 40% · +1 stretch difficulty for next breakthrough.'
+);
+setLocale("zh-CN");
 
 console.log("FRONTEND_UNIT_TESTS_OK");

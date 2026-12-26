@@ -101,7 +101,55 @@ export const ICONS = {
   sidebarCollapse: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M11 6 9 8l2 2"/></svg>`,
   sidebarExpand: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/><path d="M9.5 6 11.5 8l-2 2"/></svg>`,
   activity: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.5 8h3l2-4.5 3 9 2-4.5h3"/></svg>`,
+  chat: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2.5 3.8A1.3 1.3 0 0 1 3.8 2.5h8.4a1.3 1.3 0 0 1 1.3 1.3v6.4a1.3 1.3 0 0 1-1.3 1.3H6.4L3 13.8v-2.3H3.8a1.3 1.3 0 0 1-1.3-1.3V3.8Z"/></svg>`,
+  bell: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4.2 6.5a3.8 3.8 0 0 1 7.6 0c0 2.7.9 3.8 1.4 4.3H2.8c.5-.5 1.4-1.6 1.4-4.3Z"/><path d="M6.5 12.6a1.6 1.6 0 0 0 3 0"/></svg>`,
+  users: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="6" cy="5.5" r="2.3"/><path d="M1.8 13c.5-2.1 2-3.3 4.2-3.3s3.7 1.2 4.2 3.3"/><circle cx="11.4" cy="6.2" r="1.7"/><path d="M11.6 9.8c1.4.2 2.4 1.1 2.7 2.7"/></svg>`,
+  send: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M14 2.5 7.2 9.3M14 2.5l-4.2 11-2.6-4.2L2.5 6.7 14 2.5Z"/></svg>`,
+  shield: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 1.8 2.8 4v3.8c0 3.2 2.1 5.6 5.2 6.4 3.1-.8 5.2-3.2 5.2-6.4V4L8 1.8Z"/></svg>`,
+  book: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 2.8h4.2A1.8 1.8 0 0 1 9 4.6v8.6a1.4 1.4 0 0 0-1.4-1.4H3V2.8Z"/><path d="M13 2.8H8.8A1.8 1.8 0 0 0 7 4.6v8.6a1.4 1.4 0 0 1 1.4-1.4H13V2.8Z"/></svg>`,
+  arrowRight: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3.5 8h9M9 4.2 12.8 8 9 11.8"/></svg>`,
+  check: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m3.2 8.4 3.1 3.1 6.5-6.8"/></svg>`,
+  megaphone: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 6.5h2.5l5.8-3v9l-5.8-3H3a1 1 0 0 1-1-1v-1a1 1 0 0 1 1-1Z"/><path d="M5.5 9.5 6.4 13"/></svg>`,
+  compass: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="m10.4 5.6-1.4 3.4-3.4 1.4 1.4-3.4 3.4-1.4Z"/></svg>`,
 };
+
+export function avatarToneIndex(seed) {
+  const s = String(seed || "u");
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h) % 8;
+}
+
+export function getAvatarInitials(id, displayName = "") {
+  const label = String(displayName || id || "?").trim();
+  if (!label) return "?";
+  const first = label.charAt(0);
+  if (/[\u4e00-\u9fff]/.test(first)) return first;
+  const parts = label.split(/[\s._-]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return label.slice(0, 2).toUpperCase();
+}
+
+export function renderUserAvatar(id, displayName = "", size = "md") {
+  const tone = avatarToneIndex(id || displayName);
+  const initials = getAvatarInitials(id, displayName);
+  return `<span class="social-avatar social-avatar--${escapeHtml(size)} social-avatar--t${tone}" aria-hidden="true">${escapeHtml(initials)}</span>`;
+}
+
+export function formatRelativeTime(unixSec) {
+  const ts = Number(unixSec);
+  if (!Number.isFinite(ts) || ts <= 0) return "—";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diff = Math.max(0, nowSec - ts);
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)} 天前`;
+  return API.formatUnixTime(ts, { includeYear: false }).slice(0, 11);
+}
 
 export function renderBrandLogo(extraClass = "") {
   const cls = extraClass ? `brand__logo ${extraClass}` : "brand__logo";
