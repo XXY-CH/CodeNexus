@@ -480,6 +480,9 @@ const state = {
   difficulty: "all",
   statusFilter: "all",
   tagFilter: "all",
+  homeDiffFilter: "all",
+  homeSubTab: "public",
+  homeQuickJump: "",
 
   lbTab: "practice",
   lbSearch: "",
@@ -4740,6 +4743,20 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const homeDiffBtn = e.target.closest("[data-home-diff]");
+  if (homeDiffBtn) {
+    state.homeDiffFilter = homeDiffBtn.dataset.homeDiff || "all";
+    render();
+    return;
+  }
+
+  const homeSubTabBtn = e.target.closest("[data-home-sub-tab]");
+  if (homeSubTabBtn) {
+    state.homeSubTab = homeSubTabBtn.dataset.homeSubTab || "public";
+    render();
+    return;
+  }
+
   const feedKindBtn = e.target.closest("[data-feed-kind]");
   if (feedKindBtn) {
     state.communityFeedKind = feedKindBtn.dataset.feedKind || "all";
@@ -6823,6 +6840,7 @@ document.addEventListener("input", (e) => {
   else if (id === "tpl-source") state.templateForm.source = e.target.value;
   else if (id === "dm-new-peer") state.dmNewPeer = e.target.value;
   else if (id === "social-follow-input") state.socialFollowInput = e.target.value;
+  else if (id === "home-quick-jump") state.homeQuickJump = e.target.value;
   else if (id === "dm-body-input") state.dmDraft = e.target.value;
   else if (id === "grp-join-code") state.groupForm.inviteCode = e.target.value;
   else if (id === "grp-name") state.groupForm.name = e.target.value;
@@ -7470,6 +7488,41 @@ document.addEventListener("submit", async (e) => {
     return;
   }
 
+  if (e.target.id === "form-home-quick-jump") {
+    e.preventDefault();
+    const q = (state.homeQuickJump || document.getElementById("home-quick-jump")?.value || "").trim();
+    if (!q) {
+      state.view = "problems";
+      syncSidebarForView();
+      render();
+      loadLiveProblems({ append: false });
+      return;
+    }
+    const lower = q.toLowerCase();
+    const exactProb = (state.live.problems || []).find((p) => String(p.id || "").toLowerCase() === lower);
+    if (exactProb) {
+      if (state.problemId !== exactProb.id || state.ideContext !== "public") resetIdeLiveTransient();
+      state.problemId = exactProb.id;
+      state.ideContext = "public";
+      state.view = "ide";
+      state.ideLeftTab = "statement";
+      state.homeQuickJump = "";
+      syncSidebarForView();
+      render();
+      loadLiveProblemDetail(exactProb.id);
+      return;
+    }
+    state.search = q;
+    state.difficulty = "all";
+    state.tagFilter = "all";
+    state.view = "problems";
+    state.homeQuickJump = "";
+    syncSidebarForView();
+    render();
+    loadLiveProblems({ append: false });
+    return;
+  }
+
   if (e.target.id === "form-social-follow") {
     e.preventDefault();
     const raw = (state.socialFollowInput || document.getElementById("social-follow-input")?.value || "").trim();
@@ -7478,11 +7531,11 @@ document.addEventListener("submit", async (e) => {
     try {
       await API.followUser(target);
       state.socialFollowInput = "";
-      showToast(`已关注 @${target}`, { tone: "success" });
+      showToast(`已关注 @${target}`, "ok");
       await loadLiveFollowingAndFeed();
       render();
     } catch (err) {
-      showToast(formatApiErr(err), { tone: "error" });
+      showToast(formatApiErr(err).message, "error");
     }
     return;
   }

@@ -931,8 +931,8 @@ export function renderCommunityView(state, ctx) {
     return `
       <header class="page-head"><div class="page-head__title"><h1>社区广场</h1></div></header>
       ${renderStatePanel({
-        title: "登录后加入 CodeNexus 社区",
-        description: "查看同学刷题动态、发起站内私信、组建学习小组打卡，并接收实时消息提醒。",
+        title: "请先登录",
+        description: "登录后可访问动态、私信、学习小组与通知。",
         actionsHtml: `<button class="btn btn--primary" type="button" data-nav="auth">登录 / 注册</button>`,
       })}
     `;
@@ -941,13 +941,15 @@ export function renderCommunityView(state, ctx) {
   const tab = state.communityTab || "feed";
   const unreadNotifs = state.live.notifications?.unread_count || 0;
   const unreadDms = state.live.directMessages?.unread_messages || 0;
+  const followingCount = (state.live.followingUsers || []).length;
+  const groupsCount = (state.live.studyGroups || []).length;
   const openReports = (state.live.moderationReports || []).filter((r) => r.status === "open").length;
 
   return `
     <header class="social-header">
       <div class="social-header__title">
         <h1>社区广场</h1>
-        <p class="page-head__sub">发现同频刷题伙伴、即时私信讨论与小组打卡</p>
+        <p class="page-head__sub">${followingCount} 关注 · ${groupsCount} 小组 · ${unreadNotifs} 未读通知</p>
       </div>
       <div class="social-nav-pills" role="tablist" aria-label="社区功能切换">
         <button class="social-nav-pill" type="button" role="tab" aria-selected="${tab === "feed"}" data-comm-tab="feed">
