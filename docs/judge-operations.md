@@ -74,3 +74,16 @@ python3 scripts/verify_core.py --only subtask_runtime
 `peak_memory_bytes` 取自选手容器 cgroup v2 的 `memory.peak`，包含选手进程、子进程和容器内选手侧 supervisor 的内存。C++ 镜像须含 `/usr/bin/python3` 以运行该计量 supervisor。容器缺少计量文件、提前被终止或无法送回计量值时返回 `null`。checker 和交互器容器有各自独立的资源限制。
 
 学生详情接口只返回自己的当前已完成尝试。比赛详情在赛后解榜开放，未设冻结的比赛在结束后开放。升级前只有总判定的旧尝试、仍在排队或运行的尝试及无权访问的详情均返回 404。作业教师、比赛组织者和具备权限的运维可按提交查阅各自范围内已记录的历史尝试。
+
+## 高负载并行判题容器生命周期管理
+
+`codenexus-worker` 与 `codenexus-samples` 共用进程级容器并发与清理机制，保证高并发突增场景下不压垮 Docker daemon 且无残留孤儿容器：
+
+- **并发槽位池**：通过环境变量 `CODENEXUS_DOCKER_MAX_CONCURRENT`（默认 `16`，上限 `256`）限制单进程同时运行的 Docker 容器总数，使用 RAII `DockerSlotGuard` 公平排队并在容器退出/中止时立即归还槽位。
+- **统一托管标签与残留回收**：每个判题与样例容器均附加 `--label codenexus.managed=judge` 与 `--label codenexus.created_at=<unix>`。服务启动时及后台每 60 秒自动执行 `reap_stale_containers(120)`，安全清理运行超时或异常崩溃遗留的过期容器，且不误杀活跃新容器。
+- **瞬时 daemon 故障重试与可靠清理**：遇到 Docker daemon 瞬时错误（退出码 `125..=127` 或短暂 I/O 失败）时自动换名并带抖动退避重试最多 3 次；超时或取消路径先回收 stdout/stderr 读线程再执行双次 `docker rm -f`。
+
+## 扩展判题模式与合规备份
+
+- **NOI/CSP 文件 I/O、提交答案与 Subtask DAG**：题目版本支持 `io_mode = "file"`（所有 9 种语言统一挂载 `/tmp/<name>.in` 与读取 `/tmp/<name>.out`）、`answer_only` 提交答案零容器比对、`Subtask.depends_on` 依赖图及纯 Rust `.zip` 测试包上传/导出（`/v2/teacher/problems/{id}/testdata.zip`）。
+- **合规审计导出与 PostgreSQL 备份**：站级运维可通过 `GET /v2/ops/audit-export?format=csv|json` 导出跨 6 类审计表的统一合规日志；数据库定时逻辑备份与校验恢复流程见 [PostgreSQL 备份与恢复手册](backup-and-recovery.md)。
