@@ -1358,7 +1358,7 @@ export function renderProblemsView(state, ctx) {
                 <td>${renderDifficultyBadge(p.difficulty)}</td>
                 <td class="hide-sm">
                   <div class="tag-list">
-                    ${p.tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("")}
+                    ${p.tags.map((t) => `<button class="tag-chip tag-chip--btn" type="button" data-jump-tag="${escapeHtml(t)}" title="按标签 ${escapeHtml(t)} 筛选题库">${escapeHtml(t)}</button>`).join("")}
                   </div>
                 </td>
                 ${viewer.canSubmit ? `<td>${renderVerdictBadge(p.status)}</td>` : ""}
@@ -1401,14 +1401,67 @@ export function renderIdeContextBannerHtml(state, vm) {
   let ctxTitle = "公开练习";
   let ctxDesc = "";
   let countdownHtml = "";
+  let switcherHtml = "";
+
   if (isAssignment) {
     ctxTitle = `班级作业 ${state.live.ideAssignmentId || ""}`;
     ctxDesc = state.live.ideClassId ? `班级 ${state.live.ideClassId}` : "";
+    const classItems = state.live.assignmentsByClass?.[state.live.ideClassId] || [];
+    const parentHw = classItems.find(
+      (it) => it.kind === "homework" && (it.questions || []).some((q) => q.assignment_id === state.live.ideAssignmentId)
+    );
+    if (parentHw && (parentHw.questions || []).length > 1) {
+      ctxTitle = parentHw.title;
+      switcherHtml = `
+        <div class="ide-ctx-pills" role="navigation" aria-label="作业题目切换">
+          ${parentHw.questions
+            .map((q, idx) => {
+              const pid = parentHw.problems?.[idx]?.problem_id || q.assignment_id;
+              const isCur = q.assignment_id === state.live.ideAssignmentId;
+              return `<button class="ide-ctx-pill ${isCur ? "is-active" : ""}" type="button" data-open-live-assignment="${escapeHtml(q.assignment_id)}" data-live-class="${escapeHtml(state.live.ideClassId)}" data-live-problem="${escapeHtml(pid)}" data-live-homework="1" title="${escapeHtml(pid)}">Q${q.position ?? idx + 1}</button>`;
+            })
+            .join("")}
+        </div>
+      `;
+    }
   } else if (isContest && activeContest) {
-    ctxTitle = `${activeContest.format} ${activeContest.id} · ${state.ideContestLetter} 题`;
+    ctxTitle = `${activeContest.format} ${activeContest.title || activeContest.id}`;
     ctxDesc = activeContest.status === "ended" ? "赛后补题" : activeContest.statusLabel;
     if (activeContest.status === "running" || activeContest.status === "frozen" || activeContest.status === "upcoming") {
       countdownHtml = `<span class="contest-countdown" data-countdown-starts="${activeContest.startsAt || 0}" data-countdown-ends="${activeContest.endsAt || 0}" data-countdown-freeze="${activeContest.freezeAt || 0}">计算中…</span>`;
+    }
+    const cProbs = state.live.contestProblems || [];
+    if (cProbs.length > 0) {
+      const solvedSet = new Set(
+        (state.live.submissions || [])
+          .filter((s) => s.rawContext === "contest" && s.contestId === activeContest.id && s.verdict === "AC")
+          .map((s) => s.problemId)
+      );
+      switcherHtml = `
+        <div class="ide-ctx-pills" role="navigation" aria-label="赛题快速切换">
+          ${cProbs
+            .map((cp) => {
+              const isCur = cp.problemId === state.problemId;
+              const isAc = solvedSet.has(cp.problemId);
+              return `<button class="ide-ctx-pill ${isCur ? "is-active" : ""} ${isAc ? "is-ac" : ""}" type="button" data-open-contest-problem="${escapeHtml(cp.problemId)}" data-contest-letter="${escapeHtml(cp.letter)}" title="${escapeHtml(`${cp.letter}. ${cp.title}`)}">${escapeHtml(cp.letter)}</button>`;
+            })
+            .join("")}
+        </div>
+      `;
+    }
+  } else {
+    const list = state.live.problems || [];
+    const curIdx = list.findIndex((p) => p.id === state.problemId);
+    if (curIdx >= 0 && list.length > 1) {
+      const prevProb = curIdx > 0 ? list[curIdx - 1] : null;
+      const nextProb = curIdx < list.length - 1 ? list[curIdx + 1] : null;
+      switcherHtml = `
+        <div class="ide-ctx-pills" role="navigation" aria-label="题库上下题切换">
+          <button class="ide-ctx-pill" type="button" data-action="ide-prev-problem" ${prevProb ? `title="上一题：${escapeHtml(prevProb.id)} ${escapeHtml(prevProb.title)} (Alt+[)"` : "disabled"}>← 上一题</button>
+          <span class="cell-code page-head__sub">${curIdx + 1}/${list.length}</span>
+          <button class="ide-ctx-pill" type="button" data-action="ide-next-problem" ${nextProb ? `title="下一题：${escapeHtml(nextProb.id)} ${escapeHtml(nextProb.title)} (Alt+])"` : "disabled"}>下一题 →</button>
+        </div>
+      `;
     }
   }
 
@@ -1418,8 +1471,10 @@ export function renderIdeContextBannerHtml(state, vm) {
         <span class="context-banner__strong">${escapeHtml(ctxTitle)}</span>
         ${ctxDesc ? `<span>${escapeHtml(ctxDesc)}</span>` : ""}
         ${countdownHtml}
+        ${switcherHtml}
       </div>
       <div class="context-banner__meta">
+        <button class="btn btn--quiet btn--sm" type="button" data-action="toggle-ide-focus" aria-pressed="${Boolean(state.ideFocusMode)}" title="${state.ideFocusMode ? "退出专注模式 (Esc)" : "隐藏侧栏与顶栏专注编码"}">${state.ideFocusMode ? "退出专注" : "专注模式"}</button>
         ${
           isContest && activeContest
             ? `<button class="btn btn--quiet btn--sm" type="button" data-open-contest="${escapeHtml(activeContest.id)}">返回赛场</button>`
@@ -1849,6 +1904,11 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
       ${
         problem
           ? `
+        <div class="ide-font-stepper" role="group" aria-label="编辑器字号">
+          <button class="btn btn--quiet btn--sm" type="button" data-action="ide-font-dec" title="减小代码字号" ${Number(state.ideFontSize || 13.5) <= 12 ? "disabled" : ""}>A-</button>
+          <span class="cell-code ide-font-stepper__val">${Math.round(Number(state.ideFontSize || 13.5))}px</span>
+          <button class="btn btn--quiet btn--sm" type="button" data-action="ide-font-inc" title="增大代码字号" ${Number(state.ideFontSize || 13.5) >= 20 ? "disabled" : ""}>A+</button>
+        </div>
         <input id="ide-code-file" type="file" accept=".py,.cpp,.cc,.cxx,.c,.java,.rs,.go,.txt" hidden>
         <button class="btn btn--quiet btn--sm" type="button" data-action="upload-ide-code" title="导入本地代码文件">导入代码</button>
         <button class="btn btn--quiet btn--sm" type="button" data-action="download-ide-code" title="下载当前代码文件">下载代码</button>
@@ -1877,13 +1937,18 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
           : !problem
           ? ""
           : `
+        ${
+          samples.length > 1
+            ? `<button class="btn btn--quiet btn--sm" type="button" data-action="run-all-samples" title="依次运行全部 ${samples.length} 组公开样例" ${state.live.sampleRunBusy || state.live.sampleBatchBusy ? 'aria-busy="true" disabled' : ""}>${state.live.sampleBatchBusy ? "连跑中…" : `全跑样例 (${samples.length})`}</button>`
+            : ""
+        }
         <button
           class="btn"
           type="button"
           id="btn-run-sample"
           data-action="run-sample"
           title="运行样例或自定义自测 (⌘')"
-          ${state.live.sampleRunBusy ? 'aria-busy="true" disabled' : ""}
+          ${state.live.sampleRunBusy || state.live.sampleBatchBusy ? 'aria-busy="true" disabled' : ""}
         >${state.live.sampleRunBusy ? "试跑中…" : activeSampleId === "__custom__" ? "运行自测" : "运行样例"}${!state.live.sampleRunBusy ? `<kbd class="btn__kbd" aria-hidden="true">⌘'</kbd>` : ""}</button>
         <button
           class="btn btn--primary"
@@ -1917,11 +1982,11 @@ function renderLiveSampleRunHtml(state, problem) {
     `
     : "";
 
-  if (state.live.sampleRunBusy) {
+  if (state.live.sampleRunBusy || state.live.sampleBatchBusy) {
     return `${customBox}
       <div class="sample-run-box" role="status" aria-live="polite">
         <div class="sample-run-box__head">
-          <span class="sample-run-box__meta">${isCustomMode ? "正在运行自定义自测…" : "正在运行公开样例…"}</span>
+          <span class="sample-run-box__meta">${state.live.sampleBatchBusy ? "正在依次运行全部公开样例…" : isCustomMode ? "正在运行自定义自测…" : "正在运行公开样例…"}</span>
         </div>
         <div class="skeleton-row"></div>
       </div>
@@ -1930,6 +1995,64 @@ function renderLiveSampleRunHtml(state, problem) {
   if (state.live.sampleRunError && (!state.live.sampleRunError._problemId || state.live.sampleRunError._problemId === problem?.id)) {
     return `${customBox}${renderApiBanner(state.live.sampleRunError)}`;
   }
+
+  const batch = state.live.sampleBatchResults;
+  if (
+    state.live.drawerMode === "sample" &&
+    !isCustomMode &&
+    batch &&
+    batch.problemId === problem?.id &&
+    Array.isArray(batch.items) &&
+    batch.items.length > 0
+  ) {
+    const passedCount = batch.items.filter((x) => x.vCode === "AC").length;
+    const activeIdx = Math.min(batch.activeIdx || 0, batch.items.length - 1);
+    const activeItem = batch.items[activeIdx];
+    const run = activeItem?.res;
+    const msText = run?.elapsed_ms != null ? `${run.elapsed_ms} ms` : "";
+    const kbText = run?.peak_memory_bytes != null ? `${Math.round(run.peak_memory_bytes / 1024)} KiB` : "";
+    const metricsStr = [msText, kbText].filter(Boolean).join(" · ");
+    return `${customBox}
+      <div class="sample-run-box" aria-label="全部样例连跑结果">
+        <div class="sample-batch-bar">
+          <span class="rule-badge ${passedCount === batch.items.length ? "verdict--ac" : "verdict--wa"}">${passedCount}/${batch.items.length} 通过</span>
+          <div class="home-seg-pills" role="tablist" aria-label="切换样例结果">
+            ${batch.items
+              .map(
+                (it, idx) =>
+                  `<button class="home-seg-pill" type="button" role="tab" aria-selected="${idx === activeIdx}" aria-pressed="${idx === activeIdx}" data-select-batch-sample="${idx}">样例 ${idx + 1} · ${escapeHtml(it.vCode)}</button>`
+              )
+              .join("")}
+          </div>
+          ${metricsStr ? `<span class="cell-code page-head__sub" style="margin-left: auto;">${escapeHtml(metricsStr)}</span>` : ""}
+        </div>
+        ${
+          activeItem?.error
+            ? renderApiBanner(activeItem.error)
+            : run
+            ? `
+          <div class="sample-diff-grid">
+            <div class="sample-diff-col">
+              <div class="sample-diff-col__head">输入</div>
+              <pre>${escapeHtml(run.input?.text ?? "")}</pre>
+            </div>
+            <div class="sample-diff-col">
+              <div class="sample-diff-col__head">期望输出</div>
+              <pre>${escapeHtml(run.expected?.text ?? "")}</pre>
+            </div>
+            <div class="sample-diff-col">
+              <div class="sample-diff-col__head">实际输出</div>
+              <pre>${escapeHtml(run.actual?.text ?? "—")}</pre>
+            </div>
+          </div>
+          ${run.diagnostic?.text ? `<pre class="diag-block">${escapeHtml(run.diagnostic.text)}</pre>` : ""}
+        `
+            : ""
+        }
+      </div>
+    `;
+  }
+
   const run = state.live.sampleRunResult;
   if (!run || (run._problemId && problem && run._problemId !== problem.id)) {
     return customBox;
@@ -2004,7 +2127,10 @@ export function renderIdeJudgeDrawerInner(state, vm) {
   return `
     <div class="judge-drawer__bar">
       <div class="judge-drawer__title">
-        <span>${showingSample ? "样例 / 自测" : "评测结果"}</span>
+        <div class="home-seg-pills judge-mode-tabs" role="tablist" aria-label="切换评测结果与样例自测">
+          <button class="home-seg-pill" type="button" role="tab" aria-selected="${!showingSample}" aria-pressed="${!showingSample}" data-ide-drawer-mode="submission">评测结果</button>
+          <button class="home-seg-pill" type="button" role="tab" aria-selected="${showingSample}" aria-pressed="${showingSample}" data-ide-drawer-mode="sample">样例 / 自测</button>
+        </div>
         ${showFormal && activeJudge?.id ? `<button class="copy-id-btn" type="button" data-copy-text="${escapeHtml(activeJudge.id)}" title="点击复制完整编号：${escapeHtml(activeJudge.id)}">${escapeHtml(shortId(activeJudge.id))}</button>` : ""}
         ${showFormal && activeJudge?.verdict && activeJudge.verdict !== "NONE" ? renderVerdictBadge(activeJudge.verdict) : ""}
         ${showFormal && activeJudge?.score !== null && activeJudge?.score !== undefined ? `<span class="cell-code">${activeJudge.score} / 100</span>` : ""}

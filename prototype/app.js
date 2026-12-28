@@ -159,6 +159,8 @@ const state = {
     sampleRunBusy: false,
     sampleRunResult: null,
     sampleRunError: null,
+    sampleBatchBusy: false,
+    sampleBatchResults: null,
     activeSubmission: null,
     pendingSubmit: null,
     submissions: [],
@@ -503,6 +505,8 @@ const state = {
   ideLeftTab: "statement",
   ideLeftPct: IDE_LEFT_DEFAULT,
   ideDrawerHeight: IDE_DRAWER_DEFAULT,
+  ideFontSize: 13.5,
+  ideFocusMode: false,
   language: "python",
   drawerCollapsed: false,
   isJudging: false,
@@ -2884,6 +2888,7 @@ async function runLiveSample() {
 
   state.live.sampleRunBusy = true;
   state.live.sampleRunError = null;
+  state.live.sampleBatchResults = null;
   state.live.drawerMode = "sample";
   state.drawerCollapsed = false;
   render();
@@ -2923,6 +2928,106 @@ async function runLiveSample() {
     state.live.sampleRunBusy = false;
     render();
   }
+}
+
+async function runAllLiveSamples() {
+  if (!state.live.backendOnline || !state.live.viewer || state.live.sampleRunBusy || state.live.sampleBatchBusy) return;
+  const problem = getProblem(state.problemId);
+  const samples = Array.isArray(problem?.samples) ? problem.samples : [];
+  if (!problem || samples.length === 0) return;
+
+  const source = ideEditor ? ideEditor.getValue() : getCodeFor(problem, state.language);
+  const apiLang = toApiLang(state.language);
+  let scope = { kind: "practice" };
+  if (state.ideContext === "assignment" && state.live.ideClassId && state.live.ideAssignmentId) {
+    scope = { kind: "assignment", class_id: state.live.ideClassId, assignment_id: state.live.ideAssignmentId };
+  } else if (state.ideContext === "contest" && state.activeContestId) {
+    scope = { kind: "contest", contest_id: state.activeContestId };
+  }
+
+  state.live.sampleBatchBusy = true;
+  state.live.sampleRunError = null;
+  state.live.sampleRunResult = null;
+  state.live.selectedSampleId = samples[0].id;
+  state.live.drawerMode = "sample";
+  state.drawerCollapsed = false;
+  render();
+
+  const items = [];
+  for (const s of samples) {
+    try {
+      const res = await API.runSample({
+        scope,
+        problem_id: problem.id,
+        revision: problem.version,
+        sample_id: s.id,
+        language: apiLang,
+        source,
+      });
+      items.push({ sampleId: s.id, vCode: API.mapBackendVerdict(res.result), res, error: null });
+    } catch (err) {
+      items.push({ sampleId: s.id, vCode: "ERR", res: null, error: formatApiErr(err) });
+      if (err && err.status === 404) break;
+    }
+  }
+
+  const firstFailIdx = items.findIndex((it) => it.vCode !== "AC");
+  state.live.sampleBatchResults = {
+    problemId: problem.id,
+    items,
+    activeIdx: firstFailIdx >= 0 ? firstFailIdx : 0,
+  };
+  state.live.sampleBatchBusy = false;
+  const passed = items.filter((it) => it.vCode === "AC").length;
+  showToast(
+    passed === items.length ? `全部 ${items.length} 组样例通过` : `样例连跑：${passed}/${items.length} 通过`,
+    passed === items.length ? "ok" : "info"
+  );
+  render();
+}
+
+function navigateAdjacentProblem(delta) {
+  if (state.view !== "ide" || state.ideContext !== "public") return;
+  const list = state.live.problems || [];
+  const curIdx = list.findIndex((p) => p.id === state.problemId);
+  if (curIdx < 0) return;
+  const target = list[curIdx + delta];
+  if (!target) return;
+  resetIdeLiveTransient();
+  state.problemId = target.id;
+  state.ideContext = "public";
+  state.ideLeftTab = "statement";
+  render();
+  loadLiveProblemDetail(target.id);
+}
+
+function applyIdeFontSize() {
+  const px = clampNumber(Number(state.ideFontSize) || 13.5, 12, 20);
+  state.ideFontSize = Math.round(px * 2) / 2;
+  const lineH = Math.round(state.ideFontSize * 1.7);
+  const mountEl = document.getElementById("ide-editor-mount");
+  if (mountEl) {
+    mountEl.style.setProperty("--cn-font-size", `${state.ideFontSize}px`);
+    mountEl.style.setProperty("--cn-line-h", `${lineH}px`);
+  }
+  if (ideEditor && typeof ideEditor.refreshMetrics === "function") {
+    ideEditor.refreshMetrics();
+  }
+}
+
+function openShortcutsDialog() {
+  const dlg = document.getElementById("shortcuts-dialog");
+  if (!dlg || dlg.open) return;
+  translateDomTree(dlg);
+  if (typeof dlg.showModal === "function") dlg.showModal();
+  else dlg.setAttribute("open", "");
+}
+
+function closeShortcutsDialog() {
+  const dlg = document.getElementById("shortcuts-dialog");
+  if (!dlg || !dlg.open) return;
+  if (typeof dlg.close === "function") dlg.close();
+  else dlg.removeAttribute("open");
 }
 
 async function runLiveSubmission() {
@@ -3599,6 +3704,9 @@ function loadIdeSplitPreference() {
     if (parsed && typeof parsed.drawerHeight === "number") {
       state.ideDrawerHeight = clampNumber(parsed.drawerHeight, IDE_DRAWER_MIN, 560);
     }
+    if (parsed && typeof parsed.fontSize === "number") {
+      state.ideFontSize = clampNumber(parsed.fontSize, 12, 20);
+    }
   } catch {}
 }
 
@@ -3609,6 +3717,7 @@ function saveIdeSplitPreference() {
       JSON.stringify({
         leftPct: Math.round(state.ideLeftPct * 10) / 10,
         drawerHeight: Math.round(state.ideDrawerHeight),
+        fontSize: Math.round((Number(state.ideFontSize) || 13.5) * 2) / 2,
       })
     );
   } catch {}
@@ -3691,6 +3800,7 @@ function updateIdeInPlace() {
   }
   applyIdeSplitLayout();
   mountOrSyncIdeEditor();
+  applyIdeFontSize();
   if (ideEditor && typeof ideEditor.updateLocale === "function") {
     ideEditor.updateLocale();
   }
@@ -3741,6 +3851,7 @@ function syncShellChrome() {
     shell.classList.toggle("is-rail", state.sidebarCollapsed);
     shell.classList.toggle("is-menu-open", state.mobileMenuOpen);
     shell.classList.toggle("is-auth-standalone", state.view === "auth");
+    shell.classList.toggle("is-ide-focus", state.view === "ide" && Boolean(state.ideFocusMode));
   }
 
   const toggleBtn = document.getElementById("sidebar-toggle");
@@ -3846,6 +3957,7 @@ async function handleLiveLogout() {
 function resetIdeLiveTransient() {
   state.live.sampleRunResult = null;
   state.live.sampleRunError = null;
+  state.live.sampleBatchResults = null;
   state.live.activeSubmission = null;
   state.live.pendingSubmit = null;
   state.live.selectedSampleId = null;
@@ -3907,6 +4019,7 @@ function buildCommandGroups(query) {
 
   const actionItems = [
     { id: "act:sidebar", title: state.sidebarCollapsed ? "展开侧栏" : "收起侧栏", meta: "", kbd: "⌘B", keywords: "sidebar 侧栏", run: () => setSidebarCollapsed(!state.sidebarCollapsed, true) },
+    { id: "act:shortcuts", title: "查看快捷键速查表", meta: "", kbd: "?", keywords: "shortcuts keyboard 快捷键 帮助", run: () => openShortcutsDialog() },
     {
       id: "act:theme",
       title: (document.documentElement.dataset.mode || "light") === "dark" ? "切换浅色主题" : "切换深色主题",
@@ -4326,6 +4439,7 @@ function render() {
       translateDomTree(mainEl);
       applyIdeSplitLayout();
       mountOrSyncIdeEditor();
+      applyIdeFontSize();
     }
   } else {
     destroyIdeEditor();
@@ -4366,7 +4480,9 @@ function render() {
   restoreFocusSnapshot(focusSnap);
 
   const drawerRoot = document.getElementById("drawer-root");
-  const drawerKey = state.drawer?.open ? `${state.drawer.studentId || ""}:${state.drawer.assignmentId || ""}` : "";
+  const drawerKey = state.inspectedCell
+    ? `${state.inspectedCell.handle || ""}:${state.inspectedCell.liveAssignmentId || ""}:${state.inspectedCell.problemId || ""}`
+    : "";
   drawerRoot.innerHTML = renderInspectorDrawer(state);
   translateDomTree(drawerRoot);
   if (drawerKey && drawerKey !== lastDrawerOpenKey) {
@@ -4396,6 +4512,11 @@ document.addEventListener("click", (e) => {
   const cmdDialog = document.getElementById("cmd-dialog");
   if (cmdDialog && e.target === cmdDialog) {
     closeCommandPalette();
+    return;
+  }
+  const shortcutsDialog = document.getElementById("shortcuts-dialog");
+  if (shortcutsDialog && e.target === shortcutsDialog) {
+    closeShortcutsDialog();
     return;
   }
 
@@ -5504,6 +5625,23 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const batchSampleBtn = e.target.closest("[data-select-batch-sample]");
+  if (batchSampleBtn) {
+    if (state.live.sampleBatchResults) {
+      state.live.sampleBatchResults.activeIdx = Number(batchSampleBtn.dataset.selectBatchSample) || 0;
+      render();
+    }
+    return;
+  }
+
+  const ideDrawerModeBtn = e.target.closest("[data-ide-drawer-mode]");
+  if (ideDrawerModeBtn) {
+    state.live.drawerMode = ideDrawerModeBtn.dataset.ideDrawerMode === "sample" ? "sample" : "submission";
+    state.drawerCollapsed = false;
+    render();
+    return;
+  }
+
   const hwListFilterBtn = e.target.closest("[data-hw-list-filter]");
   if (hwListFilterBtn) {
     state.hwListFilter = hwListFilterBtn.dataset.hwListFilter || "all";
@@ -6040,6 +6178,25 @@ document.addEventListener("click", (e) => {
       .finally(() => { state.live.classTiersBusy = false; render(); });
   } else if (act === "run-sample") {
     runLiveSample();
+  } else if (act === "run-all-samples") {
+    runAllLiveSamples();
+  } else if (act === "ide-prev-problem") {
+    navigateAdjacentProblem(-1);
+  } else if (act === "ide-next-problem") {
+    navigateAdjacentProblem(1);
+  } else if (act === "ide-font-dec") {
+    state.ideFontSize = clampNumber((Number(state.ideFontSize) || 13.5) - 1, 12, 20);
+    saveIdeSplitPreference();
+    render();
+  } else if (act === "ide-font-inc") {
+    state.ideFontSize = clampNumber((Number(state.ideFontSize) || 13.5) + 1, 12, 20);
+    saveIdeSplitPreference();
+    render();
+  } else if (act === "toggle-ide-focus") {
+    state.ideFocusMode = !state.ideFocusMode;
+    render();
+  } else if (act === "close-shortcuts") {
+    closeShortcutsDialog();
   } else if (act === "refresh-api-audit") {
     loadLiveApiKeyAudit();
   } else if (act === "toggle-disc-form") {
@@ -8687,36 +8844,121 @@ document.addEventListener("keydown", (e) => {
     }
   }
 
-  // Quick search focus via '/' when not editing text
-  if (
-    e.key === "/" &&
-    !e.ctrlKey &&
-    !e.metaKey &&
-    !e.altKey &&
-    !(e.target instanceof HTMLElement && (e.target.matches("input, textarea, select") || e.target.isContentEditable))
-  ) {
-    const searchEl = state.view === "problems"
-      ? document.getElementById("problem-search")
-      : state.view === "leaderboard"
-      ? document.getElementById("lb-search")
-      : null;
-    if (searchEl) {
+  // Universal quick search focus via '/', '?' shortcuts cheatsheet, 'Alt+[/]' IDE prev/next, and 'g <key>' chord nav
+  const inTextInput =
+    e.target instanceof HTMLElement &&
+    (e.target.matches("input, textarea, select") || e.target.isContentEditable);
+
+  if (e.altKey && !e.ctrlKey && !e.metaKey && state.view === "ide" && state.ideContext === "public") {
+    if (e.key === "[" || e.code === "BracketLeft") {
       e.preventDefault();
-      searchEl.focus();
-      searchEl.select?.();
+      navigateAdjacentProblem(-1);
+      return;
+    }
+    if (e.key === "]" || e.code === "BracketRight") {
+      e.preventDefault();
+      navigateAdjacentProblem(1);
       return;
     }
   }
 
+  if (!inTextInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.key === "?") {
+      e.preventDefault();
+      const sdlg = document.getElementById("shortcuts-dialog");
+      if (sdlg && sdlg.open) closeShortcutsDialog();
+      else openShortcutsDialog();
+      return;
+    }
+    if (e.key === "/") {
+      const searchEl =
+        state.view === "home"
+          ? document.getElementById("home-quick-jump")
+          : state.view === "problems"
+          ? document.getElementById("problem-search")
+          : state.view === "leaderboard"
+          ? document.getElementById("lb-search")
+          : state.view === "classroom"
+          ? (document.getElementById("hw-learner-search") || document.getElementById("hw-list-search"))
+          : state.view === "create-assignment"
+          ? document.getElementById("ca-prob-search")
+          : state.view === "community"
+          ? (document.getElementById("social-follow-input") || document.getElementById("dm-new-peer"))
+          : null;
+      if (searchEl) {
+        e.preventDefault();
+        searchEl.focus();
+        searchEl.select?.();
+        return;
+      }
+    }
+    const lowerKey = e.key.toLowerCase();
+    const nowMs = Date.now();
+    if (lowerKey === "g" && !e.shiftKey) {
+      window.__cnChordG = nowMs;
+      return;
+    }
+    if (window.__cnChordG && nowMs - window.__cnChordG < 850) {
+      window.__cnChordG = 0;
+      const chordMap = {
+        h: "home",
+        p: "problems",
+        i: "ide",
+        c: "contests",
+        l: "leaderboard",
+        m: "community",
+        w: "classroom",
+        u: "profile",
+      };
+      const targetView = chordMap[lowerKey];
+      if (targetView) {
+        e.preventDefault();
+        if (targetView !== "ide") state.ideFocusMode = false;
+        state.view = targetView;
+        state.mobileMenuOpen = false;
+        syncSidebarForView();
+        render();
+        loadLiveDataForCurrentView();
+        return;
+      }
+    }
+  }
+
   if (e.key === "Escape") {
-    if (document.activeElement?.id === "problem-search" && state.search) {
+    const sdlg = document.getElementById("shortcuts-dialog");
+    if (sdlg && sdlg.open) {
+      closeShortcutsDialog();
+      return;
+    }
+    const activeId = document.activeElement?.id || "";
+    if (activeId === "problem-search" && state.search) {
       state.search = "";
       render();
       loadLiveProblems({ append: false });
       return;
     }
-    if (document.activeElement?.id === "lb-search" && state.lbSearch) {
+    if (activeId === "lb-search" && state.lbSearch) {
       state.lbSearch = "";
+      render();
+      return;
+    }
+    if (activeId === "hw-list-search" && state.hwListSearch) {
+      state.hwListSearch = "";
+      render();
+      return;
+    }
+    if (activeId === "hw-learner-search" && state.hwLearnerSearch) {
+      state.hwLearnerSearch = "";
+      render();
+      return;
+    }
+    if (activeId === "ca-prob-search" && state.caProbSearch) {
+      state.caProbSearch = "";
+      render();
+      return;
+    }
+    if (activeId === "home-quick-jump" && state.homeQuickJump) {
+      state.homeQuickJump = "";
       render();
       return;
     }
@@ -8736,6 +8978,9 @@ document.addEventListener("keydown", (e) => {
     } else if (state.mobileMenuOpen) {
       state.mobileMenuOpen = false;
       syncShellChrome();
+    } else if (state.view === "ide" && state.ideFocusMode) {
+      state.ideFocusMode = false;
+      render();
     }
   }
 });

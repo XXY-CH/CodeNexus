@@ -288,6 +288,10 @@ assert.equal(tr("按时满分 (2)"), "Full (2)");
 assert.equal(tr("100 / 200 分 · 1/2 题满分"), "100 / 200 pts · 1/2 solved");
 assert.equal(tr("1 题"), "1 problem");
 assert.equal(tr("3 题"), "3 problems");
+assert.equal(tr("全跑样例 (3)"), "Run All (3)");
+assert.equal(tr("2/3 通过"), "2/3 Passed");
+assert.equal(tr("← 上一题"), "← Prev");
+assert.equal(tr("专注模式"), "Focus Mode");
 assert.equal(
   tr("错题本待复习题，知识点「math」当前掌握度 50%，建议优先攻克。"),
   'Due in Wrong Book · "math" mastery at 50%, recommended next.'

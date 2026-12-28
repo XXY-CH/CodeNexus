@@ -121,7 +121,7 @@
   user-select: none;
   pointer-events: auto;
   font-family: var(--font-outlier);
-  font-size: 0.84375rem;
+  font-size: var(--cn-font-size, 0.84375rem);
   line-height: var(--cn-line-h);
   font-variant-numeric: tabular-nums;
   color: var(--color-graphite-muted);
@@ -185,7 +185,7 @@
   padding: 14px 20px 28px 14px;
   border: 0;
   font-family: var(--font-outlier);
-  font-size: 0.84375rem;
+  font-size: var(--cn-font-size, 0.84375rem);
   line-height: var(--cn-line-h);
   font-weight: 400;
   font-style: normal;

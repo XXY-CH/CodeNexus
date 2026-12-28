@@ -1440,6 +1440,12 @@ export function mountCodeEditor(container, options = {}) {
       updateCursorStatus();
     },
 
+    refreshMetrics() {
+      if (destroyed) return;
+      invalidateMetrics();
+      updateActiveLineBand();
+    },
+
     destroy() {
       if (destroyed) return;
       destroyed = true;

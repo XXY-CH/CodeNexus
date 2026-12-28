@@ -6,10 +6,10 @@
   <title>CodeNexus</title>
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <meta name="description" content="CodeNexus 算法训练、在线评测与班级教学平台。">
-  <link rel="stylesheet" href="./tokens.css">
-  <link rel="stylesheet" href="./base.css">
-  <link rel="stylesheet" href="./ide-editor.css">
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./tokens.css?v=20261228">
+  <link rel="stylesheet" href="./base.css?v=20261228">
+  <link rel="stylesheet" href="./ide-editor.css?v=20261228">
+  <link rel="stylesheet" href="./styles.css?v=20261228b">
 </head>
 <body>
   <a class="skip" href="#app-main">跳至主内容</a>
@@ -159,10 +159,42 @@
         <span>↑↓ 选择</span>
         <span>↵ 打开</span>
         <span>⌘B 切换侧栏</span>
+        <span>? 全部快捷键</span>
       </div>
     </div>
   </dialog>
 
-  <script type="module" src="./app.js"></script>
+  <dialog class="cmd-dialog shortcuts-dialog" id="shortcuts-dialog" aria-label="快捷键速查">
+    <div class="cmd-dialog__surface">
+      <div class="shortcuts-dialog__head">
+        <h2>快捷键速查</h2>
+        <button class="btn btn--quiet btn--sm" type="button" data-action="close-shortcuts">关闭 <kbd class="kbd">Esc</kbd></button>
+      </div>
+      <div class="shortcuts-dialog__body">
+        <div class="shortcuts-grid">
+          <section class="shortcuts-group">
+            <h3>全局导航</h3>
+            <div class="shortcuts-row"><span>快速跳转命令面板</span><span><kbd class="kbd">⌘K</kbd></span></div>
+            <div class="shortcuts-row"><span>展开 / 收起侧栏</span><span><kbd class="kbd">⌘B</kbd></span></div>
+            <div class="shortcuts-row"><span>聚焦当前页搜索框</span><span><kbd class="kbd">/</kbd></span></div>
+            <div class="shortcuts-row"><span>打开 / 关闭本速查表</span><span><kbd class="kbd">?</kbd></span></div>
+            <div class="shortcuts-row"><span>跳转首页 / 题库 / 做题</span><span><kbd class="kbd">G</kbd> <kbd class="kbd">H</kbd> / <kbd class="kbd">P</kbd> / <kbd class="kbd">I</kbd></span></div>
+            <div class="shortcuts-row"><span>跳转竞赛 / 排名 / 社区 / 作业</span><span><kbd class="kbd">G</kbd> <kbd class="kbd">C</kbd> / <kbd class="kbd">L</kbd> / <kbd class="kbd">M</kbd> / <kbd class="kbd">W</kbd></span></div>
+          </section>
+          <section class="shortcuts-group">
+            <h3>做题 IDE &amp; 社区</h3>
+            <div class="shortcuts-row"><span>运行样例 / 自定义自测</span><span><kbd class="kbd">⌘'</kbd></span></div>
+            <div class="shortcuts-row"><span>提交评测</span><span><kbd class="kbd">⌘↵</kbd></span></div>
+            <div class="shortcuts-row"><span>上一题 / 下一题</span><span><kbd class="kbd">Alt+[</kbd> / <kbd class="kbd">Alt+]</kbd></span></div>
+            <div class="shortcuts-row"><span>行注释切换</span><span><kbd class="kbd">⌘/</kbd></span></div>
+            <div class="shortcuts-row"><span>上下移动行 / 复制当前行</span><span><kbd class="kbd">Alt+↑↓</kbd> / <kbd class="kbd">⌘⇧D</kbd></span></div>
+            <div class="shortcuts-row"><span>私信发送 / 换行</span><span><kbd class="kbd">↵</kbd> / <kbd class="kbd">⇧↵</kbd></span></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="./app.js?v=20261228"></script>
 </body>
 </html>
