@@ -38,6 +38,16 @@ ALTER TABLE public.codenexus_v2_problem_versions ADD COLUMN IF NOT EXISTS intera
 ALTER TABLE public.codenexus_v2_problem_drafts ADD COLUMN IF NOT EXISTS interactor_source text
     CHECK (interactor_source IS NULL OR (octet_length(interactor_source) BETWEEN 1 AND 65536 AND checker_source IS NULL));
 
+-- G1: NOI/CSP File I/O and Answer-Only judge mode.
+ALTER TABLE public.codenexus_v2_problem_versions
+    ADD COLUMN IF NOT EXISTS io_mode text NOT NULL DEFAULT 'stdio' CHECK (io_mode IN ('stdio', 'file')),
+    ADD COLUMN IF NOT EXISTS io_filename text CHECK (io_filename IS NULL OR io_filename ~ '^[A-Za-z0-9_-]{1,48}$'),
+    ADD COLUMN IF NOT EXISTS answer_only boolean NOT NULL DEFAULT false;
+ALTER TABLE public.codenexus_v2_problem_drafts
+    ADD COLUMN IF NOT EXISTS io_mode text NOT NULL DEFAULT 'stdio' CHECK (io_mode IN ('stdio', 'file')),
+    ADD COLUMN IF NOT EXISTS io_filename text CHECK (io_filename IS NULL OR io_filename ~ '^[A-Za-z0-9_-]{1,48}$'),
+    ADD COLUMN IF NOT EXISTS answer_only boolean NOT NULL DEFAULT false;
+
 -- Learner-readable versioned statements contain only explicitly public samples.
 CREATE TABLE IF NOT EXISTS public.codenexus_v2_problem_statements (
     problem_id text NOT NULL, revision text NOT NULL,

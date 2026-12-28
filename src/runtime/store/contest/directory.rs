@@ -44,6 +44,8 @@ pub struct ContestOptions<'a> {
     pub team_size_max: u8,
     /// Whether participants may submit hack counterexamples against accepted submissions.
     pub allow_hacks: bool,
+    /// Automatically unfreeze / reveal OI scoreboard when the contest ends.
+    pub auto_unfreeze: bool,
 }
 
 impl Default for ContestOptions<'_> {
@@ -56,6 +58,7 @@ impl Default for ContestOptions<'_> {
             spectator_scoreboard: false,
             team_size_max: 1,
             allow_hacks: false,
+            auto_unfreeze: true,
         }
     }
 }
@@ -80,6 +83,7 @@ pub struct ContestInfo {
     pub spectator_scoreboard: bool,
     pub team_size_max: i32,
     pub allow_hacks: bool,
+    pub auto_unfreeze: bool,
     pub oi_hidden: bool,
     pub can_replay: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,6 +135,7 @@ fn contest_info(row: &Row) -> ContestInfo {
         spectator_scoreboard: row.get("spectator_scoreboard"),
         team_size_max: row.get("team_size_max"),
         allow_hacks: row.get("allow_hacks"),
+        auto_unfreeze: row.get("auto_unfreeze"),
         oi_hidden: row.get("oi_hidden"),
         can_replay: row.get("can_replay"),
         my_team_id: row.get("my_team_id"),
@@ -187,7 +192,7 @@ macro_rules! contest_info_sql {
                 NOT $2 AND EXISTS (SELECT FROM public.codenexus_v2_active_contest_registrations r
                     WHERE r.contest_id=c.contest_id AND r.learner_id=$1) AS registered,
                 $2 AND c.organizer_id=$1 AS organizer, c.spectator_scoreboard,
-                c.team_size_max, c.allow_hacks,
+                c.team_size_max, c.allow_hacks, c.auto_unfreeze,
                 (c.format = 'OI' AND NOT c.unfrozen AND NOT ($2 AND c.organizer_id=$1)) AS oi_hidden,
                 (extract(epoch FROM statement_timestamp()) >= c.ends_at
                  AND ((c.freeze_at IS NULL AND c.format <> 'OI') OR c.unfrozen)) AS can_replay,

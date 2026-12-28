@@ -217,6 +217,9 @@ pub struct Claim {
     pub subtasks: Vec<super::Subtask>,
     pub checker_source: Option<String>,
     pub interactor_source: Option<String>,
+    pub io_mode: super::IoMode,
+    pub io_filename: Option<String>,
+    pub answer_only: bool,
     pub limits: ExecutionLimits,
 }
 
@@ -301,7 +304,8 @@ const CLAIM_DETAIL_SQL: &str =
               AND hc.revision = version.revision
         ) ELSE 0 END AS hack_case_count,
         version.time_limit_ms, version.memory_limit_mib, version.subtasks,
-        version.checker_source, version.interactor_source
+        version.checker_source, version.interactor_source,
+        version.io_mode, version.io_filename, version.answer_only
  FROM public.codenexus_v2_submissions AS submission
  JOIN public.codenexus_v2_problem_versions AS version
    ON version.problem_id = submission.problem_id
@@ -667,7 +671,7 @@ impl Store {
     /// Accepted languages for new submissions in this database.
     pub fn enabled_judge_languages(&mut self) -> Result<Vec<&'static str>> {
         let row = self.client.query_one(
-            "SELECT cpp_enabled, java_enabled, rust_enabled, go_enabled
+            "SELECT cpp_enabled, c11_enabled, cpp20_enabled, java_enabled, rust_enabled, go_enabled, nodejs_enabled, pypy3_enabled
              FROM public.codenexus_v2_judge_languages WHERE singleton",
             &[],
         )?;
@@ -676,13 +680,25 @@ impl Store {
             langs.push("cpp");
         }
         if row.get::<_, bool>(1) {
-            langs.push("java");
+            langs.push("c11");
         }
         if row.get::<_, bool>(2) {
-            langs.push("rust");
+            langs.push("cpp20");
         }
         if row.get::<_, bool>(3) {
+            langs.push("java");
+        }
+        if row.get::<_, bool>(4) {
+            langs.push("rust");
+        }
+        if row.get::<_, bool>(5) {
             langs.push("go");
+        }
+        if row.get::<_, bool>(6) {
+            langs.push("nodejs");
+        }
+        if row.get::<_, bool>(7) {
+            langs.push("pypy3");
         }
         Ok(langs)
     }
@@ -698,6 +714,12 @@ impl Store {
             Language::Cpp => {
                 "UPDATE public.codenexus_v2_judge_languages SET cpp_enabled=$1 WHERE singleton"
             }
+            Language::C11 => {
+                "UPDATE public.codenexus_v2_judge_languages SET c11_enabled=$1 WHERE singleton"
+            }
+            Language::Cpp20 => {
+                "UPDATE public.codenexus_v2_judge_languages SET cpp20_enabled=$1 WHERE singleton"
+            }
             Language::Java => {
                 "UPDATE public.codenexus_v2_judge_languages SET java_enabled=$1 WHERE singleton"
             }
@@ -706,6 +728,12 @@ impl Store {
             }
             Language::Go => {
                 "UPDATE public.codenexus_v2_judge_languages SET go_enabled=$1 WHERE singleton"
+            }
+            Language::NodeJs => {
+                "UPDATE public.codenexus_v2_judge_languages SET nodejs_enabled=$1 WHERE singleton"
+            }
+            Language::PyPy3 => {
+                "UPDATE public.codenexus_v2_judge_languages SET pypy3_enabled=$1 WHERE singleton"
             }
         };
         self.client.execute(sql, &[&enabled])?;
@@ -753,9 +781,7 @@ impl Store {
         if inserted == 1 {
             let insert_task_sql = match language {
                 Language::Python3 => INSERT_PYTHON_TASK_SQL,
-                Language::Cpp | Language::Java | Language::Rust | Language::Go => {
-                    INSERT_CPP_TASK_SQL
-                }
+                _ => INSERT_CPP_TASK_SQL,
             };
             transaction.execute(insert_task_sql, &[&submission.id()])?;
         } else {
@@ -790,9 +816,7 @@ impl Store {
         }
         let claim_stmt = match language {
             Language::Python3 => self.prepare_cached(StmtKey::ClaimPython, CLAIM_PYTHON_SQL)?,
-            Language::Cpp | Language::Java | Language::Rust | Language::Go => {
-                self.prepare_cached(StmtKey::ClaimCpp, CLAIM_CPP_SQL)?
-            }
+            _ => self.prepare_cached(StmtKey::ClaimCpp, CLAIM_CPP_SQL)?,
         };
         let detail_stmt = self.prepare_cached(StmtKey::ClaimDetail, CLAIM_DETAIL_SQL)?;
         let mut transaction = self
@@ -802,9 +826,7 @@ impl Store {
             .start()?;
         let row = match language {
             Language::Python3 => transaction.query_opt(&claim_stmt, &[&lease_secs])?,
-            Language::Cpp | Language::Java | Language::Rust | Language::Go => {
-                transaction.query_opt(&claim_stmt, &[&lease_secs, &language_id(language)])?
-            }
+            _ => transaction.query_opt(&claim_stmt, &[&lease_secs, &language_id(language)])?,
         };
         let claim = if let Some(task) = row {
             let submission_id: String = task.get(0);
@@ -834,6 +856,9 @@ impl Store {
                 subtasks,
                 checker_source: row.get("checker_source"),
                 interactor_source: row.get("interactor_source"),
+                io_mode: super::IoMode::from_db(row.get::<_, &str>("io_mode")),
+                io_filename: row.get("io_filename"),
+                answer_only: row.get("answer_only"),
             };
             super::subtasks::validate_subtasks(&claim.subtasks, claim.case_count)?;
             Some(claim)
@@ -956,9 +981,7 @@ impl Store {
         let mut transaction = self.client.transaction()?;
         let (lock_sql, update_sql) = match claim.language {
             Language::Python3 => (FINISH_LOCK_PYTHON_SQL, FINISH_UPDATE_PYTHON_SQL),
-            Language::Cpp | Language::Java | Language::Rust | Language::Go => {
-                (FINISH_LOCK_CPP_SQL, FINISH_UPDATE_CPP_SQL)
-            }
+            _ => (FINISH_LOCK_CPP_SQL, FINISH_UPDATE_CPP_SQL),
         };
         // Check the database clock after acquiring the lock, so waiting cannot extend a lease.
         let task = transaction.query_opt(lock_sql, &[&claim.submission_id])?;
@@ -1055,9 +1078,7 @@ impl Store {
         }
         let stmt = match claim.language {
             Language::Python3 => self.prepare_cached(StmtKey::RenewPython, RENEW_PYTHON_SQL)?,
-            Language::Cpp | Language::Java | Language::Rust | Language::Go => {
-                self.prepare_cached(StmtKey::RenewCpp, RENEW_CPP_SQL)?
-            }
+            _ => self.prepare_cached(StmtKey::RenewCpp, RENEW_CPP_SQL)?,
         };
         // The materialized lock query supplies the lease timestamp only after
         // acquiring the row lock, including when a lock holder never updates it.

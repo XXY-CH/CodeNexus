@@ -41,6 +41,10 @@ pub struct ProblemDetail {
     pub statement: String,
     pub samples: serde_json::Value,
     pub limits: ExecutionLimits,
+    pub io_mode: crate::runtime::IoMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_filename: Option<String>,
+    pub answer_only: bool,
 }
 
 pub(super) fn entry(row: &postgres::Row) -> Result<CatalogEntry> {
@@ -67,6 +71,15 @@ pub(crate) use authoring::{
 pub use authoring::{AuthoringError, DraftDetail, ProblemPublication, TeacherRevision};
 
 fn detail(row: &postgres::Row) -> Result<ProblemDetail> {
+    let io_mode = row
+        .try_get::<_, &str>("io_mode")
+        .map(crate::runtime::IoMode::from_db)
+        .unwrap_or_default();
+    let io_filename = row
+        .try_get::<_, Option<String>>("io_filename")
+        .ok()
+        .flatten();
+    let answer_only = row.try_get::<_, bool>("answer_only").unwrap_or(false);
     Ok(ProblemDetail {
         entry: entry(row)?,
         statement: row.get(5),
@@ -75,6 +88,9 @@ fn detail(row: &postgres::Row) -> Result<ProblemDetail> {
             u32::try_from(row.get::<_, i32>(7))?,
             u32::try_from(row.get::<_, i32>(8))?,
         )?,
+        io_mode,
+        io_filename,
+        answer_only,
     })
 }
 
@@ -114,6 +130,7 @@ pub(super) fn validate_metadata_for_test(problem: &PublicProblem<'_>, draft: boo
 
 const PUBLIC_PROBLEM_SQL: &str = "SELECT c.problem_id,c.revision,c.title,c.difficulty,c.tags,
  c.statement,c.samples,v.time_limit_ms,v.memory_limit_mib,
+ v.io_mode,v.io_filename,v.answer_only,
  (SELECT count(*) FROM public.codenexus_v2_submissions s WHERE s.problem_id=c.problem_id AND s.class_id IS NULL AND s.contest_id IS NULL) AS submission_count,
  (SELECT count(*) FROM public.codenexus_v2_submissions s JOIN public.codenexus_v2_all_tasks t ON t.submission_id=s.id WHERE s.problem_id=c.problem_id AND s.class_id IS NULL AND s.contest_id IS NULL AND t.result='\"accepted\"'::jsonb) AS accepted_count
  FROM public.codenexus_v2_visible_catalog c

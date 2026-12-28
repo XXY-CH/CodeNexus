@@ -709,6 +709,7 @@ async fn main() -> Result<()> {
         }),
     };
     let purge_browser = web_state.browser.clone();
+    let contest_scheduler_browser = web_state.browser.clone();
     let router = router
         .layer(middleware::from_fn(api_errors::format_response))
         .merge(browser::router())
@@ -740,6 +741,27 @@ async fn main() -> Result<()> {
                 Ok(_) => {}
                 Err(status) => {
                     tracing::warn!(%status, "periodic session purge skipped");
+                }
+            }
+        }
+    });
+
+    // Automated Contest Lifecycle Scheduler: auto-unfreeze/settle ended contests every 15s.
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            match contest_scheduler_browser
+                .dispatch(|store| store.auto_settle_ended_contests())
+                .await
+            {
+                Ok(settled) if !settled.is_empty() => {
+                    tracing::info!(contests = ?settled, "auto-unfroze/settled ended contests");
+                }
+                Ok(_) => {}
+                Err(status) => {
+                    tracing::warn!(%status, "contest auto-settlement tick skipped");
                 }
             }
         }

@@ -1,9 +1,9 @@
 use std::time::Instant;
 
 use super::{
-    checker::check_output, compile_for_language_output, judge_interactive_case, run_cpp, run_elf,
-    run_java, run_python, CaseOutput, CompiledProgram, ExecutionLimits, LearnerProgram, Result,
-    RunResult, TestCase, OUTPUT_LIMIT,
+    checker::check_output, compile_for_language_output, judge_interactive_case, output_matches,
+    run_cpp, run_elf, run_java, run_nodejs, run_pypy, run_python, CaseOutput, CompiledProgram,
+    ExecutionLimits, LearnerProgram, Result, RunResult, TestCase, OUTPUT_LIMIT,
 };
 use crate::ide::{Language, PublicSampleJob, MAX_PREVIEW_BYTES};
 use serde::{Deserialize, Serialize};
@@ -54,11 +54,15 @@ pub enum SampleJudgeMode {
     Checker,
     Interactive,
     Custom,
+    AnswerOnly,
 }
 
 pub(crate) enum SampleJudge<'a> {
     Text,
     Custom,
+    AnswerOnly {
+        checker: Option<(&'a str, &'a str)>,
+    },
     Checker {
         python_image: &'a str,
         source: &'a str,
@@ -77,7 +81,7 @@ pub fn execute_public_sample(
     job: &PublicSampleJob,
     limits: ExecutionLimits,
 ) -> Result<SampleExecution> {
-    execute_judged_sample(image, job, limits, SampleJudge::Text)
+    execute_judged_sample(image, job, limits, SampleJudge::Text, None)
 }
 
 pub(crate) fn execute_judged_sample(
@@ -85,19 +89,53 @@ pub(crate) fn execute_judged_sample(
     job: &PublicSampleJob,
     limits: ExecutionLimits,
     judge: SampleJudge<'_>,
+    io_filename: Option<&str>,
 ) -> Result<SampleExecution> {
     let sample = job.sample();
     let case = TestCase {
         input: sample.input().to_owned(),
         expected: sample.expected().to_owned(),
     };
+    if let SampleJudge::AnswerOnly { checker } = judge {
+        let actual_text = job.source();
+        let result = match checker {
+            None => {
+                if output_matches(actual_text.as_bytes(), sample.expected()) {
+                    RunResult::Accepted
+                } else {
+                    RunResult::WrongAnswer
+                }
+            }
+            Some((python_image, checker_source)) => {
+                check_output(python_image, checker_source, &case, actual_text.as_bytes())?
+            }
+        };
+        let first_different_line = if checker.is_none() && result == RunResult::WrongAnswer {
+            crate::feedback::compare_sample_output(job, actual_text).first_different_line
+        } else {
+            None
+        };
+        return Ok(SampleExecution {
+            job_id: job.id().to_owned(),
+            sample_id: sample.id().to_owned(),
+            result,
+            input: TextPreview::new(sample.input()),
+            expected: TextPreview::new(sample.expected()),
+            actual: Some(TextPreview::new(actual_text)),
+            first_different_line,
+            diagnostic: None,
+            judge_mode: SampleJudgeMode::AnswerOnly,
+            elapsed_ms: Some(0),
+            peak_memory_bytes: None,
+        });
+    }
     if let SampleJudge::Interactive {
         python_image,
         source,
     } = judge
     {
         let compiled = match job.language() {
-            Language::Python3 => None,
+            Language::Python3 | Language::NodeJs | Language::PyPy3 => None,
             lang => match compile_for_language_output(image, lang, job.source())? {
                 Ok(program) => Some(program),
                 Err((result, stderr)) => {
@@ -111,10 +149,12 @@ pub(crate) fn execute_judged_sample(
                 }
             },
         };
-        let program = compiled.as_ref().map_or_else(
-            || LearnerProgram::Python(job.source()),
-            CompiledProgram::as_learner,
-        );
+        let program = match (&compiled, job.language()) {
+            (Some(c), _) => c.as_learner(),
+            (None, Language::NodeJs) => LearnerProgram::NodeJs(job.source()),
+            (None, Language::PyPy3) => LearnerProgram::PyPy3(job.source()),
+            (None, _) => LearnerProgram::Python(job.source()),
+        };
         let start = Instant::now();
         let result = judge_interactive_case(image, program, &case, limits, python_image, source)
             .map_err(|(_, error)| error)?;
@@ -124,7 +164,40 @@ pub(crate) fn execute_judged_sample(
     let (output, elapsed_ms) = match job.language() {
         Language::Python3 => {
             let start = Instant::now();
-            let output = run_python(image, job.source(), sample.input(), limits, OUTPUT_LIMIT)?;
+            let output = run_python(
+                image,
+                job.source(),
+                sample.input(),
+                limits,
+                OUTPUT_LIMIT,
+                io_filename,
+            )?;
+            let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            (output, Some(elapsed_ms))
+        }
+        Language::NodeJs => {
+            let start = Instant::now();
+            let output = run_nodejs(
+                image,
+                job.source(),
+                sample.input(),
+                limits,
+                OUTPUT_LIMIT,
+                io_filename,
+            )?;
+            let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            (output, Some(elapsed_ms))
+        }
+        Language::PyPy3 => {
+            let start = Instant::now();
+            let output = run_pypy(
+                image,
+                job.source(),
+                sample.input(),
+                limits,
+                OUTPUT_LIMIT,
+                io_filename,
+            )?;
             let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
             (output, Some(elapsed_ms))
         }
@@ -133,16 +206,16 @@ pub(crate) fn execute_judged_sample(
                 let start = Instant::now();
                 let output = match &program {
                     CompiledProgram::Cpp(p) => {
-                        run_cpp(image, p, sample.input(), limits, OUTPUT_LIMIT)?
+                        run_cpp(image, p, sample.input(), limits, OUTPUT_LIMIT, io_filename)?
                     }
                     CompiledProgram::Java(p) => {
-                        run_java(image, &p.0, sample.input(), limits, OUTPUT_LIMIT)?
+                        run_java(image, &p.0, sample.input(), limits, OUTPUT_LIMIT, io_filename)?
                     }
                     CompiledProgram::Rust(p) => {
-                        run_elf(image, &p.0, sample.input(), limits, OUTPUT_LIMIT)?
+                        run_elf(image, &p.0, sample.input(), limits, OUTPUT_LIMIT, io_filename)?
                     }
                     CompiledProgram::Go(p) => {
-                        run_elf(image, &p.0, sample.input(), limits, OUTPUT_LIMIT)?
+                        run_elf(image, &p.0, sample.input(), limits, OUTPUT_LIMIT, io_filename)?
                     }
                 };
                 let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);

@@ -5,7 +5,7 @@ use axum::{
     extract::{
         rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
     },
-    http::{StatusCode, Uri},
+    http::{header, StatusCode, Uri},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -21,7 +21,7 @@ use codenexus_core::{
             catalog::{AuthoringError, DraftDetail, ProblemPublication, TeacherRevision},
             ProblemDetail, ProblemPrefix, PublicProblem, Store, MAX_ALLOCATE_BATCH,
         },
-        Result, Subtask, TestCase,
+        testdata_zip, IoMode, Result, Subtask, TestCase,
     },
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -53,6 +53,10 @@ pub(super) fn router() -> Router<WebState> {
         .route(
             "/v2/teacher/problems/{id}/draft",
             get(draft).merge(put(save).layer(DefaultBodyLimit::max(MAX_DRAFT_JSON))),
+        )
+        .route(
+            "/v2/teacher/problems/{id}/testdata.zip",
+            get(download_testdata_zip).post(upload_testdata_zip).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route(
             "/v2/teacher/problems/{id}/publish",
@@ -298,8 +302,16 @@ fn found(detail: Option<DraftDetail>) -> Response {
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 enum JudgeInput {
     Text {},
-    Checker { source: String },
-    Interactive { source: String },
+    Checker {
+        source: String,
+    },
+    Interactive {
+        source: String,
+    },
+    AnswerOnly {
+        #[serde(default)]
+        checker_source: Option<String>,
+    },
 }
 
 async fn save_judge(
@@ -314,12 +326,134 @@ async fn save_judge(
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
     teacher(&state, &token, move |store, viewer| {
-        let (checker, interactor) = match &input {
-            JudgeInput::Text {} => (None, None),
-            JudgeInput::Checker { source } => (Some(source.as_str()), None),
-            JudgeInput::Interactive { source } => (None, Some(source.as_str())),
+        let (checker, interactor, answer_only) = match &input {
+            JudgeInput::Text {} => (None, None, false),
+            JudgeInput::Checker { source } => (Some(source.as_str()), None, false),
+            JudgeInput::Interactive { source } => (None, Some(source.as_str()), false),
+            JudgeInput::AnswerOnly { checker_source } => (
+                checker_source.as_deref().filter(|s| !s.trim().is_empty()),
+                None,
+                true,
+            ),
         };
-        changed(store.set_draft_judge(viewer, &id, &revision, checker, interactor))
+        changed(store.set_draft_judge_mode(
+            viewer,
+            &id,
+            &revision,
+            checker,
+            interactor,
+            answer_only,
+        ))
+    })
+    .await
+}
+
+async fn download_testdata_zip(
+    State(state): State<WebState>,
+    path: std::result::Result<Path<String>, PathRejection>,
+    request: Request,
+) -> HttpResult<Response> {
+    let token = token(&state, &request)?;
+    let id = parameter(path, request.uri())?;
+    let revision = revision(request.uri())?;
+    teacher(&state, token, move |store, viewer| {
+        let detail = match store.problem_draft(viewer, &id, &revision)? {
+            Some(d) => Some(d),
+            None => store.authored_problem_version(viewer, &id, &revision)?,
+        };
+        let Some(detail) = detail else {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        };
+        let cfg = serde_json::to_vec_pretty(&serde_json::json!({
+            "problem_id": detail.problem.entry.problem_id,
+            "revision": detail.problem.entry.revision,
+            "time_limit_ms": detail.problem.limits.time_ms(),
+            "memory_limit_mib": detail.problem.limits.memory_mib(),
+            "io_mode": detail.problem.io_mode,
+            "io_filename": detail.problem.io_filename,
+            "answer_only": detail.problem.answer_only,
+        }))?;
+        let zip_bytes = testdata_zip::build_testdata_zip(
+            &detail.hidden_cases,
+            &detail.subtasks,
+            Some(&cfg),
+        )?;
+        let safe_name: String = format!("{id}-{revision}-testdata.zip")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .collect();
+        Ok((
+            [
+                (header::CONTENT_TYPE, "application/zip".to_owned()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{safe_name}\""),
+                ),
+            ],
+            zip_bytes,
+        )
+            .into_response())
+    })
+    .await
+}
+
+async fn upload_testdata_zip(
+    State(state): State<WebState>,
+    path: std::result::Result<Path<String>, PathRejection>,
+    request: Request,
+) -> HttpResult<Response> {
+    let token = token(&state, &request)?.to_owned();
+    let id = parameter(path, request.uri())?;
+    let revision = revision(request.uri())?;
+    let preflight = teacher(&state, &token, |_, _| {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await?;
+    if preflight.status() != StatusCode::NO_CONTENT {
+        return Ok(preflight);
+    }
+    let upload = DRAFT_UPLOADS
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let bytes = timeout(
+        Duration::from_secs(60),
+        to_bytes(request.into_body(), 32 * 1024 * 1024),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let parsed = match testdata_zip::parse_testdata_zip(&bytes) {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "invalid_testdata_zip",
+                    "message": err.to_string(),
+                })),
+            )
+                .into_response());
+        }
+    };
+    teacher(&state, &token, move |store, viewer| {
+        let _upload = upload;
+        let res = store.replace_draft_testdata(
+            viewer,
+            &id,
+            &revision,
+            &parsed.cases,
+            &parsed.subtasks,
+        );
+        match res {
+            Ok(()) => Ok(Json(serde_json::json!({
+                "case_count": parsed.cases.len(),
+                "subtasks": parsed.subtasks,
+                "paired_files": parsed.paired_files,
+                "warnings": parsed.warnings,
+            }))
+            .into_response()),
+            Err(error) => changed(Err(error)),
+        }
     })
     .await
 }
@@ -374,6 +508,10 @@ struct DraftInput {
     hidden_cases: Vec<TestCase>,
     #[serde(default)]
     subtasks: Vec<Subtask>,
+    #[serde(default)]
+    io_mode: IoMode,
+    #[serde(default)]
+    io_filename: Option<String>,
     limits: Option<LimitsInput>,
 }
 
@@ -451,12 +589,14 @@ async fn save(
             tags: &tags,
             samples: &samples,
         };
-        changed(store.save_problem_draft_with_scoring(
+        changed(store.save_problem_draft_full(
             viewer,
             problem,
             &input.hidden_cases,
             limits,
             &input.subtasks,
+            input.io_mode,
+            input.io_filename.as_deref(),
         ))
     })
     .await

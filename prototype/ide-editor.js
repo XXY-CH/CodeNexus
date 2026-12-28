@@ -125,14 +125,29 @@ const GO_TYPES = new Set([
   "fmt", "bufio", "os", "sort", "math", "strings", "strconv", "slices",
 ]);
 
+const JS_KEYWORDS = new Set([
+  "async", "await", "break", "case", "catch", "class", "const", "continue",
+  "default", "delete", "do", "else", "export", "extends", "false", "finally",
+  "for", "from", "function", "if", "import", "in", "instanceof", "let", "new",
+  "null", "of", "return", "static", "super", "switch", "this", "throw", "true",
+  "try", "typeof", "undefined", "var", "void", "while", "yield",
+]);
+
+const JS_TYPES = new Set([
+  "Array", "BigInt", "Boolean", "Buffer", "Date", "Error", "Int32Array", "JSON",
+  "Map", "Math", "Number", "Object", "Promise", "RegExp", "Set", "String",
+  "console", "fs", "process", "parseInt", "parseFloat", "require",
+]);
+
 export function normalizeLanguage(lang) {
   const raw = String(lang || "python").trim().toLowerCase();
-  if (raw === "cpp" || raw === "c++" || raw === "cpp20" || raw === "cxx" || raw === "cc") {
+  if (raw === "cpp" || raw === "c++" || raw === "cpp20" || raw === "c11" || raw === "c" || raw === "cxx" || raw === "cc") {
     return "cpp";
   }
   if (raw === "java" || raw === "java21") return "java";
   if (raw === "rust" || raw === "rs") return "rust";
   if (raw === "go" || raw === "golang") return "go";
+  if (raw === "nodejs" || raw === "node" || raw === "js" || raw === "javascript") return "javascript";
   return "python";
 }
 
@@ -794,6 +809,7 @@ export function tokenizeCode(code, language) {
   if (norm === "java") return tokenizeCLike(src, JAVA_KEYWORDS, JAVA_TYPES);
   if (norm === "rust") return tokenizeCLike(src, RUST_KEYWORDS, RUST_TYPES);
   if (norm === "go") return tokenizeCLike(src, GO_KEYWORDS, GO_TYPES);
+  if (norm === "javascript") return tokenizeCLike(src, JS_KEYWORDS, JS_TYPES);
   return tokenizePython(src);
 }
 

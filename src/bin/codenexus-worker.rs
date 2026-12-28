@@ -28,19 +28,25 @@ enum Mode {
 struct Images {
     python: String,
     cpp: Option<String>,
+    c11: Option<String>,
     java: Option<String>,
     rust: Option<String>,
     go: Option<String>,
+    nodejs: Option<String>,
+    pypy3: Option<String>,
 }
 
 impl Images {
     fn image_for(&self, language: Language) -> Option<&str> {
         match language {
             Language::Python3 => Some(self.python.as_str()),
-            Language::Cpp => self.cpp.as_deref(),
+            Language::Cpp | Language::Cpp20 => self.cpp.as_deref(),
+            Language::C11 => self.c11.as_deref().or(self.cpp.as_deref()),
             Language::Java => self.java.as_deref(),
             Language::Rust => self.rust.as_deref(),
             Language::Go => self.go.as_deref(),
+            Language::NodeJs => self.nodejs.as_deref(),
+            Language::PyPy3 => self.pypy3.as_deref(),
         }
     }
 }
@@ -142,7 +148,7 @@ fn judge_hack(store: &mut Store, images: &Images, hack: &HackClaim) -> Result<()
             "target submission language image is not configured on this worker",
         );
     };
-    let target_compiled = if hack.target_language != Language::Python3 {
+    let target_compiled = if !hack.target_language.is_interpreted() {
         match runner::compile_for_language_with_diagnostic(
             target_img,
             hack.target_language,
@@ -173,9 +179,11 @@ fn judge_hack(store: &mut Store, images: &Images, hack: &HackClaim) -> Result<()
         None
     };
 
-    let target_learner = match &target_compiled {
-        Some(compiled) => compiled.as_learner(),
-        None => runner::LearnerProgram::Python(&hack.target_source),
+    let target_learner = match (&target_compiled, hack.target_language) {
+        (Some(compiled), _) => compiled.as_learner(),
+        (None, Language::NodeJs) => runner::LearnerProgram::NodeJs(&hack.target_source),
+        (None, Language::PyPy3) => runner::LearnerProgram::PyPy3(&hack.target_source),
+        (None, _) => runner::LearnerProgram::Python(&hack.target_source),
     };
     let checker = hack
         .checker_source
@@ -232,7 +240,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
     let mut fault = JudgeFault::Unspecified;
     let mut aborted = false;
     let mut compile_diagnostic = None;
-    let program = if claim.language != Language::Python3 {
+    let program = if !claim.answer_only && !claim.language.is_interpreted() {
         if !store.renew(claim, LEASE_SECONDS)? {
             return Ok(());
         }
@@ -258,6 +266,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
     let traditional = [Subtask {
         case_count: u16::try_from(claim.case_count)?,
         score_basis_points: 10_000,
+        depends_on: Vec::new(),
     }];
     let groups = if claim.subtasks.is_empty() {
         &traditional[..]
@@ -265,8 +274,13 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
         &claim.subtasks
     };
     let mut score = 0;
+    let mut group_passed: Vec<bool> = Vec::with_capacity(groups.len());
     for (group_index, group) in groups.iter().enumerate() {
-        let mut passed = true;
+        let deps_satisfied = group
+            .depends_on
+            .iter()
+            .all(|&dep| group_passed.get(usize::from(dep)).copied().unwrap_or(false));
+        let mut passed = deps_satisfied;
         for _ in 0..group.case_count {
             let case_index = details.cases.len();
             let mut record = JudgeCaseRecord {
@@ -284,33 +298,43 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
             let Some(case) = store.renew_and_claim_case(claim, LEASE_SECONDS, case_index)? else {
                 return Ok(());
             };
-            let learner = match &program {
-                Some(compiled) => compiled.as_learner(),
-                None => runner::LearnerProgram::Python(&claim.source),
-            };
             let checker = claim
                 .checker_source
                 .as_deref()
                 .map(|source| (checker_image, source));
             let mut metrics = runner::CaseMetrics::default();
-            let verdict = match &claim.interactor_source {
-                Some(interactor) => runner::judge_interactive_case_measured(
-                    image,
-                    learner,
-                    &case,
-                    claim.limits,
-                    checker_image,
-                    interactor,
-                    &mut metrics,
-                ),
-                None => runner::judge_case_measured(
-                    image,
-                    learner,
-                    &case,
-                    claim.limits,
-                    checker,
-                    &mut metrics,
-                ),
+            let verdict = if claim.answer_only {
+                let extracted =
+                    runner::extract_answer_for_case(&claim.source, case_index, claim.case_count);
+                metrics.elapsed_ms = Some(0);
+                runner::judge_answer_only_case(extracted.as_deref(), &case, checker)
+            } else {
+                let learner = match (&program, claim.language) {
+                    (Some(compiled), _) => compiled.as_learner(),
+                    (None, Language::NodeJs) => runner::LearnerProgram::NodeJs(&claim.source),
+                    (None, Language::PyPy3) => runner::LearnerProgram::PyPy3(&claim.source),
+                    (None, _) => runner::LearnerProgram::Python(&claim.source),
+                };
+                match &claim.interactor_source {
+                    Some(interactor) => runner::judge_interactive_case_measured(
+                        image,
+                        learner,
+                        &case,
+                        claim.limits,
+                        checker_image,
+                        interactor,
+                        &mut metrics,
+                    ),
+                    None => runner::judge_case_measured_io(
+                        image,
+                        learner,
+                        &case,
+                        claim.limits,
+                        checker,
+                        claim.io_filename.as_deref(),
+                        &mut metrics,
+                    ),
+                }
             };
             let verdict = match verdict {
                 Ok(verdict) => verdict,
@@ -337,6 +361,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
             details.cases.push(record);
         }
         let earned = (!aborted).then_some(if passed { group.score_basis_points } else { 0 });
+        group_passed.push(!aborted && passed);
         score += earned.unwrap_or(0);
         details.groups.push(JudgeGroupRecord {
             group_index,
@@ -352,7 +377,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
     let diagnostic = if details.verdict == RunResult::CompilationError {
         if compile_diagnostic.is_some() {
             compile_diagnostic
-        } else if claim.language != Language::Python3 {
+        } else if !matches!(claim.language, Language::Python3 | Language::PyPy3) {
             None
         } else {
             if !store.renew(claim, LEASE_SECONDS)? {
@@ -380,6 +405,10 @@ fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBoo
         vec![(Language::Python3, images.python.as_str())];
     if let Some(img) = images.cpp.as_deref() {
         active_queues.push((Language::Cpp, img));
+        active_queues.push((Language::Cpp20, img));
+    }
+    if let Some(img) = images.image_for(Language::C11) {
+        active_queues.push((Language::C11, img));
     }
     if let Some(img) = images.java.as_deref() {
         active_queues.push((Language::Java, img));
@@ -389,6 +418,12 @@ fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBoo
     }
     if let Some(img) = images.go.as_deref() {
         active_queues.push((Language::Go, img));
+    }
+    if let Some(img) = images.nodejs.as_deref() {
+        active_queues.push((Language::NodeJs, img));
+    }
+    if let Some(img) = images.pypy3.as_deref() {
+        active_queues.push((Language::PyPy3, img));
     }
     let queue_len = active_queues.len();
     while !stop.load(Ordering::Relaxed) {
@@ -464,17 +499,30 @@ fn main() -> Result<()> {
             Err(error) => Err(error.into()),
         }
     };
+    let c11 = match env::var("CODENEXUS_C_IMAGE") {
+        Ok(image) if !image.trim().is_empty() => {
+            runner::validate_cpp_image(&image)?;
+            Some(image)
+        }
+        Ok(_) | Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
     let java = optional_image("CODENEXUS_JAVA_IMAGE")?;
     let rust = optional_image("CODENEXUS_RUST_IMAGE")?;
     let go = optional_image("CODENEXUS_GO_IMAGE")?;
+    let nodejs = optional_image("CODENEXUS_NODE_IMAGE")?;
+    let pypy3 = optional_image("CODENEXUS_PYPY_IMAGE")?;
     let python = env::var("CODENEXUS_PYTHON_IMAGE")?;
     runner::validate_docker_image(&python)?;
     let images = Images {
         python,
         cpp,
+        c11,
         java,
         rust,
         go,
+        nodejs,
+        pypy3,
     };
     let mut first = Store::connect(&url)?;
     first.init()?;
@@ -484,6 +532,12 @@ fn main() -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     if mode == Mode::Serve {
         install_signal_handler(Arc::clone(&stop));
+        runner::spawn_container_reaper(60, 120, Arc::clone(&stop));
+    } else if mode == Mode::Drain {
+        let reaped = runner::reap_stale_containers(120);
+        if reaped > 0 {
+            tracing::info!(reaped, "reaped stale judge containers before drain");
+        }
     }
     if mode == Mode::Once || count == 1 {
         return process_queue(first, &images, mode, &stop);
@@ -529,6 +583,20 @@ fn check_languages(store: &mut Store, images: &Images) -> Result<()> {
             "#include <iostream>\nint main() { std::cout << 42; }",
         ),
         (
+            "c11",
+            Language::C11,
+            images.image_for(Language::C11),
+            "CODENEXUS_C_IMAGE or CODENEXUS_CPP_IMAGE",
+            "#include <stdio.h>\nint main(void) { printf(\"42\"); return 0; }",
+        ),
+        (
+            "cpp20",
+            Language::Cpp20,
+            images.cpp.as_deref(),
+            "CODENEXUS_CPP_IMAGE",
+            "#include <iostream>\nint main() { std::cout << 42; }",
+        ),
+        (
             "java",
             Language::Java,
             images.java.as_deref(),
@@ -563,6 +631,47 @@ fn check_languages(store: &mut Store, images: &Images) -> Result<()> {
         let verdict = runner::judge_case_measured(
             image,
             compiled.as_learner(),
+            &case,
+            runner::ExecutionLimits::default(),
+            None,
+            &mut metrics,
+        )
+        .map_err(|(_, err)| err)?;
+        if verdict != RunResult::Accepted {
+            return Err(format!("the {id} worker image did not pass the judge probe").into());
+        }
+    }
+    let interpreted_probes: &[(&str, Language, Option<&str>, &str, &str)] = &[
+        (
+            "nodejs",
+            Language::NodeJs,
+            images.nodejs.as_deref(),
+            "CODENEXUS_NODE_IMAGE",
+            "console.log(42);",
+        ),
+        (
+            "pypy3",
+            Language::PyPy3,
+            images.pypy3.as_deref(),
+            "CODENEXUS_PYPY_IMAGE",
+            "print(42)",
+        ),
+    ];
+    for &(id, lang, img_opt, env_var, src) in interpreted_probes {
+        if !languages.contains(&id) {
+            continue;
+        }
+        let image = img_opt.ok_or_else(|| {
+            format!("{id} is enabled for submissions but this worker has no {env_var}")
+        })?;
+        let learner = match lang {
+            Language::NodeJs => runner::LearnerProgram::NodeJs(src),
+            _ => runner::LearnerProgram::PyPy3(src),
+        };
+        let mut metrics = runner::CaseMetrics::default();
+        let verdict = runner::judge_case_measured(
+            image,
+            learner,
             &case,
             runner::ExecutionLimits::default(),
             None,

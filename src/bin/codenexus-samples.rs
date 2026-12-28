@@ -56,9 +56,12 @@ struct Service {
     active_accounts: Arc<Mutex<HashSet<String>>>,
     python: Option<String>,
     cpp: Option<String>,
+    c11: Option<String>,
     java: Option<String>,
     rust: Option<String>,
     go: Option<String>,
+    nodejs: Option<String>,
+    pypy3: Option<String>,
 }
 
 fn credential_digest(token: &str) -> [u8; 32] {
@@ -98,12 +101,20 @@ enum RunLanguage {
     Python3,
     #[serde(rename = "cpp")]
     Cpp,
+    #[serde(rename = "c11")]
+    C11,
+    #[serde(rename = "cpp20")]
+    Cpp20,
     #[serde(rename = "java")]
     Java,
     #[serde(rename = "rust")]
     Rust,
     #[serde(rename = "go")]
     Go,
+    #[serde(rename = "nodejs")]
+    NodeJs,
+    #[serde(rename = "pypy3")]
+    PyPy3,
 }
 
 impl RunLanguage {
@@ -111,9 +122,13 @@ impl RunLanguage {
         match self {
             Self::Python3 => Language::Python3,
             Self::Cpp => Language::Cpp,
+            Self::C11 => Language::C11,
+            Self::Cpp20 => Language::Cpp20,
             Self::Java => Language::Java,
             Self::Rust => Language::Rust,
             Self::Go => Language::Go,
+            Self::NodeJs => Language::NodeJs,
+            Self::PyPy3 => Language::PyPy3,
         }
     }
 
@@ -216,10 +231,13 @@ impl Service {
     fn image(&self, language: RunLanguage) -> Option<&str> {
         match language {
             RunLanguage::Python3 => self.python.as_deref(),
-            RunLanguage::Cpp => self.cpp.as_deref(),
+            RunLanguage::Cpp | RunLanguage::Cpp20 => self.cpp.as_deref(),
+            RunLanguage::C11 => self.c11.as_deref().or(self.cpp.as_deref()),
             RunLanguage::Java => self.java.as_deref(),
             RunLanguage::Rust => self.rust.as_deref(),
             RunLanguage::Go => self.go.as_deref(),
+            RunLanguage::NodeJs => self.nodejs.as_deref(),
+            RunLanguage::PyPy3 => self.pypy3.as_deref(),
         }
     }
 
@@ -537,6 +555,10 @@ async fn main() -> Result<()> {
     if let Some(image) = &cpp {
         validate_cpp_image(image)?;
     }
+    let c11 = optional_env("CODENEXUS_C_IMAGE")?;
+    if let Some(image) = &c11 {
+        validate_cpp_image(image)?;
+    }
     let java = optional_env("CODENEXUS_JAVA_IMAGE")?;
     if let Some(image) = &java {
         validate_docker_image(image)?;
@@ -547,6 +569,14 @@ async fn main() -> Result<()> {
     }
     let go = optional_env("CODENEXUS_GO_IMAGE")?;
     if let Some(image) = &go {
+        validate_docker_image(image)?;
+    }
+    let nodejs = optional_env("CODENEXUS_NODE_IMAGE")?;
+    if let Some(image) = &nodejs {
+        validate_docker_image(image)?;
+    }
+    let pypy3 = optional_env("CODENEXUS_PYPY_IMAGE")?;
+    if let Some(image) = &pypy3 {
         validate_docker_image(image)?;
     }
     let db_slots = capacity("CODENEXUS_SAMPLES_DB_CONCURRENCY", 4)?;
@@ -561,15 +591,20 @@ async fn main() -> Result<()> {
         active_accounts: Arc::new(Mutex::new(HashSet::new())),
         python,
         cpp,
+        c11,
         java,
         rust,
         go,
+        nodejs,
+        pypy3,
     });
     let app = Router::new()
         .route("/v2/sample-runs", post(run))
         .route("/v2/sample-runs/{job_id}", get(result))
         .layer(axum::middleware::from_fn(response_policy))
         .with_state(service);
+    let reaper_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    codenexus_core::runtime::runner::spawn_container_reaper(60, 120, Arc::clone(&reaper_stop));
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(
         listener,
@@ -577,6 +612,7 @@ async fn main() -> Result<()> {
     )
     .with_graceful_shutdown(codenexus_core::runtime::shutdown_signal())
     .await?;
+    reaper_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 

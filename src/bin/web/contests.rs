@@ -422,6 +422,10 @@ struct DirectoryQuery {
     limit: Option<u16>,
 }
 
+fn default_auto_unfreeze() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublishInput {
@@ -441,6 +445,8 @@ struct PublishInput {
     team_size_max: u8,
     #[serde(default)]
     allow_hacks: bool,
+    #[serde(default = "default_auto_unfreeze")]
+    auto_unfreeze: bool,
     problems: Vec<ProblemInput>,
     #[serde(default)]
     eligibility: EligibilityInput,
@@ -625,6 +631,7 @@ impl PublishInput {
                 spectator_scoreboard: self.spectator_scoreboard,
                 team_size_max: self.team_size_max,
                 allow_hacks: self.allow_hacks,
+                auto_unfreeze: self.auto_unfreeze,
             },
             eligibility,
         )?;
@@ -1004,13 +1011,8 @@ fn submit(
     key: &str,
     input: SubmissionInput,
 ) -> Result<Response> {
-    let language = match input.language.as_str() {
-        "python3" => Language::Python3,
-        "cpp" => Language::Cpp,
-        "java" => Language::Java,
-        "rust" => Language::Rust,
-        "go" => Language::Go,
-        _ => return Ok(language_disabled()),
+    let Some(language) = Language::from_id(input.language.as_str()) else {
+        return Ok(language_disabled());
     };
     Ok(
         match store.submit_contest(

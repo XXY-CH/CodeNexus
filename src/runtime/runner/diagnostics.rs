@@ -30,13 +30,17 @@ pub fn compilation_diagnostic(
     source: &str,
 ) -> Result<Option<CompilationDiagnostic>> {
     let stderr = match language {
-        Language::Cpp | Language::Java | Language::Rust | Language::Go => {
-            match compile_for_language_output(image, language, source)? {
-                Err((RunResult::CompilationError, stderr)) => stderr,
-                _ => return Ok(None),
-            }
-        }
-        Language::Python3 => {
+        Language::Cpp
+        | Language::C11
+        | Language::Cpp20
+        | Language::Java
+        | Language::Rust
+        | Language::Go => match compile_for_language_output(image, language, source)? {
+            Err((RunResult::CompilationError, stderr)) => stderr,
+            _ => return Ok(None),
+        },
+        Language::NodeJs => return Ok(None),
+        Language::Python3 | Language::PyPy3 => {
             validate_docker_image(image)?;
             let (mut run, name) = docker_container(&[
                 "--memory=128m",

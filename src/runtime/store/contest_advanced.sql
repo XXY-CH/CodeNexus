@@ -37,7 +37,8 @@ $$;
 ALTER TABLE public.codenexus_v2_contests
     ADD COLUMN IF NOT EXISTS team_size_max integer NOT NULL DEFAULT 1
         CHECK (team_size_max BETWEEN 1 AND 5),
-    ADD COLUMN IF NOT EXISTS allow_hacks boolean NOT NULL DEFAULT false;
+    ADD COLUMN IF NOT EXISTS allow_hacks boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS auto_unfreeze boolean NOT NULL DEFAULT true;
 
 -- D1: Contest teams & members
 CREATE TABLE IF NOT EXISTS public.codenexus_v2_contest_teams (

@@ -613,6 +613,7 @@ const state = {
     freezeTime: "",
     endTime: "",
     spectatorScoreboard: true,
+    autoUnfreeze: true,
     selectedProblemIds: [],
     error: "",
     createdId: null,
@@ -643,12 +644,18 @@ const state = {
     timeLimitMs: 1000,
     memoryLimitMb: 256,
     visibility: "public",
+    ioMode: "stdio",
+    ioFilename: "",
     judgeMode: "text",
     judgeSource: "",
     statement: "",
     sampleIn: "",
     sampleOut: "",
     hiddenCases: [{ input: "", expected: "" }],
+    subtasks: [],
+    zipBusy: false,
+    zipNotice: "",
+    zipError: null,
     error: "",
     createdId: null,
   },
@@ -924,7 +931,7 @@ function formatApiErr(err) {
 }
 
 function toEditorLang(lang) {
-  if (lang === "cpp" || lang === "java" || lang === "rust" || lang === "go") return lang;
+  if (["cpp", "c11", "cpp20", "java", "rust", "go", "nodejs", "pypy3"].includes(lang)) return lang;
   return "python";
 }
 
@@ -962,6 +969,9 @@ function normalizeLiveProblemSummary(p) {
     acceptedCount: Number(p.accepted_count ?? 0),
     timeLimitMs: p.limits?.time_ms ?? 1000,
     memoryLimitMb: p.limits?.memory_mib ?? 256,
+    ioMode: p.io_mode || "stdio",
+    ioFilename: p.io_filename || null,
+    answerOnly: Boolean(p.answer_only),
     rawStatement: rawStatement || "暂无题面说明。",
     statement: rawStatement
       ? rawStatement.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean)
@@ -975,9 +985,11 @@ function normalizeLiveProblemSummary(p) {
       : [],
     starterPython: "# 在此编写 Python 3 代码\n",
     starterCpp: "#include <iostream>\nusing namespace std;\n\nint main() {\n    ios::sync_with_stdio(false);\n    cin.tie(nullptr);\n    return 0;\n}\n",
+    starterC11: "#include <stdio.h>\n\nint main(void) {\n    return 0;\n}\n",
     starterJava: "import java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n    }\n}\n",
     starterRust: "use std::io::{self, Read};\n\nfn main() {\n    let mut input = String::new();\n    io::stdin().read_to_string(&mut input).unwrap();\n}\n",
     starterGo: "package main\n\nimport (\n\t\"bufio\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tin := bufio.NewReader(os.Stdin)\n\t_ = in\n\t_ = fmt.Println\n}\n",
+    starterNodejs: "const fs = require('fs');\nconst input = fs.readFileSync(0, 'utf8').trim();\n",
   };
 }
 
@@ -1043,6 +1055,7 @@ function normalizeLiveContest(c) {
     format: fmt,
     teamSizeMax: Number(c.team_size_max) || 1,
     allowHacks: Boolean(c.allow_hacks),
+    autoUnfreeze: c.auto_unfreeze !== false,
     oiHidden: Boolean(c.oi_hidden),
     canReplay: Boolean(c.can_replay),
     myTeamId: c.my_team_id || null,
@@ -1192,15 +1205,18 @@ function getKnownTags() {
 
 function getStarterFor(problem, editorLang) {
   if (!problem) return "";
+  if (problem.answerOnly) return "";
   const apiLang = toApiLang(editorLang);
   const userDefault = (state.live.codeTemplates || []).find(
     (t) => t.language === apiLang && t.is_default
   );
   if (userDefault?.source) return userDefault.source;
-  if (editorLang === "cpp") return problem.starterCpp || "";
+  if (editorLang === "cpp" || editorLang === "cpp20") return problem.starterCpp || "";
+  if (editorLang === "c11") return problem.starterC11 || "";
   if (editorLang === "java") return problem.starterJava || "";
   if (editorLang === "rust") return problem.starterRust || "";
   if (editorLang === "go") return problem.starterGo || "";
+  if (editorLang === "nodejs") return problem.starterNodejs || "";
   return tr(problem.starterPython || "");
 }
 
@@ -4662,6 +4678,23 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const removeSubtaskBtn = e.target.closest("[data-remove-subtask]");
+  if (removeSubtaskBtn) {
+    const idx = Number(removeSubtaskBtn.dataset.removeSubtask);
+    const list = state.problemForm.subtasks || [];
+    state.problemForm.subtasks = list
+      .filter((_, i) => i !== idx)
+      .map((st, newIdx) => ({
+        ...st,
+        dependsOn: (st.dependsOn || [])
+          .filter((d) => d !== idx)
+          .map((d) => (d > idx ? d - 1 : d))
+          .filter((d) => d < newIdx),
+      }));
+    render();
+    return;
+  }
+
   const removeHcBtn = e.target.closest("[data-remove-hidden-case]");
   if (removeHcBtn) {
     const idx = Number(removeHcBtn.dataset.removeHiddenCase);
@@ -5475,12 +5508,24 @@ document.addEventListener("click", (e) => {
         state.problemForm.statement = p.statement || "";
         state.problemForm.timeLimitMs = p.limits?.time_ms || 1000;
         state.problemForm.memoryLimitMb = p.limits?.memory_mib || 256;
+        state.problemForm.ioMode = p.io_mode || "stdio";
+        state.problemForm.ioFilename = p.io_filename || "";
         state.problemForm.sampleIn = p.samples?.[0]?.input || "";
         state.problemForm.sampleOut = p.samples?.[0]?.expected || "";
         state.problemForm.hiddenCases = (detail?.hidden_cases || []).length > 0
           ? detail.hidden_cases.map((c) => ({ input: c.input || "", expected: c.expected || "" }))
           : [{ input: "", expected: "" }];
-        if (detail?.checker_source) {
+        state.problemForm.subtasks = Array.isArray(detail?.subtasks) && detail.subtasks.length > 0
+          ? detail.subtasks.map((s) => ({
+              caseCount: Number(s.case_count) || 1,
+              points: Math.round((Number(s.score_basis_points) || 0) / 100),
+              dependsOn: Array.isArray(s.depends_on) ? s.depends_on.map(Number) : [],
+            }))
+          : [];
+        if (p.answer_only) {
+          state.problemForm.judgeMode = "answer_only";
+          state.problemForm.judgeSource = detail?.checker_source || "";
+        } else if (detail?.checker_source) {
           state.problemForm.judgeMode = "checker";
           state.problemForm.judgeSource = detail.checker_source;
         } else if (detail?.interactor_source) {
@@ -6729,8 +6774,13 @@ document.addEventListener("click", (e) => {
       render();
       return;
     }
-    const cfg = f.judgeMode === "text" ? { mode: "text" } : { mode: f.judgeMode, source: f.judgeSource || "" };
-    if (f.judgeMode !== "text" && !cfg.source.trim()) {
+    const cfg =
+      f.judgeMode === "text"
+        ? { mode: "text" }
+        : f.judgeMode === "answer_only"
+        ? { mode: "answer_only", checker_source: (f.judgeSource || "").trim() || null }
+        : { mode: f.judgeMode, source: f.judgeSource || "" };
+    if ((f.judgeMode === "checker" || f.judgeMode === "interactive") && !cfg.source.trim()) {
       state.live.authorError = { message: "自定义 Checker 或交互模式需要填写 Python 源码。", requestId: null };
       render();
       return;
@@ -6788,6 +6838,49 @@ document.addEventListener("click", (e) => {
       .catch((err) => {
         imp.busy = false;
         imp.error = formatApiErr(err);
+        render();
+      });
+  } else if (act === "add-subtask") {
+    const f = state.problemForm;
+    const list = Array.isArray(f.subtasks) ? f.subtasks : [];
+    const totalCases = Math.max(1, (f.hiddenCases || []).length);
+    const usedCases = list.reduce((a, s) => a + (Number(s.caseCount) || 0), 0);
+    const usedPts = list.reduce((a, s) => a + (Number(s.points) || 0), 0);
+    list.push({
+      caseCount: Math.max(1, totalCases - usedCases),
+      points: Math.max(0, 100 - usedPts),
+      dependsOn: [],
+    });
+    f.subtasks = list;
+    render();
+  } else if (act === "auto-split-subtasks") {
+    const f = state.problemForm;
+    const totalCases = Math.max(1, (f.hiddenCases || []).filter((c) => c.input !== "" || c.expected !== "").length || (f.hiddenCases || []).length);
+    const groups = Math.min(totalCases, Math.max(2, Math.min(4, totalCases)));
+    const baseCases = Math.floor(totalCases / groups);
+    const remCases = totalCases % groups;
+    const basePts = Math.floor(100 / groups);
+    const remPts = 100 - basePts * groups;
+    f.subtasks = Array.from({ length: groups }, (_, i) => ({
+      caseCount: baseCases + (i < remCases ? 1 : 0),
+      points: basePts + (i === groups - 1 ? remPts : 0),
+      dependsOn: [],
+    }));
+    render();
+  } else if (act === "download-testdata-zip") {
+    const f = state.problemForm;
+    const pid = f.id.trim();
+    const rev = (f.revision || "v1").trim() || "v1";
+    if (!pid) {
+      f.zipError = { message: "请先保存草稿或指定题号后再导出 ZIP。", requestId: null };
+      render();
+      return;
+    }
+    f.zipError = null;
+    API.downloadTeacherProblemTestdataZip(pid, rev)
+      .then(() => showToast(`已导出 ${pid}-${rev}-testdata.zip`, "ok"))
+      .catch((err) => {
+        f.zipError = formatApiErr(err);
         render();
       });
   } else if (act === "save-problem-draft") {
@@ -7359,7 +7452,18 @@ document.addEventListener("input", (e) => {
   else if (id === "add-list-problem-id") state.addProbToListId = e.target.value;
   else if (id === "legacy-instance") state.legacyInstance = e.target.value;
   else if (id === "author-pub-at") state.authorPubAt = e.target.value;
-  else if (id === "ref-pid") state.authorRefPid = e.target.value;
+  else if (id === "cp-io-filename") { state.problemForm.ioFilename = e.target.value; }
+  else if (e.target.dataset.subtaskCases !== undefined) {
+    const idx = Number(e.target.dataset.subtaskCases);
+    if (state.problemForm.subtasks?.[idx]) {
+      state.problemForm.subtasks[idx].caseCount = Math.max(1, Number(e.target.value) || 1);
+    }
+  } else if (e.target.dataset.subtaskPts !== undefined) {
+    const idx = Number(e.target.dataset.subtaskPts);
+    if (state.problemForm.subtasks?.[idx]) {
+      state.problemForm.subtasks[idx].points = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+    }
+  } else if (id === "ref-pid") state.authorRefPid = e.target.value;
   else if (id === "ref-rev") state.authorRefRev = e.target.value;
   else if (e.target.dataset.refSrc !== undefined) {
     const idx = Number(e.target.dataset.refSrc);
@@ -7519,7 +7623,18 @@ document.addEventListener("change", (e) => {
       return;
     }
     const ext = (file.name.split(".").pop() || "").toLowerCase();
-    const extLang = { py: "python3", cpp: "cpp", cc: "cpp", cxx: "cpp", c: "cpp", java: "java", rs: "rust", go: "go" }[ext];
+    const extLang = {
+      py: "python3",
+      cpp: "cpp",
+      cc: "cpp",
+      cxx: "cpp",
+      c: state.live.languages.includes("c11") ? "c11" : "cpp",
+      java: "java",
+      rs: "rust",
+      go: "go",
+      js: "nodejs",
+      mjs: "nodejs",
+    }[ext];
     if (extLang && state.live.languages.includes(extLang)) {
       state.language = toEditorLang(extLang);
     }
@@ -7581,6 +7696,61 @@ document.addEventListener("change", (e) => {
   if (id === "cc-allow-hacks") { state.contestForm.allowHacks = e.target.checked; return; }
   if (id === "cc-vis") { state.contestForm.eligibilityKind = e.target.value; render(); return; }
   if (id === "cc-roster-class") { state.contestForm.rosterClassId = e.target.value; return; }
+  if (id === "cp-io-mode") { state.problemForm.ioMode = e.target.value; render(); return; }
+  if (id === "cp-testdata-zip-input") {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    const f = state.problemForm;
+    const pid = f.id.trim();
+    const rev = (f.revision || "v1").trim() || "v1";
+    if (!file || !pid) {
+      f.zipError = { message: "请先保存草稿或指定题号后再上传测试数据 ZIP。", requestId: null };
+      render();
+      return;
+    }
+    f.zipBusy = true;
+    f.zipError = null;
+    f.zipNotice = "";
+    render();
+    API.uploadTeacherProblemTestdataZip(pid, rev, file)
+      .then(async (res) => {
+        const det = await API.getTeacherProblemDraft(pid, rev).catch(() => null);
+        if (det?.hidden_cases?.length) {
+          f.hiddenCases = det.hidden_cases.map((c) => ({ input: c.input || "", expected: c.expected || "" }));
+        }
+        if (Array.isArray(res?.subtasks)) {
+          f.subtasks = res.subtasks.map((s) => ({
+            caseCount: Number(s.case_count) || 1,
+            points: Math.round((Number(s.score_basis_points) || 0) / 100),
+            dependsOn: Array.isArray(s.depends_on) ? s.depends_on.map(Number) : [],
+          }));
+        }
+        const warn = (res?.warnings || []).length ? `（提示：${res.warnings.join("；")}）` : "";
+        f.zipNotice = `已上传并写入 ${res?.case_count || 0} 组测试点${warn}。`;
+      })
+      .catch((err) => {
+        f.zipError = formatApiErr(err);
+      })
+      .finally(() => {
+        f.zipBusy = false;
+        render();
+      });
+    return;
+  }
+  if (e.target.dataset.subtaskDep !== undefined) {
+    const [idxStr, depStr] = e.target.dataset.subtaskDep.split(":");
+    const idx = Number(idxStr);
+    const dep = Number(depStr);
+    const st = state.problemForm.subtasks?.[idx];
+    if (st) {
+      const deps = new Set(st.dependsOn || []);
+      if (e.target.checked) deps.add(dep);
+      else deps.delete(dep);
+      st.dependsOn = Array.from(deps).sort((a, b) => a - b);
+    }
+    return;
+  }
+  if (id === "cc-auto-unfreeze") { state.contestForm.autoUnfreeze = e.target.checked; return; }
   if (id === "cc-spectator") { state.contestForm.spectatorScoreboard = e.target.checked; return; }
   if (id === "replay-speed") { state.replayState.speed = Number(e.target.value) || 4; return; }
   if (id === "hack-problem-filter") {
@@ -7803,6 +7973,7 @@ document.addEventListener("submit", async (e) => {
         format: f.format === "IOI" ? "IOI" : f.format === "OI" ? "OI" : "ACM",
         team_size_max: Math.max(1, Math.min(5, Number(f.teamSizeMax) || 1)),
         allow_hacks: Boolean(f.allowHacks),
+        auto_unfreeze: f.autoUnfreeze !== false,
         registration_opens_at: 0,
         registration_closes_at: endsAt,
         spectator_scoreboard: Boolean(f.spectatorScoreboard),
@@ -8396,6 +8567,14 @@ document.addEventListener("submit", async (e) => {
     const finalHidden = hiddenCases.length > 0
       ? hiddenCases
       : [{ input: String(f.sampleIn || ""), expected: String(f.sampleOut || "") }];
+    const rawSubtasks = Array.isArray(f.subtasks) ? f.subtasks : [];
+    const subtasksPayload = rawSubtasks.length > 0
+      ? rawSubtasks.map((s) => ({
+          case_count: Math.max(1, Number(s.caseCount) || 1),
+          score_basis_points: Math.max(1, Math.round((Number(s.points) || 0) * 100)),
+          ...(Array.isArray(s.dependsOn) && s.dependsOn.length > 0 ? { depends_on: s.dependsOn.map(Number) } : {}),
+        }))
+      : [{ case_count: finalHidden.length, score_basis_points: 10000 }];
     const draft = {
       title: f.title.trim(),
       statement: f.statement.trim() || "请按样例输入输出格式编写程序。",
@@ -8403,11 +8582,13 @@ document.addEventListener("submit", async (e) => {
       tags,
       samples: f.sampleIn || f.sampleOut ? [{ id: "s1", input: String(f.sampleIn || ""), expected: String(f.sampleOut || "") }] : [],
       hidden_cases: finalHidden,
+      io_mode: f.ioMode || "stdio",
+      io_filename: f.ioMode === "file" ? (f.ioFilename || "").trim() : null,
       limits: {
         time_ms: Math.min(10000, Math.max(50, Number(f.timeLimitMs) || 1000)),
         memory_mib: Math.min(512, Math.max(16, Number(f.memoryLimitMb) || 256)),
       },
-      subtasks: [{ case_count: finalHidden.length, score_basis_points: 10000 }],
+      subtasks: subtasksPayload,
     };
     try {
       f.error = "";
@@ -8419,7 +8600,12 @@ document.addEventListener("submit", async (e) => {
       }
       const rev = (f.revision || "v1").trim() || "v1";
       await API.saveTeacherProblemDraft(pid, rev, draft);
-      if (f.judgeMode !== "text" && f.judgeSource.trim()) {
+      if (f.judgeMode === "answer_only") {
+        await API.setTeacherProblemDraftJudge(pid, rev, {
+          mode: "answer_only",
+          checker_source: (f.judgeSource || "").trim() || null,
+        });
+      } else if (f.judgeMode !== "text" && f.judgeSource.trim()) {
         await API.setTeacherProblemDraftJudge(pid, rev, { mode: f.judgeMode, source: f.judgeSource });
       }
       if (targetVisibility !== "draft") {

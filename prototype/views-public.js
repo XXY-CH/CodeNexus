@@ -1551,6 +1551,16 @@ export function renderIdeLeftPaneInner(state, vm) {
             <span>时限 <span class="cell-code">${problem.timeLimitMs}&nbsp;ms</span></span>
             <span>内存 <span class="cell-code">${problem.memoryLimitMb}&nbsp;MB</span></span>
             ${
+              problem.ioMode === "file" && problem.ioFilename
+                ? `<span class="rule-badge verdict--partial" title="NOI/CSP 文件输入输出">文件 I/O: ${escapeHtml(problem.ioFilename)}.in / ${escapeHtml(problem.ioFilename)}.out</span>`
+                : ""
+            }
+            ${
+              problem.answerOnly
+                ? `<span class="rule-badge verdict--upsolve" title="无需编译执行，直接提交答案文本或 === CASE 1 === 多点答案">提交答案题</span>`
+                : ""
+            }
+            ${
               problem.submissionCount > 0
                 ? `<span>通过率 ${formatPassRateCell(problem.acceptedCount, problem.submissionCount)}</span>`
                 : ""

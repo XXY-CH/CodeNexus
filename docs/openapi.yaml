@@ -551,6 +551,49 @@ paths:
         '404': { $ref: '#/components/responses/GatewayNotFound' }
         '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
         '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/teacher/problems/{id}/testdata.zip:
+    parameters: [{ $ref: '#/components/parameters/ProblemId' }, { $ref: '#/components/parameters/AuthorRevision' }]
+    get:
+      operationId: downloadProblemTestdataZip
+      description: Downloads hidden test cases, subtasks, and config as a ZIP archive.
+      security: *requiredAuth
+      responses:
+        '200':
+          description: ZIP archive containing numbered .in/.out files, subtasks.json, and config.json.
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+    post:
+      operationId: uploadProblemTestdataZip
+      description: Replaces an editable draft's hidden cases and optional subtasks from a ZIP archive.
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      requestBody:
+        required: true
+        content:
+          application/zip:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Parsed testdata summary.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [case_count, subtasks, paired_files, warnings]
+                properties:
+                  case_count: { type: integer }
+                  subtasks: { type: array, items: { $ref: '#/components/schemas/Subtask' } }
+                  paired_files: { type: array, items: { type: string } }
+                  warnings: { type: array, items: { type: string } }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '401': { $ref: '#/components/responses/GatewayUnauthorized' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+        '409': { $ref: '#/components/responses/GatewayConflict' }
   /v2/teacher/problems/{id}/draft:
     parameters: [{ $ref: '#/components/parameters/ProblemId' }]
     get:
@@ -2325,6 +2368,12 @@ paths:
                   properties:
                     mode: { type: string, enum: [checker, interactive] }
                     source: { type: string, minLength: 1, description: Python source up to 65536 UTF-8 bytes. }
+                - type: object
+                  additionalProperties: false
+                  required: [mode]
+                  properties:
+                    mode: { const: answer_only }
+                    checker_source: { type: [string, 'null'] }
       responses:
         '204': { description: Draft judge configuration replaced. }
         '400': { description: Invalid path or configuration. }
@@ -4908,6 +4957,7 @@ components:
         spectator_scoreboard: { type: boolean, default: false }
         team_size_max: { type: integer, minimum: 1, maximum: 5, default: 1 }
         allow_hacks: { type: boolean, default: false }
+        auto_unfreeze: { type: boolean, default: true }
         problems: &contestProblemArray
           type: array
           items: { $ref: '#/components/schemas/ContestProblemVersion' }
@@ -5157,6 +5207,7 @@ components:
       properties:
         case_count: { type: integer, minimum: 1, maximum: 256 }
         score_basis_points: { type: integer, minimum: 1, maximum: 10000 }
+        depends_on: { type: array, items: { type: integer, minimum: 0 } }
     AuthoredProblemDetail:
       type: object
       required: [problem, hidden_cases, subtasks, checker_source, interactor_source]
@@ -5177,6 +5228,8 @@ components:
         tags: { type: array, items: { type: string } }
         samples: { type: array, items: { $ref: '#/components/schemas/Sample' } }
         hidden_cases: *hiddenCases
+        io_mode: { type: string, enum: [stdio, file], default: stdio }
+        io_filename: { type: [string, 'null'] }
         limits:
           default: { time_ms: 2000, memory_mib: 128 }
           oneOf:

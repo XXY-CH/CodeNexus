@@ -11,9 +11,13 @@ pub const MAX_PREVIEW_BYTES: usize = 4096;
 pub enum Language {
     Python3,
     Cpp,
+    C11,
+    Cpp20,
     Java,
     Rust,
     Go,
+    NodeJs,
+    PyPy3,
 }
 
 impl Language {
@@ -21,9 +25,13 @@ impl Language {
         match self {
             Self::Python3 => "python3",
             Self::Cpp => "cpp",
+            Self::C11 => "c11",
+            Self::Cpp20 => "cpp20",
             Self::Java => "java",
             Self::Rust => "rust",
             Self::Go => "go",
+            Self::NodeJs => "nodejs",
+            Self::PyPy3 => "pypy3",
         }
     }
 
@@ -31,11 +39,19 @@ impl Language {
         match id {
             "python3" => Some(Self::Python3),
             "cpp" => Some(Self::Cpp),
+            "c11" => Some(Self::C11),
+            "cpp20" => Some(Self::Cpp20),
             "java" => Some(Self::Java),
             "rust" => Some(Self::Rust),
             "go" => Some(Self::Go),
+            "nodejs" => Some(Self::NodeJs),
+            "pypy3" => Some(Self::PyPy3),
             _ => None,
         }
+    }
+
+    pub const fn is_interpreted(self) -> bool {
+        matches!(self, Self::Python3 | Self::NodeJs | Self::PyPy3)
     }
 }
 

@@ -1318,6 +1318,13 @@ export function renderCreateContestView(state, ctx) {
                   <span>允许未报名账号查看榜单</span>
                 </label>
               </div>
+              <div class="form-field">
+                <label>赛后自动解封 / 公布成绩</label>
+                <label class="check-row">
+                  <input id="cc-auto-unfreeze" type="checkbox" ${f.autoUnfreeze !== false ? "checked" : ""}>
+                  <span>比赛结束后由后台调度器自动解封榜单或公布 OI 成绩</span>
+                </label>
+              </div>
             </div>
           </div>
         </section>
@@ -2274,6 +2281,25 @@ function renderProblemDraftTab(state, f, teacherProbs) {
                 <label for="cp-mem">内存限制 (MB)</label>
                 <input id="cp-mem" class="field-input" type="number" min="16" max="512" value="${f.memoryLimitMb}">
               </div>
+
+              <div class="form-field">
+                <label for="cp-io-mode">输入输出方式</label>
+                <select id="cp-io-mode" class="field-select">
+                  <option value="stdio" ${(f.ioMode || "stdio") === "stdio" ? "selected" : ""}>标准输入输出 (stdin / stdout)</option>
+                  <option value="file" ${f.ioMode === "file" ? "selected" : ""}>NOI/CSP 文件 I/O (.in / .out)</option>
+                </select>
+              </div>
+
+              ${
+                f.ioMode === "file"
+                  ? `
+                <div class="form-field">
+                  <label for="cp-io-filename">文件名前缀（预览：<code class="cell-code">${escapeHtml((f.ioFilename || "problem").trim() || "problem")}.in / .out</code>）</label>
+                  <input id="cp-io-filename" class="field-input" type="text" value="${escapeHtml(f.ioFilename || "")}" placeholder="如 sort（仅字母/数字/_/-）">
+                </div>
+              `
+                  : ""
+              }
             </div>
           </div>
         </section>
@@ -2291,14 +2317,21 @@ function renderProblemDraftTab(state, f, teacherProbs) {
                   <option value="text" ${f.judgeMode === "text" ? "selected" : ""}>标准文本比对</option>
                   <option value="checker" ${f.judgeMode === "checker" ? "selected" : ""}>自定义 Checker (Python)</option>
                   <option value="interactive" ${f.judgeMode === "interactive" ? "selected" : ""}>交互题 Interactor (Python)</option>
+                  <option value="answer_only" ${f.judgeMode === "answer_only" ? "selected" : ""}>提交答案题 (Answer-Only)</option>
                 </select>
               </div>
               ${
                 f.judgeMode !== "text"
                   ? `
                 <div class="form-field form-field--full">
-                  <label for="cp-judge-source">${f.judgeMode === "checker" ? "Checker Python 源码" : "Interactor Python 源码"}</label>
-                  <textarea id="cp-judge-source" class="field-textarea field-textarea--mono">${escapeHtml(f.judgeSource || "")}</textarea>
+                  <label for="cp-judge-source">${
+                    f.judgeMode === "checker"
+                      ? "Checker Python 源码"
+                      : f.judgeMode === "interactive"
+                      ? "Interactor Python 源码"
+                      : "自定义 Checker Python 源码（选填，留空则按标准文本比对提交答案）"
+                  }</label>
+                  <textarea id="cp-judge-source" class="field-textarea field-textarea--mono" placeholder="${f.judgeMode === "answer_only" ? "留空则直接比对提交答案与期望输出；多测试点支持 JSON 或 === CASE 1 === 分隔" : ""}">${escapeHtml(f.judgeSource || "")}</textarea>
                 </div>
               `
                   : ""
@@ -2330,9 +2363,24 @@ function renderProblemDraftTab(state, f, teacherProbs) {
         <section class="form-section">
           <div class="tray__head">
             <h2 class="tray__title">隐藏测试点</h2>
-            <button class="btn btn--sm" type="button" data-action="add-hidden-case">+ 添加用例</button>
+            <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+              ${
+                f.id && f.id.trim()
+                  ? `
+                <button class="btn btn--quiet btn--sm" type="button" data-action="download-testdata-zip">导出测试数据 ZIP</button>
+                <label class="btn btn--sm" style="cursor: pointer;">
+                  ${f.zipBusy ? "上传中…" : "上传测试数据 ZIP"}
+                  <input id="cp-testdata-zip-input" type="file" accept=".zip,application/zip" hidden ${f.zipBusy ? "disabled" : ""}>
+                </label>
+              `
+                  : ""
+              }
+              <button class="btn btn--sm" type="button" data-action="add-hidden-case">+ 添加用例</button>
+            </div>
           </div>
           <div class="form-section__card">
+            ${f.zipError ? renderApiBanner(f.zipError, "error") : ""}
+            ${f.zipNotice ? renderApiBanner(f.zipNotice, "ok") : ""}
             <div class="dropzone dropzone--compact" id="case-dropzone" role="region" aria-label="隐藏测试点拖放区">
               <div class="dropzone__inner">
                 <div>
@@ -2372,6 +2420,74 @@ function renderProblemDraftTab(state, f, teacherProbs) {
             </div>
           </div>
         </section>
+
+        ${(() => {
+          const subs = Array.isArray(f.subtasks) ? f.subtasks : [];
+          const hiddenCount = Math.max(1, (f.hiddenCases || []).filter((c) => c.input !== "" || c.expected !== "").length || (f.hiddenCases || []).length);
+          const covCases = subs.reduce((a, s) => a + (Number(s.caseCount) || 0), 0);
+          const sumPts = subs.reduce((a, s) => a + (Number(s.points) || 0), 0);
+          const valid = subs.length === 0 || (covCases === hiddenCount && sumPts === 100);
+          return `
+            <section class="form-section" aria-label="子任务权重与依赖">
+              <div class="tray__head">
+                <div>
+                  <h2 class="tray__title">子任务权重与依赖 (Subtasks)</h2>
+                  <p class="page-head__sub">可选配置捆绑子任务（总分 100 分，按隐藏测试点顺序切分，支持前置子任务依赖）。</p>
+                </div>
+                <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+                  <button class="btn btn--quiet btn--sm" type="button" data-action="auto-split-subtasks">均分测试点</button>
+                  <button class="btn btn--sm" type="button" data-action="add-subtask">+ 添加子任务</button>
+                </div>
+              </div>
+              <div class="form-section__card">
+                ${
+                  subs.length === 0
+                    ? `<p class="page-head__sub" style="margin: 0;">未拆分子任务（默认所有隐藏测试点打包为单一 100 分组）。</p>`
+                    : `
+                  <div class="wf-inline-row" style="justify-content: space-between; margin-bottom: 8px;">
+                    <span class="rule-badge ${valid ? "verdict--ac" : "verdict--wa"}">覆盖测试点 ${covCases} / ${hiddenCount} · 总分 ${sumPts} / 100</span>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>子任务</th>
+                          <th>测试点数</th>
+                          <th>分值 (0–100)</th>
+                          <th>依赖前置子任务</th>
+                          <th class="num">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${subs
+                          .map((st, idx) => {
+                            const deps = Array.isArray(st.dependsOn) ? st.dependsOn : [];
+                            return `
+                            <tr>
+                              <td class="cell-code">#${idx + 1}</td>
+                              <td><input class="field-input" style="max-width: 88px;" type="number" min="1" max="256" value="${Number(st.caseCount) || 1}" data-subtask-cases="${idx}" aria-label="子任务 ${idx + 1} 测试点数"></td>
+                              <td><input class="field-input" style="max-width: 88px;" type="number" min="1" max="100" value="${Number(st.points) || 0}" data-subtask-pts="${idx}" aria-label="子任务 ${idx + 1} 分值"></td>
+                              <td>
+                                ${
+                                  idx === 0
+                                    ? `<span class="page-head__sub">无</span>`
+                                    : `<div style="display: inline-flex; gap: 8px; flex-wrap: wrap;">${Array.from({ length: idx }, (_, d) => `<label class="check-row" style="gap: 4px;"><input type="checkbox" data-subtask-dep="${idx}:${d}" ${deps.includes(d) ? "checked" : ""}><span>#${d + 1}</span></label>`).join("")}</div>`
+                                }
+                              </td>
+                              <td class="num"><button class="btn btn--quiet btn--sm" type="button" data-remove-subtask="${idx}">移除</button></td>
+                            </tr>
+                          `;
+                          })
+                          .join("")}
+                      </tbody>
+                    </table>
+                  </div>
+                `
+                }
+              </div>
+            </section>
+          `;
+        })()}
 
         ${f.error ? renderApiBanner(f.error, "error") : ""}
         ${f.createdId ? renderApiBanner(`已保存 ${f.createdId} (${f.revision || "v1"})。`, "ok") : ""}

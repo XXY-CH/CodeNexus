@@ -414,13 +414,8 @@ impl AssignmentAction {
                 found(store.scoped_problem(actor, &context, &detail.problem_id)?)
             }
             Self::Submit(key, input) => {
-                let language = match input.language.as_str() {
-                    "python3" => Language::Python3,
-                    "cpp" => Language::Cpp,
-                    "java" => Language::Java,
-                    "rust" => Language::Rust,
-                    "go" => Language::Go,
-                    _ => return Ok(language_disabled()),
+                let Some(language) = Language::from_id(input.language.as_str()) else {
+                    return Ok(language_disabled());
                 };
                 match store.submit_assignment(actor, &class, &id, &key, language, &input.source)? {
                     AssignmentReceipt::Queued(id) => {

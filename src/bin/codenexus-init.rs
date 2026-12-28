@@ -11,7 +11,7 @@ use codenexus_core::{
 
 fn usage() -> &'static str {
     "usage: codenexus-init \
-     [--enable-cpp|--disable-cpp|--enable-java|--disable-java|--enable-rust|--disable-rust|--enable-go|--disable-go] \
+     [--enable-cpp|--disable-cpp|--enable-c11|--disable-c11|--enable-cpp20|--disable-cpp20|--enable-java|--disable-java|--enable-rust|--disable-rust|--enable-go|--disable-go|--enable-nodejs|--disable-nodejs|--enable-pypy3|--disable-pypy3] \
      [--create-account <id>:<student|teacher>:<password>] \
      [--grant-site-operator <teacher_id>] [--revoke-site-operator <teacher_id>] \
      [--set-school-admins <school_id>:<t1,t2,...>] \
@@ -39,12 +39,20 @@ fn main() -> Result<()> {
         match arg.as_str() {
             "--enable-cpp" => toggles.push((Language::Cpp, true)),
             "--disable-cpp" => toggles.push((Language::Cpp, false)),
+            "--enable-c11" => toggles.push((Language::C11, true)),
+            "--disable-c11" => toggles.push((Language::C11, false)),
+            "--enable-cpp20" => toggles.push((Language::Cpp20, true)),
+            "--disable-cpp20" => toggles.push((Language::Cpp20, false)),
             "--enable-java" => toggles.push((Language::Java, true)),
             "--disable-java" => toggles.push((Language::Java, false)),
             "--enable-rust" => toggles.push((Language::Rust, true)),
             "--disable-rust" => toggles.push((Language::Rust, false)),
             "--enable-go" => toggles.push((Language::Go, true)),
             "--disable-go" => toggles.push((Language::Go, false)),
+            "--enable-nodejs" => toggles.push((Language::NodeJs, true)),
+            "--disable-nodejs" => toggles.push((Language::NodeJs, false)),
+            "--enable-pypy3" => toggles.push((Language::PyPy3, true)),
+            "--disable-pypy3" => toggles.push((Language::PyPy3, false)),
             "--allow-registration" => allow_reg = Some(true),
             "--disable-registration" => allow_reg = Some(false),
             "--allow-guest-access" => guest_access = Some(true),

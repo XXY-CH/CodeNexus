@@ -47,6 +47,8 @@ pub struct PreparedSample {
     pub limits: ExecutionLimits,
     checker: Option<String>,
     interactor: Option<String>,
+    io_filename: Option<String>,
+    answer_only: bool,
     custom_no_expected: bool,
 }
 
@@ -98,6 +100,8 @@ impl Store {
             limits: detail.limits,
             checker,
             interactor,
+            io_filename: detail.io_filename,
+            answer_only: detail.answer_only,
             custom_no_expected: false,
         }))
     }
@@ -152,6 +156,8 @@ impl Store {
             limits: detail.limits,
             checker: if custom_no_expected { None } else { checker },
             interactor,
+            io_filename: detail.io_filename,
+            answer_only: detail.answer_only,
             custom_no_expected,
         }))
     }
@@ -187,7 +193,15 @@ impl PreparedSample {
         python_image: Option<&str>,
     ) -> Result<CompletedSample> {
         use crate::runtime::runner::{execute_judged_sample, SampleJudge};
-        let judge = if self.custom_no_expected && self.interactor.is_none() {
+        let judge = if self.answer_only {
+            SampleJudge::AnswerOnly {
+                checker: match (self.checker.as_deref(), python_image) {
+                    (Some(source), Some(img)) => Some((img, source)),
+                    (Some(_), None) => return Err("public sample judge is unavailable".into()),
+                    (None, _) => None,
+                },
+            }
+        } else if self.custom_no_expected && self.interactor.is_none() {
             SampleJudge::Custom
         } else {
             match (
@@ -208,7 +222,13 @@ impl PreparedSample {
             }
         };
         Ok(CompletedSample {
-            feedback: execute_judged_sample(image, &self.job, self.limits, judge)?,
+            feedback: execute_judged_sample(
+                image,
+                &self.job,
+                self.limits,
+                judge,
+                self.io_filename.as_deref(),
+            )?,
             owner: self.job.author_id().to_owned(),
         })
     }

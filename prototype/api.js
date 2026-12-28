@@ -2117,6 +2117,44 @@ export function setTeacherProblemDraftJudge(problemId, revision, judgeConfig, op
   );
 }
 
+export async function downloadTeacherProblemTestdataZip(problemId, revision) {
+  const url = withQuery(`/v2/teacher/problems/${seg(problemId)}/testdata.zip`, { revision });
+  const res = await fetch(url, { credentials: "same-origin" });
+  if (!res.ok) {
+    throw new ApiError(res.status, `HTTP ${res.status}`, { userMessage: "导出测试数据 ZIP 失败。" });
+  }
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = `${problemId}-${revision}-testdata.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+}
+
+export async function uploadTeacherProblemTestdataZip(problemId, revision, file) {
+  const url = withQuery(`/v2/teacher/problems/${seg(problemId)}/testdata.zip`, { revision });
+  const buf = await file.arrayBuffer();
+  const res = await fetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/zip" },
+    body: buf,
+  });
+  const text = await res.text();
+  let parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) {
+    throw new ApiError(res.status, parsed?.message || `HTTP ${res.status}`, {
+      code: parsed?.error || null,
+      userMessage: parsed?.message || `上传测试数据 ZIP 失败（HTTP ${res.status}）`,
+    });
+  }
+  return parsed;
+}
+
 export function getTeacherProblemRevision(problemId, revision, opts = {}) {
   return api(`/v2/teacher/problems/${seg(problemId)}/revisions/${seg(revision)}`, {
     signal: opts.signal,

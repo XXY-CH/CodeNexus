@@ -265,6 +265,7 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
             || path == "/v2/teacher/problems/allocate-id"
             || path.ends_with("/draft")
             || path.ends_with("/draft/judge")
+            || path.ends_with("/testdata.zip")
             || path.ends_with("/reference-solutions")
             || path.ends_with("/variants")
         {

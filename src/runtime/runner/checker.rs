@@ -1,8 +1,8 @@
 use super::{
-    docker_container, elapsed_ms, run_container, run_cpp, run_elf, run_java, run_python,
-    validate_docker_image, CaseMetrics, CommandResult, CppProgram, ExecutionLimits, GoProgram,
-    JavaProgram, Result, RunResult, RustProgram, TestCase, BATCH_STDOUT_LIMIT, DOCKER_TIMEOUT,
-    OUTPUT_LIMIT, RUN_FSIZE_LIMIT,
+    docker_container, elapsed_ms, output_matches, run_container, run_cpp, run_elf, run_java,
+    run_nodejs, run_pypy, run_python, validate_docker_image, CaseMetrics, CommandResult,
+    CppProgram, ExecutionLimits, GoProgram, JavaProgram, Result, RunResult, RustProgram, TestCase,
+    BATCH_STDOUT_LIMIT, DOCKER_TIMEOUT, OUTPUT_LIMIT, RUN_FSIZE_LIMIT,
 };
 use crate::runtime::store::JudgeFault;
 use crate::runtime::RuntimeError;
@@ -15,6 +15,8 @@ pub enum LearnerProgram<'a> {
     Java(&'a JavaProgram),
     Rust(&'a RustProgram),
     Go(&'a GoProgram),
+    NodeJs(&'a str),
+    PyPy3(&'a str),
 }
 
 pub struct CapturedRun {
@@ -30,19 +32,37 @@ pub fn run_program_capture(
     input: &str,
     limits: ExecutionLimits,
 ) -> std::result::Result<CapturedRun, (JudgeFault, RuntimeError)> {
+    run_program_capture_io(image, program, input, limits, None)
+}
+
+pub fn run_program_capture_io(
+    image: &str,
+    program: LearnerProgram<'_>,
+    input: &str,
+    limits: ExecutionLimits,
+    io_filename: Option<&str>,
+) -> std::result::Result<CapturedRun, (JudgeFault, RuntimeError)> {
     let output = match program {
         LearnerProgram::Python(source) => {
-            run_python(image, source, input, limits, BATCH_STDOUT_LIMIT)
+            run_python(image, source, input, limits, BATCH_STDOUT_LIMIT, io_filename)
         }
-        LearnerProgram::Cpp(program) => run_cpp(image, program, input, limits, BATCH_STDOUT_LIMIT),
+        LearnerProgram::Cpp(program) => {
+            run_cpp(image, program, input, limits, BATCH_STDOUT_LIMIT, io_filename)
+        }
         LearnerProgram::Java(program) => {
-            run_java(image, &program.0, input, limits, BATCH_STDOUT_LIMIT)
+            run_java(image, &program.0, input, limits, BATCH_STDOUT_LIMIT, io_filename)
         }
         LearnerProgram::Rust(program) => {
-            run_elf(image, &program.0, input, limits, BATCH_STDOUT_LIMIT)
+            run_elf(image, &program.0, input, limits, BATCH_STDOUT_LIMIT, io_filename)
         }
         LearnerProgram::Go(program) => {
-            run_elf(image, &program.0, input, limits, BATCH_STDOUT_LIMIT)
+            run_elf(image, &program.0, input, limits, BATCH_STDOUT_LIMIT, io_filename)
+        }
+        LearnerProgram::NodeJs(source) => {
+            run_nodejs(image, source, input, limits, BATCH_STDOUT_LIMIT, io_filename)
+        }
+        LearnerProgram::PyPy3(source) => {
+            run_pypy(image, source, input, limits, BATCH_STDOUT_LIMIT, io_filename)
         }
     }
     .map_err(|error| (JudgeFault::ExecutionInfrastructure, error))?;
@@ -50,6 +70,93 @@ pub fn run_program_capture(
         failure: output.failure,
         stdout: output.stdout,
     })
+}
+
+/// Extract a single test case's submitted answer for `answer_only` problems.
+/// - Single-case problems use the entire submission verbatim.
+/// - Multi-case problems accept JSON arrays/objects (`["ans1", ...]` or `{"1": "ans1"}`)
+///   or NOI-style delimited blocks (`=== CASE 1 ===\n...\n=== CASE 2 ===`).
+pub fn extract_answer_for_case(source: &str, case_index: usize, case_count: usize) -> Option<String> {
+    if case_count <= 1 {
+        return Some(source.to_owned());
+    }
+    let trimmed = source.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(arr) = val.as_array() {
+            return arr.get(case_index).map(|v| match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            });
+        }
+        if let Some(obj) = val.as_object() {
+            let num_key = (case_index + 1).to_string();
+            let named_key = format!("case{}", case_index + 1);
+            if let Some(v) = obj.get(&num_key).or_else(|| obj.get(&named_key)) {
+                return Some(match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                });
+            }
+            return None;
+        }
+    }
+    let target = case_index + 1;
+    let mut current: Option<usize> = None;
+    let mut lines: Vec<&str> = Vec::new();
+    let mut found = false;
+    for line in source.lines() {
+        let t = line.trim();
+        let stripped = t
+            .trim_matches(|c| c == '=' || c == '-')
+            .trim();
+        let lower = stripped.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("case")
+            .or_else(|| lower.strip_prefix("test"))
+            .or_else(|| lower.strip_prefix('#'))
+        {
+            if let Ok(num) = rest.trim().trim_start_matches('#').parse::<usize>() {
+                if (t.starts_with("===") && t.ends_with("==="))
+                    || (t.starts_with("---") && t.ends_with("---"))
+                {
+                    current = Some(num);
+                    if num == target {
+                        found = true;
+                        lines.clear();
+                    }
+                    continue;
+                }
+            }
+        }
+        if current == Some(target) {
+            lines.push(line);
+        }
+    }
+    if found {
+        Some(lines.join("\n"))
+    } else {
+        None
+    }
+}
+
+/// Evaluate an `answer_only` submission case directly without running a learner container.
+pub fn judge_answer_only_case(
+    submitted_answer: Option<&str>,
+    case: &TestCase,
+    checker: Option<(&str, &str)>,
+) -> std::result::Result<RunResult, (JudgeFault, RuntimeError)> {
+    let Some(answer) = submitted_answer else {
+        return Ok(RunResult::WrongAnswer);
+    };
+    match checker {
+        None => Ok(if output_matches(answer.as_bytes(), &case.expected) {
+            RunResult::Accepted
+        } else {
+            RunResult::WrongAnswer
+        }),
+        Some((image, source)) => check_output(image, source, case, answer.as_bytes())
+            .map_err(|error| (JudgeFault::CheckerInfrastructure, error)),
+    }
 }
 
 /// The case answer and checker source enter only the second, fresh container.
@@ -60,12 +167,13 @@ pub fn judge_case(
     limits: ExecutionLimits,
     checker: Option<(&str, &str)>,
 ) -> std::result::Result<RunResult, (JudgeFault, RuntimeError)> {
-    judge_case_measured(
+    judge_case_measured_io(
         image,
         program,
         case,
         limits,
         checker,
+        None,
         &mut CaseMetrics::default(),
     )
 }
@@ -78,6 +186,18 @@ pub fn judge_case_measured(
     checker: Option<(&str, &str)>,
     metrics: &mut CaseMetrics,
 ) -> std::result::Result<RunResult, (JudgeFault, RuntimeError)> {
+    judge_case_measured_io(image, program, case, limits, checker, None, metrics)
+}
+
+pub fn judge_case_measured_io(
+    image: &str,
+    program: LearnerProgram<'_>,
+    case: &TestCase,
+    limits: ExecutionLimits,
+    checker: Option<(&str, &str)>,
+    io_filename: Option<&str>,
+    metrics: &mut CaseMetrics,
+) -> std::result::Result<RunResult, (JudgeFault, RuntimeError)> {
     let stdout_limit = if checker.is_some() {
         OUTPUT_LIMIT
     } else {
@@ -86,17 +206,25 @@ pub fn judge_case_measured(
     let started = Instant::now();
     let output = match program {
         LearnerProgram::Python(source) => {
-            run_python(image, source, &case.input, limits, stdout_limit)
+            run_python(image, source, &case.input, limits, stdout_limit, io_filename)
         }
-        LearnerProgram::Cpp(program) => run_cpp(image, program, &case.input, limits, stdout_limit),
+        LearnerProgram::Cpp(program) => {
+            run_cpp(image, program, &case.input, limits, stdout_limit, io_filename)
+        }
         LearnerProgram::Java(program) => {
-            run_java(image, &program.0, &case.input, limits, stdout_limit)
+            run_java(image, &program.0, &case.input, limits, stdout_limit, io_filename)
         }
         LearnerProgram::Rust(program) => {
-            run_elf(image, &program.0, &case.input, limits, stdout_limit)
+            run_elf(image, &program.0, &case.input, limits, stdout_limit, io_filename)
         }
         LearnerProgram::Go(program) => {
-            run_elf(image, &program.0, &case.input, limits, stdout_limit)
+            run_elf(image, &program.0, &case.input, limits, stdout_limit, io_filename)
+        }
+        LearnerProgram::NodeJs(source) => {
+            run_nodejs(image, source, &case.input, limits, stdout_limit, io_filename)
+        }
+        LearnerProgram::PyPy3(source) => {
+            run_pypy(image, source, &case.input, limits, stdout_limit, io_filename)
         }
     }
     .map_err(|error| (JudgeFault::ExecutionInfrastructure, error))?;

@@ -19,10 +19,13 @@ struct Guest {
     overflow: Arc<AtomicBool>,
     stderr: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
     stderr_bytes: Vec<u8>,
+    _slot: DockerSlotGuard<'static>,
 }
 
 impl Guest {
     fn launch(mut command: Command, name: String) -> io::Result<Self> {
+        let slot = acquire_docker_slot();
+        CONTAINERS_SPAWNED.fetch_add(1, Ordering::Relaxed);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -40,6 +43,7 @@ impl Guest {
             overflow,
             stderr: Some(stderr),
             stderr_bytes: Vec::new(),
+            _slot: slot,
         })
     }
 
@@ -70,9 +74,7 @@ impl Drop for Guest {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        let mut remove = Command::new("docker");
-        remove.args(["rm", "--force", &self.name]);
-        let _ = run_command(&mut remove, None, OUTPUT_LIMIT, DOCKER_TIMEOUT);
+        let _ = force_remove_container(&self.name);
     }
 }
 
@@ -169,11 +171,13 @@ pub fn judge_interactive_case_measured(
         ..limits
     };
     let (cmd, name, learner_input) = match program {
-        LearnerProgram::Python(source) => python_command(image, source, hard_limits, true, 0),
-        LearnerProgram::Cpp(binary) => cpp_command(image, binary, hard_limits, true, 0),
-        LearnerProgram::Java(jar) => java_command(image, &jar.0, hard_limits, true, 0),
-        LearnerProgram::Rust(binary) => elf_command(image, &binary.0, hard_limits, true, 0),
-        LearnerProgram::Go(binary) => elf_command(image, &binary.0, hard_limits, true, 0),
+        LearnerProgram::Python(source) => python_command(image, source, hard_limits, true, 0, None),
+        LearnerProgram::Cpp(binary) => cpp_command(image, binary, hard_limits, true, 0, None),
+        LearnerProgram::Java(jar) => java_command(image, &jar.0, hard_limits, true, 0, None),
+        LearnerProgram::Rust(binary) => elf_command(image, &binary.0, hard_limits, true, 0, None),
+        LearnerProgram::Go(binary) => elf_command(image, &binary.0, hard_limits, true, 0, None),
+        LearnerProgram::NodeJs(source) => nodejs_command(image, source, hard_limits, true, 0, None),
+        LearnerProgram::PyPy3(source) => pypy_command(image, source, hard_limits, true, 0, None),
     }
     .map_err(|e| (EXECUTION, e))?;
     validate_docker_image(interactor_image).map_err(|e| (INTERACTOR, e))?;

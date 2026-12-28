@@ -193,13 +193,14 @@ impl Store {
             &configuration,
             &team_size_max,
             &options.allow_hacks,
+            &options.auto_unfreeze,
         ];
         let inserted = transaction.execute(
             "INSERT INTO public.codenexus_v2_contests
                  (contest_id, organizer_id, starts_at, ends_at, freeze_at, title,
                   registration_opens_at, registration_closes_at, spectator_scoreboard, format,
-                  eligibility_policy, team_size_max, allow_hacks)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (contest_id) DO NOTHING",
+                  eligibility_policy, team_size_max, allow_hacks, auto_unfreeze)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (contest_id) DO NOTHING",
             params,
         )?;
         if inserted == 1 {
@@ -237,7 +238,7 @@ impl Store {
                             AND registration_opens_at = $7 AND registration_closes_at IS NOT DISTINCT FROM $8
                             AND spectator_scoreboard = $9 AND format = $10
                             AND eligibility_policy IS NOT DISTINCT FROM $11
-                            AND team_size_max = $12 AND allow_hacks = $13
+                            AND team_size_max = $12 AND allow_hacks = $13 AND auto_unfreeze = $14
                      FROM public.codenexus_v2_contests WHERE contest_id = $1",
                     params,
                 )?
@@ -394,5 +395,22 @@ impl Store {
             .into());
         }
         Ok(())
+    }
+
+    /// Background lifecycle scheduler: idempotently unfreeze/settle ended contests
+    /// with `auto_unfreeze = true` (frozen ACM/IOI scoreboards or OI final reveal).
+    pub fn auto_settle_ended_contests(&mut self) -> Result<Vec<String>> {
+        let rows = self.client.query(
+            "UPDATE public.codenexus_v2_contests
+             SET unfrozen = true,
+                 standings_revision = standings_revision + 1
+             WHERE auto_unfreeze = true
+               AND unfrozen = false
+               AND EXTRACT(EPOCH FROM statement_timestamp()) >= ends_at
+               AND (freeze_at IS NOT NULL OR format = 'OI')
+             RETURNING contest_id",
+            &[],
+        )?;
+        Ok(rows.into_iter().map(|r| r.get(0)).collect())
     }
 }

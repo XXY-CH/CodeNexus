@@ -224,6 +224,7 @@ def check_openapi() -> None:
         "/v2/ops/accounts",
         "/v2/ops/accounts/batch-import",
         "/v2/schools/{school_id}/accounts/batch-import",
+        "/v2/teacher/problems/{id}/testdata.zip",
         "/v2/contests/{contest_id}/clarifications",
         "/v2/contests/{contest_id}/clarifications/{clarification_id}/reply",
         "/v2/ops/status",
