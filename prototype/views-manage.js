@@ -2592,8 +2592,79 @@ export function renderSchoolRosterPanelHtml(state) {
     : isPromote
     ? `升年级指派将基于「${srcYear} 学年 高二(11)」生成「${srcYear + 1} 学年 高三(12)」，沿用原班号并指派新学年任课教师。`
     : `初始化高一(10)名册，班号请使用数字（如 1、2）。`;
+  const sb = state.schoolBatch || { text: "", busy: false, error: null, report: null };
 
   return `
+    <section class="form-section" aria-label="批量导入学生账号" style="margin-bottom: var(--space-lg);">
+      <div class="tray__head">
+        <h2 class="tray__title">批量导入学生账号（自动生成初始密码）</h2>
+        <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+          <label class="btn btn--quiet btn--sm" style="cursor: pointer;">
+            导入 CSV/TXT 文件
+            <input id="school-batch-file" type="file" accept=".csv,.txt,text/csv,text/plain" hidden>
+          </label>
+          ${
+            sb.report?.created?.length
+              ? `
+            <button class="btn btn--sm" type="button" data-action="copy-school-batch-tsv">复制账密清单</button>
+            <button class="btn btn--sm btn--primary" type="button" data-action="download-school-batch-csv">导出初始密码 CSV (${sb.report.created.length})</button>
+          `
+              : ""
+          }
+        </div>
+      </div>
+      <div class="form-section__card">
+        ${renderApiBanner(sb.error)}
+        <form id="form-school-batch-import" class="wf-inline-form" novalidate>
+          <div class="form-field">
+            <label for="school-batch-text">每行输入一个学号（或 <code>学号,自定义密码</code>；留空密码将自动生成 12 位随机密码，最多 500 人）</label>
+            <textarea id="school-batch-text" class="field-input" rows="3" placeholder="stu202601&#10;stu202602,CustomPass123&#10;stu202603">${escapeHtml(sb.text || "")}</textarea>
+          </div>
+          <div class="wf-inline-row" style="justify-content: space-between; align-items: center;">
+            <span class="page-head__sub">导入目标学校：<code class="cell-code">${escapeHtml(rf.schoolId || "未填写")}</code></span>
+            <button class="btn btn--primary btn--sm" type="submit" ${sb.busy ? "disabled" : ""}>${sb.busy ? "导入中…" : "批量创建学生账号"}</button>
+          </div>
+        </form>
+        ${
+          sb.report
+            ? `
+          <div style="margin-top: 10px;">
+            <div class="wf-inline-row" style="justify-content: space-between; align-items: center; margin-bottom: 6px;">
+              <p class="page-head__sub" style="margin: 0;">新建 ${sb.report.created.length} 个 · 已存在跳过 ${sb.report.skipped_existing.length} 个 · 格式错误 ${sb.report.invalid.length} 个（初始密码仅本次展示，请及时导出下发）</p>
+              ${
+                sb.report.created.length > 0
+                  ? `
+                <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+                  <button class="btn btn--sm" type="button" data-action="copy-school-batch-tsv">复制账密清单</button>
+                  <button class="btn btn--sm btn--primary" type="button" data-action="download-school-batch-csv">导出初始密码 CSV (${sb.report.created.length})</button>
+                </div>
+              `
+                  : ""
+              }
+            </div>
+            ${
+              sb.report.created.length > 0
+                ? `
+              <div class="table-wrap" style="max-height: 220px; overflow-y: auto;">
+                <table class="data-table">
+                  <thead><tr><th>学生账号</th><th>初始密码（仅显示一次）</th></tr></thead>
+                  <tbody>
+                    ${sb.report.created
+                      .map((c) => `<tr><td class="cell-code">${escapeHtml(c.id)}</td><td class="cell-code">${escapeHtml(c.initial_password)}</td></tr>`)
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+            `
+                : ""
+            }
+          </div>
+        `
+            : ""
+        }
+      </div>
+    </section>
+
     <section class="form-section" aria-label="校级学年名册管理">
       <div class="tray__head">
         <h2 class="tray__title">校级学年名册管理</h2>
@@ -4166,11 +4237,143 @@ export function renderOpsView(state, ctx) {
         </div>
       </section>
 
+      <section class="form-section" aria-label="站点访问与注册策略">
+        <div class="tray__head"><h2 class="tray__title">站点访问与注册策略</h2></div>
+        <div class="form-section__card">
+          ${renderApiBanner(ops.policyError)}
+          ${ops.policyNotice ? renderApiBanner(ops.policyNotice, "ok") : ""}
+          <form id="form-ops-site-policy" class="wf-inline-form" novalidate>
+            <label class="check-row">
+              <input id="ops-policy-reg" type="checkbox" ${state.live.sitePolicy?.allowSelfRegistration ? "checked" : ""}>
+              <span><strong>允许学生自主注册</strong>（关闭后隐藏注册入口并拦截注册接口，仅由教师/管理员导入建号）</span>
+            </label>
+            <label class="check-row">
+              <input id="ops-policy-guest" type="checkbox" ${state.live.sitePolicy?.guestPublicAccess ? "checked" : ""}>
+              <span><strong>允许访客浏览公开题库与榜单</strong>（关闭后访客仅看到极简 Logo 与登录页，所有业务接口需登录）</span>
+            </label>
+            <div class="wf-inline-row" style="justify-content: flex-end;">
+              <button class="btn btn--primary btn--sm" type="submit" ${ops.policyBusy ? "disabled" : ""}>${ops.policyBusy ? "保存中…" : "保存站点策略"}</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
       <section class="form-section" aria-label="账号与权限管理">
-        <div class="tray__head"><h2 class="tray__title">账号与权限管理</h2></div>
+        <div class="tray__head">
+          <h2 class="tray__title">账号与权限管理</h2>
+          <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+            <button class="btn btn--sm ${ops.createOpen ? "btn--primary" : ""}" type="button" data-action="toggle-ops-create-account">新建账号</button>
+            <button class="btn btn--sm ${ops.batchOpen ? "btn--primary" : ""}" type="button" data-action="toggle-ops-batch-import">批量导入</button>
+          </div>
+        </div>
         <div class="form-section__card">
           ${renderApiBanner(ops.accountsError)}
           ${ops.accountsNotice ? renderApiBanner(ops.accountsNotice, "ok") : ""}
+
+          ${
+            ops.lastCreatedCredential
+              ? `
+            <div class="ops-subpanel" style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+              <div style="font-size: var(--text-xs);">
+                <strong>最新建号凭据：</strong>
+                <code class="cell-code">${escapeHtml(ops.lastCreatedCredential.id)}</code>
+                · ${ops.lastCreatedCredential.role === "teacher" ? "教师" : "学生"}
+                · 初始密码：<code class="cell-code">${escapeHtml(ops.lastCreatedCredential.initial_password)}</code>
+              </div>
+              <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+                <button class="btn btn--sm" type="button" data-action="copy-ops-last-cred">复制账密</button>
+                <button class="btn btn--sm btn--primary" type="button" data-action="download-ops-last-cred-csv">导出 CSV</button>
+                <button class="btn btn--quiet btn--sm" type="button" data-action="dismiss-ops-last-cred" aria-label="关闭">✕</button>
+              </div>
+            </div>
+          `
+              : ""
+          }
+
+          ${
+            ops.createOpen
+              ? `
+            <form id="form-ops-create-account" class="wf-inline-form ops-subpanel" novalidate>
+              <div class="wf-inline-row">
+                <input class="field-input" type="text" name="account_id" placeholder="账号 ID（如 t_zhang）" required>
+                <input id="ops-create-password" class="field-input" type="password" name="password" placeholder="初始密码（≥8 位，留空自动生成）" autocomplete="new-password">
+                <button class="btn btn--quiet btn--sm" type="button" data-action="ops-gen-password">随机生成密码</button>
+                <select class="field-select" name="role" aria-label="账号角色">
+                  <option value="student">学生</option>
+                  <option value="teacher">教师</option>
+                </select>
+              </div>
+              <div class="wf-inline-row" style="align-items: center;">
+                <label class="check-row"><input type="checkbox" name="is_site_operator"><span>授予站级运维权限（仅教师）</span></label>
+                <input class="field-input" style="max-width: 200px;" type="text" name="school_admin_id" placeholder="校级管理员学校 ID（选填）">
+                <button class="btn btn--primary btn--sm" type="submit" ${ops.createBusy ? "disabled" : ""}>${ops.createBusy ? "创建中…" : "确认创建"}</button>
+              </div>
+            </form>
+          `
+              : ""
+          }
+
+          ${
+            ops.batchOpen
+              ? `
+            <div class="ops-subpanel">
+              <form id="form-ops-batch-import" class="wf-inline-form" novalidate>
+                <div class="wf-inline-row" style="align-items: center;">
+                  <select class="field-select" name="default_role" aria-label="默认角色">
+                    <option value="student">批量建学生账号</option>
+                    <option value="teacher">批量建教师账号</option>
+                  </select>
+                  <label class="btn btn--quiet btn--sm" style="cursor: pointer;">
+                    导入 CSV/TXT 文件
+                    <input id="ops-batch-file" type="file" accept=".csv,.txt,text/csv,text/plain" hidden>
+                  </label>
+                  <span class="page-head__sub">每行 <code>账号</code> 或 <code>账号,密码</code>，留空自动生成随机初始密码</span>
+                </div>
+                <textarea id="ops-batch-text" class="field-input" rows="3" placeholder="stu202601&#10;stu202602,Pass12345">${escapeHtml(ops.batchText || "")}</textarea>
+                <div class="wf-inline-row" style="justify-content: flex-end;">
+                  ${
+                    ops.batchReport?.created?.length
+                      ? `
+                    <button class="btn btn--sm" type="button" data-action="copy-ops-batch-tsv">复制账密清单</button>
+                    <button class="btn btn--sm btn--primary" type="button" data-action="download-ops-batch-csv">导出初始密码 CSV (${ops.batchReport.created.length})</button>
+                  `
+                      : ""
+                  }
+                  <button class="btn btn--primary btn--sm" type="submit" ${ops.batchBusy ? "disabled" : ""}>${ops.batchBusy ? "导入中…" : "执行批量导入"}</button>
+                </div>
+              </form>
+              ${
+                ops.batchReport
+                  ? `
+                <div style="margin-top: 8px;">
+                  <div class="wf-inline-row" style="justify-content: space-between; align-items: center;">
+                    <p class="page-head__sub" style="margin: 0;">新建 ${ops.batchReport.created.length} · 跳过已存在 ${ops.batchReport.skipped_existing.length} · 无效 ${ops.batchReport.invalid.length}（初始密码仅本次展示，请及时导出下发）</p>
+                  </div>
+                  ${
+                    ops.batchReport.created.length > 0
+                      ? `
+                    <div class="table-wrap" style="max-height: 180px; overflow-y: auto; margin-top: 6px;">
+                      <table class="data-table">
+                        <thead><tr><th>账号</th><th>角色</th><th>初始密码</th></tr></thead>
+                        <tbody>
+                          ${ops.batchReport.created
+                            .map((c) => `<tr><td class="cell-code">${escapeHtml(c.id)}</td><td>${escapeHtml(c.role)}</td><td class="cell-code">${escapeHtml(c.initial_password)}</td></tr>`)
+                            .join("")}
+                        </tbody>
+                      </table>
+                    </div>
+                  `
+                      : ""
+                  }
+                </div>
+              `
+                  : ""
+              }
+            </div>
+          `
+              : ""
+          }
+
           <form id="form-ops-accounts-search" class="toolbar" style="margin-bottom: var(--space-sm);" novalidate>
             <input id="ops-accounts-q" class="field-input toolbar__search" type="search" value="${escapeHtml(ops.accountsQuery || "")}" placeholder="按账号 ID 检索…">
             <button class="btn btn--sm" type="submit" ${ops.accountsLoading ? "disabled" : ""}>${ops.accountsLoading ? "查询中…" : "搜索账号"}</button>
@@ -4180,7 +4383,7 @@ export function renderOpsView(state, ctx) {
               <thead>
                 <tr>
                   <th>账号 ID</th>
-                  <th>角色</th>
+                  <th>角色与权限</th>
                   <th>状态</th>
                   <th class="num hide-sm">会话</th>
                   <th class="num">管理</th>
@@ -4194,10 +4397,23 @@ export function renderOpsView(state, ctx) {
                         .map((acct) => {
                           const isSelf = acct.id === viewer.handle;
                           const isResetOpen = ops.resetTargetId === acct.id;
+                          const isSchoolOpen = ops.schoolAdminTargetId === acct.id;
+                          const schools = Array.isArray(acct.admin_schools) ? acct.admin_schools : [];
                           return `
                           <tr>
                             <td class="cell-code">${escapeHtml(acct.id)}</td>
-                            <td><span class="rule-badge ${acct.role === "teacher" ? "verdict--ac" : "verdict--none"}">${acct.role === "teacher" ? "教师" : "学生"}</span></td>
+                            <td>
+                              <div class="learner-cell-meta">
+                                <span class="rule-badge ${acct.role === "teacher" ? "verdict--ac" : "verdict--none"}">${acct.role === "teacher" ? "教师" : "学生"}</span>
+                                ${acct.is_site_operator ? `<span class="wf-badge wf-badge--appeal">站级运维</span>` : ""}
+                                ${schools
+                                  .map(
+                                    (sid) =>
+                                      `<span class="wf-badge wf-badge--ext">校管:${escapeHtml(sid)} <button class="ops-chip-x" type="button" data-ops-remove-school="${escapeHtml(acct.id)}" data-school-id="${escapeHtml(sid)}" title="撤销校管">×</button></span>`
+                                  )
+                                  .join("")}
+                              </div>
+                            </td>
                             <td><span class="rule-badge ${acct.enabled ? "verdict--ac" : "verdict--wa"}">${acct.enabled ? "正常" : "已禁用"}</span></td>
                             <td class="num cell-code hide-sm">${acct.active_sessions ?? 0}</td>
                             <td class="num">
@@ -4205,13 +4421,38 @@ export function renderOpsView(state, ctx) {
                                 ${
                                   !isSelf
                                     ? `<button class="btn btn--quiet btn--sm" type="button" data-ops-toggle-role="${escapeHtml(acct.id)}" data-next-role="${acct.role === "teacher" ? "student" : "teacher"}">${acct.role === "teacher" ? "设为学生" : "设为教师"}</button>
+                                       ${
+                                         acct.role === "teacher"
+                                           ? `<button class="btn btn--quiet btn--sm" type="button" data-ops-toggle-operator="${escapeHtml(acct.id)}" data-next-op="${acct.is_site_operator ? "0" : "1"}">${acct.is_site_operator ? "撤运维" : "设运维"}</button>`
+                                           : ""
+                                       }
                                        <button class="btn btn--quiet btn--sm" type="button" data-ops-toggle-enabled="${escapeHtml(acct.id)}" data-next-enabled="${acct.enabled ? "0" : "1"}">${acct.enabled ? "禁用" : "启用"}</button>`
                                     : ""
                                 }
-                                <button class="btn btn--quiet btn--sm" type="button" data-ops-open-reset="${escapeHtml(acct.id)}">重设密码</button>
+                                ${
+                                  acct.role === "teacher"
+                                    ? `<button class="btn btn--quiet btn--sm" type="button" data-ops-open-school="${escapeHtml(acct.id)}">校管</button>`
+                                    : ""
+                                }
+                                <button class="btn btn--quiet btn--sm" type="button" data-ops-open-reset="${escapeHtml(acct.id)}">改密</button>
                               </span>
                             </td>
                           </tr>
+                          ${
+                            isSchoolOpen
+                              ? `
+                            <tr>
+                              <td colspan="5">
+                                <form class="toolbar" data-ops-add-school-form="${escapeHtml(acct.id)}" style="margin: 0;">
+                                  <input class="field-input" style="flex: 1; min-width: 160px;" type="text" name="school_id" placeholder="为 ${escapeHtml(acct.id)} 授予校级管理员学校 ID（如 north）…">
+                                  <button class="btn btn--primary btn--sm" type="submit">授予校管</button>
+                                  <button class="btn btn--quiet btn--sm" type="button" data-ops-open-school="">取消</button>
+                                </form>
+                              </td>
+                            </tr>
+                          `
+                              : ""
+                          }
                           ${
                             isResetOpen
                               ? `

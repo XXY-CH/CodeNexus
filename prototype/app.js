@@ -130,6 +130,10 @@ const state = {
     backendOnline: null, // null | true | false
     viewer: null,
     entries: ["practice"],
+    sitePolicy: {
+      allowSelfRegistration: true,
+      guestPublicAccess: false,
+    },
     languages: ["python3", "cpp"],
     profile: null,
     myActivity: [],
@@ -433,6 +437,12 @@ const state = {
     notice: "",
     busy: false,
   },
+  schoolBatch: {
+    text: "",
+    busy: false,
+    error: null,
+    report: null,
+  },
 
   ops: {
     health: null,
@@ -469,6 +479,17 @@ const state = {
     accountsError: null,
     accountsNotice: "",
     resetTargetId: "",
+    schoolAdminTargetId: "",
+    createOpen: false,
+    createBusy: false,
+    lastCreatedCredential: null,
+    batchOpen: false,
+    batchBusy: false,
+    batchText: "",
+    batchReport: null,
+    policyBusy: false,
+    policyError: null,
+    policyNotice: "",
     announcements: [],
     annTitle: "",
     annBody: "",
@@ -1651,8 +1672,80 @@ const viewCtx = {
 function applyBootstrap(bs) {
   state.live.backendOnline = true;
   state.live.viewer = bs?.viewer || null;
-  state.live.entries = Array.isArray(bs?.entries) ? bs.entries : ["practice"];
+  state.live.entries = Array.isArray(bs?.entries) ? bs.entries : [];
+  if (bs?.policy && typeof bs.policy === "object") {
+    state.live.sitePolicy = {
+      allowSelfRegistration: Boolean(bs.policy.allow_self_registration),
+      guestPublicAccess: Boolean(bs.policy.guest_public_access),
+    };
+  }
+  if (!state.live.sitePolicy.allowSelfRegistration && state.authTab === "register") {
+    state.authTab = "login";
+  }
   state.live.globalError = null;
+}
+
+function isGuestPortalLocked() {
+  return !state.live.viewer && !state.live.sitePolicy?.guestPublicAccess;
+}
+
+function parseBatchAccountText(raw, defaultRole = "student") {
+  const out = [];
+  const lines = String(raw || "").split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith("#")) continue;
+    const parts = line.split(/[,\t]+/).map((s) => s.trim());
+    const id = parts[0] || "";
+    if (!id) continue;
+    if (i === 0 && /^(id|account|account_id|student_id|学号|账号)$/i.test(id)) continue;
+    const password = parts[1] ? parts[1] : undefined;
+    const role = parts[2] === "teacher" || parts[2] === "student" ? parts[2] : defaultRole;
+    out.push({ id, password, role });
+  }
+  return out;
+}
+
+function generateReadablePassword(length = 12) {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const bytes = new Uint8Array(length);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let out = "";
+  for (let i = 0; i < length; i += 1) {
+    out += alphabet[bytes[i] % alphabet.length];
+  }
+  return out;
+}
+
+function formatCredentialsTsv(createdRows) {
+  const header = "account_id\trole\tinitial_password";
+  const lines = (createdRows || []).map((r) => `${r.id}\t${r.role}\t${r.initial_password}`);
+  return [header, ...lines].join("\n");
+}
+
+function downloadCredentialsCsv(filename, createdRows) {
+  const esc = (v) => {
+    let s = String(v ?? "");
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  };
+  const header = "account_id,role,initial_password\r\n";
+  const body = (createdRows || [])
+    .map((r) => `${esc(r.id)},${esc(r.role)},${esc(r.initial_password)}`)
+    .join("\r\n");
+  const blob = new Blob([`\uFEFF${header}${body}\r\n`], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function clearLiveUserCaches() {
@@ -1839,6 +1932,7 @@ function clearLiveUserCaches() {
 
 async function hydrateLiveInitialData() {
   if (!state.live.backendOnline) return;
+  if (isGuestPortalLocked()) return;
   const tasks = [
     API.getEnabledLanguages()
       .then((res) => {
@@ -1944,6 +2038,7 @@ function refreshLiveProblemStatuses() {
 
 async function loadLiveProblems({ append = false, silent = false } = {}) {
   if (!state.live.backendOnline) return;
+  if (isGuestPortalLocked()) return;
   if (!append && liveProblemsController) {
     try { liveProblemsController.abort(); } catch {}
   }
@@ -2753,6 +2848,7 @@ async function refreshLiveSampleRun(jobId) {
 
 async function loadLiveDataForCurrentView() {
   if (!state.live.backendOnline) return;
+  if (isGuestPortalLocked()) return;
   if (state.view === "problems") {
     await loadLiveProblems({ append: false });
   } else if (state.view === "submissions") {
@@ -3848,10 +3944,11 @@ function syncSidebarForView() {
 function syncShellChrome() {
   const shell = document.getElementById("app-shell");
   if (shell) {
+    const authStandalone = state.view === "auth" || isGuestPortalLocked();
     shell.classList.toggle("is-rail", state.sidebarCollapsed);
-    shell.classList.toggle("is-menu-open", state.mobileMenuOpen);
-    shell.classList.toggle("is-auth-standalone", state.view === "auth");
-    shell.classList.toggle("is-ide-focus", state.view === "ide" && Boolean(state.ideFocusMode));
+    shell.classList.toggle("is-menu-open", state.mobileMenuOpen && !authStandalone);
+    shell.classList.toggle("is-auth-standalone", authStandalone);
+    shell.classList.toggle("is-ide-focus", state.view === "ide" && Boolean(state.ideFocusMode) && !isGuestPortalLocked());
   }
 
   const toggleBtn = document.getElementById("sidebar-toggle");
@@ -3942,6 +4039,7 @@ async function handleLiveLogout() {
   state.authTab = "login";
   state.authError = "";
   state.authNotice = "";
+  state.mobileMenuOpen = false;
   state.personaPopoverOpen = false;
   state.inspectedCell = null;
   if (["classroom", "create-assignment", "create-contest", "create-problem", "ops", "profile"].includes(state.view)) {
@@ -4229,6 +4327,12 @@ function copySampleText(btn, which) {
 function renderSiteAnnouncements() {
   const el = document.getElementById("site-announcements");
   if (!el) return;
+  if (isGuestPortalLocked()) {
+    el.hidden = true;
+    el.innerHTML = "";
+    el.dataset.renderKey = "guest-locked";
+    return;
+  }
   const visible = (state.live.announcements || []).filter((a) => a.active && !state.dismissedAnnIds.has(a.id));
   const localeTag = isEnglish() ? "en" : "zh";
   const renderKey = `${localeTag}:${visible.map((a) => `${a.id}:${a.severity}:${a.title}:${a.body}`).join("|")}`;
@@ -4422,13 +4526,15 @@ function render() {
   translateDomTree(footEl);
 
   const mainEl = document.getElementById("app-main");
-  const sameView = lastRenderedView === state.view;
+  const guestLocked = isGuestPortalLocked();
+  const effectiveView = guestLocked ? "auth" : state.view;
+  const sameView = lastRenderedView === effectiveView;
   const prevWinY = sameView ? (window.scrollY || 0) : 0;
   const prevMainScroll = sameView ? (mainEl.scrollTop || 0) : 0;
   const focusSnap = captureFocusSnapshot(mainEl);
-  mainEl.classList.toggle("is-ide", state.view === "ide");
+  mainEl.classList.toggle("is-ide", effectiveView === "ide");
 
-  if (state.view === "ide") {
+  if (effectiveView === "ide") {
     const vm = getIdeViewModel();
     const mountEl = document.getElementById("ide-editor-mount");
     if (ideEditor && mountEl && (!ideEditor.isMountedIn || ideEditor.isMountedIn(mountEl))) {
@@ -4443,21 +4549,21 @@ function render() {
     }
   } else {
     destroyIdeEditor();
-    if (state.view === "home") mainEl.innerHTML = renderHomeView(state, viewCtx);
-    else if (state.view === "problems") mainEl.innerHTML = renderProblemsView(state, viewCtx);
-    else if (state.view === "submissions") mainEl.innerHTML = renderSubmissionsFeedView(state);
-    else if (state.view === "contests") mainEl.innerHTML = renderContestsView(state, viewCtx);
-    else if (state.view === "contest-room") mainEl.innerHTML = renderContestRoomView(state, viewCtx);
-    else if (state.view === "leaderboard") mainEl.innerHTML = renderLeaderboardView(state, viewCtx);
-    else if (state.view === "community") mainEl.innerHTML = renderCommunityView(state, viewCtx);
-    else if (state.view === "profile") mainEl.innerHTML = renderProfileView(state, viewCtx);
-    else if (state.view === "user") mainEl.innerHTML = renderPublicUserView(state, viewCtx);
-    else if (state.view === "classroom") mainEl.innerHTML = renderClassroomView(state, viewCtx);
-    else if (state.view === "create-assignment") mainEl.innerHTML = renderCreateAssignmentView(state, viewCtx);
-    else if (state.view === "create-contest") mainEl.innerHTML = renderCreateContestView(state, viewCtx);
-    else if (state.view === "create-problem") mainEl.innerHTML = renderCreateProblemView(state, viewCtx);
-    else if (state.view === "ops") mainEl.innerHTML = renderOpsView(state, viewCtx);
-    else if (state.view === "auth") mainEl.innerHTML = renderAuthView(state);
+    if (effectiveView === "auth") mainEl.innerHTML = renderAuthView(state);
+    else if (effectiveView === "home") mainEl.innerHTML = renderHomeView(state, viewCtx);
+    else if (effectiveView === "problems") mainEl.innerHTML = renderProblemsView(state, viewCtx);
+    else if (effectiveView === "submissions") mainEl.innerHTML = renderSubmissionsFeedView(state);
+    else if (effectiveView === "contests") mainEl.innerHTML = renderContestsView(state, viewCtx);
+    else if (effectiveView === "contest-room") mainEl.innerHTML = renderContestRoomView(state, viewCtx);
+    else if (effectiveView === "leaderboard") mainEl.innerHTML = renderLeaderboardView(state, viewCtx);
+    else if (effectiveView === "community") mainEl.innerHTML = renderCommunityView(state, viewCtx);
+    else if (effectiveView === "profile") mainEl.innerHTML = renderProfileView(state, viewCtx);
+    else if (effectiveView === "user") mainEl.innerHTML = renderPublicUserView(state, viewCtx);
+    else if (effectiveView === "classroom") mainEl.innerHTML = renderClassroomView(state, viewCtx);
+    else if (effectiveView === "create-assignment") mainEl.innerHTML = renderCreateAssignmentView(state, viewCtx);
+    else if (effectiveView === "create-contest") mainEl.innerHTML = renderCreateContestView(state, viewCtx);
+    else if (effectiveView === "create-problem") mainEl.innerHTML = renderCreateProblemView(state, viewCtx);
+    else if (effectiveView === "ops") mainEl.innerHTML = renderOpsView(state, viewCtx);
     translateDomTree(mainEl);
     if (sameView) {
       if (prevMainScroll > 0) mainEl.scrollTop = prevMainScroll;
@@ -4469,7 +4575,7 @@ function render() {
       if ((window.scrollY || 0) > 0) window.scrollTo(0, 0);
     }
   }
-  lastRenderedView = state.view;
+  lastRenderedView = effectiveView;
 
   if (state.live.viewer) {
     const dmScroll = document.getElementById("chat-messages-scroll");
@@ -4705,6 +4811,46 @@ document.addEventListener("click", (e) => {
   if (opsOpenResetBtn) {
     state.ops.resetTargetId = opsOpenResetBtn.dataset.opsOpenReset || "";
     render();
+    return;
+  }
+
+  const opsToggleOpBtn = e.target.closest("[data-ops-toggle-operator]");
+  if (opsToggleOpBtn) {
+    const aid = opsToggleOpBtn.dataset.opsToggleOperator;
+    const nextOp = opsToggleOpBtn.dataset.nextOp === "1";
+    state.ops.accountsError = null;
+    state.ops.accountsNotice = "";
+    API.updateOpsAccount(aid, { is_site_operator: nextOp })
+      .then(() => {
+        state.ops.accountsNotice = nextOp ? `已授予 ${aid} 站级运维权限。` : `已撤销 ${aid} 站级运维权限。`;
+        return loadLiveOpsAccounts({ silent: true });
+      })
+      .catch((err) => { state.ops.accountsError = formatApiErr(err); })
+      .finally(() => render());
+    return;
+  }
+
+  const opsOpenSchoolBtn = e.target.closest("[data-ops-open-school]");
+  if (opsOpenSchoolBtn) {
+    state.ops.schoolAdminTargetId = opsOpenSchoolBtn.dataset.opsOpenSchool || "";
+    render();
+    return;
+  }
+
+  const opsRemoveSchoolBtn = e.target.closest("[data-ops-remove-school]");
+  if (opsRemoveSchoolBtn) {
+    const aid = opsRemoveSchoolBtn.dataset.opsRemoveSchool;
+    const sid = opsRemoveSchoolBtn.dataset.schoolId;
+    if (!aid || !sid) return;
+    state.ops.accountsError = null;
+    state.ops.accountsNotice = "";
+    API.updateOpsAccount(aid, { remove_school_admin: sid })
+      .then(() => {
+        state.ops.accountsNotice = `已撤销 ${aid} 在学校 ${sid} 的校管权限。`;
+        return loadLiveOpsAccounts({ silent: true });
+      })
+      .catch((err) => { state.ops.accountsError = formatApiErr(err); })
+      .finally(() => render());
     return;
   }
 
@@ -6197,6 +6343,63 @@ document.addEventListener("click", (e) => {
     render();
   } else if (act === "close-shortcuts") {
     closeShortcutsDialog();
+  } else if (act === "toggle-ops-create-account") {
+    state.ops.createOpen = !state.ops.createOpen;
+    if (state.ops.createOpen) state.ops.batchOpen = false;
+    render();
+  } else if (act === "toggle-ops-batch-import") {
+    state.ops.batchOpen = !state.ops.batchOpen;
+    if (state.ops.batchOpen) state.ops.createOpen = false;
+    render();
+  } else if (act === "download-ops-batch-csv") {
+    if (state.ops.batchReport?.created?.length) {
+      downloadCredentialsCsv("codenexus-accounts-credentials.csv", state.ops.batchReport.created);
+      showToast("已导出初始密码 CSV", "ok");
+    }
+  } else if (act === "copy-ops-batch-tsv") {
+    if (state.ops.batchReport?.created?.length) {
+      copyTextSafe(formatCredentialsTsv(state.ops.batchReport.created)).then((ok) => {
+        showToast(ok ? "已复制账密清单，可直接粘贴下发" : "复制失败", ok ? "ok" : "error");
+      });
+    }
+  } else if (act === "download-school-batch-csv") {
+    if (state.schoolBatch?.report?.created?.length) {
+      downloadCredentialsCsv(
+        `codenexus-${state.rosterForm.schoolId || "school"}-students.csv`,
+        state.schoolBatch.report.created
+      );
+      showToast("已导出学生初始密码 CSV", "ok");
+    }
+  } else if (act === "copy-school-batch-tsv") {
+    if (state.schoolBatch?.report?.created?.length) {
+      copyTextSafe(formatCredentialsTsv(state.schoolBatch.report.created)).then((ok) => {
+        showToast(ok ? "已复制学生账密清单，可直接粘贴下发" : "复制失败", ok ? "ok" : "error");
+      });
+    }
+  } else if (act === "ops-gen-password") {
+    const input = document.getElementById("ops-create-password");
+    if (input) {
+      input.type = "text";
+      input.value = generateReadablePassword(12);
+      input.focus();
+      input.select();
+    }
+  } else if (act === "download-ops-last-cred-csv") {
+    if (state.ops.lastCreatedCredential) {
+      const c = state.ops.lastCreatedCredential;
+      downloadCredentialsCsv(`codenexus-account-${c.id}.csv`, [c]);
+      showToast("已导出账号初始密码 CSV", "ok");
+    }
+  } else if (act === "copy-ops-last-cred") {
+    if (state.ops.lastCreatedCredential) {
+      const c = state.ops.lastCreatedCredential;
+      copyTextSafe(formatCredentialsTsv([c])).then((ok) => {
+        showToast(ok ? "已复制账号与初始密码" : "复制失败", ok ? "ok" : "error");
+      });
+    }
+  } else if (act === "dismiss-ops-last-cred") {
+    state.ops.lastCreatedCredential = null;
+    render();
   } else if (act === "refresh-api-audit") {
     loadLiveApiKeyAudit();
   } else if (act === "toggle-disc-form") {
@@ -7126,6 +7329,8 @@ document.addEventListener("input", (e) => {
   else if (id === "dm-new-peer") state.dmNewPeer = e.target.value;
   else if (id === "social-follow-input") state.socialFollowInput = e.target.value;
   else if (id === "home-quick-jump") state.homeQuickJump = e.target.value;
+  else if (id === "ops-batch-text") state.ops.batchText = e.target.value;
+  else if (id === "school-batch-text") state.schoolBatch.text = e.target.value;
   else if (id === "dm-body-input") state.dmDraft = e.target.value;
   else if (id === "grp-join-code") state.groupForm.inviteCode = e.target.value;
   else if (id === "grp-name") state.groupForm.name = e.target.value;
@@ -7281,6 +7486,26 @@ document.addEventListener("change", (e) => {
     }
     if (side === "left") state.subDiff.leftId = e.target.value;
     else state.subDiff.rightId = e.target.value;
+    return;
+  }
+  if (id === "ops-batch-file" || id === "school-batch-file") {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 512 * 1024) {
+      const errObj = { message: "名单文件超过 512 KB 上限。", requestId: null };
+      if (id === "ops-batch-file") state.ops.accountsError = errObj;
+      else state.schoolBatch.error = errObj;
+      render();
+      return;
+    }
+    file.text().then((txt) => {
+      const clean = String(txt || "").replace(/^\uFEFF/, "");
+      if (id === "ops-batch-file") state.ops.batchText = clean;
+      else state.schoolBatch.text = clean;
+      showToast(`已载入名单文件 ${file.name}`, "ok");
+      render();
+    });
     return;
   }
   if (id === "ide-code-file") {
@@ -7493,7 +7718,8 @@ document.addEventListener("change", (e) => {
 });
 
 document.addEventListener("submit", async (e) => {
-  if (e.target.id === "form-create-api-key") {
+  const formId = e.target?.getAttribute ? (e.target.getAttribute("id") || "") : "";
+  if (formId === "form-create-api-key") {
     e.preventDefault();
     const f = state.apiKeyForm;
     if (!f.name.trim()) {
@@ -8672,6 +8898,159 @@ document.addEventListener("submit", async (e) => {
       ops.annBusy = false;
       render();
     }
+    return;
+  }
+
+  if (e.target.id === "form-ops-site-policy") {
+    e.preventDefault();
+    if (state.ops.policyBusy) return;
+    const allowReg = Boolean(document.getElementById("ops-policy-reg")?.checked);
+    const guestPub = Boolean(document.getElementById("ops-policy-guest")?.checked);
+    state.ops.policyBusy = true;
+    state.ops.policyError = null;
+    state.ops.policyNotice = "";
+    render();
+    try {
+      const updated = await API.updateOpsSitePolicy({
+        allow_self_registration: allowReg,
+        guest_public_access: guestPub,
+      });
+      state.live.sitePolicy = {
+        allowSelfRegistration: Boolean(updated.allow_self_registration),
+        guestPublicAccess: Boolean(updated.guest_public_access),
+      };
+      state.ops.policyNotice = "站点访问与注册策略已即时生效。";
+      showToast("站点策略已保存", "ok");
+    } catch (err) {
+      state.ops.policyError = formatApiErr(err);
+    } finally {
+      state.ops.policyBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (formId === "form-ops-create-account") {
+    e.preventDefault();
+    if (state.ops.createBusy) return;
+    const fd = new FormData(e.target);
+    const id = String(fd.get("account_id") || fd.get("id") || "").trim();
+    let password = String(fd.get("password") || "").trim();
+    const role = String(fd.get("role") || "student");
+    const isOp = fd.get("is_site_operator") === "on";
+    const schoolId = String(fd.get("school_admin_id") || "").trim();
+    state.ops.accountsError = null;
+    state.ops.accountsNotice = "";
+    if (!id) {
+      state.ops.accountsError = { message: "请填写账号 ID。", requestId: null };
+      render();
+      return;
+    }
+    if (!password) {
+      password = generateReadablePassword(12);
+    } else if (password.length < 8) {
+      state.ops.accountsError = { message: "密码至少需要 8 位字符（或留空自动生成）。", requestId: null };
+      render();
+      return;
+    }
+    state.ops.createBusy = true;
+    render();
+    try {
+      await API.createOpsAccount({
+        id,
+        password,
+        role,
+        is_site_operator: isOp,
+        school_admin_id: schoolId || undefined,
+      });
+      state.ops.lastCreatedCredential = { id, role, initial_password: password };
+      state.ops.accountsNotice = `已创建账号 ${id}（${role === "teacher" ? "教师" : "学生"}），请及时导出或复制初始密码下发。`;
+      state.ops.createOpen = false;
+      await loadLiveOpsAccounts({ silent: true });
+    } catch (err) {
+      state.ops.accountsError = formatApiErr(err);
+    } finally {
+      state.ops.createBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-ops-batch-import") {
+    e.preventDefault();
+    if (state.ops.batchBusy) return;
+    const defaultRole = e.target.querySelector('select[name="default_role"]')?.value || "student";
+    const items = parseBatchAccountText(state.ops.batchText, defaultRole);
+    state.ops.accountsError = null;
+    state.ops.accountsNotice = "";
+    if (items.length === 0) {
+      state.ops.accountsError = { message: "请至少输入一个有效账号 ID。", requestId: null };
+      render();
+      return;
+    }
+    state.ops.batchBusy = true;
+    render();
+    try {
+      const report = await API.batchImportOpsAccounts(items);
+      state.ops.batchReport = report;
+      state.ops.accountsNotice = `批量导入完成：新建 ${report.created.length} 个，跳过 ${report.skipped_existing.length} 个。`;
+      await loadLiveOpsAccounts({ silent: true });
+    } catch (err) {
+      state.ops.accountsError = formatApiErr(err);
+    } finally {
+      state.ops.batchBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.id === "form-school-batch-import") {
+    e.preventDefault();
+    if (state.schoolBatch.busy) return;
+    const schoolId = (state.rosterForm.schoolId || "").trim();
+    state.schoolBatch.error = null;
+    if (!schoolId) {
+      state.schoolBatch.error = { message: "请先在下方填写学校 ID（如 north）。", requestId: null };
+      render();
+      return;
+    }
+    const items = parseBatchAccountText(state.schoolBatch.text, "student");
+    if (items.length === 0) {
+      state.schoolBatch.error = { message: "请至少输入一个学生学号。", requestId: null };
+      render();
+      return;
+    }
+    state.schoolBatch.busy = true;
+    render();
+    try {
+      const report = await API.batchImportSchoolStudents(schoolId, items);
+      state.schoolBatch.report = report;
+      showToast(`已创建 ${report.created.length} 个学生账号`, "ok");
+    } catch (err) {
+      state.schoolBatch.error = formatApiErr(err);
+    } finally {
+      state.schoolBatch.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (e.target.dataset.opsAddSchoolForm) {
+    e.preventDefault();
+    const aid = e.target.dataset.opsAddSchoolForm;
+    const sid = e.target.querySelector('input[name="school_id"]')?.value?.trim() || "";
+    if (!sid) return;
+    state.ops.accountsError = null;
+    state.ops.accountsNotice = "";
+    try {
+      await API.updateOpsAccount(aid, { add_school_admin: sid });
+      state.ops.schoolAdminTargetId = "";
+      state.ops.accountsNotice = `已授予 ${aid} 学校 ${sid} 的校级管理员权限。`;
+      await loadLiveOpsAccounts({ silent: true });
+    } catch (err) {
+      state.ops.accountsError = formatApiErr(err);
+    }
+    render();
     return;
   }
 

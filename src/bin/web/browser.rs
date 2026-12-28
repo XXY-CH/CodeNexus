@@ -507,19 +507,47 @@ async fn bootstrap(State(state): State<WebState>, headers: HeaderMap) -> Respons
             }
         }
     };
+    let policy = state.current_site_policy();
     let entries: &[&str] = match principal.as_ref().map(Principal::role) {
         Some(Role::Teacher) => &["practice", "classroom", "authoring", "contests"],
         Some(Role::Student) => &["practice", "classroom", "contests"],
-        None => &["practice"],
+        None if policy.guest_public_access => &["practice"],
+        None => &[],
     };
-    let viewer = principal.map(|viewer| {
-        let role = match viewer.role() {
-            Role::Student => "student",
-            Role::Teacher => "teacher",
-        };
-        json!({"id": viewer.id(), "role": role})
-    });
-    let mut response = Json(json!({"viewer": viewer, "entries": entries})).into_response();
+    let viewer = match principal {
+        Some(viewer) => {
+            let role = match viewer.role() {
+                Role::Student => "student",
+                Role::Teacher => "teacher",
+            };
+            let privs = if viewer.role() == Role::Teacher {
+                let p_clone = viewer.clone();
+                state
+                    .browser
+                    .dispatch(move |store| store.viewer_privileges(&p_clone))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            Some(json!({
+                "id": viewer.id(),
+                "role": role,
+                "is_site_operator": privs.is_site_operator,
+                "admin_schools": privs.admin_schools,
+            }))
+        }
+        None => None,
+    };
+    let mut response = Json(json!({
+        "viewer": viewer,
+        "entries": entries,
+        "policy": {
+            "allow_self_registration": policy.allow_self_registration,
+            "guest_public_access": policy.guest_public_access,
+        }
+    }))
+    .into_response();
     if clear {
         set_session_cookie(&mut response, None);
     }

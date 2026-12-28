@@ -36,6 +36,80 @@ pub struct ManagedAccount {
     pub role: String,
     pub enabled: bool,
     pub active_sessions: i64,
+    pub is_site_operator: bool,
+    pub admin_schools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SitePolicy {
+    pub allow_self_registration: bool,
+    pub guest_public_access: bool,
+}
+
+impl Default for SitePolicy {
+    fn default() -> Self {
+        Self {
+            allow_self_registration: true,
+            guest_public_access: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ViewerPrivileges {
+    pub is_site_operator: bool,
+    pub admin_schools: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchAccountInput {
+    pub id: String,
+    pub password: Option<String>,
+    pub role: Option<Role>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CreatedAccountCredential {
+    pub id: String,
+    pub role: String,
+    pub initial_password: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BatchAccountError {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct BatchImportReport {
+    pub created: Vec<CreatedAccountCredential>,
+    pub skipped_existing: Vec<String>,
+    pub invalid: Vec<BatchAccountError>,
+}
+
+pub const MAX_BATCH_IMPORT_ACCOUNTS: usize = 500;
+
+fn generate_initial_password() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+    let mut bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+        .iter()
+        .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
+        .collect()
+}
+
+fn valid_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.trim() == id
+        && id.len() <= 256
+        && !id.chars().any(char::is_control)
+        && !id.chars().any(char::is_whitespace)
+}
+
+fn valid_school_id(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id && id.len() <= 128 && !id.chars().any(char::is_control)
 }
 
 /// A bearer credential returned once to the service for delivery to its caller.
@@ -421,6 +495,128 @@ impl Store {
         Ok(Ok(()))
     }
 
+    /// Read site-wide access & registration policy (safe fallback to default if table uninitialized).
+    pub fn site_policy(&mut self) -> Result<SitePolicy> {
+        let row = self.client.query_opt(
+            "SELECT allow_self_registration, guest_public_access
+             FROM public.codenexus_v2_site_settings
+             WHERE id = 1",
+            &[],
+        )?;
+        Ok(match row {
+            Some(r) => SitePolicy {
+                allow_self_registration: r.get(0),
+                guest_public_access: r.get(1),
+            },
+            None => SitePolicy::default(),
+        })
+    }
+
+    /// Trusted startup/CLI policy override.
+    pub fn set_site_policy_trusted(
+        &mut self,
+        allow_self_registration: Option<bool>,
+        guest_public_access: Option<bool>,
+    ) -> Result<SitePolicy> {
+        let cur = self.site_policy()?;
+        let allow_reg = allow_self_registration.unwrap_or(cur.allow_self_registration);
+        let guest_pub = guest_public_access.unwrap_or(cur.guest_public_access);
+        let row = self.client.query_one(
+            "INSERT INTO public.codenexus_v2_site_settings (id, allow_self_registration, guest_public_access, updated_at)
+             VALUES (1, $1, $2, statement_timestamp())
+             ON CONFLICT (id) DO UPDATE
+             SET allow_self_registration = EXCLUDED.allow_self_registration,
+                 guest_public_access = EXCLUDED.guest_public_access,
+                 updated_at = statement_timestamp()
+             RETURNING allow_self_registration, guest_public_access",
+            &[&allow_reg, &guest_pub],
+        )?;
+        Ok(SitePolicy {
+            allow_self_registration: row.get(0),
+            guest_public_access: row.get(1),
+        })
+    }
+
+    /// Site-operator live policy update.
+    pub fn update_site_policy(
+        &mut self,
+        operator: &Principal,
+        allow_self_registration: Option<bool>,
+        guest_public_access: Option<bool>,
+    ) -> Result<SitePolicy> {
+        use super::operations::OperationError;
+        if operator.role() != Role::Teacher {
+            return Err(OperationError::Forbidden.into());
+        }
+        let mut tx = self.client.transaction()?;
+        let ok = tx
+            .query_opt(
+                "SELECT 1
+                 FROM public.codenexus_v2_site_operators o
+                 JOIN public.codenexus_v2_accounts a ON a.id = o.teacher_id
+                 WHERE o.teacher_id = $1 AND a.role = 'teacher' AND a.enabled",
+                &[&operator.id()],
+            )?
+            .is_some();
+        if !ok {
+            return Err(OperationError::Forbidden.into());
+        }
+        let cur = tx.query_opt(
+            "SELECT allow_self_registration, guest_public_access
+             FROM public.codenexus_v2_site_settings WHERE id = 1 FOR UPDATE",
+            &[],
+        )?;
+        let (cur_reg, cur_guest) = match cur {
+            Some(r) => (r.get::<_, bool>(0), r.get::<_, bool>(1)),
+            None => (
+                SitePolicy::default().allow_self_registration,
+                SitePolicy::default().guest_public_access,
+            ),
+        };
+        let next_reg = allow_self_registration.unwrap_or(cur_reg);
+        let next_guest = guest_public_access.unwrap_or(cur_guest);
+        let row = tx.query_one(
+            "INSERT INTO public.codenexus_v2_site_settings (id, allow_self_registration, guest_public_access, updated_by, updated_at)
+             VALUES (1, $1, $2, $3, statement_timestamp())
+             ON CONFLICT (id) DO UPDATE
+             SET allow_self_registration = EXCLUDED.allow_self_registration,
+                 guest_public_access = EXCLUDED.guest_public_access,
+                 updated_by = EXCLUDED.updated_by,
+                 updated_at = statement_timestamp()
+             RETURNING allow_self_registration, guest_public_access",
+            &[&next_reg, &next_guest, &operator.id()],
+        )?;
+        tx.commit()?;
+        Ok(SitePolicy {
+            allow_self_registration: row.get(0),
+            guest_public_access: row.get(1),
+        })
+    }
+
+    /// Resolve effective site-operator and school-admin grants for bootstrap UI hints.
+    pub fn viewer_privileges(&mut self, principal: &Principal) -> Result<ViewerPrivileges> {
+        if principal.role() != Role::Teacher {
+            return Ok(ViewerPrivileges::default());
+        }
+        let is_site_operator = self
+            .client
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                &[&principal.id()],
+            )?
+            .is_some();
+        let rows = self.client.query(
+            "SELECT school_id FROM public.codenexus_v2_school_admins
+             WHERE teacher_id = $1 ORDER BY school_id COLLATE \"C\"",
+            &[&principal.id()],
+        )?;
+        let admin_schools = rows.into_iter().map(|r| r.get::<_, String>(0)).collect();
+        Ok(ViewerPrivileges {
+            is_site_operator,
+            admin_schools,
+        })
+    }
+
     /// Site-operator account directory (never returns password hashes).
     pub fn list_managed_accounts(
         &mut self,
@@ -448,7 +644,11 @@ impl Store {
         let rows = tx.query(
             "SELECT a.id, a.role, a.enabled,
                     (SELECT count(*) FROM public.codenexus_v2_sessions s
-                     WHERE s.account_id = a.id AND s.expires_at > statement_timestamp())
+                     WHERE s.account_id = a.id AND s.expires_at > statement_timestamp()),
+                    EXISTS (SELECT 1 FROM public.codenexus_v2_site_operators o WHERE o.teacher_id = a.id),
+                    COALESCE((SELECT array_agg(sa.school_id ORDER BY sa.school_id COLLATE \"C\")
+                              FROM public.codenexus_v2_school_admins sa
+                              WHERE sa.teacher_id = a.id), ARRAY[]::text[])
              FROM public.codenexus_v2_accounts a
              WHERE ($1::text IS NULL OR strpos(lower(a.id), lower($1)) > 0)
              ORDER BY a.role DESC, a.id COLLATE \"C\"
@@ -463,11 +663,206 @@ impl Store {
                 role: r.get(1),
                 enabled: r.get(2),
                 active_sessions: r.get(3),
+                is_site_operator: r.get(4),
+                admin_schools: r.get(5),
             })
             .collect())
     }
 
-    /// Site-operator account management: toggle enabled, switch role, or reset password.
+    /// Site-operator direct account creation with optional operator/school-admin grant.
+    pub fn create_managed_account(
+        &mut self,
+        operator: &Principal,
+        target_id: &str,
+        role: Role,
+        password: &str,
+        is_site_operator: bool,
+        school_admin_id: Option<&str>,
+    ) -> Result<ManagedAccount> {
+        use super::operations::OperationError;
+        if operator.role() != Role::Teacher {
+            return Err(OperationError::Forbidden.into());
+        }
+        let target_id = target_id.trim();
+        if !valid_account_id(target_id) {
+            return Err(OperationError::InvalidInput("invalid_account_id").into());
+        }
+        if password.len() < 8 || password.len() > MAX_PASSWORD_BYTES {
+            return Err(OperationError::InvalidInput("invalid_password").into());
+        }
+        let school_admin = school_admin_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sid) = school_admin {
+            if !valid_school_id(sid) {
+                return Err(OperationError::InvalidInput("invalid_school_id").into());
+            }
+        }
+        if (is_site_operator || school_admin.is_some()) && role != Role::Teacher {
+            return Err(OperationError::InvalidInput("privileges_require_teacher").into());
+        }
+        let role_str = match role {
+            Role::Teacher => "teacher",
+            Role::Student => "student",
+        };
+        let hash = hash_password(password)?;
+        let mut tx = self.client.transaction()?;
+        let ok = tx
+            .query_opt(
+                "SELECT 1
+                 FROM public.codenexus_v2_site_operators o
+                 JOIN public.codenexus_v2_accounts a ON a.id = o.teacher_id
+                 WHERE o.teacher_id = $1 AND a.role = 'teacher' AND a.enabled
+                 FOR SHARE OF a",
+                &[&operator.id()],
+            )?
+            .is_some();
+        if !ok {
+            return Err(OperationError::Forbidden.into());
+        }
+        let inserted = tx.execute(
+            "INSERT INTO public.codenexus_v2_accounts (id, role, password_hash)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO NOTHING",
+            &[&target_id, &role_str, &hash],
+        )?;
+        if inserted == 0 {
+            return Err(OperationError::InvalidInput("account_already_exists").into());
+        }
+        if is_site_operator {
+            tx.execute(
+                "INSERT INTO public.codenexus_v2_site_operators (teacher_id) VALUES ($1) ON CONFLICT DO NOTHING",
+                &[&target_id],
+            )?;
+        }
+        let mut admin_schools = Vec::new();
+        if let Some(sid) = school_admin {
+            tx.execute(
+                "INSERT INTO public.codenexus_v2_school_admins (school_id, teacher_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                &[&sid, &target_id],
+            )?;
+            admin_schools.push(sid.to_owned());
+        }
+        tx.commit()?;
+        Ok(ManagedAccount {
+            id: target_id.to_owned(),
+            role: role_str.to_owned(),
+            enabled: true,
+            active_sessions: 0,
+            is_site_operator,
+            admin_schools,
+        })
+    }
+
+    /// Site-operator or school-admin batch account import with generated initial passwords.
+    pub fn batch_import_accounts(
+        &mut self,
+        actor: &Principal,
+        school_id: Option<&str>,
+        items: &[BatchAccountInput],
+    ) -> Result<BatchImportReport> {
+        use super::operations::OperationError;
+        if actor.role() != Role::Teacher {
+            return Err(OperationError::Forbidden.into());
+        }
+        if items.is_empty() || items.len() > MAX_BATCH_IMPORT_ACCOUNTS {
+            return Err(OperationError::InvalidInput("invalid_batch_size").into());
+        }
+        let school_scope = school_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sid) = school_scope {
+            if !valid_school_id(sid) {
+                return Err(OperationError::InvalidInput("invalid_school_id").into());
+            }
+        }
+        let mut tx = self.client.transaction()?;
+        let is_operator = tx
+            .query_opt(
+                "SELECT 1
+                 FROM public.codenexus_v2_site_operators o
+                 JOIN public.codenexus_v2_accounts a ON a.id = o.teacher_id
+                 WHERE o.teacher_id = $1 AND a.role = 'teacher' AND a.enabled
+                 FOR SHARE OF a",
+                &[&actor.id()],
+            )?
+            .is_some();
+        let authorized = if is_operator {
+            true
+        } else if let Some(sid) = school_scope {
+            tx.query_opt(
+                "SELECT 1
+                 FROM public.codenexus_v2_school_admins sa
+                 JOIN public.codenexus_v2_accounts a ON a.id = sa.teacher_id
+                 WHERE sa.school_id = $1 AND sa.teacher_id = $2 AND a.role = 'teacher' AND a.enabled",
+                &[&sid, &actor.id()],
+            )?
+            .is_some()
+        } else {
+            false
+        };
+        if !authorized {
+            return Err(OperationError::Forbidden.into());
+        }
+
+        let mut report = BatchImportReport::default();
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            let id = item.id.trim();
+            if !valid_account_id(id) {
+                report.invalid.push(BatchAccountError {
+                    id: item.id.clone(),
+                    reason: "invalid_account_id".to_owned(),
+                });
+                continue;
+            }
+            if !seen.insert(id.to_owned()) {
+                report.skipped_existing.push(id.to_owned());
+                continue;
+            }
+            let role = if is_operator && school_scope.is_none() {
+                item.role.unwrap_or(Role::Student)
+            } else {
+                // School-scoped import is strictly limited to student accounts.
+                Role::Student
+            };
+            let role_str = match role {
+                Role::Teacher => "teacher",
+                Role::Student => "student",
+            };
+            let password = match item.password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pw) => {
+                    if pw.len() < 8 || pw.len() > MAX_PASSWORD_BYTES {
+                        report.invalid.push(BatchAccountError {
+                            id: id.to_owned(),
+                            reason: "password_must_be_at_least_8_chars".to_owned(),
+                        });
+                        continue;
+                    }
+                    pw.to_owned()
+                }
+                None => generate_initial_password(),
+            };
+            let hash = hash_password(&password)?;
+            let inserted = tx.execute(
+                "INSERT INTO public.codenexus_v2_accounts (id, role, password_hash)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (id) DO NOTHING",
+                &[&id, &role_str, &hash],
+            )?;
+            if inserted == 1 {
+                report.created.push(CreatedAccountCredential {
+                    id: id.to_owned(),
+                    role: role_str.to_owned(),
+                    initial_password: password,
+                });
+            } else {
+                report.skipped_existing.push(id.to_owned());
+            }
+        }
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Site-operator account management: toggle enabled, switch role, reset password,
+    /// or grant/revoke site-operator & school-admin scopes.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_managed_account(
         &mut self,
         operator: &Principal,
@@ -475,6 +870,9 @@ impl Store {
         enabled: Option<bool>,
         role: Option<Role>,
         reset_password: Option<&str>,
+        is_site_operator: Option<bool>,
+        add_school_admin: Option<&str>,
+        remove_school_admin: Option<&str>,
     ) -> Result<ManagedAccount> {
         use super::operations::OperationError;
         if operator.role() != Role::Teacher {
@@ -484,8 +882,24 @@ impl Store {
         if target_id.is_empty() || target_id.len() > 256 || target_id.contains('\0') {
             return Err(OperationError::InvalidInput("invalid_account_id").into());
         }
-        if target_id == operator.id() && (enabled == Some(false) || role == Some(Role::Student)) {
+        if target_id == operator.id()
+            && (enabled == Some(false)
+                || role == Some(Role::Student)
+                || is_site_operator == Some(false))
+        {
             return Err(OperationError::InvalidInput("cannot_modify_self").into());
+        }
+        let add_school = add_school_admin.map(str::trim).filter(|s| !s.is_empty());
+        let rem_school = remove_school_admin.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sid) = add_school {
+            if !valid_school_id(sid) {
+                return Err(OperationError::InvalidInput("invalid_school_id").into());
+            }
+        }
+        if let Some(sid) = rem_school {
+            if !valid_school_id(sid) {
+                return Err(OperationError::InvalidInput("invalid_school_id").into());
+            }
         }
         let new_hash = match reset_password {
             Some(pw) => {
@@ -514,8 +928,8 @@ impl Store {
         if !ok {
             return Err(OperationError::Forbidden.into());
         }
-        // Prevent disabling or demoting the last remaining enabled site operator.
-        if enabled == Some(false) || role == Some(Role::Student) {
+        // Prevent disabling, demoting, or revoking the last remaining enabled site operator.
+        if enabled == Some(false) || role == Some(Role::Student) || is_site_operator == Some(false) {
             let is_target_operator = tx
                 .query_opt(
                     "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
@@ -549,7 +963,49 @@ impl Store {
         else {
             return Err(OperationError::NotFound.into());
         };
+        let updated_role: String = row.get(1);
         let updated_enabled: bool = row.get(2);
+
+        if updated_role != "teacher" {
+            if is_site_operator == Some(true) || add_school.is_some() {
+                return Err(OperationError::InvalidInput("privileges_require_teacher").into());
+            }
+            tx.execute(
+                "DELETE FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                &[&target_id],
+            )?;
+            tx.execute(
+                "DELETE FROM public.codenexus_v2_school_admins WHERE teacher_id = $1",
+                &[&target_id],
+            )?;
+        } else {
+            if let Some(grant_op) = is_site_operator {
+                if grant_op {
+                    tx.execute(
+                        "INSERT INTO public.codenexus_v2_site_operators (teacher_id) VALUES ($1) ON CONFLICT DO NOTHING",
+                        &[&target_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                        &[&target_id],
+                    )?;
+                }
+            }
+            if let Some(sid) = add_school {
+                tx.execute(
+                    "INSERT INTO public.codenexus_v2_school_admins (school_id, teacher_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&sid, &target_id],
+                )?;
+            }
+            if let Some(sid) = rem_school {
+                tx.execute(
+                    "DELETE FROM public.codenexus_v2_school_admins WHERE school_id = $1 AND teacher_id = $2",
+                    &[&sid, &target_id],
+                )?;
+            }
+        }
+
         if !updated_enabled || new_hash.is_some() {
             tx.execute(
                 "DELETE FROM public.codenexus_v2_sessions WHERE account_id = $1",
@@ -562,12 +1018,29 @@ impl Store {
                 &[&target_id],
             )?
             .get(0);
+        let eff_is_op = tx
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                &[&target_id],
+            )?
+            .is_some();
+        let eff_schools: Vec<String> = tx
+            .query(
+                "SELECT school_id FROM public.codenexus_v2_school_admins
+                 WHERE teacher_id = $1 ORDER BY school_id COLLATE \"C\"",
+                &[&target_id],
+            )?
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
         tx.commit()?;
         Ok(ManagedAccount {
             id: row.get(0),
-            role: row.get(1),
+            role: updated_role,
             enabled: updated_enabled,
             active_sessions,
+            is_site_operator: eff_is_op,
+            admin_schools: eff_schools,
         })
     }
 

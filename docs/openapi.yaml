@@ -759,6 +759,31 @@ paths:
         '415': { $ref: '#/components/responses/GatewayJsonRequired' }
         '429': { $ref: '#/components/responses/GatewayAdmissionLimited' }
         '503': { $ref: '#/components/responses/GatewayUnavailable' }
+  /v2/schools/{school_id}/accounts/batch-import:
+    parameters: [{ $ref: '#/components/parameters/SchoolId' }]
+    post:
+      operationId: batchImportSchoolStudents
+      summary: Batch-create student accounts for a school (school admin or site operator)
+      security: *requiredAuth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accounts]
+              properties:
+                accounts:
+                  type: array
+                  items: { $ref: '#/components/schemas/BatchAccountInput' }
+      responses:
+        '200':
+          description: Batch import report with initial passwords for newly created accounts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchImportReport' }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
   /v2/me/classes:
     get:
       operationId: listMyClasses
@@ -4199,6 +4224,43 @@ paths:
             application/json:
               schema: { type: object }
         '403': { description: Operator or school-admin privileges required }
+  /v2/ops/site-policy:
+    get:
+      operationId: getOpsSitePolicy
+      summary: Read site-wide self-registration and guest access policy
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      responses:
+        '200':
+          description: Site policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SitePolicy' }
+        '403': { description: Site operator privileges required }
+    post:
+      operationId: updateOpsSitePolicy
+      summary: Update site-wide self-registration and guest access policy live
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                allow_self_registration: { type: boolean }
+                guest_public_access: { type: boolean }
+      responses:
+        '200':
+          description: Updated site policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SitePolicy' }
+        '403': { description: Site operator privileges required }
   /v2/ops/accounts:
     get:
       operationId: listOpsAccounts
@@ -4226,10 +4288,63 @@ paths:
                     type: array
                     items: { $ref: '#/components/schemas/ManagedAccount' }
         '403': { description: Site operator privileges required }
+    post:
+      operationId: createOpsAccount
+      summary: Create a student or teacher account directly with optional operator/school-admin grants
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id, password]
+              properties:
+                id: { type: string, minLength: 1 }
+                password: { type: string, minLength: 8, maxLength: 1024 }
+                role: { type: string, enum: [student, teacher] }
+                is_site_operator: { type: boolean }
+                school_admin_id: { type: string }
+      responses:
+        '201':
+          description: Created account
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagedAccount' }
+        '400': { description: Invalid input or duplicate account }
+        '403': { description: Site operator privileges required }
+  /v2/ops/accounts/batch-import:
+    post:
+      operationId: batchImportOpsAccounts
+      summary: Batch-create student or teacher accounts and return generated initial passwords
+      security:
+        - BrowserSession: []
+        - Bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accounts]
+              properties:
+                accounts:
+                  type: array
+                  items: { $ref: '#/components/schemas/BatchAccountInput' }
+      responses:
+        '200':
+          description: Batch import report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchImportReport' }
+        '403': { description: Site operator privileges required }
   /v2/ops/accounts/{account_id}:
     post:
       operationId: updateOpsAccount
-      summary: Enable/disable an account, switch student/teacher role, or reset password (interactive site-operator session only)
+      summary: Enable/disable an account, switch role, reset password, or grant/revoke operator & school-admin scopes
       security:
         - BrowserSession: []
       parameters:
@@ -4248,6 +4363,9 @@ paths:
                 enabled: { type: boolean }
                 role: { type: string, enum: [student, teacher] }
                 reset_password: { type: string, minLength: 8, maxLength: 1024 }
+                is_site_operator: { type: boolean }
+                add_school_admin: { type: string }
+                remove_school_admin: { type: string }
       responses:
         '200':
           description: Updated account metadata
@@ -5543,12 +5661,53 @@ components:
         created_at: { type: integer, format: int64 }
     ManagedAccount:
       type: object
-      required: [id, role, enabled, active_sessions]
+      required: [id, role, enabled, active_sessions, is_site_operator, admin_schools]
       properties:
         id: { type: string }
         role: { type: string, enum: [student, teacher] }
         enabled: { type: boolean }
         active_sessions: { type: integer, format: int64, minimum: 0 }
+        is_site_operator: { type: boolean }
+        admin_schools:
+          type: array
+          items: { type: string }
+    SitePolicy:
+      type: object
+      required: [allow_self_registration, guest_public_access]
+      properties:
+        allow_self_registration: { type: boolean }
+        guest_public_access: { type: boolean }
+    BatchAccountInput:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+        password: { type: string }
+        role: { type: string, enum: [student, teacher] }
+    BatchImportReport:
+      type: object
+      required: [created, skipped_existing, invalid]
+      properties:
+        created:
+          type: array
+          items:
+            type: object
+            required: [id, role, initial_password]
+            properties:
+              id: { type: string }
+              role: { type: string }
+              initial_password: { type: string }
+        skipped_existing:
+          type: array
+          items: { type: string }
+        invalid:
+          type: array
+          items:
+            type: object
+            required: [id, reason]
+            properties:
+              id: { type: string }
+              reason: { type: string }
     VirtualContestSession:
       type: object
       required: [contest_id, learner_id, started_at, ends_at, active, solved, penalty_minutes, problem_results]

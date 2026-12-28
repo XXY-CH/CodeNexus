@@ -2012,6 +2012,42 @@ export function listOpsAccounts(params = {}, opts = {}) {
   );
 }
 
+export function createOpsAccount(payload, opts = {}) {
+  return api("/v2/ops/accounts", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function batchImportOpsAccounts(accounts, opts = {}) {
+  return api("/v2/ops/accounts/batch-import", {
+    method: "POST",
+    json: { accounts },
+    signal: opts.signal,
+  });
+}
+
+export function batchImportSchoolStudents(schoolId, accounts, opts = {}) {
+  return api(`/v2/schools/${seg(schoolId)}/accounts/batch-import`, {
+    method: "POST",
+    json: { accounts },
+    signal: opts.signal,
+  });
+}
+
+export function getOpsSitePolicy(opts = {}) {
+  return api("/v2/ops/site-policy", { signal: opts.signal });
+}
+
+export function updateOpsSitePolicy(payload, opts = {}) {
+  return api("/v2/ops/site-policy", {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
 export function updateOpsAccount(accountId, payload, opts = {}) {
   return api(`/v2/ops/accounts/${seg(accountId)}`, {
     method: "POST",

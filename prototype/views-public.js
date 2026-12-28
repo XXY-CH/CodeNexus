@@ -2887,9 +2887,18 @@ export function renderSubmissionsFeedView(state) {
 }
 
 export function renderAuthView(state) {
-  const isReg = state.authTab === "register";
+  const policy = state.live.sitePolicy || { allowSelfRegistration: true, guestPublicAccess: false };
+  const allowReg = Boolean(policy.allowSelfRegistration);
+  const guestPublic = Boolean(policy.guestPublicAccess);
+  const isReg = allowReg && state.authTab === "register";
+  const curMode = document.documentElement.dataset.mode || "light";
+
   return `
     <div class="auth-stage">
+      <div class="auth-corner-tools" aria-label="界面语言与主题">
+        <button class="btn btn--quiet btn--sm" type="button" data-action="toggle-locale">${document.documentElement.lang === "en" ? "中文" : "EN"}</button>
+        <button class="btn btn--quiet btn--icon" type="button" data-action="toggle-theme" aria-label="${curMode === "dark" ? "切换浅色主题" : "切换深色主题"}">${curMode === "dark" ? ICONS.sun : ICONS.moon}</button>
+      </div>
       ${renderOfflineBanner(state)}
       <div class="auth-frame">
         <div class="auth-shell">
@@ -2900,10 +2909,16 @@ export function renderAuthView(state) {
             </div>
           </div>
 
-          <div class="tablist auth-tabs" role="tablist" aria-label="登录或注册">
-            <button class="tab" type="button" role="tab" aria-selected="${!isReg}" data-auth-tab="login">账号登录</button>
-            <button class="tab" type="button" role="tab" aria-selected="${isReg}" data-auth-tab="register">注册学生账号</button>
-          </div>
+          ${
+            allowReg
+              ? `
+            <div class="tablist auth-tabs" role="tablist" aria-label="登录或注册">
+              <button class="tab" type="button" role="tab" aria-selected="${!isReg}" data-auth-tab="login">账号登录</button>
+              <button class="tab" type="button" role="tab" aria-selected="${isReg}" data-auth-tab="register">注册学生账号</button>
+            </div>
+          `
+              : ""
+          }
 
           ${state.authError ? renderApiBanner({ message: state.authError, requestId: state.live.authRequestId }, "error") : ""}
 
@@ -2924,12 +2939,24 @@ export function renderAuthView(state) {
               ${state.live.authBusy ? "提交中…" : isReg ? "注册并登录" : "登录"}
             </button>
           </form>
+
+          ${
+            !allowReg
+              ? `<p class="auth-closed-note">已关闭自主注册，请联系任课教师或管理员导入账号。</p>`
+              : ""
+          }
         </div>
       </div>
 
-      <div class="auth-foot">
-        <button class="btn btn--quiet btn--sm" type="button" data-nav="problems">返回公开题库</button>
-      </div>
+      ${
+        guestPublic
+          ? `
+        <div class="auth-foot">
+          <button class="btn btn--quiet btn--sm" type="button" data-nav="problems">返回公开题库</button>
+        </div>
+      `
+          : ""
+      }
     </div>
   `;
 }

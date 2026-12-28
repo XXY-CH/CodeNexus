@@ -96,7 +96,11 @@ pub use sample::{CompletedSample, CustomSampleRequest, PreparedSample, SampleReq
 mod submission_source;
 pub use submission_source::SubmissionSource;
 mod school;
-pub use accounts::{ManagedAccount, PasswordChangeError, Registration, Session};
+pub use accounts::{
+    BatchAccountError, BatchAccountInput, BatchImportReport, CreatedAccountCredential,
+    ManagedAccount, PasswordChangeError, Registration, Session, SitePolicy, ViewerPrivileges,
+    MAX_BATCH_IMPORT_ACCOUNTS,
+};
 pub use school::{MyClass, SchoolRosterError};
 mod homework;
 mod standings;
@@ -585,6 +589,7 @@ impl Store {
         transaction.batch_execute(include_str!("store/practice_experience.sql"))?;
         transaction.batch_execute(include_str!("store/collaboration.sql"))?;
         transaction.batch_execute(include_str!("store/contest_advanced.sql"))?;
+        transaction.batch_execute(include_str!("store/site_policy.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();

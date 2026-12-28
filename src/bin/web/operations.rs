@@ -11,8 +11,8 @@ use axum::{
 use codenexus_core::identity::{zeroize_string, Role};
 use codenexus_core::runtime::{
     store::{
-        CorrectionContext, CorrectionOutcome, CorrectionRequest, OperationError, OperationScope,
-        RejudgeOutcome,
+        BatchAccountInput, CorrectionContext, CorrectionOutcome, CorrectionRequest, OperationError,
+        OperationScope, RejudgeOutcome,
     },
     Result,
 };
@@ -63,9 +63,19 @@ enum Context {
 }
 
 pub(super) fn router() -> Router<WebState> {
+    let batch_route = Router::new()
+        .route("/v2/ops/accounts/batch-import", post(batch_import_accounts))
+        .layer(DefaultBodyLimit::max(256 * 1024));
     Router::new()
         .route("/v2/ops/status", get(status))
-        .route("/v2/ops/accounts", get(list_accounts))
+        .route(
+            "/v2/ops/site-policy",
+            get(get_site_policy).post(update_site_policy),
+        )
+        .route(
+            "/v2/ops/accounts",
+            get(list_accounts).post(create_account),
+        )
         .route("/v2/ops/accounts/{account_id}", post(update_account))
         .route(
             "/v2/ops/announcements",
@@ -79,6 +89,7 @@ pub(super) fn router() -> Router<WebState> {
         .route("/v2/ops/submissions/{id}/rejudge", post(handle))
         .route("/v2/ops/corrections", post(correct))
         .layer(DefaultBodyLimit::max(8192))
+        .merge(batch_route)
         .route_layer(middleware::from_fn(browser::no_store))
 }
 
@@ -119,7 +130,7 @@ async fn body<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn operation_response(result: Result<Response>) -> Result<Response> {
+pub(super) fn operation_response(result: Result<Response>) -> Result<Response> {
     match result {
         Ok(response) => Ok(response),
         Err(error) => {
@@ -343,6 +354,64 @@ struct UpdateAccountInput {
     role: Option<String>,
     #[serde(default)]
     reset_password: Option<String>,
+    #[serde(default)]
+    is_site_operator: Option<bool>,
+    #[serde(default)]
+    add_school_admin: Option<String>,
+    #[serde(default)]
+    remove_school_admin: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateAccountInput {
+    id: String,
+    password: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    is_site_operator: bool,
+    #[serde(default)]
+    school_admin_id: Option<String>,
+}
+
+impl Drop for CreateAccountInput {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.password);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SitePolicyInput {
+    #[serde(default)]
+    allow_self_registration: Option<bool>,
+    #[serde(default)]
+    guest_public_access: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BatchImportItemInput {
+    pub(super) id: String,
+    #[serde(default)]
+    pub(super) password: Option<String>,
+    #[serde(default)]
+    pub(super) role: Option<String>,
+}
+
+impl Drop for BatchImportItemInput {
+    fn drop(&mut self) {
+        if let Some(pw) = &mut self.password {
+            zeroize_string(pw);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BatchImportBody {
+    pub(super) accounts: Vec<BatchImportItemInput>,
 }
 
 impl Drop for UpdateAccountInput {
@@ -392,6 +461,124 @@ async fn list_accounts(
         .await
 }
 
+async fn get_site_policy(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            // Restrict ops policy endpoint to site operators.
+            let privs = store.viewer_privileges(actor)?;
+            if !privs.is_site_operator {
+                return Ok(StatusCode::FORBIDDEN.into_response());
+            }
+            let policy = store.site_policy()?;
+            Ok(Json(policy).into_response())
+        })
+        .await
+}
+
+async fn update_site_policy(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let input = body::<SitePolicyInput>(request, &state).await?;
+    let state_clone = state.clone();
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let result = store.update_site_policy(
+                actor,
+                input.allow_self_registration,
+                input.guest_public_access,
+            );
+            match result {
+                Ok(policy) => {
+                    state_clone.set_cached_site_policy(policy);
+                    Ok(Json(policy).into_response())
+                }
+                Err(err) => operation_response(Err(err)),
+            }
+        })
+        .await
+}
+
+async fn create_account(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let input = body::<CreateAccountInput>(request, &state).await?;
+    let role = match input.role.as_deref() {
+        None | Some("student") => Role::Student,
+        Some("teacher") => Role::Teacher,
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+    };
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let result = store
+                .create_managed_account(
+                    actor,
+                    &input.id,
+                    role,
+                    &input.password,
+                    input.is_site_operator,
+                    input.school_admin_id.as_deref(),
+                )
+                .map(|acct| (StatusCode::CREATED, Json(acct)).into_response());
+            operation_response(result)
+        })
+        .await
+}
+
+async fn batch_import_accounts(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let input = body_with_limit::<BatchImportBody>(request, 256 * 1024).await?;
+    let mut items = Vec::with_capacity(input.accounts.len());
+    for entry in &input.accounts {
+        let role = match entry.role.as_deref() {
+            None | Some("") | Some("student") => Some(Role::Student),
+            Some("teacher") => Some(Role::Teacher),
+            Some(_) => return Err(StatusCode::BAD_REQUEST),
+        };
+        items.push(BatchAccountInput {
+            id: entry.id.clone(),
+            password: entry.password.clone(),
+            role,
+        });
+    }
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let result = store
+                .batch_import_accounts(actor, None, &items)
+                .map(|report| Json(report).into_response());
+            operation_response(result)
+        })
+        .await
+}
+
+pub(super) async fn body_with_limit<T: serde::de::DeserializeOwned>(
+    request: Request,
+    max_bytes: usize,
+) -> std::result::Result<T, StatusCode> {
+    let bytes = axum::body::to_bytes(request.into_body(), max_bytes)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)
+}
+
 async fn update_account(
     State(state): State<WebState>,
     path: std::result::Result<Path<String>, PathRejection>,
@@ -421,6 +608,9 @@ async fn update_account(
                     input.enabled,
                     role,
                     input.reset_password.as_deref(),
+                    input.is_site_operator,
+                    input.add_school_admin.as_deref(),
+                    input.remove_school_admin.as_deref(),
                 )
                 .map(|acct| Json(acct).into_response());
             operation_response(result)

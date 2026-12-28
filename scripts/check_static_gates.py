@@ -13,6 +13,7 @@ Checks (zero external npm dependencies):
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -29,10 +30,20 @@ def check_js_syntax() -> None:
         (ROOT / "mcp" / "codenexus-mcp").glob("*.mjs")
     )
     assert files, "No JS/MJS files found"
-    for path in files:
-        res = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
-        if res.returncode != 0:
-            raise AssertionError(f"node --check failed for {path.relative_to(ROOT)}:\n{res.stderr}")
+
+    def _check_one(path: Path) -> tuple[Path, int, str]:
+        res = subprocess.run(
+            ["node", "--check", str(path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        return path, res.returncode, res.stderr
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for path, rc, stderr in pool.map(_check_one, files):
+            if rc != 0:
+                raise AssertionError(f"node --check failed for {path.relative_to(ROOT)}:\n{stderr}")
     print(f"[PASS] JS/MJS syntax ({len(files)} files)")
 
 
@@ -58,6 +69,17 @@ def check_frontend_compat_and_markdown() -> None:
             if "[data-theme=" in line:
                 raise AssertionError(
                     f"Invalid dark-mode selector [data-theme=...] (use [data-mode=...]) in "
+                    f"{path.relative_to(ROOT)}:{lineno}: {line.strip()}"
+                )
+
+    # DOM Form property shadowing gate: <input name="id"> shadows HTMLFormElement.id!
+    form_id_shadow_re = re.compile(r"<(?:input|select|textarea|button)\b[^>]*\bname=\"id\"", re.IGNORECASE)
+    for path in sorted((ROOT / "prototype").glob("*.js")) + sorted((ROOT / "prototype").glob("*.html")):
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if form_id_shadow_re.search(line):
+                raise AssertionError(
+                    f"Form control name=\"id\" shadows HTMLFormElement.id in "
                     f"{path.relative_to(ROOT)}:{lineno}: {line.strip()}"
                 )
 
@@ -198,6 +220,10 @@ def check_openapi() -> None:
         "/v2/reports",
         "/v2/moderation/reports",
         "/v2/moderation/reports/{report_id}/resolve",
+        "/v2/ops/site-policy",
+        "/v2/ops/accounts",
+        "/v2/ops/accounts/batch-import",
+        "/v2/schools/{school_id}/accounts/batch-import",
         "/v2/contests/{contest_id}/clarifications",
         "/v2/contests/{contest_id}/clarifications/{clarification_id}/reply",
         "/v2/ops/status",

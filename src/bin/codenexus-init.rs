@@ -1,11 +1,25 @@
-//! Initialize or upgrade the database without starting an HTTP server or worker.
-use codenexus_core::runtime::{
-    store::{redact_database_url, Store},
-    Result,
+//! Initialize or upgrade the database, toggle languages, provision admin/teacher
+//! accounts, and configure site policy without starting an HTTP server or worker.
+use codenexus_core::{
+    ide::Language,
+    identity::Role,
+    runtime::{
+        store::{redact_database_url, Store},
+        Result,
+    },
 };
 
+fn usage() -> &'static str {
+    "usage: codenexus-init \
+     [--enable-cpp|--disable-cpp|--enable-java|--disable-java|--enable-rust|--disable-rust|--enable-go|--disable-go] \
+     [--create-account <id>:<student|teacher>:<password>] \
+     [--grant-site-operator <teacher_id>] [--revoke-site-operator <teacher_id>] \
+     [--set-school-admins <school_id>:<t1,t2,...>] \
+     [--allow-registration|--disable-registration] \
+     [--allow-guest-access|--restrict-guest-access]"
+}
+
 fn main() -> Result<()> {
-    // Initialize tracing subscriber with environment filter
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -13,9 +27,15 @@ fn main() -> Result<()> {
         )
         .init();
 
-    use codenexus_core::ide::Language;
     let mut toggles: Vec<(Language, bool)> = Vec::new();
-    for arg in std::env::args().skip(1) {
+    let mut accounts: Vec<(String, Role, String)> = Vec::new();
+    let mut site_ops: Vec<(String, bool)> = Vec::new();
+    let mut school_admins: Vec<(String, Vec<String>)> = Vec::new();
+    let mut allow_reg: Option<bool> = None;
+    let mut guest_access: Option<bool> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--enable-cpp" => toggles.push((Language::Cpp, true)),
             "--disable-cpp" => toggles.push((Language::Cpp, false)),
@@ -25,14 +45,49 @@ fn main() -> Result<()> {
             "--disable-rust" => toggles.push((Language::Rust, false)),
             "--enable-go" => toggles.push((Language::Go, true)),
             "--disable-go" => toggles.push((Language::Go, false)),
-            _ => {
-                return Err(
-                    "usage: codenexus-init [--enable-cpp|--disable-cpp|--enable-java|--disable-java|--enable-rust|--disable-rust|--enable-go|--disable-go]..."
-                        .into(),
-                )
+            "--allow-registration" => allow_reg = Some(true),
+            "--disable-registration" => allow_reg = Some(false),
+            "--allow-guest-access" => guest_access = Some(true),
+            "--restrict-guest-access" => guest_access = Some(false),
+            "--create-account" => {
+                let spec = args.next().ok_or_else(usage)?;
+                let mut parts = spec.splitn(3, ':');
+                let id = parts.next().unwrap_or("").trim().to_owned();
+                let role_raw = parts.next().unwrap_or("").trim();
+                let password = parts.next().unwrap_or("").to_owned();
+                let role = match role_raw {
+                    "student" => Role::Student,
+                    "teacher" | "admin" => Role::Teacher,
+                    _ => return Err(format!("invalid role '{role_raw}'; expected student|teacher").into()),
+                };
+                if id.is_empty() || password.len() < 8 {
+                    return Err("account requires non-empty id and password >= 8 chars".into());
+                }
+                accounts.push((id, role, password));
             }
+            "--grant-site-operator" => {
+                let tid = args.next().ok_or_else(usage)?;
+                site_ops.push((tid, true));
+            }
+            "--revoke-site-operator" => {
+                let tid = args.next().ok_or_else(usage)?;
+                site_ops.push((tid, false));
+            }
+            "--set-school-admins" => {
+                let spec = args.next().ok_or_else(usage)?;
+                let (school_id, rest) = spec.split_once(':').ok_or_else(usage)?;
+                let teachers: Vec<String> = rest
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                school_admins.push((school_id.trim().to_owned(), teachers));
+            }
+            _ => return Err(usage().into()),
         }
     }
+
     let database_url = std::env::var("CODENEXUS_DATABASE_URL")
         .map_err(|_| "CODENEXUS_DATABASE_URL environment variable is required")?;
     let mut store =
@@ -40,6 +95,27 @@ fn main() -> Result<()> {
     store.init()?;
     for (lang, enabled) in toggles {
         store.set_language_enabled(lang, enabled)?;
+    }
+    for (id, role, password) in accounts {
+        match store.create_account(&id, role, &password) {
+            Ok(()) => tracing::info!(account_id = %id, "created account"),
+            Err(err) if err.to_string().contains("duplicate key") => {
+                tracing::info!(account_id = %id, "account already exists, skipping");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    for (tid, enabled) in site_ops {
+        store.set_site_operator(&tid, enabled)?;
+        tracing::info!(teacher_id = %tid, enabled, "updated site operator grant");
+    }
+    for (school_id, teachers) in school_admins {
+        store.set_school_admins(&school_id, &teachers)?;
+        tracing::info!(school_id = %school_id, count = teachers.len(), "updated school admins");
+    }
+    if allow_reg.is_some() || guest_access.is_some() {
+        let policy = store.set_site_policy_trusted(allow_reg, guest_access)?;
+        tracing::info!(?policy, "updated site policy");
     }
     Ok(())
 }

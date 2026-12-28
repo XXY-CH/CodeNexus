@@ -102,7 +102,71 @@ struct WebState {
     analysis: analysis::Model,
     ai: ai::AiProviderConfig,
     origin: HeaderValue,
+    site_policy: Arc<std::sync::RwLock<codenexus_core::runtime::store::SitePolicy>>,
     gateway: Arc<GatewayState>,
+}
+
+impl WebState {
+    fn current_site_policy(&self) -> codenexus_core::runtime::store::SitePolicy {
+        *self.site_policy.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_cached_site_policy(&self, policy: codenexus_core::runtime::store::SitePolicy) {
+        if let Ok(mut guard) = self.site_policy.write() {
+            *guard = policy;
+        }
+    }
+}
+
+async fn enforce_site_policy(
+    State(state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let policy = state.current_site_policy();
+    let path = request.uri().path();
+    let method = request.method();
+
+    if !policy.allow_self_registration
+        && method == Method::POST
+        && (path == "/v2/browser/students" || path == "/v2/students")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": "registration_disabled",
+                "message": "学生自主注册已关闭，请联系教师或管理员导入账号。"
+            })),
+        )
+            .into_response();
+    }
+
+    if !policy.guest_public_access && path.starts_with("/v2/") {
+        let guest_allowed = matches!(
+            path,
+            "/v2/healthz"
+                | "/v2/browser/bootstrap"
+                | "/v2/browser/session"
+                | "/v2/browser/students"
+                | "/v2/sessions"
+                | "/v2/students"
+        );
+        if !guest_allowed
+            && !request.headers().contains_key(header::AUTHORIZATION)
+            && browser::session_token(request.headers()).is_none()
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "authentication_required",
+                    "message": "访客模式仅开放登录门户，请先登录账号。"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(request).await
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -440,6 +504,17 @@ fn setting_or_zero(name: &str, default: u64, max: u64) -> Result<u64> {
     Ok(value)
 }
 
+fn optional_bool_setting(name: &str) -> Result<Option<bool>> {
+    match optional_setting(name)? {
+        None => Ok(None),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(Some(true)),
+            "0" | "false" | "no" | "off" => Ok(Some(false)),
+            _ => Err(format!("{name} must be a boolean (true/false/1/0)").into()),
+        },
+    }
+}
+
 fn is_lan_host(host: Option<Host<&str>>) -> bool {
     match host {
         Some(Host::Domain(domain)) => {
@@ -609,11 +684,24 @@ async fn main() -> Result<()> {
                 .route_layer(middleware::from_fn(browser::no_store)),
         );
     }
+    let env_allow_reg = optional_bool_setting("CODENEXUS_ALLOW_SELF_REGISTRATION")?;
+    let env_guest_access = optional_bool_setting("CODENEXUS_GUEST_PUBLIC_ACCESS")?;
+    let initial_policy = browser
+        .dispatch(move |store| {
+            if env_allow_reg.is_some() || env_guest_access.is_some() {
+                store.set_site_policy_trusted(env_allow_reg, env_guest_access)
+            } else {
+                store.site_policy()
+            }
+        })
+        .await
+        .unwrap_or_default();
     let web_state = WebState {
         browser,
         analysis: analysis::Model::from_env(),
         ai: ai::AiProviderConfig::from_env(),
         origin,
+        site_policy: Arc::new(std::sync::RwLock::new(initial_policy)),
         gateway: Arc::new(GatewayState {
             proxy,
             samples,
@@ -625,6 +713,10 @@ async fn main() -> Result<()> {
         .layer(middleware::from_fn(api_errors::format_response))
         .merge(browser::router())
         .fallback(legacy_or_static)
+        .layer(middleware::from_fn_with_state(
+            web_state.clone(),
+            enforce_site_policy,
+        ))
         .layer(middleware::from_fn_with_state(
             web_state.clone(),
             api_keys::enforce_api_key_scope,
