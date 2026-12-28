@@ -27,6 +27,7 @@ import {
 import {
   renderHomeView,
   renderProblemsView,
+  renderTracksView,
   renderIdeContextBannerHtml,
   renderIdeLeftPaneInner,
   renderIdeEditorBarInner,
@@ -69,6 +70,7 @@ const IDE_EDITOR_MIN = 160;
 const VALID_VIEWS = [
   "home",
   "problems",
+  "tracks",
   "ide",
   "submissions",
   "contests",
@@ -90,6 +92,8 @@ let ideMountedKey = null;
 let cmdFlatItems = [];
 let activePollController = null;
 let liveProblemsController = null;
+let userEventSource = null;
+let lastUserEventSnap = null;
 let liveSearchTimer = null;
 let lbSearchTimer = null;
 let importUidCounter = 1;
@@ -145,6 +149,11 @@ const state = {
     problemsNext: null,
     problemsLoading: false,
     problemsError: null,
+    tracks: [],
+    tracksLoading: false,
+    tracksError: null,
+    activeTrackId: "",
+    activeTrackDetail: null,
     catalogDiffCounts: null,
     catalogTotal: 0,
     knownTags: [],
@@ -656,9 +665,33 @@ const state = {
     zipBusy: false,
     zipNotice: "",
     zipError: null,
+    mediaBusy: false,
+    mediaNotice: "",
+    mediaError: null,
     error: "",
     createdId: null,
   },
+
+  trackForm: {
+    open: false,
+    trackId: "",
+    title: "",
+    description: "",
+    band: "general",
+    isOfficial: false,
+    stagesText: "",
+    busy: false,
+    error: null,
+  },
+  hwCloneOpen: false,
+  hwCloneBusy: false,
+  hwCloneError: null,
+  hwCloneNotice: "",
+  hwSelectedLearners: new Set(),
+  hwBatchAction: "request_revision",
+  hwBatchBusy: false,
+  hwBatchError: null,
+  hwBatchNotice: "",
 
   // Auth Form
   authTab: "login",
@@ -695,6 +728,9 @@ function readUrlState() {
   if (params.get("id") && state.view === "user") {
     state.publicUserId = params.get("id");
   }
+  if (params.get("track")) {
+    state.live.activeTrackId = params.get("track");
+  }
   if (params.get("class")) state.classroomId = params.get("class");
   if (state.view === "community") {
     if (["notifications", "messages", "groups", "feed", "moderation"].includes(params.get("tab"))) {
@@ -715,6 +751,7 @@ function writeUrlState() {
   const params = new URLSearchParams();
   params.set("view", state.view);
   if (state.view === "ide" && state.problemId) params.set("problem", state.problemId);
+  if (state.view === "tracks" && state.live.activeTrackId) params.set("track", state.live.activeTrackId);
   if (state.view === "user" && state.publicUserId) params.set("id", state.publicUserId);
   if (state.view === "contest-room" && state.activeContestId) {
     params.set("contest", state.activeContestId);
@@ -2862,11 +2899,82 @@ async function refreshLiveSampleRun(jobId) {
   }
 }
 
+function disconnectUserEventStream() {
+  if (userEventSource) {
+    try { userEventSource.close(); } catch {}
+    userEventSource = null;
+  }
+  lastUserEventSnap = null;
+}
+
+function connectUserEventStream() {
+  if (typeof EventSource !== "function" || !state.live.backendOnline || !state.live.viewer) {
+    disconnectUserEventStream();
+    return;
+  }
+  if (userEventSource && userEventSource.readyState !== EventSource.CLOSED) return;
+  try {
+    const es = new EventSource("/v2/events/stream");
+    userEventSource = es;
+    es.addEventListener("sync", (ev) => {
+      let snap = null;
+      try { snap = JSON.parse(ev.data); } catch { return; }
+      if (!snap || typeof snap !== "object") return;
+      const prev = lastUserEventSnap;
+      lastUserEventSnap = snap;
+      if (!state.live.notifications) state.live.notifications = { notifications: [], unread_count: 0 };
+      if (!state.live.directMessages) state.live.directMessages = { threads: [], messages: [], unread_messages: 0 };
+      const unreadNotifChanged = state.live.notifications.unread_count !== snap.unread_notifications;
+      const unreadDmChanged = state.live.directMessages.unread_messages !== snap.unread_messages;
+      state.live.notifications.unread_count = Number(snap.unread_notifications) || 0;
+      state.live.directMessages.unread_messages = Number(snap.unread_messages) || 0;
+      if (unreadNotifChanged || unreadDmChanged) syncShellChrome();
+      if (prev) {
+        if (snap.latest_dm_id > prev.latest_dm_id && snap.latest_dm_sender) {
+          showToast(`收到来自 ${snap.latest_dm_sender} 的新私信`, "info");
+          if (state.view === "community") loadLiveDirectMessages(state.dmPeer).then(() => { render(); scrollChatMessagesToBottom(); });
+        } else if (snap.latest_notification_id > prev.latest_notification_id && snap.latest_notification_title) {
+          showToast(snap.latest_notification_title, "info");
+          if (state.view === "community") loadLiveNotifications().then(() => render());
+        }
+        if (snap.latest_announcement_id > prev.latest_announcement_id) {
+          API.listActiveAnnouncements().then((r) => { state.live.announcements = r?.announcements || []; renderSiteAnnouncements(); }).catch(() => {});
+        }
+      }
+    });
+  } catch {}
+}
+
+async function loadLiveTracks(selectedId = null) {
+  if (!state.live.backendOnline || isGuestPortalLocked()) return;
+  state.live.tracksLoading = true;
+  state.live.tracksError = null;
+  render();
+  try {
+    const res = await API.listTrainingTracks();
+    state.live.tracks = Array.isArray(res?.tracks) ? res.tracks : [];
+    const targetId = selectedId || state.live.activeTrackId || state.live.tracks[0]?.track_id || "";
+    if (targetId) {
+      state.live.activeTrackId = targetId;
+      state.live.activeTrackDetail = await API.getTrainingTrack(targetId).catch(() => null);
+    } else {
+      state.live.activeTrackDetail = null;
+    }
+  } catch (err) {
+    state.live.tracksError = formatApiErr(err);
+  } finally {
+    state.live.tracksLoading = false;
+    render();
+  }
+}
+
 async function loadLiveDataForCurrentView() {
   if (!state.live.backendOnline) return;
   if (isGuestPortalLocked()) return;
   if (state.view === "problems") {
     await loadLiveProblems({ append: false });
+  } else if (state.view === "tracks") {
+    await loadLiveTracks();
   } else if (state.view === "submissions") {
     await loadLiveRecentFeed();
   } else if (state.view === "ide") {
@@ -4041,6 +4149,7 @@ function renderAccountPopover() {
 }
 
 async function handleLiveLogout() {
+  disconnectUserEventStream();
   const prevViewerId = state.live.viewer?.id || null;
   clearLocalDraftsForAccount(prevViewerId);
   try { await API.logoutSession(); } catch {}
@@ -4413,6 +4522,10 @@ function render() {
         <span class="nav-item__label">题库</span>
         ${probCount > 0 ? `<span class="nav-item__count">${probCount}</span>` : ""}
       </button>
+      <button class="nav-item" type="button" data-nav="tracks" aria-current="${state.view === "tracks" ? "page" : "false"}" title="训练营">
+        ${ICONS.book}
+        <span class="nav-item__label">训练营</span>
+      </button>
       <button class="nav-item" type="button" data-nav="ide" aria-current="${state.view === "ide" ? "page" : "false"}" title="做题">
         ${ICONS.code}
         <span class="nav-item__label">做题</span>
@@ -4522,6 +4635,7 @@ function render() {
   const crumbs = {
     home: "首页",
     problems: "题库",
+    tracks: "训练营",
     ide: state.problemId ? `做题 / ${state.problemId}` : "做题",
     submissions: "评测记录",
     contests: "竞赛",
@@ -4568,6 +4682,7 @@ function render() {
     if (effectiveView === "auth") mainEl.innerHTML = renderAuthView(state);
     else if (effectiveView === "home") mainEl.innerHTML = renderHomeView(state, viewCtx);
     else if (effectiveView === "problems") mainEl.innerHTML = renderProblemsView(state, viewCtx);
+    else if (effectiveView === "tracks") mainEl.innerHTML = renderTracksView(state, viewCtx);
     else if (effectiveView === "submissions") mainEl.innerHTML = renderSubmissionsFeedView(state);
     else if (effectiveView === "contests") mainEl.innerHTML = renderContestsView(state, viewCtx);
     else if (effectiveView === "contest-room") mainEl.innerHTML = renderContestRoomView(state, viewCtx);
@@ -6086,8 +6201,38 @@ document.addEventListener("click", (e) => {
     return;
   }
 
+  const openTrackBtn = e.target.closest("[data-open-track]");
+  if (openTrackBtn) {
+    const tid = openTrackBtn.dataset.openTrack;
+    if (tid) {
+      state.live.activeTrackId = tid;
+      writeUrlState();
+      loadLiveTracks(tid);
+    }
+    return;
+  }
+
+  const deleteTrackBtn = e.target.closest("[data-delete-track]");
+  if (deleteTrackBtn) {
+    const tid = deleteTrackBtn.dataset.deleteTrack;
+    if (tid && armConfirmButton(deleteTrackBtn, "确认删除？")) {
+      API.deleteTrainingTrack(tid)
+        .then(() => {
+          state.live.activeTrackId = "";
+          state.live.activeTrackDetail = null;
+          showToast("已删除训练营", "ok");
+          loadLiveTracks();
+        })
+        .catch((err) => {
+          state.live.tracksError = formatApiErr(err);
+          render();
+        });
+    }
+    return;
+  }
+
   const inspectLearnerEl = e.target.closest("[data-inspect-learner]");
-  if (inspectLearnerEl && !e.target.closest("[data-inspect-live-sub]")) {
+  if (inspectLearnerEl && !e.target.closest("[data-inspect-live-sub]") && !e.target.closest('input[type="checkbox"]')) {
     const learnerId = inspectLearnerEl.dataset.inspectLearner || "";
     const clsId = inspectLearnerEl.dataset.liveClass || state.classroomId;
     const asgnId = inspectLearnerEl.dataset.liveAssignment || "";
@@ -6388,6 +6533,26 @@ document.addEventListener("click", (e) => {
     render();
   } else if (act === "close-shortcuts") {
     closeShortcutsDialog();
+  } else if (act === "toggle-track-composer") {
+    state.trackForm.open = !state.trackForm.open;
+    state.trackForm.error = null;
+    render();
+  } else if (act === "toggle-hw-clone") {
+    state.hwCloneOpen = !state.hwCloneOpen;
+    state.hwCloneError = null;
+    state.hwCloneNotice = "";
+    render();
+  } else if (act === "hw-clear-selection") {
+    state.hwSelectedLearners = new Set();
+    render();
+  } else if (act === "export-ops-audit-csv" || act === "export-ops-audit-json") {
+    const fmt = act === "export-ops-audit-json" ? "json" : "csv";
+    API.downloadOpsAuditExport(fmt, 500)
+      .then(() => showToast(`已导出合规审计日志 (${fmt.toUpperCase()})`, "ok"))
+      .catch((err) => {
+        state.ops.policyError = formatApiErr(err);
+        render();
+      });
   } else if (act === "toggle-ops-create-account") {
     state.ops.createOpen = !state.ops.createOpen;
     if (state.ops.createOpen) state.ops.batchOpen = false;
@@ -7696,6 +7861,56 @@ document.addEventListener("change", (e) => {
   if (id === "cc-allow-hacks") { state.contestForm.allowHacks = e.target.checked; return; }
   if (id === "cc-vis") { state.contestForm.eligibilityKind = e.target.value; render(); return; }
   if (id === "cc-roster-class") { state.contestForm.rosterClassId = e.target.value; return; }
+  if (id === "cp-media-upload") {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const f = state.problemForm;
+    f.mediaBusy = true;
+    f.mediaError = null;
+    f.mediaNotice = "";
+    render();
+    API.uploadTeacherMedia(file)
+      .then((res) => {
+        const md = res?.markdown || `![diagram](${res?.url || ""})`;
+        f.statement = (f.statement ? `${f.statement}\n\n` : "") + md;
+        f.mediaNotice = `插图已上传并插入题面：${res?.url || ""}`;
+      })
+      .catch((err) => {
+        f.mediaError = formatApiErr(err);
+      })
+      .finally(() => {
+        f.mediaBusy = false;
+        render();
+      });
+    return;
+  }
+  if (id === "hw-batch-action") {
+    state.hwBatchAction = e.target.value;
+    render();
+    return;
+  }
+  if (e.target.dataset.hwSelectAll) {
+    const checked = e.target.checked;
+    const checkboxes = document.querySelectorAll("[data-hw-select-learner]");
+    if (!(state.hwSelectedLearners instanceof Set)) state.hwSelectedLearners = new Set();
+    checkboxes.forEach((cb) => {
+      const lid = cb.dataset.hwSelectLearner;
+      if (!lid) return;
+      if (checked) state.hwSelectedLearners.add(lid);
+      else state.hwSelectedLearners.delete(lid);
+    });
+    render();
+    return;
+  }
+  if (e.target.dataset.hwSelectLearner) {
+    const lid = e.target.dataset.hwSelectLearner;
+    if (!(state.hwSelectedLearners instanceof Set)) state.hwSelectedLearners = new Set();
+    if (e.target.checked) state.hwSelectedLearners.add(lid);
+    else state.hwSelectedLearners.delete(lid);
+    render();
+    return;
+  }
   if (id === "cp-io-mode") { state.problemForm.ioMode = e.target.value; render(); return; }
   if (id === "cp-testdata-zip-input") {
     const file = e.target.files?.[0];
@@ -8664,6 +8879,7 @@ document.addEventListener("submit", async (e) => {
       }
       const bs = await API.getBootstrap();
       applyBootstrap(bs);
+      connectUserEventStream();
       clearLiveUserCaches();
       await hydrateLiveInitialData();
       state.authError = "";
@@ -9111,6 +9327,149 @@ document.addEventListener("submit", async (e) => {
       state.ops.policyError = formatApiErr(err);
     } finally {
       state.ops.policyBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (formId === "form-upsert-track") {
+    e.preventDefault();
+    const f = state.trackForm;
+    if (f.busy) return;
+    const fd = new FormData(e.target);
+    const trackId = String(fd.get("track_id") || "").trim();
+    const title = String(fd.get("title") || "").trim();
+    const description = String(fd.get("description") || "").trim();
+    const band = String(fd.get("difficulty_band") || "general");
+    const isOfficial = fd.get("is_official") === "on";
+    const stagesText = String(fd.get("stages_text") || "");
+    f.trackId = trackId;
+    f.title = title;
+    f.description = description;
+    f.band = band;
+    f.isOfficial = isOfficial;
+    f.stagesText = stagesText;
+    const stages = stagesText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const parts = line.split("|").map((s) => s.trim());
+        const sTitle = parts[0] || "阶段";
+        const req = parts.length >= 3 ? Math.max(0, Number(parts[1]) || 0) : 1;
+        const pidsRaw = parts.length >= 3 ? parts[2] : (parts[1] || "");
+        const problem_ids = pidsRaw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+        return { title: sTitle, description: "", required_pass_count: req, problem_ids };
+      })
+      .filter((s) => s.problem_ids.length > 0);
+    f.error = null;
+    if (!trackId || !title || stages.length === 0) {
+      f.error = { message: "请填写训练营标识、标题以及至少 1 个包含题号的阶段。", requestId: null };
+      render();
+      return;
+    }
+    f.busy = true;
+    render();
+    try {
+      const saved = await API.upsertTrainingTrack({
+        track_id: trackId,
+        title,
+        description,
+        difficulty_band: band,
+        is_official: isOfficial,
+        published: true,
+        stages,
+      });
+      f.open = false;
+      state.live.activeTrackId = saved.track_id;
+      showToast(`已保存训练营「${saved.title}」`, "ok");
+      await loadLiveTracks(saved.track_id);
+    } catch (err) {
+      f.error = formatApiErr(err);
+    } finally {
+      f.busy = false;
+      render();
+    }
+    return;
+  }
+
+  if (formId === "form-clone-homework") {
+    e.preventDefault();
+    if (state.hwCloneBusy) return;
+    const fd = new FormData(e.target);
+    const srcClass = e.target.dataset.classId || state.classroomId;
+    const srcHw = e.target.dataset.homeworkId || "";
+    const targetClass = String(fd.get("target_class_id") || "").trim();
+    const newTitle = String(fd.get("new_title") || "").trim();
+    const dlRaw = String(fd.get("new_deadline") || "").trim();
+    const publishNow = fd.get("publish_now") === "on";
+    const newDeadline = dlRaw ? parseLocalDateTimeToUnix(dlRaw) : null;
+    if (dlRaw && newDeadline === null) {
+      state.hwCloneError = { message: "截止时间格式无效，请使用 YYYY-MM-DD HH:MM。", requestId: null };
+      render();
+      return;
+    }
+    state.hwCloneBusy = true;
+    state.hwCloneError = null;
+    state.hwCloneNotice = "";
+    render();
+    try {
+      const newHwId = `hw-${Date.now().toString(36)}`;
+      await API.cloneHomework(srcClass, srcHw, {
+        target_class_id: targetClass,
+        new_homework_id: newHwId,
+        new_title: newTitle || undefined,
+        new_deadline: newDeadline || undefined,
+        publish_now: publishNow,
+      });
+      state.hwCloneNotice = "跨班克隆作业成功。";
+      showToast("跨班克隆作业成功", "ok");
+      await loadLiveClassesAndAssignments();
+    } catch (err) {
+      state.hwCloneError = formatApiErr(err);
+    } finally {
+      state.hwCloneBusy = false;
+      render();
+    }
+    return;
+  }
+
+  if (formId === "form-hw-batch-workflow") {
+    e.preventDefault();
+    if (state.hwBatchBusy) return;
+    const clsId = e.target.dataset.classId || state.classroomId;
+    const asgnId = e.target.dataset.assignmentId || "";
+    const fd = new FormData(e.target);
+    const action = String(fd.get("action") || "request_revision");
+    const note = String(fd.get("note") || "").trim();
+    const learnerIds = Array.from(state.hwSelectedLearners || []);
+    if (!clsId || !asgnId || learnerIds.length === 0) return;
+    let payload = null;
+    if (action === "set_extension") {
+      const extDeadline = parseLocalDateTimeToUnix(String(fd.get("extended_deadline") || "").trim());
+      if (extDeadline === null) {
+        state.hwBatchError = { message: "延期截止时间格式无效，请使用 YYYY-MM-DD HH:MM。", requestId: null };
+        render();
+        return;
+      }
+      payload = { action: "set_extension", learner_ids: learnerIds, extended_deadline: extDeadline, reason: note };
+    } else {
+      payload = { action: "request_revision", learner_ids: learnerIds, teacher_note: note };
+    }
+    state.hwBatchBusy = true;
+    state.hwBatchError = null;
+    state.hwBatchNotice = "";
+    render();
+    try {
+      const res = await API.batchAssignmentWorkflow(clsId, asgnId, payload);
+      state.hwBatchNotice = `已批量处理 ${res.updated_count} 名学生。`;
+      state.hwSelectedLearners = new Set();
+      showToast(`已批量处理 ${res.updated_count} 名学生`, "ok");
+      await loadLiveAssignmentWorkflow(clsId, asgnId);
+    } catch (err) {
+      state.hwBatchError = formatApiErr(err);
+    } finally {
+      state.hwBatchBusy = false;
       render();
     }
     return;
@@ -9790,6 +10149,7 @@ async function boot() {
     const probe = await API.probeBackend();
     if (probe.online) {
       applyBootstrap(probe.bootstrap);
+      connectUserEventStream();
       await hydrateLiveInitialData();
       if (state.live.problems.length > 0 && !state.problemId) {
         state.problemId = state.live.problems[0].id;

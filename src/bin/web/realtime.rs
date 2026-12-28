@@ -42,6 +42,7 @@ pub(super) fn router() -> Router<WebState> {
             "/v2/submissions/{submission_id}/stream",
             get(submission_stream),
         )
+        .route("/v2/events/stream", get(user_events_stream))
         .route("/metrics", get(prometheus_metrics))
 }
 
@@ -180,6 +181,102 @@ async fn submission_stream(
         let _ = tx
             .send(Bytes::from_static(b"event: done\ndata: {}\n\n"))
             .await;
+    });
+
+    let mut resp = Response::new(Body::new(ChannelBody { rx }));
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-transform"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(resp)
+}
+
+const USER_SSE_MAX_DURATION: Duration = Duration::from_secs(300);
+
+async fn user_events_stream(
+    State(state): State<WebState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let permit = SSE_SLOTS
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let first_tok = token.clone();
+    let initial = state
+        .browser
+        .dispatch_authenticated(&first_tok, |store, actor| store.user_event_snapshot(actor))
+        .await?;
+
+    SSE_STREAMS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel::<Bytes>(8);
+    let browser_svc = state.browser.clone();
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let Ok(first_json) = serde_json::to_string(&initial) else {
+            return;
+        };
+        if tx
+            .send(Bytes::from(format!("event: sync\ndata: {first_json}\n\n")))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut last = initial;
+        let started = Instant::now();
+        let mut last_emit = Instant::now();
+
+        while started.elapsed() < USER_SSE_MAX_DURATION {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if tx.is_closed() {
+                return;
+            }
+            let tok = token.clone();
+            let current = match browser_svc
+                .dispatch_authenticated(&tok, |store, actor| store.user_event_snapshot(actor))
+                .await
+            {
+                Ok(snap) => snap,
+                Err(_) => break,
+            };
+            if current != last {
+                last = current;
+                last_emit = Instant::now();
+                if let Ok(payload) = serde_json::to_string(&last) {
+                    if tx
+                        .send(Bytes::from(format!("event: sync\ndata: {payload}\n\n")))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            } else if last_emit.elapsed() >= SSE_HEARTBEAT_INTERVAL {
+                last_emit = Instant::now();
+                if tx
+                    .send(Bytes::from_static(b": keep-alive\n\n"))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
     });
 
     let mut resp = Response::new(Body::new(ChannelBody { rx }));

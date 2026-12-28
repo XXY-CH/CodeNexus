@@ -15,7 +15,7 @@ use codenexus_core::{
         Result,
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
@@ -33,9 +33,23 @@ enum Resource {
     Detail,
     Draft,
     Publish,
+    Clone,
     Grade,
     Report,
     Csv,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloneHomeworkInput {
+    target_class_id: String,
+    new_homework_id: String,
+    #[serde(default)]
+    new_title: Option<String>,
+    #[serde(default)]
+    new_deadline: Option<i64>,
+    #[serde(default)]
+    publish_now: bool,
 }
 
 pub(super) fn router() -> Router<WebState> {
@@ -45,6 +59,7 @@ pub(super) fn router() -> Router<WebState> {
         .route(HOMEWORK, route(M::GET, List))
         .route(DETAIL, route(M::GET, Detail).merge(route(M::PUT, Draft)))
         .route(&format!("{DETAIL}/publish"), route(M::POST, Publish))
+        .route(&format!("{DETAIL}/clone"), route(M::POST, Clone))
         .route(&format!("{DETAIL}/grade"), route(M::GET, Grade))
         .route(&format!("{DETAIL}/report"), route(M::GET, Report))
         .route(&format!("{DETAIL}/report.csv"), route(M::GET, Csv))
@@ -94,6 +109,15 @@ async fn serve(
                 Action::Draft(id, input)
             }
             Resource::Publish => Action::Publish(id),
+            Resource::Clone => {
+                let Json(input) = parse_body::<CloneHomeworkInput>(&state, request).await?;
+                if !valid_id(&input.target_class_id, MAX_ID_BYTES)
+                    || !valid_id(&input.new_homework_id, 128)
+                {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                Action::Clone(id, input)
+            }
             Resource::Grade => Action::Grade(id),
             Resource::Report => Action::Report(id),
             Resource::Csv => Action::Csv(id),
@@ -111,6 +135,7 @@ enum Action {
     Detail(String),
     Draft(String, HomeworkDefinition),
     Publish(String),
+    Clone(String, CloneHomeworkInput),
     Grade(String),
     Report(String),
     Csv(String),
@@ -119,9 +144,11 @@ enum Action {
 impl Action {
     fn run(self, store: &mut Store, actor: &Principal, class: &str) -> Result<Response> {
         let expected_role = match self {
-            Self::Draft(..) | Self::Publish(..) | Self::Report(..) | Self::Csv(..) => {
-                Some(Role::Teacher)
-            }
+            Self::Draft(..)
+            | Self::Publish(..)
+            | Self::Clone(..)
+            | Self::Report(..)
+            | Self::Csv(..) => Some(Role::Teacher),
             Self::Grade(..) => Some(Role::Student),
             Self::List | Self::Detail(..) => None,
         };
@@ -142,6 +169,16 @@ impl Action {
             Self::Detail(id) => found(store.homework(actor, class, &id)?),
             Self::Draft(id, input) => write_response(store.save_homework_draft(actor, class, &id, &input))?,
             Self::Publish(id) => write_response(store.publish_homework(actor, class, &id))?,
+            Self::Clone(id, input) => write_response(store.clone_homework(
+                actor,
+                class,
+                &id,
+                &input.target_class_id,
+                &input.new_homework_id,
+                input.new_title.as_deref(),
+                input.new_deadline,
+                input.publish_now,
+            ))?,
             Self::Grade(id) => found(store.my_homework_grades(actor, class, &id)?.map(|questions| {
                 let mut totals = GradeTotals::default();
                 for grade in &questions {

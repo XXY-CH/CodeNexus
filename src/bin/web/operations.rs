@@ -2,7 +2,7 @@ use axum::{
     extract::{
         rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
     },
-    http::{Method, StatusCode},
+    http::{header, Method, StatusCode},
     middleware,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -11,8 +11,8 @@ use axum::{
 use codenexus_core::identity::{zeroize_string, Role};
 use codenexus_core::runtime::{
     store::{
-        BatchAccountInput, CorrectionContext, CorrectionOutcome, CorrectionRequest, OperationError,
-        OperationScope, RejudgeOutcome,
+        format_compliance_audit_csv, BatchAccountInput, CorrectionContext, CorrectionOutcome,
+        CorrectionRequest, OperationError, OperationScope, RejudgeOutcome,
     },
     Result,
 };
@@ -68,6 +68,7 @@ pub(super) fn router() -> Router<WebState> {
         .layer(DefaultBodyLimit::max(256 * 1024));
     Router::new()
         .route("/v2/ops/status", get(status))
+        .route("/v2/ops/audit-export", get(export_audit))
         .route(
             "/v2/ops/site-policy",
             get(get_site_policy).post(update_site_policy),
@@ -690,4 +691,63 @@ async fn deactivate_announcement(
         super::community::invalidate_announcements_cache();
     }
     Ok(resp)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditExportQuery {
+    format: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn export_audit(
+    State(state): State<WebState>,
+    request: Request,
+) -> std::result::Result<Response, StatusCode> {
+    let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
+        .to_owned();
+    let Query(query) =
+        Query::<AuditExportQuery>::try_from_uri(request.uri()).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let fmt = query
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "json" | "csv") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let limit = query.limit.unwrap_or(500).clamp(1, 5000);
+    state
+        .browser
+        .dispatch_authenticated(&token, move |store, actor| {
+            let result = store.export_compliance_audit(actor, limit).map(|entries| {
+                if fmt == "csv" {
+                    let csv = format_compliance_audit_csv(&entries);
+                    (
+                        [
+                            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                            (
+                                header::CONTENT_DISPOSITION,
+                                "attachment; filename=\"codenexus-compliance-audit.csv\"",
+                            ),
+                        ],
+                        csv,
+                    )
+                        .into_response()
+                } else {
+                    let exported_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    Json(json!({
+                        "exported_at": exported_at,
+                        "count": entries.len(),
+                        "entries": entries,
+                    }))
+                    .into_response()
+                }
+            });
+            operation_response(result)
+        })
+        .await
 }

@@ -168,6 +168,19 @@ pub struct FollowingFeedItem {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserEventSnapshot {
+    pub unread_notifications: i64,
+    pub unread_messages: i64,
+    pub latest_notification_id: i64,
+    pub latest_dm_id: i64,
+    pub latest_announcement_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_notification_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_dm_sender: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContentReportRecord {
     pub id: i64,
@@ -1391,6 +1404,36 @@ impl Store {
                 created_at: r.get(6),
             })
             .collect())
+    }
+
+    pub fn user_event_snapshot(&mut self, actor: &Principal) -> Result<UserEventSnapshot> {
+        let row = self.client.query_one(
+            "SELECT
+                 (SELECT count(*) FROM public.codenexus_v2_notifications
+                  WHERE recipient_id = $1 AND read_at IS NULL)::bigint,
+                 (SELECT count(*) FROM public.codenexus_v2_direct_messages
+                  WHERE recipient_id = $1 AND read_at IS NULL)::bigint,
+                 COALESCE((SELECT max(id) FROM public.codenexus_v2_notifications
+                           WHERE recipient_id = $1), 0)::bigint,
+                 COALESCE((SELECT max(id) FROM public.codenexus_v2_direct_messages
+                           WHERE recipient_id = $1), 0)::bigint,
+                 COALESCE((SELECT max(id) FROM public.codenexus_v2_announcements
+                           WHERE active = true), 0)::bigint,
+                 (SELECT title FROM public.codenexus_v2_notifications
+                  WHERE recipient_id = $1 ORDER BY id DESC LIMIT 1),
+                 (SELECT sender_id FROM public.codenexus_v2_direct_messages
+                  WHERE recipient_id = $1 ORDER BY id DESC LIMIT 1)",
+            &[&actor.id()],
+        )?;
+        Ok(UserEventSnapshot {
+            unread_notifications: row.get(0),
+            unread_messages: row.get(1),
+            latest_notification_id: row.get(2),
+            latest_dm_id: row.get(3),
+            latest_announcement_id: row.get(4),
+            latest_notification_title: row.get(5),
+            latest_dm_sender: row.get(6),
+        })
     }
 
     // ── C5: Discussion Reports & Content Moderation ─────────────────────────

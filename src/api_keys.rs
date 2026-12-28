@@ -253,7 +253,23 @@ pub fn required_scope_for_route(method: &str, path: &str) -> ApiRoutePolicy {
         return ApiRoutePolicy::Require(ApiScope::OpsManage);
     }
 
-    // Teacher problem authoring, similarity & pairwise plagiarism
+    // Teacher problem authoring, media upload, similarity & pairwise plagiarism
+    if path == "/v2/teacher/media" && method == "POST" {
+        return ApiRoutePolicy::Require(ApiScope::ProblemsDraft);
+    }
+    if path.starts_with("/v2/media/") && method == "GET" {
+        return ApiRoutePolicy::Require(ApiScope::Read);
+    }
+    if path == "/v2/events/stream" && method == "GET" {
+        return ApiRoutePolicy::Require(ApiScope::Read);
+    }
+    if path == "/v2/tracks" || path.starts_with("/v2/tracks/") {
+        return if method == "GET" {
+            ApiRoutePolicy::Require(ApiScope::Read)
+        } else {
+            ApiRoutePolicy::Require(ApiScope::TeachingManage)
+        };
+    }
     if path == "/v2/teacher/plagiarism/scan" && method == "POST" {
         return ApiRoutePolicy::Require(ApiScope::TeachingManage);
     }

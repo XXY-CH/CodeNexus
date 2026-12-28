@@ -96,6 +96,24 @@ pub struct LearnerTierEntry {
     pub updated_at: Option<i64>,
 }
 
+#[derive(Debug, Clone)]
+pub enum BatchWorkflowAction {
+    RequestRevision {
+        teacher_note: String,
+    },
+    SetExtension {
+        extended_deadline: i64,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchWorkflowReport {
+    pub updated_count: usize,
+    pub updated_learners: Vec<String>,
+    pub skipped_learners: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AssignmentWorkflowSummary {
     pub class_id: String,
@@ -572,6 +590,143 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(decode_extension(&row))
+    }
+
+    /// G2: Batch revision request or individual deadline extension across selected students.
+    pub fn batch_assignment_workflow(
+        &mut self,
+        teacher: &Principal,
+        class_id: &str,
+        assignment_id: &str,
+        action: BatchWorkflowAction,
+        learner_ids: &[String],
+    ) -> Result<BatchWorkflowReport> {
+        if teacher.role() != Role::Teacher {
+            return Err(TeachingWorkflowError::Forbidden.into());
+        }
+        if !valid_id(class_id, 4096)
+            || !valid_id(assignment_id, 4096)
+            || learner_ids.is_empty()
+            || learner_ids.len() > 200
+        {
+            return Err(TeachingWorkflowError::InvalidInput("invalid_batch_workflow").into());
+        }
+        let mut tx = self.client.transaction()?;
+        let row = tx.query_opt(
+            "SELECT deadline, students FROM public.codenexus_v2_assignments
+             WHERE class_id = $1 AND assignment_id = $2 AND $3 = ANY(teachers)",
+            &[&class_id, &assignment_id, &teacher.id()],
+        )?;
+        let Some(row) = row else {
+            return Err(TeachingWorkflowError::NotFound.into());
+        };
+        let base_deadline: i64 = row.get(0);
+        let enrolled: Vec<String> = row.get(1);
+        let enrolled_set: std::collections::HashSet<&str> =
+            enrolled.iter().map(String::as_str).collect();
+
+        match &action {
+            BatchWorkflowAction::RequestRevision { teacher_note } => {
+                if !valid_text(teacher_note, MAX_NOTE_CHARS, true) {
+                    return Err(TeachingWorkflowError::InvalidInput("invalid_revision").into());
+                }
+            }
+            BatchWorkflowAction::SetExtension {
+                extended_deadline,
+                reason,
+            } => {
+                if *extended_deadline <= base_deadline {
+                    return Err(TeachingWorkflowError::InvalidInput(
+                        "extension_must_exceed_deadline",
+                    )
+                    .into());
+                }
+                if !valid_text(reason, MAX_NOTE_CHARS, true) {
+                    return Err(TeachingWorkflowError::InvalidInput("invalid_extension").into());
+                }
+            }
+        }
+
+        let mut updated = Vec::new();
+        let mut skipped = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw_id in learner_ids {
+            let lid = raw_id.trim();
+            if lid.is_empty() || !seen.insert(lid.to_owned()) {
+                continue;
+            }
+            if !enrolled_set.contains(lid) {
+                skipped.push(lid.to_owned());
+                continue;
+            }
+            match &action {
+                BatchWorkflowAction::RequestRevision { teacher_note } => {
+                    let note = teacher_note.trim();
+                    tx.execute(
+                        "INSERT INTO public.codenexus_v2_assignment_revisions
+                             (class_id, assignment_id, learner_id, status, teacher_note, requested_by)
+                         VALUES ($1, $2, $3, 'required', $4, $5)
+                         ON CONFLICT (class_id, assignment_id, learner_id) DO UPDATE SET
+                             status = 'required',
+                             teacher_note = EXCLUDED.teacher_note,
+                             revision_submission_id = NULL,
+                             requested_by = EXCLUDED.requested_by,
+                             requested_at = floor(extract(epoch FROM statement_timestamp()))::bigint,
+                             submitted_at = NULL,
+                             reviewed_by = NULL,
+                             reviewed_at = NULL",
+                        &[&class_id, &assignment_id, &lid, &note, &teacher.id()],
+                    )?;
+                    super::collaboration::push_notification_tx(
+                        &mut tx,
+                        lid,
+                        "revision_request",
+                        "收到作业订正要求",
+                        note,
+                        "#view=classroom",
+                    )?;
+                }
+                BatchWorkflowAction::SetExtension {
+                    extended_deadline,
+                    reason,
+                } => {
+                    let r_trim = reason.trim();
+                    tx.execute(
+                        "INSERT INTO public.codenexus_v2_assignment_extensions
+                             (class_id, assignment_id, learner_id, extended_deadline, reason, granted_by)
+                         VALUES ($1, $2, $3, $4, $5, $6)
+                         ON CONFLICT (class_id, assignment_id, learner_id) DO UPDATE SET
+                             extended_deadline = EXCLUDED.extended_deadline,
+                             reason = EXCLUDED.reason,
+                             granted_by = EXCLUDED.granted_by,
+                             granted_at = floor(extract(epoch FROM statement_timestamp()))::bigint",
+                        &[
+                            &class_id,
+                            &assignment_id,
+                            &lid,
+                            extended_deadline,
+                            &r_trim,
+                            &teacher.id(),
+                        ],
+                    )?;
+                    super::collaboration::push_notification_tx(
+                        &mut tx,
+                        lid,
+                        "extension_granted",
+                        "教师已为你设置作业个别延期",
+                        r_trim,
+                        "#view=classroom",
+                    )?;
+                }
+            }
+            updated.push(lid.to_owned());
+        }
+        tx.commit()?;
+        Ok(BatchWorkflowReport {
+            updated_count: updated.len(),
+            updated_learners: updated,
+            skipped_learners: skipped,
+        })
     }
 
     pub fn delete_assignment_extension(

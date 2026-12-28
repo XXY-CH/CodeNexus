@@ -4081,3 +4081,197 @@ export function renderPublicUserView(state, ctx) {
     </section>
   `;
 }
+
+export function renderTracksView(state, ctx) {
+  const viewer = ctx.getViewer();
+  const tracks = state.live.tracks || [];
+  const active = state.live.activeTrackDetail;
+  const f = state.trackForm || { open: false, trackId: "", title: "", description: "", band: "general", isOfficial: false, stagesText: "", busy: false, error: null };
+  const bandLabel = {
+    general: "综合训练",
+    beginner: "入门筑基",
+    intermediate: "进阶突破",
+    advanced: "提高冲刺",
+    competition: "竞赛专项",
+  };
+
+  return `
+    <div class="page-head">
+      <div class="page-head__title">
+        <h1>官方题单与训练营</h1>
+        <p class="page-head__sub">按阶段循序解锁专题训练，实时追踪个人通过进度。</p>
+      </div>
+      <div class="page-head__actions">
+        ${
+          viewer.isTeacher
+            ? `<button class="btn btn--primary btn--sm" type="button" data-action="toggle-track-composer">${f.open ? "收起编辑器" : "+ 新建训练营"}</button>`
+            : ""
+        }
+      </div>
+    </div>
+
+    ${renderApiBanner(state.live.tracksError)}
+
+    ${
+      viewer.isTeacher && f.open
+        ? `
+      <section class="form-section" aria-label="创建或编辑训练营" style="margin-bottom: var(--space-lg);">
+        <div class="tray__head"><h2 class="tray__title">创建 / 更新训练营</h2></div>
+        <div class="form-section__card">
+          ${renderApiBanner(f.error)}
+          <form id="form-upsert-track" class="form-stack" novalidate>
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="tr-slug">训练营标识（英文/数字/-/_）</label>
+                <input id="tr-slug" class="field-input" type="text" name="track_id" value="${escapeHtml(f.trackId)}" placeholder="如 intro-dp-2026" required>
+              </div>
+              <div class="form-field">
+                <label for="tr-title">训练营标题</label>
+                <input id="tr-title" class="field-input" type="text" name="title" value="${escapeHtml(f.title)}" placeholder="如 动态规划入门到进阶" required>
+              </div>
+              <div class="form-field">
+                <label for="tr-band">难度定位</label>
+                <select id="tr-band" class="field-select" name="difficulty_band">
+                  <option value="beginner" ${f.band === "beginner" ? "selected" : ""}>入门筑基</option>
+                  <option value="intermediate" ${f.band === "intermediate" ? "selected" : ""}>进阶突破</option>
+                  <option value="advanced" ${f.band === "advanced" ? "selected" : ""}>提高冲刺</option>
+                  <option value="competition" ${f.band === "competition" ? "selected" : ""}>竞赛专项</option>
+                  <option value="general" ${f.band === "general" ? "selected" : ""}>综合训练</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>属性</label>
+                <label class="check-row"><input type="checkbox" name="is_official" ${f.isOfficial ? "checked" : ""}><span>标记为官方训练营（仅站级运维生效）</span></label>
+              </div>
+              <div class="form-field form-field--full">
+                <label for="tr-desc">简介（选填）</label>
+                <input id="tr-desc" class="field-input" type="text" name="description" value="${escapeHtml(f.description)}" placeholder="简明说明本训练营覆盖的知识脉络与通关目标">
+              </div>
+              <div class="form-field form-field--full">
+                <label for="tr-stages">阶段配置（每行一个阶段：<code>阶段名 | 需通过题数 | 题号1, 题号2, ...</code>）</label>
+                <textarea id="tr-stages" class="field-textarea field-textarea--mono" rows="4" name="stages_text" placeholder="第一关：线性模拟 | 1 | P1001, P1002&#10;第二关：排序与贪心 | 1 | P9111">${escapeHtml(f.stagesText)}</textarea>
+              </div>
+            </div>
+            <div class="form-actions" style="margin-top: 0;">
+              <button class="btn btn--primary btn--sm" type="submit" ${f.busy ? "disabled" : ""}>${f.busy ? "保存中…" : "保存训练营"}</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    `
+        : ""
+    }
+
+    <div class="hw-workspace">
+      <aside class="hw-sidebar" aria-label="训练营列表">
+        <div class="hw-sidebar__head"><span>全部训练营 (${tracks.length})</span></div>
+        <div class="hw-sidebar__list">
+          ${
+            state.live.tracksLoading && tracks.length === 0
+              ? `<div class="skeleton-stack"><div class="skeleton-row"></div></div>`
+              : tracks.length === 0
+              ? `<p class="page-head__sub" style="padding: 12px;">暂无训练营。</p>`
+              : tracks
+                  .map((t) => {
+                    const pct = t.problem_count > 0 ? Math.round((t.solved_count / t.problem_count) * 100) : 0;
+                    const isActive = active?.track_id === t.track_id;
+                    return `
+                    <button class="hw-nav-item ${isActive ? "is-active" : ""}" type="button" data-open-track="${escapeHtml(t.track_id)}">
+                      <div class="hw-nav-item__top">
+                        <strong class="hw-nav-item__title">${escapeHtml(t.title)}</strong>
+                        ${t.is_official ? `<span class="rule-badge verdict--ac">官方</span>` : `<span class="rule-badge verdict--none">${escapeHtml(bandLabel[t.difficulty_band] || t.difficulty_band)}</span>`}
+                      </div>
+                      <div class="hw-nav-item__meta">
+                        <span>${t.stage_count} 关 · ${t.solved_count}/${t.problem_count} 题 (${pct}%)</span>
+                      </div>
+                    </button>
+                  `;
+                  })
+                  .join("")
+          }
+        </div>
+      </aside>
+
+      <div class="hw-detail" aria-label="训练营关卡详情">
+        ${
+          !active
+            ? renderStatePanel({
+                title: tracks.length === 0 ? "暂无训练营" : "请选择训练营",
+                description: viewer.isTeacher ? "点击右上角「+ 新建训练营」编排阶段式题单。" : "从左侧选择训练营开始闯关练习。",
+              })
+            : (() => {
+                const totalPct = active.total_problems > 0 ? Math.round((active.solved_problems / active.total_problems) * 100) : 0;
+                const canDelete = viewer.isTeacher && (active.author_id === viewer.handle || state.live.viewer?.is_site_operator);
+                return `
+                  <section class="home-panel">
+                    <div class="home-panel__head">
+                      <div>
+                        <div style="display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+                          <h2 class="home-panel__title" style="margin: 0;">${escapeHtml(active.title)}</h2>
+                          ${active.is_official ? `<span class="rule-badge verdict--ac">官方训练营</span>` : ""}
+                          <span class="rule-badge verdict--none">${escapeHtml(bandLabel[active.difficulty_band] || active.difficulty_band)}</span>
+                        </div>
+                        ${active.description ? `<p class="page-head__sub" style="margin-top: 4px;">${escapeHtml(active.description)}</p>` : ""}
+                      </div>
+                      <div style="display: inline-flex; gap: 8px; align-items: center;">
+                        <span class="cell-code">总进度 ${active.solved_problems}/${active.total_problems} (${totalPct}%)</span>
+                        ${canDelete ? `<button class="btn btn--quiet btn--sm" type="button" data-delete-track="${escapeHtml(active.track_id)}">删除</button>` : ""}
+                      </div>
+                    </div>
+                    <div class="home-panel__body">
+                      <div class="clar-stack">
+                        ${(active.stages || [])
+                          .map((st) => {
+                            const badgeCls = st.completed ? "verdict--ac" : st.unlocked ? "verdict--partial" : "verdict--none";
+                            const badgeTxt = st.completed ? "已通关" : st.unlocked ? "进行中" : "待解锁";
+                            return `
+                            <article class="clar-card" style="${st.unlocked ? "" : "opacity: 0.65;"}">
+                              <div class="clar-card__head">
+                                <div style="display: inline-flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                                  <span class="cell-code">阶段 ${st.position}</span>
+                                  <strong>${escapeHtml(st.title)}</strong>
+                                  <span class="rule-badge ${badgeCls}">${badgeTxt}</span>
+                                </div>
+                                <span class="cell-code">通过 ${st.solved_count} / ${st.total_count}（通关门槛 ${st.required_pass_count} 题）</span>
+                              </div>
+                              ${st.description ? `<p class="page-head__sub" style="margin: 4px 0 8px;">${escapeHtml(st.description)}</p>` : ""}
+                              <div class="table-wrap" style="margin-top: 8px;">
+                                <table class="data-table">
+                                  <thead><tr><th>状态</th><th>题号</th><th>题目</th><th>难度</th><th class="num">操作</th></tr></thead>
+                                  <tbody>
+                                    ${(st.problems || [])
+                                      .map(
+                                        (p) => `
+                                      <tr>
+                                        <td><span class="rule-badge ${p.solved ? "verdict--ac" : "verdict--none"}">${p.solved ? "已通过" : "未通过"}</span></td>
+                                        <td class="cell-code">${escapeHtml(p.problem_id)}</td>
+                                        <td>${escapeHtml(p.title)}</td>
+                                        <td>${renderDifficultyBadge(p.difficulty)}</td>
+                                        <td class="num">
+                                          ${
+                                            st.unlocked
+                                              ? `<button class="btn btn--sm ${p.solved ? "btn--quiet" : "btn--primary"}" type="button" data-open-problem="${escapeHtml(p.problem_id)}" data-context="public">${p.solved ? "重做" : "去挑战"}</button>`
+                                              : `<span class="page-head__sub">需先通关上一阶段</span>`
+                                          }
+                                        </td>
+                                      </tr>
+                                    `
+                                      )
+                                      .join("")}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </article>
+                          `;
+                          })
+                          .join("")}
+                      </div>
+                    </div>
+                  </section>
+                `;
+              })()
+        }
+      </div>
+    </div>
+  `;
+}

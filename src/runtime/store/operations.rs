@@ -424,6 +424,123 @@ pub(super) fn authorize(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ComplianceAuditEntry {
+    pub timestamp: i64,
+    pub category: String,
+    pub actor_id: String,
+    pub target: String,
+    pub summary: String,
+    pub detail: String,
+}
+
+fn escape_csv_cell(raw: &str) -> String {
+    let trimmed = raw.replace(['\r', '\n'], " ");
+    let safe = if trimmed.starts_with(['=', '+', '-', '@', '\t']) {
+        format!("'{trimmed}")
+    } else {
+        trimmed
+    };
+    format!("\"{}\"", safe.replace('"', "\"\""))
+}
+
+pub fn format_compliance_audit_csv(entries: &[ComplianceAuditEntry]) -> String {
+    let mut out = String::from("\u{FEFF}timestamp,category,actor_id,target,summary,detail\r\n");
+    for e in entries {
+        out.push_str(&format!(
+            "{},{},{},{},{},{}\r\n",
+            e.timestamp,
+            escape_csv_cell(&e.category),
+            escape_csv_cell(&e.actor_id),
+            escape_csv_cell(&e.target),
+            escape_csv_cell(&e.summary),
+            escape_csv_cell(&e.detail),
+        ));
+    }
+    out
+}
+
+impl Store {
+    /// G3: Export unified chronological compliance audit log (site operators only).
+    pub fn export_compliance_audit(
+        &mut self,
+        actor: &Principal,
+        limit: i64,
+    ) -> Result<Vec<ComplianceAuditEntry>> {
+        let clamped = limit.clamp(1, 5000);
+        let mut tx = self.client.transaction()?;
+        authorize(&mut tx, actor, OperationScope::Site)?;
+        let rows = tx.query(
+            "WITH events AS (
+                 SELECT floor(extract(epoch FROM created_at))::bigint AS ts,
+                        'api_key_call'::text AS category,
+                        account_id AS actor_id,
+                        (method || ' ' || path) AS target,
+                        ('HTTP ' || status_code::text || ' (' || scope || ')') AS summary,
+                        ('key=' || key_id) AS detail
+                 FROM public.codenexus_v2_api_key_audit
+                 UNION ALL
+                 SELECT floor(extract(epoch FROM requested_at))::bigint AS ts,
+                        'submission_rejudge'::text AS category,
+                        operator_id AS actor_id,
+                        submission_id AS target,
+                        ('attempt=' || previous_attempt::text) AS summary,
+                        COALESCE(previous_result::text, '') AS detail
+                 FROM public.codenexus_v2_rejudges
+                 UNION ALL
+                 SELECT floor(extract(epoch FROM requested_at))::bigint AS ts,
+                        'revision_correction'::text AS category,
+                        operator_id AS actor_id,
+                        (problem_id || '@' || original_revision || '->' || judge_revision) AS target,
+                        (scope || ':' || scope_id || ' requeued=' || requeued::text) AS summary,
+                        ('prev=' || previous_revision) AS detail
+                 FROM public.codenexus_v2_correction_requests
+                 UNION ALL
+                 SELECT COALESCE(resolved_at, created_at) AS ts,
+                        'grade_appeal'::text AS category,
+                        COALESCE(handled_by, learner_id) AS actor_id,
+                        (class_id || '/' || assignment_id || '/' || learner_id) AS target,
+                        ('status=' || status || COALESCE(' override_bp=' || override_score_bp::text, '')) AS summary,
+                        COALESCE(NULLIF(teacher_reply, ''), reason) AS detail
+                 FROM public.codenexus_v2_grade_appeals
+                 UNION ALL
+                 SELECT COALESCE(resolved_at, created_at) AS ts,
+                        'moderation'::text AS category,
+                        COALESCE(handled_by, reporter_id) AS actor_id,
+                        (target_kind || '#' || target_id::text) AS target,
+                        ('status=' || status) AS summary,
+                        COALESCE(NULLIF(action_taken, ''), reason) AS detail
+                 FROM public.codenexus_v2_content_reports
+                 UNION ALL
+                 SELECT created_at AS ts,
+                        'announcement'::text AS category,
+                        created_by AS actor_id,
+                        (scope_kind || ':' || COALESCE(NULLIF(scope_id, ''), 'site')) AS target,
+                        (severity || ' active=' || active::text) AS summary,
+                        title AS detail
+                 FROM public.codenexus_v2_announcements
+             )
+             SELECT ts, category, actor_id, target, summary, detail
+             FROM events
+             ORDER BY ts DESC, category ASC
+             LIMIT $1",
+            &[&clamped],
+        )?;
+        tx.commit()?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ComplianceAuditEntry {
+                timestamp: r.get(0),
+                category: r.get(1),
+                actor_id: r.get(2),
+                target: r.get(3),
+                summary: r.get(4),
+                detail: r.get(5),
+            })
+            .collect())
+    }
+}
+
 pub(super) fn record_fault(
     tx: &mut Transaction<'_>,
     id: &str,
@@ -435,4 +552,24 @@ pub(super) fn record_fault(
         &[&id, &attempt, &reason.code()],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn compliance_audit_csv_neutralizes_formulas_and_includes_utf8_bom() {
+        let csv = format_compliance_audit_csv(&[ComplianceAuditEntry {
+            timestamp: 1700000000,
+            category: "moderation".into(),
+            actor_id: "teacher".into(),
+            target: "discussion#42".into(),
+            summary: "=HYPERLINK(\"http://evil\")".into(),
+            detail: "line1\n\"quoted\"".into(),
+        }]);
+        assert!(csv.starts_with('\u{FEFF}'));
+        assert!(csv.contains("\"'=HYPERLINK(\"\"http://evil\"\")\""));
+        assert!(csv.contains("\"line1 \"\"quoted\"\"\""));
+    }
 }

@@ -405,4 +405,35 @@ impl Store {
         tx.commit()?;
         Ok(Some(reports))
     }
+
+    /// G2: Clone an existing homework set into another class taught by the same teacher.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clone_homework(
+        &mut self,
+        actor: &Principal,
+        source_class_id: &str,
+        source_homework_id: &str,
+        target_class_id: &str,
+        new_homework_id: &str,
+        new_title: Option<&str>,
+        new_deadline: Option<i64>,
+        publish_now: bool,
+    ) -> Result<Homework> {
+        let Some((src, _)) = load(&mut self.client, actor, source_class_id, source_homework_id)? else {
+            return Err(Error::ClassNotFound.into());
+        };
+        let mut cloned_def = src.definition;
+        if let Some(title) = new_title.map(str::trim).filter(|t| !t.is_empty()) {
+            cloned_def.title = title.to_owned();
+        }
+        if let Some(dl) = new_deadline {
+            cloned_def.deadline = dl;
+        }
+        let saved = self.save_homework_draft(actor, target_class_id, new_homework_id, &cloned_def)?;
+        if publish_now {
+            self.publish_homework(actor, target_class_id, new_homework_id)
+        } else {
+            Ok(saved)
+        }
+    }
 }

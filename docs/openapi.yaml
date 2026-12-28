@@ -2827,6 +2827,115 @@ paths:
               schema: { $ref: '#/components/schemas/PlagiarismScanReport' }
         '403': { description: 'Teacher role and teaching:manage scope required' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /v2/events/stream:
+    get:
+      operationId: streamUserEvents
+      summary: Real-time Server-Sent Events stream for user notifications, direct messages, and announcements
+      security: *requiredAuth
+      responses:
+        '200':
+          description: 'SSE event stream (`event: sync`).'
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /v2/tracks:
+    get:
+      operationId: listTrainingTracks
+      summary: List published official and teacher training tracks with viewer progress
+      responses:
+        '200':
+          description: Training track summaries.
+    post:
+      operationId: upsertTrainingTrack
+      summary: Create or update a teacher/official training track with staged prerequisites
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '201': { description: Saved track detail. }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+  /v2/tracks/{track_id}:
+    parameters:
+      - name: track_id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getTrainingTrack
+      summary: Get detailed stage-by-stage track progression and unlock status
+      responses:
+        '200': { description: Track detail. }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+    delete:
+      operationId: deleteTrainingTrack
+      summary: Delete a training track owned by the teacher or site operator
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '204': { description: Deleted. }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+  /v2/teacher/media:
+    post:
+      operationId: uploadTeacherMedia
+      summary: Upload a raster problem diagram (PNG/JPEG/GIF/WEBP magic-byte verified, max 2 MiB)
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '201': { description: Media metadata and Markdown embed snippet. }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '413': { $ref: '#/components/responses/GatewayBodyTooLarge' }
+  /v2/media/{media_id}:
+    parameters:
+      - name: media_id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getMediaAsset
+      summary: Fetch an uploaded problem image with strict nosniff and immutable caching headers
+      responses:
+        '200': { description: Raw image bytes. }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+  /v2/classes/{class_id}/homework/{homework_id}/clone:
+    parameters:
+      - name: class_id
+        in: path
+        required: true
+        schema: { type: string }
+      - name: homework_id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      operationId: cloneHomework
+      summary: Clone a homework set into another class taught by the same teacher
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '200': { description: Cloned homework object. }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
+        '404': { $ref: '#/components/responses/GatewayNotFound' }
+  /v2/classes/{class_id}/assignments/{assignment_id}/workflow/batch:
+    parameters:
+      - name: class_id
+        in: path
+        required: true
+        schema: { type: string }
+      - name: assignment_id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      operationId: batchAssignmentWorkflow
+      summary: Batch request revision or grant deadline extension to multiple selected students
+      security: *requiredAuth
+      parameters: [{ $ref: '#/components/parameters/CookieWriteOrigin' }]
+      responses:
+        '200': { description: Batch update report. }
+        '400': { $ref: '#/components/responses/GatewayInvalid' }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
   /v2/submissions/{submission_id}/stream:
     get:
       operationId: streamSubmissionStatus
@@ -4273,6 +4382,21 @@ paths:
             application/json:
               schema: { type: object }
         '403': { description: Operator or school-admin privileges required }
+  /v2/ops/audit-export:
+    get:
+      operationId: exportComplianceAudit
+      summary: Export unified chronological compliance audit log as CSV or JSON (Site Operator only)
+      security: *requiredAuth
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [csv, json], default: json }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 5000, default: 500 }
+      responses:
+        '200': { description: Audit log export in requested format. }
+        '403': { $ref: '#/components/responses/GatewayForbidden' }
   /v2/ops/site-policy:
     get:
       operationId: getOpsSitePolicy

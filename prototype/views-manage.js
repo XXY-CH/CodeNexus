@@ -2341,8 +2341,16 @@ function renderProblemDraftTab(state, f, teacherProbs) {
         </section>
 
         <section class="form-section">
-          <div class="tray__head"><h2 class="tray__title">题面与公开样例</h2></div>
+          <div class="tray__head">
+            <h2 class="tray__title">题面与公开样例</h2>
+            <label class="btn btn--sm" style="cursor: pointer;">
+              ${f.mediaBusy ? "上传中…" : "上传插图"}
+              <input id="cp-media-upload" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden ${f.mediaBusy ? "disabled" : ""}>
+            </label>
+          </div>
           <div class="form-section__card">
+            ${f.mediaError ? renderApiBanner(f.mediaError, "error") : ""}
+            ${f.mediaNotice ? renderApiBanner(f.mediaNotice, "ok") : ""}
             <div class="form-grid">
               <div class="form-field form-field--full">
                 <label for="cp-statement">题目描述</label>
@@ -3159,6 +3167,11 @@ export function renderClassroomView(state, ctx) {
             viewer.isTeacher
               ? `
             <button class="btn btn--sm ${state.scopedAnnOpen ? "btn--primary" : ""}" type="button" data-action="toggle-scoped-ann">${ICONS.megaphone}<span>公告</span></button>
+            ${
+              activeItem && activeItem.kind === "homework"
+                ? `<button class="btn btn--sm ${state.hwCloneOpen ? "btn--primary" : ""}" type="button" data-action="toggle-hw-clone">跨班克隆</button>`
+                : ""
+            }
             ${csvUrl ? `<a class="btn btn--sm" href="${safeHref(csvUrl)}" download>导出 CSV</a>` : ""}
             ${
               activeItem && activeItem.kind === "homework" && !activeItem.published
@@ -3175,7 +3188,36 @@ export function renderClassroomView(state, ctx) {
   `;
 
   // Scoped Announcements Strip (compact, only shown when notices exist or teacher opens composer)
-  const annStripHtml =
+  const cloneStripHtml =
+    viewer.isTeacher && state.hwCloneOpen && activeItem && activeItem.kind === "homework"
+      ? `
+      <section class="hw-ann-strip" aria-label="跨班克隆作业">
+        <div class="hw-ann-composer">
+          ${renderApiBanner(state.hwCloneError)}
+          ${state.hwCloneNotice ? renderApiBanner(state.hwCloneNotice, "ok") : ""}
+          <form id="form-clone-homework" class="wf-inline-form" data-class-id="${escapeHtml(cls.class_id)}" data-homework-id="${escapeHtml(activeItem.homeworkId)}" novalidate>
+            <div class="wf-inline-row" style="align-items: center; flex-wrap: wrap;">
+              <strong style="font-size: var(--text-xs);">跨班克隆「${escapeHtml(activeItem.title)}」到：</strong>
+              <select class="field-select" name="target_class_id" aria-label="目标班级" required>
+                ${classes
+                  .map(
+                    (c) =>
+                      `<option value="${escapeHtml(c.class_id)}" ${c.class_id !== cls.class_id ? "selected" : ""}>${escapeHtml(`${c.academic_year} ${c.grade}年级 ${c.label}`)}</option>`
+                  )
+                  .join("")}
+              </select>
+              <input class="field-input" style="max-width: 200px;" type="text" name="new_title" value="${escapeHtml(activeItem.title)}" placeholder="新作业标题（选填）">
+              <input class="field-input" style="max-width: 180px;" type="text" name="new_deadline" placeholder="新截止时间 YYYY-MM-DD HH:MM">
+              <label class="check-row"><input type="checkbox" name="publish_now" checked><span>克隆后立即发布</span></label>
+              <button class="btn btn--primary btn--sm" type="submit" ${state.hwCloneBusy ? "disabled" : ""}>${state.hwCloneBusy ? "克隆中…" : "确认克隆"}</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    `
+      : "";
+
+  const annStripHtml = cloneStripHtml + (
     scopedAnns.length > 0 || (viewer.isTeacher && state.scopedAnnOpen)
       ? `
       <section class="hw-ann-strip" aria-label="班级 / 年级公告">
@@ -3223,7 +3265,7 @@ export function renderClassroomView(state, ctx) {
         }
       </section>
     `
-      : "";
+      : "");
 
   // Left Assignment Directory Rail
   const assignmentRailHtml = `
@@ -3586,12 +3628,47 @@ export function renderClassroomView(state, ctx) {
         </div>
       </div>
 
+      ${(() => {
+        const selSet = state.hwSelectedLearners instanceof Set ? state.hwSelectedLearners : new Set();
+        const visibleIds = visibleLearners.map((x) => x.row.learner_id);
+        const allChecked = visibleIds.length > 0 && visibleIds.every((id) => selSet.has(id));
+        const selectedList = Array.from(selSet);
+        const batchAction = state.hwBatchAction || "request_revision";
+        const batchBar =
+          selectedList.length > 0 && wfAid
+            ? `
+          <div class="ops-subpanel" style="margin-bottom: var(--space-sm);">
+            ${renderApiBanner(state.hwBatchError)}
+            ${state.hwBatchNotice ? renderApiBanner(state.hwBatchNotice, "ok") : ""}
+            <form id="form-hw-batch-workflow" class="wf-inline-form" data-class-id="${escapeHtml(cls.class_id)}" data-assignment-id="${escapeHtml(wfAid)}" novalidate>
+              <div class="wf-inline-row" style="align-items: center; flex-wrap: wrap;">
+                <span class="rule-badge verdict--partial">已选 ${selectedList.length} 名学生</span>
+                <select id="hw-batch-action" class="field-select" name="action" aria-label="批量操作类型">
+                  <option value="request_revision" ${batchAction === "request_revision" ? "selected" : ""}>批量要求订正</option>
+                  <option value="set_extension" ${batchAction === "set_extension" ? "selected" : ""}>批量个别延期</option>
+                </select>
+                ${
+                  batchAction === "set_extension"
+                    ? `<input class="field-input" style="max-width: 185px;" type="text" name="extended_deadline" placeholder="延期至 YYYY-MM-DD HH:MM" required>`
+                    : ""
+                }
+                <input class="field-input" style="flex: 1; min-width: 160px;" type="text" name="note" placeholder="${batchAction === "set_extension" ? "延期说明（选填）" : "订正要求说明（选填）"}">
+                <button class="btn btn--primary btn--sm" type="submit" ${state.hwBatchBusy ? "disabled" : ""}>${state.hwBatchBusy ? "执行中…" : "执行批量处理"}</button>
+                <button class="btn btn--quiet btn--sm" type="button" data-action="hw-clear-selection">清空选择</button>
+              </div>
+            </form>
+          </div>
+        `
+            : "";
+        return `
+      ${batchBar}
       <section class="home-panel" aria-label="按人核分矩阵">
         <div class="home-panel__body home-panel__body--table">
           <div class="home-table-wrap">
             <table class="home-table hw-matrix-table">
               <thead>
                 <tr>
+                  <th style="width: 34px;"><input type="checkbox" data-hw-select-all="1" ${allChecked ? "checked" : ""} aria-label="全选当前列表学生"></th>
                   <th style="min-width: 148px;">学生</th>
                   <th style="min-width: 132px;">状态与流程</th>
                   ${
@@ -3612,7 +3689,7 @@ export function renderClassroomView(state, ctx) {
               <tbody>
                 ${
                   visibleLearners.length === 0
-                    ? `<tr><td colspan="${showMatrixCols ? 5 + qReports.length : 5}" class="home-empty-inline">${learners.length === 0 ? "暂无学生核分数据。" : "当前筛选条件下无匹配学生。"}</td></tr>`
+                    ? `<tr><td colspan="${showMatrixCols ? 6 + qReports.length : 6}" class="home-empty-inline">${learners.length === 0 ? "暂无学生核分数据。" : "当前筛选条件下无匹配学生。"}</td></tr>`
                     : visibleLearners
                         .map(({ row, sum, tier, rev, ext }) => {
                           let statusText = "未交";
@@ -3640,6 +3717,7 @@ export function renderClassroomView(state, ctx) {
                             : "—";
                           return `
                           <tr class="row-clickable" data-inspect-learner="${escapeHtml(row.learner_id)}" data-live-class="${escapeHtml(cls.class_id)}" data-live-assignment="${escapeHtml(sum.subAssignmentId || wfAid || activeItem.id)}" data-inspect-sub="${escapeHtml(sum.subId || "")}">
+                            <td><input type="checkbox" data-hw-select-learner="${escapeHtml(row.learner_id)}" ${selSet.has(row.learner_id) ? "checked" : ""} aria-label="选择 ${escapeHtml(row.learner_id)}"></td>
                             <td>
                               <div class="learner-cell-meta">
                                 ${renderUserAvatar(row.learner_id, row.learner_id, "xs")}
@@ -3711,6 +3789,8 @@ export function renderClassroomView(state, ctx) {
           </div>
         </div>
       </section>
+    `;
+      })()}
     `;
   } else {
     // Student View
@@ -4371,6 +4451,16 @@ export function renderOpsView(state, ctx) {
               <button class="btn btn--primary btn--sm" type="submit" ${ops.policyBusy ? "disabled" : ""}>${ops.policyBusy ? "保存中…" : "保存站点策略"}</button>
             </div>
           </form>
+          <div style="margin-top: 14px; padding-top: 12px; border-top: var(--rule-hair) solid var(--color-rule); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+            <div>
+              <strong style="font-size: var(--text-xs);">合规审计日志导出</strong>
+              <div class="page-head__sub">聚合导出 API 密钥调用、重判、版本校正、成绩申诉与内容审核记录。</div>
+            </div>
+            <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+              <button class="btn btn--sm" type="button" data-action="export-ops-audit-csv">导出审计 CSV</button>
+              <button class="btn btn--quiet btn--sm" type="button" data-action="export-ops-audit-json">导出审计 JSON</button>
+            </div>
+          </div>
         </div>
       </section>
 

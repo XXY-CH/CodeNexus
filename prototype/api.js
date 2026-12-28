@@ -2373,6 +2373,79 @@ export function formatBackendVerdictLabel(result) {
 }
 
 /**
+ * G2: Training Tracks, Problem Media Hosting, Cross-Class Homework Clone,
+ * Batch Teaching Workflow, and G3 Compliance Audit Export.
+ */
+export function listTrainingTracks(opts = {}) {
+  return api("/v2/tracks", { signal: opts.signal });
+}
+
+export function getTrainingTrack(trackId, opts = {}) {
+  return api(`/v2/tracks/${seg(trackId)}`, { signal: opts.signal });
+}
+
+export function upsertTrainingTrack(payload, opts = {}) {
+  return api("/v2/tracks", { method: "POST", json: payload, signal: opts.signal });
+}
+
+export function deleteTrainingTrack(trackId, opts = {}) {
+  return api(`/v2/tracks/${seg(trackId)}`, { method: "DELETE", signal: opts.signal });
+}
+
+export async function uploadTeacherMedia(file) {
+  const buf = await file.arrayBuffer();
+  const res = await fetch("/v2/teacher/media", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: buf,
+  });
+  const text = await res.text();
+  let parsed = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) {
+    throw new ApiError(res.status, parsed?.message || `HTTP ${res.status}`, {
+      code: parsed?.error || null,
+      userMessage: parsed?.message || `上传插图失败（HTTP ${res.status}）`,
+    });
+  }
+  return parsed;
+}
+
+export function cloneHomework(classId, homeworkId, payload, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/homework/${seg(homeworkId)}/clone`, {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export function batchAssignmentWorkflow(classId, assignmentId, payload, opts = {}) {
+  return api(`/v2/classes/${seg(classId)}/assignments/${seg(assignmentId)}/workflow/batch`, {
+    method: "POST",
+    json: payload,
+    signal: opts.signal,
+  });
+}
+
+export async function downloadOpsAuditExport(format = "csv", limit = 500) {
+  const url = withQuery("/v2/ops/audit-export", { format, limit });
+  const res = await fetch(url, { credentials: "same-origin" });
+  if (!res.ok) {
+    throw new ApiError(res.status, `HTTP ${res.status}`, { userMessage: "导出合规审计日志失败。" });
+  }
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = format === "json" ? "codenexus-compliance-audit.json" : "codenexus-compliance-audit.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+}
+
+/**
  * Convert basis points (0..10000) to 0..100 score number (e.g. 10000 -> 100, 6667 -> 66.67).
  * Returns null for null/undefined/NaN inputs.
  * @param {number | null | undefined} bp

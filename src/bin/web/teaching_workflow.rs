@@ -14,7 +14,7 @@ use axum::{
 use codenexus_core::{
     identity::Principal,
     runtime::{
-        store::{Store, TeachingWorkflowError},
+        store::{BatchWorkflowAction, Store, TeachingWorkflowError},
         Result,
     },
 };
@@ -33,6 +33,7 @@ const ASSIGNMENT: &str = "/v2/classes/{class}/assignments/{assignment}";
 #[derive(Clone, Copy)]
 enum Resource {
     Workflow,
+    WorkflowBatch,
     AnnotationsList,
     AnnotationsCreate,
     AnnotationsDelete,
@@ -52,6 +53,10 @@ pub(super) fn router() -> Router<WebState> {
     use Resource::*;
     Router::new()
         .route(&format!("{ASSIGNMENT}/workflow"), route(M::GET, Workflow))
+        .route(
+            &format!("{ASSIGNMENT}/workflow/batch"),
+            route(M::POST, WorkflowBatch),
+        )
         .route(
             &format!("{ASSIGNMENT}/submissions/{{submission}}/annotations"),
             route(M::GET, AnnotationsList).merge(route(M::POST, AnnotationsCreate)),
@@ -160,10 +165,31 @@ struct TiersUpdateInput {
     tiers: Vec<TierEntryInput>,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum BatchWorkflowInput {
+    RequestRevision {
+        learner_ids: Vec<String>,
+        #[serde(default)]
+        teacher_note: String,
+    },
+    SetExtension {
+        learner_ids: Vec<String>,
+        extended_deadline: i64,
+        #[serde(default)]
+        reason: String,
+    },
+}
+
 enum Action {
     Workflow {
         class: String,
         assignment: String,
+    },
+    WorkflowBatch {
+        class: String,
+        assignment: String,
+        input: BatchWorkflowInput,
     },
     AnnotationsList {
         class: String,
@@ -283,6 +309,14 @@ async fn serve(
             let assignment = take("assignment", MAX_ID_BYTES)?;
             match resource {
                 Workflow => Action::Workflow { class, assignment },
+                WorkflowBatch => {
+                    let Json(input) = parse_body::<BatchWorkflowInput>(&state, request).await?;
+                    Action::WorkflowBatch {
+                        class,
+                        assignment,
+                        input,
+                    }
+                }
                 AnnotationsList => Action::AnnotationsList {
                     class,
                     assignment,
@@ -383,6 +417,34 @@ impl Action {
                 &class,
                 &assignment,
             )?)),
+            Self::WorkflowBatch {
+                class,
+                assignment,
+                input,
+            } => {
+                let (learner_ids, action) = match input {
+                    BatchWorkflowInput::RequestRevision {
+                        learner_ids,
+                        teacher_note,
+                    } => (learner_ids, BatchWorkflowAction::RequestRevision { teacher_note }),
+                    BatchWorkflowInput::SetExtension {
+                        learner_ids,
+                        extended_deadline,
+                        reason,
+                    } => (
+                        learner_ids,
+                        BatchWorkflowAction::SetExtension {
+                            extended_deadline,
+                            reason,
+                        },
+                    ),
+                };
+                workflow_response(
+                    store
+                        .batch_assignment_workflow(actor, &class, &assignment, action, &learner_ids)
+                        .map(Json),
+                )
+            }
             Self::AnnotationsList {
                 class,
                 assignment,

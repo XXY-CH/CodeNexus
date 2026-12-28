@@ -29,7 +29,7 @@ pub use collaboration::{
     CollaborationError, ContentReportRecord, DirectMessage, DirectMessagesResponse, FollowStatus,
     FollowedUserEntry, FollowingFeedItem, MessagePeerSummary, NotificationItem,
     NotificationsResponse, ScopedAnnouncement, StudyGroupDetail, StudyGroupList, StudyGroupMember,
-    StudyGroupSummary,
+    StudyGroupSummary, UserEventSnapshot,
 };
 mod community;
 pub use community::{
@@ -68,9 +68,9 @@ pub use history::{HistoryCursor, HistoryEntry, HistoryPage};
 pub use legacy_history::{LegacyHistoryPage, LegacyReceipt};
 mod operations;
 pub use operations::{
-    CorrectionContext, CorrectionOutcome, CorrectionRequest, JudgeFault, JudgeFaultRecord,
-    OperationError, OperationScope, OperationalHealth, OperationalSubmission, PrometheusSnapshot,
-    RejudgeOutcome,
+    format_compliance_audit_csv, ComplianceAuditEntry, CorrectionContext, CorrectionOutcome,
+    CorrectionRequest, JudgeFault, JudgeFaultRecord, OperationError, OperationScope,
+    OperationalHealth, OperationalSubmission, PrometheusSnapshot, RejudgeOutcome,
 };
 mod plagiarism;
 pub use plagiarism::{
@@ -106,6 +106,7 @@ mod homework;
 mod standings;
 mod teaching;
 mod teaching_workflow;
+mod tracks;
 mod virtual_contests;
 pub use contest::{
     AcmProblemStanding, ContestDefinition, ContestEligibility, ContestError, ContestFormat,
@@ -119,8 +120,13 @@ pub use teaching::{
 };
 pub use teaching_workflow::{
     normalize_target_tiers, AssignmentExtensionRecord, AssignmentRevisionRecord,
-    AssignmentWorkflowSummary, CodeAnnotation, GradeAppealRecord, LearnerTierEntry,
-    TeachingWorkflowError,
+    AssignmentWorkflowSummary, BatchWorkflowAction, BatchWorkflowReport, CodeAnnotation,
+    GradeAppealRecord, LearnerTierEntry, TeachingWorkflowError,
+};
+pub use tracks::{
+    detect_image_content_type, MediaAssetMeta, TrackMediaError, TrackProblemItem,
+    TrackStageDetail, TrackStageInput, TrainingTrackDetail, TrainingTrackInput,
+    TrainingTrackSummary, MAX_MEDIA_BYTES,
 };
 pub use virtual_contests::{VirtualContestError, VirtualContestSession};
 
@@ -594,6 +600,7 @@ impl Store {
         transaction.batch_execute(include_str!("store/collaboration.sql"))?;
         transaction.batch_execute(include_str!("store/contest_advanced.sql"))?;
         transaction.batch_execute(include_str!("store/site_policy.sql"))?;
+        transaction.batch_execute(include_str!("store/tracks.sql"))?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();

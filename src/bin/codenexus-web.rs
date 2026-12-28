@@ -69,6 +69,8 @@ mod rosters;
 mod teaching;
 #[path = "web/teaching_workflow.rs"]
 mod teaching_workflow;
+#[path = "web/tracks.rs"]
+mod tracks;
 
 use admission::{Admission, IpAdmission};
 use browser::BrowserService;
@@ -672,6 +674,7 @@ async fn main() -> Result<()> {
         .merge(rosters::router())
         .merge(teaching::router())
         .merge(teaching_workflow::router())
+        .merge(tracks::router())
         .merge(contests::router())
         .merge(legacy::router())
         .merge(analysis::router())
