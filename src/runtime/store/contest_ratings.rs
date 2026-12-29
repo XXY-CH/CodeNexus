@@ -76,6 +76,8 @@ pub struct ContestRankingEntry {
     pub rank: i64,
     pub display_name: String,
     pub rating: i32,
+    pub tier_id: &'static str,
+    pub tier: &'static str,
     pub max_rating: i32,
     pub contests_rated: i32,
     pub last_delta: i32,
@@ -106,6 +108,7 @@ pub struct PersonalContestRating {
     pub max_rating: Option<i32>,
     pub contests_rated: i32,
     pub last_delta: Option<i32>,
+    pub tier_id: Option<&'static str>,
     pub tier: Option<&'static str>,
     pub history: Vec<ContestRatingHistoryItem>,
 }
@@ -283,13 +286,19 @@ impl Store {
         let entries = rows
             .iter()
             .take(usize::from(limit))
-            .map(|row| ContestRankingEntry {
-                rank: row.get("rank"),
-                display_name: row.get("display_name"),
-                rating: row.get("rating"),
-                max_rating: row.get("max_rating"),
-                contests_rated: row.get("contests_rated"),
-                last_delta: row.get("last_delta"),
+            .map(|row| {
+                let rating = row.get("rating");
+                let tier = contest_tier(rating);
+                ContestRankingEntry {
+                    rank: row.get("rank"),
+                    display_name: row.get("display_name"),
+                    rating,
+                    tier_id: tier.id,
+                    tier: tier.name,
+                    max_rating: row.get("max_rating"),
+                    contests_rated: row.get("contests_rated"),
+                    last_delta: row.get("last_delta"),
+                }
             })
             .collect();
         Ok(ContestRankingPage {
@@ -330,12 +339,14 @@ impl Store {
             let max_rating: i32 = row.get("max_rating");
             let contests_rated: i32 = row.get("contests_rated");
             let last_delta: i32 = row.get("last_delta");
+            let tier = contest_tier(rating);
             Ok(PersonalContestRating {
                 rating: Some(rating),
                 max_rating: Some(max_rating),
                 contests_rated,
                 last_delta: Some(last_delta),
-                tier: Some(contest_tier(rating).name),
+                tier_id: Some(tier.id),
+                tier: Some(tier.name),
                 history,
             })
         } else {
@@ -344,6 +355,7 @@ impl Store {
                 max_rating: None,
                 contests_rated: 0,
                 last_delta: None,
+                tier_id: None,
                 tier: None,
                 history,
             })

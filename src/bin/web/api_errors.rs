@@ -19,7 +19,10 @@ pub(super) struct ErrorCode(pub(super) &'static str);
 
 /// Keep the v1-compatible proxy responses intact and give new handlers one error contract.
 pub(super) async fn format_response(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
+    formatted(next.run(request).await)
+}
+
+pub(super) fn formatted(mut response: Response) -> Response {
     let status = response.status();
     let id = format!(
         "{:016x}-{:016x}",

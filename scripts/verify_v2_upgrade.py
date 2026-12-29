@@ -49,6 +49,19 @@ def verify_release(revision, schemas):
         env.setdefault("CODENEXUS_PYTHON_IMAGE", "public.ecr.aws/docker/library/python:3.12-alpine")
         for binary, args in [("codenexus-init", []), ("codenexus-init", []), ("codenexus-worker", ["--once"])]:
             subprocess.run([ROOT / "target/release" / binary, *args], env=env, check=True)
+        versions = sql("SELECT version FROM public.codenexus_v2_schema_migrations ORDER BY version")
+        assert versions.splitlines() == ["1", "2", "3", "4", "5", "6"], versions
+        assert sql("SELECT count(*) FROM public.codenexus_v2_learning_judgments") == "0"
+        assert sql("SELECT submission_id FROM public.codenexus_v2_outbox") == "pending"
+        for _ in range(2):
+            subprocess.run([ROOT / "target/release/codenexus-events", "--backfill", "--drain"],
+                           env=env, check=True)
+        judgments = sql("""
+            SELECT submission_id,attempt,revoked,verdict,score_basis_points
+            FROM public.codenexus_v2_learning_judgments ORDER BY submission_id
+        """).splitlines()
+        assert judgments == ["done|1|f|accepted|10000", "pending|1|f|accepted|10000"], judgments
+        assert sql("SELECT count(*),count(published_at) FROM public.codenexus_v2_outbox") == "2|2"
         receipts = sql("""
             SELECT s.id,s.revision,t.attempt,t.result,t.score_basis_points
             FROM codenexus_v2_submissions s JOIN codenexus_v2_all_tasks t ON t.submission_id=s.id

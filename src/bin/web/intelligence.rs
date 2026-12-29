@@ -22,8 +22,7 @@ use axum::{
 };
 use codenexus_core::{
     ai::{
-        generate_problem_draft, polish_review_kit, AiChatClient, ProblemDraftRequest,
-        ReviewKitPolishInput,
+        generate_variant, polish_review_kit, AiOperation, ProblemDraftRequest, ReviewKitPolishInput,
     },
     api_keys::ApiScope,
     ide::PublicSample,
@@ -45,16 +44,17 @@ use serde_json::json;
 use tokio::{sync::Semaphore, time::timeout};
 
 use super::{
-    ai::{allow_ai_user_request, AiProviderConfig},
+    ai::{AiCallError, AiProviderConfig, AiQuota},
     api_errors::ErrorCode,
     browser,
+    feature_service::FeatureState,
     teaching::{valid_escapes, valid_id, MAX_ID_BYTES},
     WebState,
 };
 
 const MAX_BODY_BYTES: usize = 32 * 1024;
-const AI_POLISH_TIMEOUT: Duration = Duration::from_secs(20);
-const AI_VARIANT_TIMEOUT: Duration = Duration::from_secs(30);
+const AI_POLISH_TIMEOUT: Duration = AiOperation::Polish.timeout();
+const AI_VARIANT_TIMEOUT: Duration = AiOperation::Variants.timeout();
 static REVIEW_KIT_AI_JOBS: Semaphore = Semaphore::const_new(2);
 static VARIANT_AI_JOBS: Semaphore = Semaphore::const_new(2);
 
@@ -76,12 +76,18 @@ pub(super) fn router() -> Router<WebState> {
             "/v2/contests/{contest_id}/problems/{problem_id}/review-kit",
             post(contest_review_kit),
         )
-        .route("/v2/me/recommendations", get(my_recommendations))
         .route("/v2/problems/{problem_id}/variants", get(problem_variants))
         .route(
             "/v2/teacher/problems/{problem_id}/variants",
             post(teacher_problem_variants),
         )
+        .route_layer(middleware::from_fn(browser::no_store))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+}
+
+pub(super) fn learning_routes() -> Router<FeatureState> {
+    Router::new()
+        .route("/v2/me/recommendations", get(my_recommendations))
         .route(
             "/v2/users/{user_id}/growth-portfolio",
             get(user_growth_portfolio),
@@ -278,46 +284,40 @@ async fn build_review_kit_response(
     let mut ai_model = None;
     if use_ai {
         if let AiProviderConfig::Configured(cfg) = &state.ai {
-            if allow_ai_user_request(teacher_id) {
-                if let Ok(permit) = REVIEW_KIT_AI_JOBS.try_acquire() {
-                    let cfg = cfg.clone();
-                    let model_name = cfg.model.clone();
-                    let polish_input = ReviewKitPolishInput {
-                        problem_id: report.problem_id.clone(),
-                        problem_title: report.problem_title.clone(),
-                        tags: snapshot_set.problem_tags.clone(),
-                        pass_rate_pct: f64::from(report.summary.pass_rate_bp) / 100.0,
-                        cluster_summaries: report
-                            .clusters
-                            .iter()
-                            .take(5)
-                            .map(|c| {
-                                format!(
-                                    "{}: {}人 ({:.1}%) - {}",
-                                    c.label,
-                                    c.student_count,
-                                    f64::from(c.student_ratio_bp) / 100.0,
-                                    c.diagnosis_hint
-                                )
-                            })
-                            .collect(),
-                    };
-                    let mut job = tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        let client = AiChatClient::new(
-                            &cfg.endpoint,
-                            &cfg.model,
-                            cfg.api_key.as_deref(),
-                            AI_POLISH_TIMEOUT,
-                        )?;
-                        polish_review_kit(&client, &polish_input)
-                    });
-                    if let Ok(Ok(Ok(polished))) = timeout(AI_POLISH_TIMEOUT, &mut job).await {
-                        ai_polish = Some(polished);
-                        ai_model = Some(model_name);
-                    } else {
-                        job.abort();
-                    }
+            if let Ok(permit) = REVIEW_KIT_AI_JOBS.try_acquire() {
+                let cfg = cfg.clone();
+                let model_name = cfg.model.clone();
+                let polish_input = ReviewKitPolishInput {
+                    problem_id: report.problem_id.clone(),
+                    problem_title: report.problem_title.clone(),
+                    tags: snapshot_set.problem_tags.clone(),
+                    pass_rate_pct: f64::from(report.summary.pass_rate_bp) / 100.0,
+                    cluster_summaries: report
+                        .clusters
+                        .iter()
+                        .take(5)
+                        .map(|c| {
+                            format!(
+                                "{}: {}人 ({:.1}%) - {}",
+                                c.label,
+                                c.student_count,
+                                f64::from(c.student_ratio_bp) / 100.0,
+                                c.diagnosis_hint
+                            )
+                        })
+                        .collect(),
+                };
+                let quota = AiQuota::new(state, teacher_id);
+                let mut job = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let client = quota.client(&cfg, AI_POLISH_TIMEOUT)?;
+                    polish_review_kit(client.as_ref(), &polish_input).map_err(AiCallError::Provider)
+                });
+                if let Ok(Ok(Ok(polished))) = timeout(AI_POLISH_TIMEOUT, &mut job).await {
+                    ai_polish = Some(polished);
+                    ai_model = Some(model_name);
+                } else {
+                    job.abort();
                 }
             }
         }
@@ -456,7 +456,7 @@ async fn contest_review_kit(
 // ── E3: Knowledge-Gap Next Problem Recommendations ──────────────────────────
 
 async fn my_recommendations(
-    State(state): State<WebState>,
+    State(state): State<FeatureState>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
     let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
@@ -594,9 +594,6 @@ async fn teacher_problem_variants(
                 ai_status = "invalid_configuration";
             }
             AiProviderConfig::Configured(cfg) => {
-                if !allow_ai_user_request(&teacher_id) {
-                    return Err(StatusCode::TOO_MANY_REQUESTS);
-                }
                 if let Ok(permit) = VARIANT_AI_JOBS.try_acquire() {
                     ai_model = Some(cfg.model.clone());
                     let target_diff = input.target_difficulty.unwrap_or(src.difficulty);
@@ -623,16 +620,21 @@ async fn teacher_problem_variants(
                                 input.extra_requirements.as_deref().unwrap_or("")
                             )),
                         };
+                        let quota = AiQuota::new(&state, &teacher_id);
                         let mut job = tokio::task::spawn_blocking(move || {
-                            let client = AiChatClient::new(
-                                &cfg.endpoint,
-                                &cfg.model,
-                                cfg.api_key.as_deref(),
-                                AI_VARIANT_TIMEOUT,
-                            )?;
-                            generate_problem_draft(&client, &draft_req)
+                            let client = quota.client(&cfg, AI_VARIANT_TIMEOUT)?;
+                            generate_variant(client.as_ref(), &draft_req)
+                                .map_err(AiCallError::Provider)
                         });
-                        if let Ok(Ok(Ok(mut draft))) = timeout(AI_VARIANT_TIMEOUT, &mut job).await {
+                        let result = timeout(AI_VARIANT_TIMEOUT, &mut job).await;
+                        if let Ok(Ok(Err(AiCallError::Quota(status)))) = result {
+                            if !any_ok {
+                                return Err(status);
+                            }
+                            // Return drafts already generated (and possibly saved).
+                            break;
+                        }
+                        if let Ok(Ok(Ok(mut draft))) = result {
                             any_ok = true;
                             let save_as_draft = input.save_as_draft;
                             let tok_clone = token.clone();
@@ -759,7 +761,7 @@ async fn teacher_problem_variants(
 // ── E5: Student Long-Term Growth Portfolio ──────────────────────────────────
 
 async fn user_growth_portfolio(
-    State(state): State<WebState>,
+    State(state): State<FeatureState>,
     path: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {

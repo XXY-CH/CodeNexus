@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Verify problem authoring and classroom judging through the Web gateway."""
 
+import base64
 import csv
+import hashlib
+from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 from io import StringIO
 import json
@@ -60,6 +63,29 @@ def register_accounts(request, origin, sql):
         )
         cookies[account] = SimpleCookie(response["Set-Cookie"])[COOKIE].value
     return cookies
+
+
+def verify_diagram(address, origin, request, cookies):
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    for actor, status in [(LEARNER, 403), (AUTHOR, 201)]:
+        conn = HTTPConnection(address, timeout=10)
+        try:
+            conn.request("POST", "/v2/teacher/media", png, {
+                "Origin": origin, "Cookie": f"{COOKIE}={cookies[actor]}", "Content-Type": "image/png",
+            })
+            response = conn.getresponse()
+            body = response.read()
+            assert response.status == status, (actor, response.status)
+        finally:
+            conn.close()
+    asset = json.loads(body)
+    assert asset["size_bytes"] == len(png) and asset["sha256"] == hashlib.sha256(png).hexdigest()
+    headers, image = request("GET", asset["url"], cookie=cookies[LEARNER])
+    assert image == png and headers["Content-Type"] == "image/png"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert "default-src 'none'" in headers["Content-Security-Policy"]
 
 
 def verify_authoring(api):
@@ -249,9 +275,10 @@ def verify_assignment(api, database_url, sql, class_id):
 
 def main():
     with practice_fixture() as (_, database_url, upstream, sql):
-        with web_fixture(database_url, upstream) as (address, web_origin):
+        with web_fixture(database_url, upstream, {"CODENEXUS_GUEST_PUBLIC_ACCESS": "1"}) as (address, web_origin):
             request = http_requests(address)
             cookies = register_accounts(request, web_origin, sql)
+            verify_diagram(address, web_origin, request, cookies)
 
             def api(method, path, status=200, *, actor=None, payload=None, key=None, origin=web_origin):
                 headers = {"Origin": origin}

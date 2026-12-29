@@ -29,6 +29,7 @@ from verify_web import COOKIE, REGISTER, SESSION, http_requests, run_worker, web
 PASSWORD = "phase-b-acceptance"
 ALICE = "pb-alice"
 BOB = "pb-bob"
+LANGUAGES = ("python3", "cpp", "c11", "cpp20", "java", "rust", "go", "nodejs", "pypy3")
 WRONG_PY = "print(0)\n"
 OK_PY = "print(int(input()) + 1)\n"
 
@@ -152,6 +153,22 @@ def main():
             print("[PASS] B1: automatic wrong book, notes, spaced repetition, dismiss & re-entry")
 
             # ─── B2: Cross-Device Cloud Code Drafts ──────────────────────────
+            for language in LANGUAGES:
+                draft = {"scope_key": "public", "problem_id": "P-B101", "language": language}
+                for version in (1, 2):
+                    source = f"草稿 {language} v{version}"
+                    saved = api("PUT", "/v2/me/drafts", actor=ALICE, payload={**draft, "source": source})
+                    assert saved["language"] == language and saved["byte_len"] == len(source.encode())
+            for language in LANGUAGES:
+                path = f"/v2/me/drafts?scope_key=public&problem_id=P-B101&language={language}"
+                row, = api("GET", path, actor=ALICE)["drafts"]
+                assert row["language"] == language and row["source"] == f"草稿 {language} v2"
+                api("DELETE", path, 204, actor=ALICE)
+            for invalid in ("", "python", "ruby"):
+                for resource in ("drafts", "templates"):
+                    api("GET", f"/v2/me/{resource}?language={invalid}", 400, actor=ALICE)
+                api("POST", "/v2/me/templates", 400, actor=ALICE,
+                    payload={"language": invalid, "name": "Invalid", "source": "x"})
             api(
                 "PUT",
                 "/v2/me/drafts",
@@ -196,6 +213,14 @@ def main():
             print("[PASS] B3: submission version diff source retrieval and peer isolation")
 
             # ─── B4: Custom Code Templates ───────────────────────────────────
+            for language in LANGUAGES:
+                api("POST", "/v2/me/templates", 201, actor=ALICE, payload={
+                    "language": language, "name": "Base", "source": f"模板 {language}", "is_default": True,
+                })
+            for language in LANGUAGES:
+                row, = api("GET", f"/v2/me/templates?language={language}", actor=ALICE)["templates"]
+                assert row["language"] == language and row["source"] == f"模板 {language}" and row["is_default"]
+                api("DELETE", f"/v2/me/templates/{row['id']}", 204, actor=ALICE)
             t1 = api(
                 "POST",
                 "/v2/me/templates",

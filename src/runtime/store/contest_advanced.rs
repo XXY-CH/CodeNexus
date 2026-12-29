@@ -228,7 +228,10 @@ fn now_epoch(client: &mut impl GenericClient) -> Result<i64> {
         .get(0))
 }
 
-fn requeue_submission_tx(client: &mut impl GenericClient, submission_id: &str) -> Result<bool> {
+fn requeue_submission_tx(
+    client: &mut postgres::Transaction<'_>,
+    submission_id: &str,
+) -> Result<bool> {
     let Some(row) = client.query_opt(
         "SELECT language FROM public.codenexus_v2_submissions WHERE id = $1",
         &[&submission_id],
@@ -236,24 +239,13 @@ fn requeue_submission_tx(client: &mut impl GenericClient, submission_id: &str) -
     else {
         return Ok(false);
     };
-    let lang: String = row.get(0);
-    let table = if lang == "python3" {
-        "public.codenexus_v2_tasks"
-    } else {
-        "public.codenexus_v2_cpp_tasks"
+    let language = Language::from_id(row.get(0)).ok_or("unknown submission language")?;
+    let (lock_sql, reset_sql) = super::operations::rejudge_sql(language);
+    let Some(task) = client.query_opt(lock_sql, &[&submission_id])? else {
+        return Ok(false);
     };
-    let updated = client.execute(
-        &format!(
-            "UPDATE {table}
-             SET result = NULL,
-                 partial_score = NULL,
-                 queued_at = clock_timestamp(),
-                 lease_until = CASE WHEN attempt = 0 THEN NULL ELSE '-infinity'::timestamptz END
-             WHERE submission_id = $1"
-        ),
-        &[&submission_id],
-    )?;
-    Ok(updated > 0)
+    super::operations::reset_locked_task(client, reset_sql, submission_id, &task)?;
+    Ok(true)
 }
 
 fn load_teams_tx(

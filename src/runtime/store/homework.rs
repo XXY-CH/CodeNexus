@@ -419,7 +419,8 @@ impl Store {
         new_deadline: Option<i64>,
         publish_now: bool,
     ) -> Result<Homework> {
-        let Some((src, _)) = load(&mut self.client, actor, source_class_id, source_homework_id)? else {
+        let Some((src, _)) = load(&mut self.client, actor, source_class_id, source_homework_id)?
+        else {
             return Err(Error::ClassNotFound.into());
         };
         let mut cloned_def = src.definition;
@@ -429,7 +430,8 @@ impl Store {
         if let Some(dl) = new_deadline {
             cloned_def.deadline = dl;
         }
-        let saved = self.save_homework_draft(actor, target_class_id, new_homework_id, &cloned_def)?;
+        let saved =
+            self.save_homework_draft(actor, target_class_id, new_homework_id, &cloned_def)?;
         if publish_now {
             self.publish_homework(actor, target_class_id, new_homework_id)
         } else {

@@ -22,7 +22,7 @@ use codenexus_core::{
     identity::{Principal, Role},
     judging::SubmissionContext,
     runtime::{
-        runner::{validate_cpp_image, validate_docker_image, SampleExecution},
+        runner::{SampleExecution, Toolchains},
         store::{CustomSampleRequest, SampleRequest, Store},
         Result,
     },
@@ -54,14 +54,7 @@ struct Service {
     request_slots: Semaphore,
     execution_slots: Arc<Semaphore>,
     active_accounts: Arc<Mutex<HashSet<String>>>,
-    python: Option<String>,
-    cpp: Option<String>,
-    c11: Option<String>,
-    java: Option<String>,
-    rust: Option<String>,
-    go: Option<String>,
-    nodejs: Option<String>,
-    pypy3: Option<String>,
+    toolchains: Toolchains,
 }
 
 fn credential_digest(token: &str) -> [u8; 32] {
@@ -228,19 +221,6 @@ impl Service {
         })
     }
 
-    fn image(&self, language: RunLanguage) -> Option<&str> {
-        match language {
-            RunLanguage::Python3 => self.python.as_deref(),
-            RunLanguage::Cpp | RunLanguage::Cpp20 => self.cpp.as_deref(),
-            RunLanguage::C11 => self.c11.as_deref().or(self.cpp.as_deref()),
-            RunLanguage::Java => self.java.as_deref(),
-            RunLanguage::Rust => self.rust.as_deref(),
-            RunLanguage::Go => self.go.as_deref(),
-            RunLanguage::NodeJs => self.nodejs.as_deref(),
-            RunLanguage::PyPy3 => self.pypy3.as_deref(),
-        }
-    }
-
     async fn database<T: Send + 'static>(
         &self,
         wait_for_slot: bool,
@@ -379,12 +359,20 @@ async fn run(
     }
     let receipt = new_receipt().map_err(backend_error)?;
     let prepare_service = service.clone();
-    let result = timeout(REQUEST_TIMEOUT, async {
+    // Native GCC compilation and execution have independent outer deadlines
+    // of up to 33 s and 33.5 s. Leave time for cleanup and persistence.
+    let budget = if service.toolchains.is_native() && !input.language.core().is_interpreted() {
+        Duration::from_secs(75)
+    } else {
+        REQUEST_TIMEOUT
+    };
+    let result = timeout(budget, async {
         let (prepared, image, python_image, admission) = service
             .database(false, move |store| {
                 let principal = authenticated(store, &token)?;
                 let image = prepare_service
-                    .image(input.language)
+                    .toolchains
+                    .image_for(input.language.core())
                     .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
                 let enabled = store.enabled_judge_languages().map_err(backend_error)?;
                 if !enabled.contains(&input.language.name()) {
@@ -428,7 +416,10 @@ async fn run(
                         .map_err(preparation_error)?
                         .ok_or(StatusCode::NOT_FOUND)?
                 };
-                let python_image = prepare_service.python.clone();
+                if prepare_service.toolchains.is_native() && !prepared.supports_native_stdio() {
+                    return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                }
+                let python_image = prepare_service.toolchains.python.clone();
                 if prepared.requires_python_judge() && python_image.is_none() {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
                 }
@@ -522,8 +513,16 @@ fn capacity(name: &str, default: usize) -> Result<usize> {
     Ok(count)
 }
 
+fn main() -> Result<()> {
+    // Synchronous postgres clients drive their own runtime on drop. Keep the
+    // last pool reference alive until Tokio has stopped all service tasks.
+    let db_slots = capacity("CODENEXUS_SAMPLES_DB_CONCURRENCY", 4)?;
+    let db_pool = Arc::new(Mutex::new(Vec::with_capacity(db_slots)));
+    serve(db_slots, &db_pool)
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn serve(db_slots: usize, db_pool: &Arc<Mutex<Vec<Store>>>) -> Result<()> {
     // Initialize tracing subscriber with environment filter
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -547,64 +546,29 @@ async fn main() -> Result<()> {
         );
     }
     let database = env::var("CODENEXUS_DATABASE_URL")?;
-    let python = optional_env("CODENEXUS_PYTHON_IMAGE")?;
-    if let Some(image) = &python {
-        validate_docker_image(image)?;
-    }
-    let cpp = optional_env("CODENEXUS_CPP_IMAGE")?;
-    if let Some(image) = &cpp {
-        validate_cpp_image(image)?;
-    }
-    let c11 = optional_env("CODENEXUS_C_IMAGE")?;
-    if let Some(image) = &c11 {
-        validate_cpp_image(image)?;
-    }
-    let java = optional_env("CODENEXUS_JAVA_IMAGE")?;
-    if let Some(image) = &java {
-        validate_docker_image(image)?;
-    }
-    let rust = optional_env("CODENEXUS_RUST_IMAGE")?;
-    if let Some(image) = &rust {
-        validate_docker_image(image)?;
-    }
-    let go = optional_env("CODENEXUS_GO_IMAGE")?;
-    if let Some(image) = &go {
-        validate_docker_image(image)?;
-    }
-    let nodejs = optional_env("CODENEXUS_NODE_IMAGE")?;
-    if let Some(image) = &nodejs {
-        validate_docker_image(image)?;
-    }
-    let pypy3 = optional_env("CODENEXUS_PYPY_IMAGE")?;
-    if let Some(image) = &pypy3 {
-        validate_docker_image(image)?;
-    }
-    let db_slots = capacity("CODENEXUS_SAMPLES_DB_CONCURRENCY", 4)?;
+    let toolchains = Toolchains::configured()?;
+    let native = toolchains.is_native();
     let execution_slots = capacity("CODENEXUS_SAMPLES_CONCURRENCY", 2)?;
     let service = Arc::new(Service {
         credential: credential_digest(&secret),
         database,
         db_slots: Arc::new(Semaphore::new(db_slots)),
-        db_pool: Arc::new(Mutex::new(Vec::with_capacity(db_slots))),
+        db_pool: Arc::clone(db_pool),
         request_slots: Semaphore::new(db_slots + execution_slots),
         execution_slots: Arc::new(Semaphore::new(execution_slots)),
         active_accounts: Arc::new(Mutex::new(HashSet::new())),
-        python,
-        cpp,
-        c11,
-        java,
-        rust,
-        go,
-        nodejs,
-        pypy3,
+        toolchains,
     });
     let app = Router::new()
+        .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/v2/sample-runs", post(run))
         .route("/v2/sample-runs/{job_id}", get(result))
         .layer(axum::middleware::from_fn(response_policy))
         .with_state(service);
     let reaper_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    codenexus_core::runtime::runner::spawn_container_reaper(60, 120, Arc::clone(&reaper_stop));
+    if !native {
+        codenexus_core::runtime::runner::spawn_container_reaper(60, 120, Arc::clone(&reaper_stop));
+    }
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(
         listener,

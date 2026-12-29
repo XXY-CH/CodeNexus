@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::store::{MAX_CASE_BYTES, MAX_PACKAGE_BYTES, MAX_TEST_CASES};
 use super::{Result, Subtask, TestCase};
 
-const MAX_ZIP_ENTRIES: usize = 512;
-const MAX_UNCOMPRESSED_TOTAL: usize = 16 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = MAX_TEST_CASES * 2 + 2; // subtasks.json and config.json
 const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
@@ -96,30 +96,62 @@ fn write_zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
+fn add_entry_size(total: usize, size: usize) -> Result<usize> {
+    if size > MAX_ENTRY_BYTES {
+        return Err("ZIP entry exceeds maximum single-file size (4 MiB)".into());
+    }
+    if total > MAX_PACKAGE_BYTES - size {
+        return Err("ZIP total uncompressed size exceeds 16 MiB including metadata".into());
+    }
+    Ok(total + size)
+}
+
+fn validate_case_count(count: usize) -> Result<()> {
+    if count == 0 {
+        return Err("ZIP archive contains no paired .in/.out (or .ans) test cases".into());
+    }
+    if count > MAX_TEST_CASES {
+        return Err(format!("a revision supports up to {MAX_TEST_CASES} test cases").into());
+    }
+    Ok(())
+}
+
+fn validate_case_file(path: &str, text: &str) -> Result<()> {
+    if text.len() > MAX_CASE_BYTES || text.contains('\0') {
+        return Err(format!("test file '{path}' must fit in 1 MiB without NUL bytes").into());
+    }
+    Ok(())
+}
+
 pub fn build_testdata_zip(
     cases: &[TestCase],
     subtasks: &[Subtask],
     config_json: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let mut owned: Vec<(String, Vec<u8>)> = Vec::with_capacity(cases.len() * 2 + 2);
+    validate_case_count(cases.len())?;
+    super::subtasks::validate_subtasks(subtasks, cases.len())?;
+    let mut entries = Vec::with_capacity(cases.len() * 2 + 2);
     for (idx, case) in cases.iter().enumerate() {
-        let num = idx + 1;
-        owned.push((format!("{num}.in"), case.input.as_bytes().to_vec()));
-        owned.push((format!("{num}.out"), case.expected.as_bytes().to_vec()));
+        for (ext, text) in [("in", &case.input), ("out", &case.expected)] {
+            let name = format!("{}.{ext}", idx + 1);
+            validate_case_file(&name, text)?;
+            entries.push((name, text.as_bytes()));
+        }
     }
+    let groups;
     if !subtasks.is_empty() {
-        owned.push((
-            "subtasks.json".to_owned(),
-            serde_json::to_vec_pretty(subtasks)?,
-        ));
+        groups = serde_json::to_vec_pretty(subtasks)?;
+        entries.push(("subtasks.json".to_owned(), groups.as_slice()));
     }
     if let Some(cfg) = config_json {
-        owned.push(("config.json".to_owned(), cfg.to_vec()));
+        entries.push(("config.json".to_owned(), cfg));
     }
-    let refs: Vec<(&str, &[u8])> = owned
-        .iter()
-        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
-        .collect();
+    let mut total = 0;
+    let mut refs = Vec::with_capacity(entries.len());
+    for (name, data) in &entries {
+        total = add_entry_size(total, data.len())?;
+        refs.push((name.as_str(), *data));
+    }
     Ok(write_zip_entries(&refs))
 }
 
@@ -155,7 +187,7 @@ fn extract_raw_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let eocd = eocd_pos.ok_or("invalid ZIP archive: missing end-of-central-directory record")?;
     let entry_count = usize::from(read_u16(bytes, eocd + 10)?);
     if entry_count > MAX_ZIP_ENTRIES {
-        return Err("ZIP archive exceeds maximum entry limit (512)".into());
+        return Err(format!("ZIP archive exceeds maximum entry limit ({MAX_ZIP_ENTRIES})").into());
     }
     let cd_size = usize::try_from(read_u32(bytes, eocd + 12)?)?;
     let cd_offset = usize::try_from(read_u32(bytes, eocd + 16)?)?;
@@ -191,13 +223,11 @@ fn extract_raw_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
             .replace('\\', "/");
         pos = next_pos;
 
+        total_uncompressed = add_entry_size(total_uncompressed, uncomp_size)?;
         if name.ends_with('/') {
             continue;
         }
-        if name.starts_with('/')
-            || name.contains('\0')
-            || name.split('/').any(|seg| seg == "..")
-        {
+        if name.starts_with('/') || name.contains('\0') || name.split('/').any(|seg| seg == "..") {
             return Err("ZIP contains unsafe file path".into());
         }
         if name.starts_with("__MACOSX/")
@@ -208,16 +238,6 @@ fn extract_raw_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         {
             continue;
         }
-        if uncomp_size > MAX_ENTRY_BYTES {
-            return Err("ZIP entry exceeds maximum single-file size (4 MiB)".into());
-        }
-        total_uncompressed = total_uncompressed
-            .checked_add(uncomp_size)
-            .ok_or("ZIP uncompressed size overflow")?;
-        if total_uncompressed > MAX_UNCOMPRESSED_TOTAL {
-            return Err("ZIP total uncompressed size exceeds 16 MiB limit".into());
-        }
-
         if local_offset + 30 > bytes.len() || read_u32(bytes, local_offset)? != 0x0403_4b50 {
             return Err("corrupted ZIP local file header".into());
         }
@@ -239,7 +259,12 @@ fn extract_raw_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
                 compressed.to_vec()
             }
             8 => inflate_raw(compressed, uncomp_size.min(MAX_ENTRY_BYTES))?,
-            _ => return Err("unsupported ZIP compression method (only Store and Deflate are supported)".into()),
+            _ => {
+                return Err(
+                    "unsupported ZIP compression method (only Store and Deflate are supported)"
+                        .into(),
+                )
+            }
         };
         if content.len() != uncomp_size {
             return Err("ZIP decompressed size mismatch".into());
@@ -286,18 +311,21 @@ pub fn parse_testdata_zip(bytes: &[u8]) -> Result<ParsedTestdataZip> {
     let entries = extract_raw_zip(bytes)?;
     let mut inputs: BTreeMap<String, String> = BTreeMap::new();
     let mut outputs: BTreeMap<String, String> = BTreeMap::new();
-    let mut subtasks: Vec<Subtask> = Vec::new();
+    let mut subtasks = None;
     let mut warnings: Vec<String> = Vec::new();
 
     for (path, data) in entries {
         let base = path.rsplit('/').next().unwrap_or(&path);
         if base.eq_ignore_ascii_case("subtasks.json") {
+            if subtasks.is_some() {
+                return Err("ZIP contains multiple subtasks.json files".into());
+            }
             let parsed: SubtasksFile = serde_json::from_slice(&data)
                 .map_err(|_| "invalid subtasks.json in ZIP archive")?;
-            subtasks = match parsed {
+            subtasks = Some(match parsed {
                 SubtasksFile::List(v) => v,
                 SubtasksFile::Wrapped { subtasks } => subtasks,
-            };
+            });
             continue;
         }
         if base.eq_ignore_ascii_case("config.json") {
@@ -312,14 +340,15 @@ pub fn parse_testdata_zip(bytes: &[u8]) -> Result<ParsedTestdataZip> {
         }
         let text = String::from_utf8(data)
             .map_err(|_| format!("test file '{path}' must be valid UTF-8"))?;
-        if text.contains('\0') {
-            return Err(format!("test file '{path}' contains NUL byte").into());
-        }
         let normalized = text.replace("\r\n", "\n");
-        if ext_lower == "in" {
-            inputs.insert(stem.to_owned(), normalized);
+        validate_case_file(&path, &normalized)?;
+        let files = if ext_lower == "in" {
+            &mut inputs
         } else {
-            outputs.insert(stem.to_owned(), normalized);
+            &mut outputs
+        };
+        if files.insert(stem.to_owned(), normalized).is_some() {
+            return Err(format!("duplicate test input or answer for '{stem}'").into());
         }
     }
 
@@ -340,9 +369,8 @@ pub fn parse_testdata_zip(bytes: &[u8]) -> Result<ParsedTestdataZip> {
             warnings.push(format!("{stem}.out/.ans (missing .in)"));
         }
     }
-    if stems.is_empty() {
-        return Err("ZIP archive contains no paired .in/.out (or .ans) test cases".into());
-    }
+    validate_case_count(stems.len())?;
+    let subtasks = subtasks.unwrap_or_default();
     let mut cases = Vec::with_capacity(stems.len());
     for stem in &stems {
         cases.push(TestCase {
@@ -536,9 +564,7 @@ fn inflate_raw(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
                         match sym {
                             0..=15 => lengths.push(sym as u8),
                             16 => {
-                                let prev = *lengths
-                                    .last()
-                                    .ok_or("invalid deflate repeat code")?;
+                                let prev = *lengths.last().ok_or("invalid deflate repeat code")?;
                                 let repeat = reader.read_bits(2)? as usize + 3;
                                 for _ in 0..repeat {
                                     lengths.push(prev);
@@ -611,6 +637,78 @@ fn inflate_raw(input: &[u8], max_out: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_revision_roundtrips_with_both_metadata_files() {
+        let cases: Vec<_> = (1..=256)
+            .map(|i| TestCase {
+                input: format!("{i}\n"),
+                expected: format!("{}\n", i * 2),
+            })
+            .collect();
+        let subtasks = [Subtask {
+            case_count: 256,
+            score_basis_points: 10_000,
+            depends_on: vec![],
+        }];
+        let zip = build_testdata_zip(&cases, &subtasks, Some(b"{}")).unwrap();
+        let entries = extract_raw_zip(&zip).unwrap();
+        assert_eq!(entries.len(), 514);
+        assert!(entries
+            .iter()
+            .any(|(name, data)| name == "config.json" && data == b"{}"));
+        let parsed = parse_testdata_zip(&zip).unwrap();
+        assert_eq!(parsed.cases, cases);
+        assert_eq!(parsed.subtasks, subtasks);
+        assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn metadata_counts_toward_the_archive_limit() {
+        let config_size = b"{}".len();
+        let total = add_entry_size(MAX_PACKAGE_BYTES - config_size, config_size).unwrap();
+        assert_eq!(total, MAX_PACKAGE_BYTES);
+        assert!(add_entry_size(total, 1).is_err());
+    }
+
+    #[test]
+    fn case_file_limit_is_inclusive_and_measured_in_bytes() {
+        let text = "é".repeat(MAX_CASE_BYTES / 2 + 1);
+        validate_case_file("1.in", &text[..MAX_CASE_BYTES]).unwrap();
+        assert!(validate_case_file("1.ans", &text).is_err());
+    }
+
+    #[test]
+    fn extra_metadata_slots_cannot_hold_a_257th_pair() {
+        let case = TestCase {
+            input: "1".into(),
+            expected: "2".into(),
+        };
+        let cases = vec![case; 257];
+        assert!(build_testdata_zip(&cases, &[], None).is_err());
+        let names: Vec<_> = (1..=257)
+            .flat_map(|i| [format!("{i}.in"), format!("{i}.out")])
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), &b"1"[..]))
+            .collect();
+        assert!(parse_testdata_zip(&write_zip_entries(&entries)).is_err());
+    }
+
+    #[test]
+    fn conflicting_answers_and_subtask_files_are_reported() {
+        let pair = [("1.in", &b"1"[..]), ("1.out", &b"2"[..])];
+        let answers = write_zip_entries(&[pair[0], pair[1], ("1.ans", b"3")]);
+        assert!(parse_testdata_zip(&answers).is_err());
+        let groups = write_zip_entries(&[
+            pair[0],
+            pair[1],
+            ("subtasks.json", b"[]"),
+            ("data/subtasks.json", b"[]"),
+        ]);
+        assert!(parse_testdata_zip(&groups).is_err());
+    }
 
     #[test]
     fn roundtrip_build_and_parse_testdata_zip_natural_order() {

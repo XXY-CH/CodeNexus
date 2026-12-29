@@ -1,0 +1,18 @@
+[package]
+name = "codenexus-analysis"
+version.workspace = true
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+codenexus-contracts = { path = "../contracts" }
+axum.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tree-sitter = "0.25"
+tree-sitter-cpp = "0.23"
+tree-sitter-python = "0.25"

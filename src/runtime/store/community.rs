@@ -19,6 +19,7 @@ pub struct RecentPublicSubmission {
     pub result: Option<RunResult>,
     pub score_basis_points: Option<u16>,
     pub elapsed_ms: Option<u32>,
+    pub learner_wall_ms: Option<u32>,
     pub peak_memory_bytes: Option<u64>,
     pub received_at: i64,
 }
@@ -56,6 +57,7 @@ pub struct PublicUserProfile {
     pub contest_rating: Option<i32>,
     pub contest_max_rating: Option<i32>,
     pub contests_rated: i32,
+    pub contest_tier_id: Option<&'static str>,
     pub contest_tier: Option<String>,
     pub activity_days: Vec<ActivityDay>,
     pub recent_submissions: Vec<RecentPublicSubmission>,
@@ -76,6 +78,19 @@ impl std::fmt::Display for CommunityError {
 }
 
 impl std::error::Error for CommunityError {}
+
+fn case_maxima(details: Option<Value>) -> (Option<u32>, Option<u32>, Option<u64>) {
+    let Some(cases) = details.as_ref().and_then(|d| d.get("cases")?.as_array()) else {
+        return (None, None, None);
+    };
+    let max = |key: &str| cases.iter().filter_map(|c| c.get(key)?.as_u64()).max();
+    let millis = |v| u32::try_from(v).unwrap_or(u32::MAX);
+    (
+        max("elapsed_ms").map(millis),
+        max("learner_wall_ms").map(millis),
+        max("peak_memory_bytes"),
+    )
+}
 
 impl Store {
     /// Recent public practice submissions feed (strictly excluding contests, assignments, and source code).
@@ -135,25 +150,8 @@ impl Store {
                 .try_get::<_, Option<i32>>(8)?
                 .map(u16::try_from)
                 .transpose()?;
-            let (elapsed_ms, peak_memory_bytes) = match r.try_get::<_, Option<Value>>(9)? {
-                Some(details) => {
-                    let mut max_ms: Option<u32> = None;
-                    let mut max_mem: Option<u64> = None;
-                    if let Some(cases) = details.get("cases").and_then(Value::as_array) {
-                        for c in cases {
-                            if let Some(ms) = c.get("elapsed_ms").and_then(Value::as_u64) {
-                                let ms = u32::try_from(ms).unwrap_or(u32::MAX);
-                                max_ms = Some(max_ms.map_or(ms, |cur| cur.max(ms)));
-                            }
-                            if let Some(mem) = c.get("peak_memory_bytes").and_then(Value::as_u64) {
-                                max_mem = Some(max_mem.map_or(mem, |cur| cur.max(mem)));
-                            }
-                        }
-                    }
-                    (max_ms, max_mem)
-                }
-                None => (None, None),
-            };
+            let (elapsed_ms, learner_wall_ms, peak_memory_bytes) =
+                case_maxima(r.try_get::<_, Option<Value>>(9)?);
             let full_id: String = r.get(0);
             out.push(RecentPublicSubmission {
                 submission_id: full_id.chars().take(16).collect(),
@@ -166,6 +164,7 @@ impl Store {
                 result,
                 score_basis_points,
                 elapsed_ms,
+                learner_wall_ms,
                 peak_memory_bytes,
                 received_at: r.get(10),
             });
@@ -434,7 +433,7 @@ impl Store {
                 let rating: i32 = r.get(0);
                 let max_rating: i32 = r.get(1);
                 let count: i32 = r.get(2);
-                let tier = crate::contest_rating::contest_tier(rating).name.to_owned();
+                let tier = crate::contest_rating::contest_tier(rating);
                 (Some(rating), Some(max_rating), count, Some(tier))
             }
             _ => (None, None, 0, None),
@@ -486,25 +485,8 @@ impl Store {
                 .try_get::<_, Option<i32>>(8)?
                 .map(u16::try_from)
                 .transpose()?;
-            let (elapsed_ms, peak_memory_bytes) = match r.try_get::<_, Option<Value>>(9)? {
-                Some(details) => {
-                    let mut max_ms: Option<u32> = None;
-                    let mut max_mem: Option<u64> = None;
-                    if let Some(cases) = details.get("cases").and_then(Value::as_array) {
-                        for c in cases {
-                            if let Some(ms) = c.get("elapsed_ms").and_then(Value::as_u64) {
-                                let ms = u32::try_from(ms).unwrap_or(u32::MAX);
-                                max_ms = Some(max_ms.map_or(ms, |cur| cur.max(ms)));
-                            }
-                            if let Some(mem) = c.get("peak_memory_bytes").and_then(Value::as_u64) {
-                                max_mem = Some(max_mem.map_or(mem, |cur| cur.max(mem)));
-                            }
-                        }
-                    }
-                    (max_ms, max_mem)
-                }
-                None => (None, None),
-            };
+            let (elapsed_ms, learner_wall_ms, peak_memory_bytes) =
+                case_maxima(r.try_get::<_, Option<Value>>(9)?);
             let full_id: String = r.get(0);
             recent_submissions.push(RecentPublicSubmission {
                 submission_id: full_id.chars().take(16).collect(),
@@ -517,6 +499,7 @@ impl Store {
                 result,
                 score_basis_points,
                 elapsed_ms,
+                learner_wall_ms,
                 peak_memory_bytes,
                 received_at: r.get(10),
             });
@@ -534,7 +517,8 @@ impl Store {
             contest_rating,
             contest_max_rating,
             contests_rated,
-            contest_tier,
+            contest_tier_id: contest_tier.map(|t| t.id),
+            contest_tier: contest_tier.map(|t| t.name.to_owned()),
             activity_days,
             recent_submissions,
         }))

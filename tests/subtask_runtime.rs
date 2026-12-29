@@ -35,6 +35,7 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
     let subtask = |case_count, score_basis_points| Subtask {
         case_count,
         score_basis_points,
+        depends_on: vec![],
     };
     let rules = [subtask(2, 6000), subtask(1, 4000)];
     let limits = Default::default();
@@ -177,6 +178,7 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
             } else {
                 assert_eq!(case.state, CaseState::Skipped);
                 assert_eq!(case.elapsed_ms, None);
+                assert_eq!(case.learner_wall_ms, None);
                 assert_eq!(case.peak_memory_bytes, None);
             }
         }

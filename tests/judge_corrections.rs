@@ -256,6 +256,19 @@ fn correction_requeues_only_matching_receipts_and_routes_new_ones() {
         CorrectionOutcome::Requeued { submissions: 1 }
     );
     assert_eq!(board(&mut store), 0);
+    // The batch correction revokes the finished contest attempt, while the
+    // practice attempt that was still running had no result to invalidate.
+    let revoked = db
+        .query_one(
+            "SELECT payload FROM public.codenexus_v2_outbox
+             WHERE event_type = 'submission.judgment_revoked.v1'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        revoked.get::<_, serde_json::Value>(0),
+        serde_json::json!({"submission_id": "contest", "attempt": 1})
+    );
     let problem = AuthorizedProblem::new(
         "p".into(),
         "r1".into(),

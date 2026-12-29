@@ -66,8 +66,10 @@ def main():
     targets = [args.only] if args.only else PG_TESTS + ['--lib']
     with database('verify', env.get('CODENEXUS_POSTGRES_IMAGE', 'postgres:16-alpine')) as (pg, url):
         for target in targets:
-            selector = ['--lib'] if target == '--lib' else ['--test', target]
-            listing = subprocess.check_output(cargo + selector + ['--', '--ignored', '--list'],
+            selector = ['-p', 'codenexus-core', '--lib'] if target == '--lib' else ['--test', target]
+            # The separate Linux node suite in docs/native-judge.md owns nsjail tests.
+            selection = ['--skip', 'runtime::runner::native::'] if target == '--lib' else []
+            listing = subprocess.check_output(cargo + selector + ['--', '--ignored', '--list'] + selection,
                                               cwd=ROOT, env=env, text=True)
             tests = [line.removesuffix(': test') for line in listing.splitlines() if line.endswith(': test')]
             if not tests:

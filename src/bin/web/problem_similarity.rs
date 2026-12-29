@@ -8,12 +8,12 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
+use codenexus_analysis::protocol::{self, Scan};
 use codenexus_core::{
     identity::Role,
     runtime::store::catalog::problem_similarity::{
         valid_references, RevisionKey, SavedReference, MAX_REFERENCE_JSON,
     },
-    similarity::compare_problems,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Semaphore, time::timeout};
@@ -23,6 +23,7 @@ use super::{authoring, browser, WebState};
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 static REFERENCE_UPLOADS: Semaphore = Semaphore::const_new(2);
 static COMPARISONS: Semaphore = Semaphore::const_new(2);
+static PLAGIARISM_SCANS: Semaphore = Semaphore::const_new(2);
 type HttpResult<T> = Result<T, StatusCode>;
 
 pub(super) fn router() -> Router<WebState> {
@@ -172,14 +173,18 @@ async fn compare(State(state): State<WebState>, request: Request) -> HttpResult<
                 .ok_or(StatusCode::NOT_FOUND))
         })
         .await??;
-    let evidence = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let left: Vec<_> = left.iter().map(SavedReference::as_reference).collect();
-        let right: Vec<_> = right.iter().map(SavedReference::as_reference).collect();
-        compare_problems(&left, &right)
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let backend = state.scans.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let [left, right] = [left, right].map(|side| {
+        side.into_iter()
+            .map(|r| protocol::Reference {
+                language: r.language,
+                source: r.source,
+            })
+            .collect()
+    });
+    let evidence = backend
+        .run(protocol::Comparison { left, right }, permit)
+        .await?;
     Ok(Json(evidence).into_response())
 }
 
@@ -205,7 +210,7 @@ fn default_min_cov() -> f64 {
 async fn scan_plagiarism(State(state): State<WebState>, request: Request) -> HttpResult<Response> {
     use codenexus_core::runtime::store::PlagiarismScope;
     let token = authoring::token(&state, &request)?.to_owned();
-    let permit = COMPARISONS
+    let permit = PLAGIARISM_SCANS
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let input: PlagiarismScanInput = timeout(BODY_TIMEOUT, authoring::body(&state, request))
@@ -251,12 +256,11 @@ async fn scan_plagiarism(State(state): State<WebState>, request: Request) -> Htt
     let Some(snapshots) = snapshots else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let min_cov = input.min_coverage;
-    let report = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        codenexus_core::runtime::store::compute_plagiarism_report(snapshots, min_cov)
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let scan = Scan {
+        set: snapshots,
+        min_coverage: input.min_coverage.clamp(0.0, 1.0),
+    };
+    let backend = state.scans.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let report = backend.run(scan, permit).await?;
     Ok(Json(report).into_response())
 }

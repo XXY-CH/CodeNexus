@@ -42,8 +42,15 @@ def inspect_image_id(tag):
         return None
 
 
-def login(req, origin, uid, password):
-    hdrs, _ = req("POST", SESSION, 204, payload={"id": uid, "password": password}, headers={"Origin": origin})
+def login(req, origin, uid, password, *, new_password=None):
+    payload = {"id": uid, "password": password}
+    headers = {"Origin": origin}
+    if new_password is not None:
+        pending, body = req("POST", SESSION, 409, payload=payload, headers=headers)
+        assert not pending.get_all("Set-Cookie"), "temporary password issued a cookie"
+        assert json.loads(body)["error"] == "password_change_required"
+        payload["new_password"] = new_password
+    hdrs, _ = req("POST", SESSION, 204, payload=payload, headers=headers)
     for h in hdrs.get_all("Set-Cookie") or []:
         if h.startswith(f"{COOKIE}="):
             return h.split("=", 1)[1].split(";", 1)[0]
@@ -107,7 +114,7 @@ def verify_all():
             """
         )
 
-        with web_fixture(database_url, upstream) as (address, origin):
+        with web_fixture(database_url, upstream, {"CODENEXUS_GUEST_PUBLIC_ACCESS": "1"}) as (address, origin):
             req = http_requests(address)
             for uid, pwd in [
                 ("k-alice", "alice-pass-123"),
@@ -164,7 +171,7 @@ def verify_all():
                 payload={"enabled": True, "reset_password": "bob-reset-789"},
             )
             assert upd["enabled"] is True
-            bob_ck = login(req, origin, "k-bob", "bob-reset-789")
+            bob_ck = login(req, origin, "k-bob", "bob-reset-789", new_password="bob-personal-456")
 
             # ── K6: Site-wide announcements ──
             ann = api_call(

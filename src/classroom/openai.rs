@@ -1,42 +1,14 @@
 use super::{Insight, InsightInput, InsightProvider, ProviderError};
-use reqwest::blocking::Client;
-use reqwest::header::{HeaderValue, AUTHORIZATION};
-use reqwest::{redirect, Url};
+use crate::ai::{AiBackend, AiChatClient, AiOperation};
 use serde::Deserialize;
-use serde_json::json;
-use std::fmt;
-use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
-use url::Host;
 
-const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
-const SYSTEM_PROMPT: &str = "You are analyzing aggregate classroom practice data. Return only a JSON object with an insights array of one to five objects. Each object has observation, teaching_action, and evidence_ids (one to five listed tag evidence IDs). Keep text concise and concrete. problem_count counts assigned problems including unattempted problems. learner_count counts observed learners and learner_problem_count counts distinct observed learner and problem pairs. passed_learner_problem_count counts those pairs with at least one passing attempt. attempt_count includes retries. A problem can have multiple tags. Distinguish assignment distribution from observed activity; do not infer ability, causality, or cohort coverage from these counts.";
+pub(crate) const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+pub(crate) const SYSTEM_PROMPT: &str = "You are analyzing aggregate classroom practice data. Return only a JSON object with an insights array of one to five objects. Each object has observation, teaching_action, and evidence_ids (one to five listed tag evidence IDs). Keep text concise and concrete. problem_count counts assigned problems including unattempted problems. learner_count counts observed learners and learner_problem_count counts distinct observed learner and problem pairs. passed_learner_problem_count counts those pairs with at least one passing attempt. attempt_count includes retries. A problem can have multiple tags. Distinguish assignment distribution from observed activity; do not infer ability, causality, or cohort coverage from these counts.";
 
-pub struct OpenAiProvider {
-    client: Client,
-    endpoint: Url,
-    model: String,
-    authorization: Option<HeaderValue>,
-    timeout: Duration,
-    is_local: bool,
-}
-
-impl fmt::Debug for OpenAiProvider {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OpenAiProvider")
-            .field("endpoint", &self.endpoint.as_str())
-            .field("model", &self.model)
-            .field(
-                "authorization",
-                &self.authorization.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("timeout", &self.timeout)
-            .field("is_local", &self.is_local)
-            .finish()
-    }
-}
+#[derive(Debug)]
+pub struct OpenAiProvider(Box<dyn AiBackend>);
 
 fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -94,149 +66,24 @@ pub(crate) fn is_forbidden_remote_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_forbidden_remote_domain(domain: &str) -> bool {
-    let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-    lower.is_empty()
-        || lower == "localhost"
-        || lower == "metadata.google.internal"
-        || lower == "metadata.goog"
-        || lower == "instance-data"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-}
-
-fn build_client(
-    timeout: Duration,
-    pinned: Option<(&str, &[SocketAddr])>,
-) -> Result<Client, ProviderError> {
-    let mut builder = Client::builder()
-        .timeout(timeout)
-        .redirect(redirect::Policy::none())
-        .no_proxy();
-    if let Some((host, addrs)) = pinned {
-        builder = builder.resolve_to_addrs(host, addrs);
-    }
-    builder
-        .build()
-        .map_err(|_| ProviderError::InvalidConfiguration)
-}
-
 impl OpenAiProvider {
-    /// Accepts the full Chat Completions URL. Credentials are only sent to this
-    /// endpoint over HTTPS (for public routable hosts), or to HTTP/HTTPS loopback
-    /// for local providers.
     pub fn new(
         endpoint: &str,
         model: &str,
         api_key: Option<&str>,
         timeout: Duration,
     ) -> Result<Self, ProviderError> {
-        let endpoint = Url::parse(endpoint).map_err(|_| ProviderError::InvalidConfiguration)?;
-        let local = matches!(
-            endpoint.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]")
-        );
-        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && local))
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || model.trim().is_empty()
-            || timeout.is_zero()
-        {
+        if api_key == Some("") {
             return Err(ProviderError::InvalidConfiguration);
         }
-        if !local {
-            match endpoint.host() {
-                Some(Host::Ipv4(v4)) if is_forbidden_ipv4(v4) => {
-                    return Err(ProviderError::InvalidConfiguration);
-                }
-                Some(Host::Ipv6(v6)) if is_forbidden_ipv6(v6) => {
-                    return Err(ProviderError::InvalidConfiguration);
-                }
-                Some(Host::Domain(domain)) if is_forbidden_remote_domain(domain) => {
-                    return Err(ProviderError::InvalidConfiguration);
-                }
-                None => return Err(ProviderError::InvalidConfiguration),
-                _ => {}
-            }
-        }
-        let authorization = api_key
-            .map(|key| {
-                if key.trim().is_empty() || key.chars().any(char::is_control) {
-                    return Err(ProviderError::InvalidConfiguration);
-                }
-                let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
-                    .map_err(|_| ProviderError::InvalidConfiguration)?;
-                value.set_sensitive(true);
-                Ok(value)
-            })
-            .transpose()?;
-        let client = build_client(timeout, None)?;
-        Ok(Self {
-            client,
-            endpoint,
-            model: model.to_owned(),
-            authorization,
-            timeout,
-            is_local: local,
-        })
+        Ok(Self(Box::new(AiChatClient::new(
+            endpoint, model, api_key, timeout,
+        )?)))
     }
 
-    fn resolve_pinned_client(&self) -> Result<Option<Client>, ProviderError> {
-        let host = self
-            .endpoint
-            .host_str()
-            .ok_or(ProviderError::InvalidConfiguration)?;
-        let port = self
-            .endpoint
-            .port_or_known_default()
-            .ok_or(ProviderError::InvalidConfiguration)?;
-        if self.is_local {
-            if host == "localhost" {
-                let addrs: Vec<SocketAddr> = (host, port)
-                    .to_socket_addrs()
-                    .map_err(|_| ProviderError::Transport)?
-                    .collect();
-                if addrs.is_empty() || addrs.iter().any(|addr| !addr.ip().is_loopback()) {
-                    return Err(ProviderError::InvalidConfiguration);
-                }
-                return Ok(Some(build_client(self.timeout, Some((host, &addrs)))?));
-            }
-            return Ok(None);
-        }
-        let addrs: Vec<SocketAddr> = match self.endpoint.host() {
-            Some(Host::Ipv4(v4)) => vec![SocketAddr::new(IpAddr::V4(v4), port)],
-            Some(Host::Ipv6(v6)) => vec![SocketAddr::new(IpAddr::V6(v6), port)],
-            Some(Host::Domain(domain)) => (domain, port)
-                .to_socket_addrs()
-                .map_err(|_| ProviderError::Transport)?
-                .collect(),
-            None => return Err(ProviderError::InvalidConfiguration),
-        };
-        if addrs.is_empty() || addrs.iter().any(|addr| is_forbidden_remote_ip(addr.ip())) {
-            return Err(ProviderError::InvalidConfiguration);
-        }
-        Ok(Some(build_client(self.timeout, Some((host, &addrs)))?))
+    pub fn from_backend(client: Box<dyn AiBackend>) -> Self {
+        Self(client)
     }
-}
-
-#[derive(Deserialize)]
-struct ChatResponse {
-    choices: Vec<Choice>,
-}
-
-#[derive(Deserialize)]
-struct Choice {
-    finish_reason: Option<String>,
-    message: Message,
-}
-
-#[derive(Deserialize)]
-struct Message {
-    content: String,
 }
 
 #[derive(Deserialize)]
@@ -247,65 +94,10 @@ struct InsightsResponse {
 
 impl InsightProvider for OpenAiProvider {
     fn insights(&self, input: &InsightInput) -> Result<Vec<Insight>, ProviderError> {
-        let pinned_client = self.resolve_pinned_client()?;
-        let client = pinned_client.as_ref().unwrap_or(&self.client);
-        let aggregate = serde_json::to_string(input).map_err(|_| ProviderError::InvalidResponse)?;
-        let mut request = client.post(self.endpoint.clone()).json(&json!({
-            "model": self.model,
-            "messages": [
-                { "role": "system", "content": SYSTEM_PROMPT },
-                { "role": "user", "content": aggregate },
-            ],
-            "max_tokens": 1500,
-            "response_format": { "type": "json_object" },
-        }));
-        if let Some(authorization) = &self.authorization {
-            request = request.header(AUTHORIZATION, authorization.clone());
-        }
-        let response = request.send().map_err(|error| {
-            if error.is_timeout() {
-                ProviderError::Timeout
-            } else {
-                ProviderError::Transport
-            }
-        })?;
-        if !response.status().is_success() {
-            return Err(ProviderError::HttpStatus(response.status().as_u16()));
-        }
-        let mut bytes = Vec::new();
-        response
-            .take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| {
-                let timeout = error.kind() == std::io::ErrorKind::TimedOut
-                    || error
-                        .get_ref()
-                        .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
-                        .is_some_and(reqwest::Error::is_timeout);
-                if timeout {
-                    ProviderError::Timeout
-                } else {
-                    ProviderError::Transport
-                }
-            })?;
-        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(ProviderError::InvalidResponse);
-        }
-        let response: ChatResponse =
-            serde_json::from_slice(&bytes).map_err(|_| ProviderError::InvalidResponse)?;
-        let choice = response
-            .choices
-            .first()
-            .ok_or(ProviderError::InvalidResponse)?;
-        if choice
-            .finish_reason
-            .as_deref()
-            .is_some_and(|reason| reason != "stop")
-        {
-            return Err(ProviderError::InvalidResponse);
-        }
-        let content: InsightsResponse = serde_json::from_str(&choice.message.content)
-            .map_err(|_| ProviderError::InvalidResponse)?;
+        let payload = serde_json::to_value(input).map_err(|_| ProviderError::InvalidResponse)?;
+        let raw = self.0.complete(AiOperation::Analysis, payload)?;
+        let content: InsightsResponse =
+            serde_json::from_str(&raw).map_err(|_| ProviderError::InvalidResponse)?;
         super::validate_insights(input, &content.insights)?;
         Ok(content.insights)
     }
@@ -314,7 +106,7 @@ impl InsightProvider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
     fn serve(response: String) -> ProviderError {

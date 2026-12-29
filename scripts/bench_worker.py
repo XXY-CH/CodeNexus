@@ -54,6 +54,13 @@ def load_queue(container, count, case_count):
         submissions.append(f"('{key}', 'learner', 'bench', '1', 0, decode('{source.encode().hex()}', 'hex'))")
     psql(container, f"""
         BEGIN;
+        -- Each round reuses the same submission IDs. Older baselines lack an outbox.
+        DO $$
+        BEGIN
+            IF to_regclass('public.codenexus_v2_outbox') IS NOT NULL THEN
+                TRUNCATE public.codenexus_v2_outbox;
+            END IF;
+        END $$;
         TRUNCATE codenexus_v2_tasks, codenexus_v2_submissions, codenexus_v2_problem_versions CASCADE;
         INSERT INTO codenexus_v2_problem_versions VALUES ('bench', '1', {literal(json.dumps(cases))});
         INSERT INTO codenexus_v2_submissions (id, learner_id, problem_id, revision, received_at, source)

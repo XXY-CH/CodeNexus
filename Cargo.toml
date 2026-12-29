@@ -1,13 +1,32 @@
+[workspace]
+members = ["crates/*"]
+default-members = [".", "crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "2.0.0"
+
 [package]
 name = "codenexus-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
 publish = false
 
-[dependencies]
+[workspace.dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "signal", "sync", "time"] }
+sha2 = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dependencies]
+codenexus-analysis = { path = "crates/analysis" }
+codenexus-contracts = { path = "crates/contracts" }
+codenexus-judging = { path = "crates/judging" }
+axum.workspace = true
+tokio.workspace = true
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body = "1"
@@ -15,17 +34,17 @@ http-body-util = "0.1"
 bytes = "1"
 percent-encoding = "2"
 base64 = "0.22"
-sha2 = "0.11"
+sha2.workspace = true
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 argon2 = { version = "0.5", features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tree-sitter = "0.25"
-tree-sitter-cpp = "0.23"
-tree-sitter-python = "0.25"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tower-http = { version = "0.6", features = ["fs"] }
 url = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

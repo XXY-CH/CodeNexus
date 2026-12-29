@@ -187,6 +187,11 @@ fn python_runtime_postgres_docker() {
         (
             "runtime-spaces",
             "print(str(sum(map(int, input().split()))) + ' ')",
+            RunResult::Accepted,
+        ),
+        (
+            "runtime-leading-space",
+            "print(' ' + str(sum(map(int, input().split()))))",
             RunResult::WrongAnswer,
         ),
         (
@@ -209,8 +214,13 @@ fn python_runtime_postgres_docker() {
         run_worker(&url, &image);
         let completed = status(&mut store, id);
         assert_eq!(completed.state, "finished");
-        assert_eq!(completed.result, Some(expected));
-        assert_eq!(completed.score_basis_points, Some(0));
+        assert_eq!(completed.result, Some(expected), "{id}");
+        let points = if expected == RunResult::Accepted {
+            10_000
+        } else {
+            0
+        };
+        assert_eq!(completed.score_basis_points, Some(points), "{id}");
     }
 
     let infra_id = "runtime-infra";

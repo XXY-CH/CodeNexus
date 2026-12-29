@@ -12,6 +12,7 @@ use crate::identity::Principal;
 use crate::judging::SubmissionContext;
 
 mod accounts;
+mod ai_quota;
 mod announcements;
 pub use announcements::SiteAnnouncement;
 mod api_keys;
@@ -66,17 +67,19 @@ pub use judge_details::{CaseState, JudgeAttemptDetails, JudgeCaseRecord, JudgeGr
 mod legacy_history;
 pub use history::{HistoryCursor, HistoryEntry, HistoryPage};
 pub use legacy_history::{LegacyHistoryPage, LegacyReceipt};
+mod migrations;
 mod operations;
 pub use operations::{
     format_compliance_audit_csv, ComplianceAuditEntry, CorrectionContext, CorrectionOutcome,
     CorrectionRequest, JudgeFault, JudgeFaultRecord, OperationError, OperationScope,
     OperationalHealth, OperationalSubmission, PrometheusSnapshot, RejudgeOutcome,
 };
+mod outbox;
 mod plagiarism;
-pub use plagiarism::{
-    compute_plagiarism_report, PlagiarismPair, PlagiarismScanReport, PlagiarismScope,
-    PlagiarismSnapshotSet,
+pub use codenexus_analysis::plagiarism::{
+    compute_plagiarism_report, PlagiarismPair, PlagiarismScanReport, PlagiarismSnapshotSet,
 };
+pub use plagiarism::PlagiarismScope;
 mod poll;
 mod practice;
 mod practice_batch;
@@ -124,9 +127,9 @@ pub use teaching_workflow::{
     GradeAppealRecord, LearnerTierEntry, TeachingWorkflowError,
 };
 pub use tracks::{
-    detect_image_content_type, MediaAssetMeta, TrackMediaError, TrackProblemItem,
-    TrackStageDetail, TrackStageInput, TrainingTrackDetail, TrainingTrackInput,
-    TrainingTrackSummary, MAX_MEDIA_BYTES,
+    detect_image_content_type, MediaAssetMeta, TrackMediaError, TrackProblemItem, TrackStageDetail,
+    TrackStageInput, TrainingTrackDetail, TrainingTrackInput, TrainingTrackSummary,
+    MAX_MEDIA_BYTES,
 };
 pub use virtual_contests::{VirtualContestError, VirtualContestSession};
 
@@ -160,7 +163,9 @@ pub(super) enum StmtKey {
     Status = 0,
     StatusBatch,
     ClaimPython,
+    ClaimPythonStdio,
     ClaimCpp,
+    ClaimCppStdio,
     ClaimDetail,
     ClaimCase,
     RenewPython,
@@ -201,7 +206,7 @@ pub(super) enum StmtKey {
 }
 
 impl StmtKey {
-    const COUNT: usize = 41;
+    const COUNT: usize = Self::PersonalContestRatingHistory as usize + 1;
 }
 
 pub struct Store {
@@ -283,6 +288,35 @@ const CLAIM_PYTHON_SQL: &str = "WITH next_task AS (
  FROM next_task
  WHERE task.submission_id = next_task.submission_id
  RETURNING task.submission_id, task.attempt";
+
+// Restrict the lease itself so unsupported tasks stay available to a capable worker.
+macro_rules! claim_stdio_sql {
+    ($table:literal) => {
+        concat!(
+            "WITH next_task AS (
+                SELECT t.submission_id FROM public.", $table, " t
+                JOIN public.codenexus_v2_submissions s ON s.id = t.submission_id
+                JOIN public.codenexus_v2_problem_versions v ON v.problem_id = s.problem_id
+                  AND v.revision = COALESCE(s.judge_revision, s.revision)
+                WHERE t.result IS NULL AND (t.lease_until IS NULL OR t.lease_until <= statement_timestamp())
+                  AND s.language = $2
+                  AND v.checker_source IS NULL AND v.interactor_source IS NULL
+                  AND v.io_mode = 'stdio' AND NOT v.answer_only
+                ORDER BY t.queued_at, t.submission_id
+                LIMIT 1 FOR UPDATE OF t SKIP LOCKED
+             )
+             UPDATE public.", $table, " AS task
+             SET attempt = task.attempt + 1,
+                 lease_until = clock_timestamp() + $1::integer * INTERVAL '1 second'
+             FROM next_task
+             WHERE task.submission_id = next_task.submission_id
+             RETURNING task.submission_id, task.attempt"
+        )
+    };
+}
+
+const CLAIM_PYTHON_STDIO_SQL: &str = claim_stdio_sql!("codenexus_v2_tasks");
+const CLAIM_CPP_STDIO_SQL: &str = claim_stdio_sql!("codenexus_v2_cpp_tasks");
 
 const CLAIM_CPP_SQL: &str = "WITH next_task AS (
      SELECT t.submission_id FROM public.codenexus_v2_cpp_tasks t
@@ -573,34 +607,7 @@ impl Store {
         let mut transaction = self.client.transaction()?;
         // IF NOT EXISTS alone does not serialize concurrent DDL.
         transaction.query_one("SELECT pg_advisory_xact_lock(1129207346::bigint)", &[])?;
-        transaction.batch_execute(include_str!("schema.sql"))?;
-        transaction.batch_execute(include_str!("store/judge_cases.sql"))?;
-        transaction.batch_execute(include_str!("store/judge_languages.sql"))?;
-        transaction.batch_execute(include_str!("contest_scoreboard.sql"))?;
-        transaction.batch_execute(include_str!("accounts.sql"))?;
-        transaction.batch_execute(include_str!("school.sql"))?;
-        transaction.batch_execute(include_str!("store/homework.sql"))?;
-        transaction.batch_execute(include_str!("store/contest/eligibility.sql"))?;
-        transaction.batch_execute(include_str!("store/catalog/authoring.sql"))?;
-        transaction.batch_execute(include_str!("store/catalog/problem_similarity.sql"))?;
-        transaction.batch_execute(include_str!("store/legacy_history.sql"))?;
-        transaction.batch_execute(include_str!("operations.sql"))?;
-        transaction.batch_execute(include_str!("store/collections.sql"))?;
-        transaction.batch_execute(include_str!("store/practice_evidence.sql"))?;
-        transaction.batch_execute(include_str!("store/practice_rankings.sql"))?;
-        transaction.batch_execute(include_str!("store/contest_ratings.sql"))?;
-        transaction.batch_execute(include_str!("store/api_keys.sql"))?;
-        transaction.batch_execute(include_str!("store/problem_codes.sql"))?;
-        transaction.batch_execute(include_str!("store/clarifications.sql"))?;
-        transaction.batch_execute(include_str!("store/community.sql"))?;
-        transaction.batch_execute(include_str!("store/announcements.sql"))?;
-        transaction.batch_execute(include_str!("store/virtual_contests.sql"))?;
-        transaction.batch_execute(include_str!("store/teaching_workflow.sql"))?;
-        transaction.batch_execute(include_str!("store/practice_experience.sql"))?;
-        transaction.batch_execute(include_str!("store/collaboration.sql"))?;
-        transaction.batch_execute(include_str!("store/contest_advanced.sql"))?;
-        transaction.batch_execute(include_str!("store/site_policy.sql"))?;
-        transaction.batch_execute(include_str!("store/tracks.sql"))?;
+        migrations::apply(&mut transaction)?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();
@@ -818,11 +825,37 @@ impl Store {
     }
 
     pub fn claim_for(&mut self, language: Language, lease_secs: i32) -> Result<Option<Claim>> {
+        self.claim_matching(language, lease_secs, false)
+    }
+
+    pub fn claim_python_stdio(&mut self, lease_secs: i32) -> Result<Option<Claim>> {
+        self.claim_stdio_for(Language::Python3, lease_secs)
+    }
+
+    /// Lease only ordinary standard-I/O jobs from the requested language queue.
+    pub fn claim_stdio_for(
+        &mut self,
+        language: Language,
+        lease_secs: i32,
+    ) -> Result<Option<Claim>> {
+        self.claim_matching(language, lease_secs, true)
+    }
+
+    fn claim_matching(
+        &mut self,
+        language: Language,
+        lease_secs: i32,
+        stdio_only: bool,
+    ) -> Result<Option<Claim>> {
         if lease_secs <= 0 {
             return Err("lease duration must be positive".into());
         }
         let claim_stmt = match language {
+            Language::Python3 if stdio_only => {
+                self.prepare_cached(StmtKey::ClaimPythonStdio, CLAIM_PYTHON_STDIO_SQL)?
+            }
             Language::Python3 => self.prepare_cached(StmtKey::ClaimPython, CLAIM_PYTHON_SQL)?,
+            _ if stdio_only => self.prepare_cached(StmtKey::ClaimCppStdio, CLAIM_CPP_STDIO_SQL)?,
             _ => self.prepare_cached(StmtKey::ClaimCpp, CLAIM_CPP_SQL)?,
         };
         let detail_stmt = self.prepare_cached(StmtKey::ClaimDetail, CLAIM_DETAIL_SQL)?;
@@ -832,13 +865,25 @@ impl Store {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
         let row = match language {
-            Language::Python3 => transaction.query_opt(&claim_stmt, &[&lease_secs])?,
+            Language::Python3 if !stdio_only => {
+                transaction.query_opt(&claim_stmt, &[&lease_secs])?
+            }
             _ => transaction.query_opt(&claim_stmt, &[&lease_secs, &language_id(language)])?,
         };
         let claim = if let Some(task) = row {
             let submission_id: String = task.get(0);
             // Read the effective revision after locking the task, using a fresh snapshot.
             let row = transaction.query_one(&detail_stmt, &[&submission_id])?;
+            // A concurrent rejudge can change the revision while the lease is acquired.
+            if stdio_only
+                && (row.get::<_, &str>("io_mode") != "stdio"
+                    || row.get::<_, bool>("answer_only")
+                    || row.get::<_, Option<&str>>("checker_source").is_some()
+                    || row.get::<_, Option<&str>>("interactor_source").is_some())
+            {
+                transaction.rollback()?;
+                return Ok(None);
+            }
             let base_case_count = usize::try_from(row.get::<_, i32>("case_count"))?;
             let hack_case_count = usize::try_from(row.get::<_, i32>("hack_case_count"))?;
             let mut subtasks: Vec<super::Subtask> = serde_json::from_value(row.get("subtasks"))?;
@@ -977,14 +1022,13 @@ impl Store {
     fn finish_with_fault(
         &mut self,
         claim: &Claim,
-        result: RunResult,
+        verdict: RunResult,
         partial: Option<i16>,
         reason: JudgeFault,
         diagnostic: Option<&super::runner::CompilationDiagnostic>,
         details: Option<&JudgeAttemptDetails>,
     ) -> Result<bool> {
-        let failed = result == RunResult::SystemError;
-        let result = serde_json::to_value(result)?;
+        let result = serde_json::to_value(verdict)?;
         let mut transaction = self.client.transaction()?;
         let (lock_sql, update_sql) = match claim.language {
             Language::Python3 => (FINISH_LOCK_PYTHON_SQL, FINISH_UPDATE_PYTHON_SQL),
@@ -1005,10 +1049,13 @@ impl Store {
             update_sql,
             &[&claim.submission_id, &claim.attempt, &result, &partial],
         )?;
-        if let Some(message) = diagnostic.filter(|_| updated == 1).map(|d| d.preview()) {
+        if updated != 1 {
+            return Ok(false);
+        }
+        if let Some(message) = diagnostic.map(|d| d.preview()) {
             transaction.execute("INSERT INTO public.codenexus_v2_compile_diagnostics (submission_id,attempt,message,truncated) VALUES($1,$2,$3,$4)", &[&claim.submission_id,&claim.attempt,&message.text.as_bytes(),&message.truncated])?;
         }
-        if failed && updated == 1 {
+        if verdict == RunResult::SystemError {
             operations::record_fault(
                 &mut transaction,
                 &claim.submission_id,
@@ -1016,7 +1063,7 @@ impl Store {
                 reason,
             )?;
         }
-        if let Some(details) = details.filter(|_| updated == 1) {
+        if let Some(details) = details {
             transaction.execute(
                 "INSERT INTO public.codenexus_v2_judge_details (submission_id,attempt,details)
                  VALUES($1,$2,$3)",
@@ -1027,8 +1074,9 @@ impl Store {
                 ],
             )?;
         }
+        outbox::record_judgment(&mut transaction, claim, verdict, partial)?;
         transaction.commit()?;
-        Ok(updated == 1)
+        Ok(true)
     }
 
     pub fn renew(&mut self, claim: &Claim, lease_secs: i32) -> Result<bool> {

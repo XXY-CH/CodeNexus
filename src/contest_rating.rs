@@ -26,6 +26,7 @@ pub struct RatingChange {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContestTier {
+    pub id: &'static str,
     pub name: &'static str,
     pub color: Color,
     pub min_rating: i32,
@@ -34,36 +35,43 @@ pub struct ContestTier {
 pub fn contest_tier(rating: i32) -> ContestTier {
     match rating {
         ..1200 => ContestTier {
+            id: "newbie",
             name: "新手",
             color: Color::Gray,
             min_rating: 0,
         },
         1200..1400 => ContestTier {
+            id: "pupil",
             name: "见习",
             color: Color::Green,
             min_rating: 1200,
         },
         1400..1600 => ContestTier {
+            id: "specialist",
             name: "专精",
             color: Color::Blue,
             min_rating: 1400,
         },
         1600..1900 => ContestTier {
+            id: "expert",
             name: "专家",
             color: Color::Blue,
             min_rating: 1600,
         },
         1900..2100 => ContestTier {
+            id: "candidate_master",
             name: "候选大师",
             color: Color::Purple,
             min_rating: 1900,
         },
         2100..2400 => ContestTier {
+            id: "master",
             name: "大师",
             color: Color::Orange,
             min_rating: 2100,
         },
         _ => ContestTier {
+            id: "grandmaster",
             name: "特级大师",
             color: Color::Red,
             min_rating: 2400,
@@ -199,6 +207,26 @@ pub fn calculate_contest_ratings(participants: &[RatingParticipant]) -> Vec<Rati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contest_tier_ids_and_legacy_names_match_rating_boundaries() {
+        let tiers = [
+            (0, "newbie", "新手"),
+            (1200, "pupil", "见习"),
+            (1400, "specialist", "专精"),
+            (1600, "expert", "专家"),
+            (1900, "candidate_master", "候选大师"),
+            (2100, "master", "大师"),
+            (2400, "grandmaster", "特级大师"),
+        ];
+        for (index, &(min, id, name)) in tiers.iter().enumerate() {
+            let tier = contest_tier(min);
+            assert_eq!((tier.min_rating, tier.id, tier.name), (min, id, name));
+            if index > 0 {
+                assert_eq!(contest_tier(min - 1).id, tiers[index - 1].1);
+            }
+        }
+    }
 
     fn p(id: &str, rank: i64, old_rating: i32) -> RatingParticipant {
         RatingParticipant {

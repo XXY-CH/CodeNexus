@@ -17,6 +17,7 @@ use axum::{
     serve::{IncomingStream, Listener},
     Router,
 };
+use codenexus_analysis::client::Backend as ScanBackend;
 use codenexus_core::runtime::Result;
 use percent_encoding::percent_decode_str;
 use tokio::net::{TcpListener, TcpStream};
@@ -43,6 +44,8 @@ mod collaboration;
 mod community;
 #[path = "web/contests.rs"]
 mod contests;
+#[path = "web/feature_service.rs"]
+mod feature_service;
 #[path = "web/homework.rs"]
 mod homework;
 #[path = "web/intelligence.rs"]
@@ -74,6 +77,7 @@ mod tracks;
 
 use admission::{Admission, IpAdmission};
 use browser::BrowserService;
+use feature_service::Feature;
 use proxy::{Proxy, SampleProxy};
 
 const CLIENT_IP_HEADER: &str = "x-codenexus-client-ip";
@@ -102,6 +106,7 @@ struct GatewayState {
 struct WebState {
     browser: BrowserService,
     analysis: analysis::Model,
+    scans: Option<Arc<ScanBackend>>,
     ai: ai::AiProviderConfig,
     origin: HeaderValue,
     site_policy: Arc<std::sync::RwLock<codenexus_core::runtime::store::SitePolicy>>,
@@ -358,11 +363,12 @@ async fn legacy_or_static(State(state): State<WebState>, mut request: Request) -
                     .any(|item| item.trim().split(';').next() == Some("text/html"))
             })
         });
-    let is_immutable_asset = path.ends_with(".js")
-        || path.ends_with(".css")
-        || path.ends_with(".svg")
-        || path.ends_with(".woff2")
-        || path.ends_with(".png");
+    // Vite emits content hashes in /assets. Raw development modules revalidate.
+    let is_immutable_asset = path.starts_with("/assets/")
+        && path.rsplit_once('.').is_some_and(|(stem, _)| {
+            stem.rsplit_once('-')
+                .is_some_and(|(_, hash)| hash.len() >= 8)
+        });
     let mut static_files = state.gateway.static_files.clone();
     let Ok(response) = static_files.try_call(request).await else {
         return empty(StatusCode::INTERNAL_SERVER_ERROR);
@@ -382,7 +388,7 @@ async fn legacy_or_static(State(state): State<WebState>, mut request: Request) -
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static(if is_immutable_asset {
-                "public, max-age=300, stale-while-revalidate=60"
+                "public, max-age=31536000, immutable"
             } else {
                 "no-cache"
             }),
@@ -413,6 +419,12 @@ impl Limits {
 
 fn apply_security_headers(response: &mut Response, api_path: bool, https_origin: bool) {
     let headers = response.headers_mut();
+    if api_path {
+        // Policy and admission responses can return before reaching route middleware.
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
+    }
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, NOSNIFF);
     headers.insert(header::X_FRAME_OPTIONS, DENY_FRAME);
     headers.insert(header::REFERRER_POLICY, REFERRER_SAME_ORIGIN);
@@ -604,15 +616,24 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    let allow_insecure_cookie = bool_setting("CODENEXUS_ALLOW_INSECURE_COOKIE")?;
+    let (origin, https_origin) =
+        origin_with_policy(&env::var("CODENEXUS_WEB_ORIGIN")?, allow_insecure_cookie)?;
+    browser::configure_cookie_mode(allow_insecure_cookie && !https_origin);
+    match env::args_os().nth(1) {
+        Some(arg) if arg == "--community" => return Feature::Community.serve(origin).await,
+        Some(arg) if arg == "--learning" => return Feature::Learning.serve(origin).await,
+        Some(arg) if arg == "--teaching" => return Feature::Teaching.serve(origin).await,
+        Some(_) => {
+            return Err("usage: codenexus-web [--community | --learning | --teaching]".into())
+        }
+        None => {}
+    }
     let bind = socket("CODENEXUS_WEB_BIND", "127.0.0.1:8080")?;
     let upstream = socket("CODENEXUS_WEB_UPSTREAM", "127.0.0.1:8081")?;
     if !upstream.ip().is_loopback() || upstream.port() == 0 {
         return Err("CODENEXUS_WEB_UPSTREAM must be a loopback socket address".into());
     }
-    let allow_insecure_cookie = bool_setting("CODENEXUS_ALLOW_INSECURE_COOKIE")?;
-    let (origin, https_origin) =
-        origin_with_policy(&env::var("CODENEXUS_WEB_ORIGIN")?, allow_insecure_cookie)?;
-    browser::configure_cookie_mode(allow_insecure_cookie && !https_origin);
     let static_dir = PathBuf::from(
         optional_setting("CODENEXUS_WEB_STATIC_DIR")?.unwrap_or_else(|| "prototype".into()),
     );
@@ -666,14 +687,12 @@ async fn main() -> Result<()> {
         .merge(api_keys::router())
         .merge(ai::router())
         .merge(community::router())
-        .merge(collaboration::router())
         .merge(intelligence::router())
         .merge(homework::router())
         .merge(problem_similarity::router())
         .merge(authoring::router())
         .merge(rosters::router())
         .merge(teaching::router())
-        .merge(teaching_workflow::router())
         .merge(tracks::router())
         .merge(contests::router())
         .merge(legacy::router())
@@ -702,6 +721,9 @@ async fn main() -> Result<()> {
     let web_state = WebState {
         browser,
         analysis: analysis::Model::from_env(),
+        scans: ScanBackend::configured(std::env::var("CODENEXUS_ANALYSIS_MODE"))
+            .ok()
+            .map(Arc::new),
         ai: ai::AiProviderConfig::from_env(),
         origin,
         site_policy: Arc::new(std::sync::RwLock::new(initial_policy)),
@@ -715,6 +737,9 @@ async fn main() -> Result<()> {
     let contest_scheduler_browser = web_state.browser.clone();
     let router = router
         .layer(middleware::from_fn(api_errors::format_response))
+        .merge(Feature::Community.gateway_routes(&web_state)?)
+        .merge(Feature::Learning.gateway_routes(&web_state)?)
+        .merge(Feature::Teaching.gateway_routes(&web_state)?)
         .merge(browser::router())
         .fallback(legacy_or_static)
         .layer(middleware::from_fn_with_state(

@@ -69,18 +69,7 @@ pub struct TestCase {
     pub expected: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunResult {
-    Accepted,
-    WrongAnswer,
-    TimeLimitExceeded,
-    MemoryLimitExceeded,
-    RuntimeError,
-    CompilationError,
-    OutputLimitExceeded,
-    SystemError,
-}
+pub use codenexus_contracts::RunResult;
 
 /// Resolves on `SIGINT` (Ctrl-C) or Unix `SIGTERM` for graceful service shutdown.
 pub async fn shutdown_signal() {

@@ -26,8 +26,8 @@ BOB = {"id": "web-bob", "password": "bob-acceptance"}
 
 
 @contextmanager
-def web_fixture(database_url, upstream, overrides=None):
-    address = loopback_binds()[0]
+def web_fixture(database_url, upstream, overrides=None, *, address=None):
+    address = address or loopback_binds()[0]
     origin = "http://" + address
     env = os.environ | {
         "CODENEXUS_DATABASE_URL": database_url,
@@ -71,11 +71,11 @@ def run_worker(database_url):
     )
 
 
-def http_requests(address):
+def http_requests(address, *, cookie_name=COOKIE):
     def request(method, path, status=200, *, payload=None, cookie=None, headers=None):
         headers = dict(headers or {})
         if cookie is not None:
-            headers["Cookie"] = f"{COOKIE}={cookie}"
+            headers["Cookie"] = f"{cookie_name}={cookie}"
         if payload is not None:
             headers["Content-Type"] = "application/json"
         conn = http.client.HTTPConnection(address, timeout=40)
@@ -137,7 +137,8 @@ def verify(address, origin, database_url, sql):
     request("GET", "/missing.js", 404, headers=accept_html)
     request("POST", "/v2/problems", 404, headers=accept_html)
 
-    guest = {"viewer": None, "entries": ["practice"]}
+    policy = {"allow_self_registration": True, "guest_public_access": True}
+    guest = {"viewer": None, "entries": ["practice"], "policy": policy}
     assert get(BOOTSTRAP) == guest
     response, body = request("GET", BOOTSTRAP, cookie="invalid")
     assert json.loads(body) == guest
@@ -157,7 +158,11 @@ def verify(address, origin, database_url, sql):
     request("POST", SESSION, 401, payload=ALICE | {"password": "incorrect"}, headers=same_origin)
     alice = login(ALICE)
     bob = login(BOB)
-    viewer = {"viewer": {"id": ALICE["id"], "role": "student"}, "entries": ["practice", "classroom", "contests"]}
+    viewer = {
+        "viewer": {"id": ALICE["id"], "role": "student", "is_site_operator": False, "admin_schools": []},
+        "entries": ["practice", "classroom", "contests"],
+        "policy": policy,
+    }
     assert get(BOOTSTRAP, alice) == viewer
     sql("""INSERT INTO codenexus_v2_legacy_receipts
         (instance,source_id,owner,problem_id,submitted_at,language,status,source_score)
@@ -231,7 +236,9 @@ def verify(address, origin, database_url, sql):
 def main():
     with practice_fixture() as (_, database_url, upstream, sql):
         fixtures(sql)
-        with web_fixture(database_url, upstream) as (address, origin):
+        # This scenario exercises anonymous public practice and open signup.
+        policy = {"CODENEXUS_GUEST_PUBLIC_ACCESS": "1", "CODENEXUS_ALLOW_SELF_REGISTRATION": "1"}
+        with web_fixture(database_url, upstream, policy) as (address, origin):
             verify(address, origin, database_url, sql)
     print("Web gateway verified with PostgreSQL and Python worker (wrong answer → accepted).")
 

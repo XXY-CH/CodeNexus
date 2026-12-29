@@ -22,7 +22,7 @@ use http_body::{Body as HttpBody, Frame};
 use serde_json::json;
 use tokio::sync::{mpsc, Semaphore};
 
-use super::{browser, PeerAddr, WebState};
+use super::{browser, feature_service::FeatureState, PeerAddr, WebState};
 
 const MAX_CONCURRENT_SSE: usize = 512;
 const SSE_MAX_DURATION: Duration = Duration::from_secs(90);
@@ -42,7 +42,6 @@ pub(super) fn router() -> Router<WebState> {
             "/v2/submissions/{submission_id}/stream",
             get(submission_stream),
         )
-        .route("/v2/events/stream", get(user_events_stream))
         .route("/metrics", get(prometheus_metrics))
 }
 
@@ -202,8 +201,12 @@ async fn submission_stream(
 
 const USER_SSE_MAX_DURATION: Duration = Duration::from_secs(300);
 
+pub(super) fn user_events() -> Router<FeatureState> {
+    Router::new().route("/v2/events/stream", get(user_events_stream))
+}
+
 async fn user_events_stream(
-    State(state): State<WebState>,
+    State(state): State<FeatureState>,
     request: Request,
 ) -> Result<Response, StatusCode> {
     if request.uri().query().is_some() {

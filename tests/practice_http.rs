@@ -14,6 +14,46 @@ use reqwest::blocking::Client;
 use serde_json::{json, Value};
 
 #[test]
+#[ignore = "requires a dedicated database and running status service"]
+fn reset_blocks_direct_status_until_first_login() {
+    let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
+    let base = std::env::var("CODENEXUS_TEST_HTTP").unwrap();
+    let mut store = Store::connect(&url).unwrap();
+    let http = Client::builder().no_proxy().build().unwrap();
+    let id = "first-login-http";
+    store.create_account(id, Role::Student, "original").unwrap();
+    let old = store.open_session(id, "original").unwrap();
+    store.reset_account_password(id, "temporary").unwrap();
+    let login = |body: Value| {
+        http.post(format!("{base}/v2/sessions"))
+            .json(&body)
+            .send()
+            .unwrap()
+    };
+    let pending = login(json!({"id":id, "password":"temporary"}));
+    assert_eq!(pending.status(), 409);
+    assert_eq!(
+        pending.json::<Value>().unwrap(),
+        json!({"error":"password_change_required"})
+    );
+    let blocked = http
+        .post(format!("{base}/v2/practice/submissions"))
+        .bearer_auth(old.token)
+        .json(
+            &json!({"problem_id":"p", "revision":"v1", "language":"python3",
+                      "source":"print(1)", "request_id":"first-login"}),
+        )
+        .send()
+        .unwrap();
+    assert_eq!(blocked.status(), 401);
+    let session = login(json!({"id":id, "password":"temporary", "new_password":"personal"}));
+    assert_eq!(session.status(), 200);
+    let response = session.json::<Value>().unwrap();
+    let token = response["token"].as_str().unwrap();
+    assert_eq!(store.session_principal(token).unwrap().unwrap().id(), id);
+}
+
+#[test]
 #[ignore = "requires a dedicated database, running HTTP service and local Python image"]
 fn practice_http_to_real_result() {
     let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();

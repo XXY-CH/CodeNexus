@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Request, State},
+    extract::{
+        rejection::PathRejection, DefaultBodyLimit, FromRef, FromRequest, Path, Request, State,
+    },
     http::{Method, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -18,7 +20,7 @@ use codenexus_core::{
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
-use super::{api_errors::ErrorCode, browser, WebState};
+use super::{api_errors::ErrorCode, browser, feature_service::FeatureState, WebState};
 
 const MAX_LIST_TEXT: usize = 256;
 const MAX_ID: usize = 4096;
@@ -47,6 +49,14 @@ pub(super) fn router() -> Router<WebState> {
             "/v2/submissions/{id}/compilation-diagnostic",
             route(M::GET, Diagnostic),
         )
+        .route_layer(middleware::from_fn(browser::no_store))
+        .layer(DefaultBodyLimit::max(MAX_JSON))
+}
+
+pub(super) fn learning_routes() -> Router<FeatureState> {
+    use MethodFilter as M;
+    use Resource::*;
+    Router::new()
         .route("/v2/me/favorites", route(M::GET, Favorites))
         .route(
             "/v2/me/favorites/{id}",
@@ -69,10 +79,14 @@ pub(super) fn router() -> Router<WebState> {
         .layer(DefaultBodyLimit::max(MAX_JSON))
 }
 
-fn route(methods: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
+fn route<S>(methods: MethodFilter, resource: Resource) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    FeatureState: FromRef<S>,
+{
     on(
         methods,
-        move |State(state): State<WebState>, params, request| async move {
+        move |State(state): State<FeatureState>, params, request| async move {
             match serve(state, resource, params, request).await {
                 Ok(response) => response,
                 Err(status) => status.into_response(),
@@ -84,7 +98,7 @@ fn route(methods: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
 type HttpResult<T> = std::result::Result<T, StatusCode>;
 
 async fn serve(
-    state: WebState,
+    state: FeatureState,
     resource: Resource,
     params: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,
@@ -189,7 +203,10 @@ async fn serve(
     Ok(resp)
 }
 
-async fn body<T: serde::de::DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
+async fn body<T: serde::de::DeserializeOwned>(
+    state: &FeatureState,
+    request: Request,
+) -> HttpResult<T> {
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         Json::<T>::from_request(request, state),

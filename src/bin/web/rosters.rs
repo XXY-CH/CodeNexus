@@ -21,9 +21,9 @@ use codenexus_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{api_errors::ErrorCode, browser, operations, WebState};
+use super::{api_errors::ErrorCode, browser, feature_service::FeatureState, operations, WebState};
 
-const MAX_JSON: usize = 2 * 1024 * 1024;
+pub(super) const MAX_JSON: usize = 2 * 1024 * 1024;
 type HttpResult<T> = std::result::Result<T, StatusCode>;
 type ScopePath = std::result::Result<Path<(String, String, String)>, PathRejection>;
 
@@ -35,6 +35,16 @@ enum Operation {
 }
 
 pub(super) fn router() -> Router<WebState> {
+    Router::new()
+        .route(
+            "/v2/schools/{school_id}/accounts/batch-import",
+            axum::routing::post(school_batch_import_students),
+        )
+        .route_layer(middleware::from_fn(browser::no_store))
+        .layer(DefaultBodyLimit::max(MAX_JSON))
+}
+
+pub(super) fn teaching_routes() -> Router<FeatureState> {
     use MethodFilter as M;
     Router::new()
         .route(
@@ -48,10 +58,6 @@ pub(super) fn router() -> Router<WebState> {
         .route(
             "/v2/schools/{school_id}/rosters/{academic_year}/{grade}/promote",
             route(M::POST, Operation::Promote),
-        )
-        .route(
-            "/v2/schools/{school_id}/accounts/batch-import",
-            axum::routing::post(school_batch_import_students),
         )
         .route_layer(middleware::from_fn(browser::no_store))
         .layer(DefaultBodyLimit::max(MAX_JSON))
@@ -68,10 +74,14 @@ async fn school_batch_import_students(
         return Err(StatusCode::BAD_REQUEST);
     }
     let Path(school_id) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
-    if school_id.trim().is_empty() || school_id.len() > 128 || school_id.chars().any(char::is_control) {
+    if school_id.trim().is_empty()
+        || school_id.len() > 128
+        || school_id.chars().any(char::is_control)
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let input = operations::body_with_limit::<operations::BatchImportBody>(request, 256 * 1024).await?;
+    let input =
+        operations::body_with_limit::<operations::BatchImportBody>(request, 256 * 1024).await?;
     let items: Vec<BatchAccountInput> = input
         .accounts
         .iter()
@@ -92,17 +102,17 @@ async fn school_batch_import_students(
         .await
 }
 
-fn route(methods: MethodFilter, operation: Operation) -> MethodRouter<WebState> {
+fn route(methods: MethodFilter, operation: Operation) -> MethodRouter<FeatureState> {
     on(
         methods,
-        move |State(state): State<WebState>, path: ScopePath, request: Request| async move {
+        move |State(state): State<FeatureState>, path: ScopePath, request: Request| async move {
             serve(state, operation, path, request).await.into_response()
         },
     )
 }
 
 async fn serve(
-    state: WebState,
+    state: FeatureState,
     operation: Operation,
     path: ScopePath,
     request: Request,
@@ -157,7 +167,10 @@ fn valid_id(id: &str) -> bool {
     id.len() <= 4096 && !id.trim().is_empty() && !id.chars().any(char::is_control)
 }
 
-async fn body<T: serde::de::DeserializeOwned>(state: &WebState, request: Request) -> HttpResult<T> {
+async fn body<T: serde::de::DeserializeOwned>(
+    state: &FeatureState,
+    request: Request,
+) -> HttpResult<T> {
     tokio::time::timeout(
         Duration::from_secs(10),
         Json::<T>::from_request(request, state),
@@ -171,7 +184,7 @@ async fn body<T: serde::de::DeserializeOwned>(state: &WebState, request: Request
     })
 }
 
-async fn classes(state: &WebState, request: Request) -> HttpResult<Vec<ClassRoster>> {
+async fn classes(state: &FeatureState, request: Request) -> HttpResult<Vec<ClassRoster>> {
     body::<ClassesInput>(state, request)
         .await?
         .classes

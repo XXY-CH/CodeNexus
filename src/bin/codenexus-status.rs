@@ -9,6 +9,8 @@ use std::{
 
 #[path = "shared/admission.rs"]
 mod admission;
+#[path = "status/login_admission.rs"]
+mod login_admission;
 #[path = "status/practice.rs"]
 mod practice;
 use admission::{Admission, IpAdmission};
@@ -107,13 +109,32 @@ fn reply(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
     res
 }
 
+struct AuthAdmission {
+    peers: IpAdmission,
+    accounts: login_admission::LoginAdmission,
+}
+
+fn rejection(admission: Admission) -> Option<Response<Full<Bytes>>> {
+    match admission {
+        Admission::Allowed => None,
+        Admission::RateLimited(seconds) => {
+            let mut response = reply(StatusCode::TOO_MANY_REQUESTS, Bytes::new());
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+            Some(response)
+        }
+        Admission::AtCapacity => Some(reply(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn route(
     request: Request<Incoming>,
     pool: &PollDispatcher,
     personal: &PracticeService,
     uploads: &Semaphore,
-    auth: &IpAdmission,
+    auth: &AuthAdmission,
     auth_uploads: &Semaphore,
     internal_auth: Option<&[u8; 32]>,
     peer: IpAddr,
@@ -162,16 +183,8 @@ async fn route(
             } else {
                 peer
             };
-            match auth.admit(client_ip) {
-                Admission::Allowed => {}
-                Admission::RateLimited(seconds) => {
-                    let mut response = empty(StatusCode::TOO_MANY_REQUESTS);
-                    response
-                        .headers_mut()
-                        .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
-                    return response;
-                }
-                Admission::AtCapacity => return empty(StatusCode::SERVICE_UNAVAILABLE),
+            if let Some(response) = rejection(auth.peers.admit(client_ip)) {
+                return response;
             }
             let Ok(permit) = auth_uploads.try_acquire() else {
                 return empty(StatusCode::SERVICE_UNAVAILABLE);
@@ -211,7 +224,20 @@ async fn route(
         let Ok(read) = read else {
             return empty(StatusCode::BAD_REQUEST);
         };
+        // Match login_session's exact ID comparison before any account lookup.
+        let login_key = if let Action::Login(input) = &read {
+            let key = Sha256::digest(input.id.as_bytes()).into();
+            if let Some(response) = rejection(auth.accounts.admit(key)) {
+                return response;
+            }
+            Some(key)
+        } else {
+            None
+        };
         let (code, body) = personal.dispatch(&token, read).await;
+        if let (Some(key), StatusCode::CONFLICT) = (login_key, code) {
+            auth.accounts.refund_challenge(key);
+        }
         return reply(code, body);
     }
     if request.method() != Method::GET {
@@ -413,11 +439,14 @@ async fn main() -> Result<()> {
         bounded_setting("CODENEXUS_AUTH_WORKERS", 2, 32)?,
         bounded_setting("CODENEXUS_AUTH_QUEUE", 64, 4096)?,
     )?;
-    let auth = Arc::new(IpAdmission::new(
-        bounded_setting("CODENEXUS_AUTH_RATE", 16, 10_000)?,
-        bounded_setting("CODENEXUS_AUTH_BURST", 64, 100_000)?,
-        bounded_setting("CODENEXUS_AUTH_PEERS", 16_384, 100_000)?,
-    ));
+    let auth = Arc::new(AuthAdmission {
+        peers: IpAdmission::new(
+            bounded_setting("CODENEXUS_AUTH_RATE", 16, 10_000)?,
+            bounded_setting("CODENEXUS_AUTH_BURST", 64, 100_000)?,
+            bounded_setting("CODENEXUS_AUTH_PEERS", 16_384, 100_000)?,
+        ),
+        accounts: login_admission::LoginAdmission::default(),
+    });
     let auth_uploads = Arc::new(Semaphore::new(bounded_setting(
         "CODENEXUS_AUTH_UPLOADS",
         16,

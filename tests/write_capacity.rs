@@ -29,8 +29,10 @@ fn formal(
     language: Language,
 ) -> FormalSubmission {
     let source = match language {
-        Language::Python3 => "print(42)\n",
-        Language::Cpp => "#include <iostream>\nint main() { std::cout << 42; }\n",
+        Language::Python3 | Language::PyPy3 => "print(42)\n",
+        Language::C11 => "#include <stdio.h>\nint main(void) { puts(\"42\"); }\n",
+        Language::Cpp | Language::Cpp20 => "#include <iostream>\nint main() { std::cout << 42; }\n",
+        Language::NodeJs => "console.log(42);\n",
         Language::Java => {
             "class Main { public static void main(String[] a) { System.out.println(42); } }\n"
         }

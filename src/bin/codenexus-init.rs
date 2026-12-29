@@ -66,7 +66,11 @@ fn main() -> Result<()> {
                 let role = match role_raw {
                     "student" => Role::Student,
                     "teacher" | "admin" => Role::Teacher,
-                    _ => return Err(format!("invalid role '{role_raw}'; expected student|teacher").into()),
+                    _ => {
+                        return Err(
+                            format!("invalid role '{role_raw}'; expected student|teacher").into(),
+                        )
+                    }
                 };
                 if id.is_empty() || password.len() < 8 {
                     return Err("account requires non-empty id and password >= 8 chars".into());

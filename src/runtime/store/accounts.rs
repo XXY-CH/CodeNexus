@@ -3,8 +3,8 @@ use std::{fmt, sync::OnceLock};
 use super::{Result, Store};
 use crate::api_keys::API_KEY_PREFIX;
 use crate::identity::{
-    dummy_verify, hash_password, login, zeroize_bytes, AccountRecord, LoginError, Principal, Role,
-    MAX_PASSWORD_BYTES,
+    dummy_verify, hash_password, login, zeroize_bytes, AccountRecord, LoginError,
+    PasswordChangeRequired, Principal, Role, MAX_PASSWORD_BYTES,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand_core::{OsRng, RngCore};
@@ -280,6 +280,19 @@ impl BatchSessionDigests {
     }
 }
 
+fn revoke_reset_credentials(tx: &mut postgres::Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM public.codenexus_v2_sessions WHERE account_id=$1",
+        &[&id],
+    )?;
+    tx.execute(
+        "UPDATE public.codenexus_v2_api_keys SET revoked_at=statement_timestamp()
+         WHERE account_id=$1 AND revoked_at IS NULL",
+        &[&id],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Public signup only creates independent students. Imported accounts, including
     /// disabled accounts, and historical learner identities cannot be claimed.
@@ -327,6 +340,17 @@ impl Store {
     }
 
     pub fn open_session(&mut self, id: &str, password: &str) -> Result<Session> {
+        self.login_session(id, password, None)
+    }
+
+    /// A temporary password can only be exchanged for a session in the same
+    /// transaction that replaces it. A normal login cannot change a password.
+    pub fn login_session(
+        &mut self,
+        id: &str,
+        password: &str,
+        new_password: Option<&str>,
+    ) -> Result<Session> {
         if id.trim().is_empty()
             || id.len() > 256
             || id.chars().any(char::is_control)
@@ -336,7 +360,8 @@ impl Store {
             return Err(LoginError.into());
         }
         let Some(row) = self.client.query_opt(
-            "SELECT role, enabled, password_hash FROM public.codenexus_v2_accounts WHERE id=$1",
+            "SELECT role, enabled, password_hash, must_change_password
+             FROM public.codenexus_v2_accounts WHERE id=$1",
             &[&id],
         )?
         else {
@@ -350,6 +375,16 @@ impl Store {
             password_hash: row.get(2),
         };
         let principal = login(&account, password)?;
+        let new_hash = match (row.get::<_, bool>(3), new_password) {
+            (true, Some(next))
+                if next != password && (8..=MAX_PASSWORD_BYTES).contains(&next.len()) =>
+            {
+                Some(hash_password(next)?)
+            }
+            (true, _) => return Err(PasswordChangeRequired.into()),
+            (false, Some(_)) => return Err(LoginError.into()),
+            (false, None) => None,
+        };
         let mut secret = [0u8; 32];
         OsRng.try_fill_bytes(&mut secret)?;
         let hash = digest_raw_with_pepper(&secret, session_pepper());
@@ -358,7 +393,23 @@ impl Store {
         zeroize_bytes(&mut secret);
         let mut tx = self.client.transaction()?;
         // Serialize issuance with disable/reset. Hash verification runs outside the lock.
-        tx.query_opt("SELECT 1 FROM public.codenexus_v2_accounts WHERE id=$1 AND enabled AND password_hash=$2 AND role=$3 FOR SHARE", &[&id,&account.password_hash,&account.role])?.ok_or(LoginError)?;
+        if let Some(next) = new_hash {
+            tx.query_opt(
+                "UPDATE public.codenexus_v2_accounts
+                 SET password_hash=$4, must_change_password=false
+                 WHERE id=$1 AND enabled AND password_hash=$2 AND role=$3 AND must_change_password
+                 RETURNING 1",
+                &[&id, &account.password_hash, &account.role, &next],
+            )?
+            .ok_or(LoginError)?;
+        } else {
+            tx.query_opt(
+                "SELECT 1 FROM public.codenexus_v2_accounts
+                 WHERE id=$1 AND enabled AND password_hash=$2 AND role=$3 AND NOT must_change_password
+                 FOR SHARE",
+                &[&id, &account.password_hash, &account.role],
+            )?.ok_or(LoginError)?;
+        }
         tx.execute("INSERT INTO public.codenexus_v2_sessions (account_id, token_digest, expires_at) VALUES ($1,$2,statement_timestamp()+INTERVAL '12 hours')", &[&id,&hash_slice])?;
         tx.commit()?;
         Ok(Session { principal, token })
@@ -394,6 +445,23 @@ impl Store {
             Ok(Principal::from_active_session(row.get(0), role))
         })
         .transpose()
+    }
+
+    /// Recheck revocation on browser cache hits, including resets by another process.
+    pub fn session_still_active(&mut self, token: &str, owner: &str) -> Result<bool> {
+        let Some((primary, legacy)) = digest_pair(token) else {
+            return Ok(false);
+        };
+        let alternate = legacy.as_ref().map(|digest| digest.as_slice());
+        Ok(self
+            .client
+            .query_opt(
+                "SELECT 1 FROM public.codenexus_v2_sessions
+             WHERE token_digest IN ($1, $2) AND account_id=$3 AND expires_at>statement_timestamp()
+             LIMIT 1",
+                &[&primary.as_slice(), &alternate, &owner],
+            )?
+            .is_some())
     }
 
     pub fn close_session(&mut self, token: &str) -> Result<()> {
@@ -473,10 +541,14 @@ impl Store {
         let new_hash = hash_password(new_password)?;
         let current_digest = digest_pair(current_token).map(|(p, _)| p.to_vec());
         let mut tx = self.client.transaction()?;
-        tx.execute(
-            "UPDATE public.codenexus_v2_accounts SET password_hash = $2 WHERE id = $1",
-            &[&principal.id(), &new_hash],
-        )?;
+        if tx.execute(
+            "UPDATE public.codenexus_v2_accounts SET password_hash = $2
+             WHERE id = $1 AND enabled AND NOT must_change_password AND password_hash = $3",
+            &[&principal.id(), &new_hash, &account.password_hash],
+        )? == 0
+        {
+            return Ok(Err(PasswordChangeError::WrongCurrentPassword));
+        }
         match current_digest {
             Some(digest) => {
                 tx.execute(
@@ -719,8 +791,8 @@ impl Store {
             return Err(OperationError::Forbidden.into());
         }
         let inserted = tx.execute(
-            "INSERT INTO public.codenexus_v2_accounts (id, role, password_hash)
-             VALUES ($1, $2, $3)
+            "INSERT INTO public.codenexus_v2_accounts (id, role, password_hash, must_change_password)
+             VALUES ($1, $2, $3, true)
              ON CONFLICT (id) DO NOTHING",
             &[&target_id, &role_str, &hash],
         )?;
@@ -826,7 +898,12 @@ impl Store {
                 Role::Teacher => "teacher",
                 Role::Student => "student",
             };
-            let password = match item.password.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let password = match item
+                .password
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(pw) => {
                     if pw.len() < 8 || pw.len() > MAX_PASSWORD_BYTES {
                         report.invalid.push(BatchAccountError {
@@ -841,8 +918,8 @@ impl Store {
             };
             let hash = hash_password(&password)?;
             let inserted = tx.execute(
-                "INSERT INTO public.codenexus_v2_accounts (id, role, password_hash)
-                 VALUES ($1, $2, $3)
+                "INSERT INTO public.codenexus_v2_accounts (id, role, password_hash, must_change_password)
+                 VALUES ($1, $2, $3, true)
                  ON CONFLICT (id) DO NOTHING",
                 &[&id, &role_str, &hash],
             )?;
@@ -929,7 +1006,8 @@ impl Store {
             return Err(OperationError::Forbidden.into());
         }
         // Prevent disabling, demoting, or revoking the last remaining enabled site operator.
-        if enabled == Some(false) || role == Some(Role::Student) || is_site_operator == Some(false) {
+        if enabled == Some(false) || role == Some(Role::Student) || is_site_operator == Some(false)
+        {
             let is_target_operator = tx
                 .query_opt(
                     "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
@@ -955,7 +1033,8 @@ impl Store {
             "UPDATE public.codenexus_v2_accounts
              SET enabled = COALESCE($2, enabled),
                  role = COALESCE($3, role),
-                 password_hash = COALESCE($4, password_hash)
+                 password_hash = COALESCE($4, password_hash),
+                 must_change_password = must_change_password OR $4 IS NOT NULL
              WHERE id = $1
              RETURNING id, role, enabled",
             &[&target_id, &enabled, &role_str, &new_hash],
@@ -1006,7 +1085,9 @@ impl Store {
             }
         }
 
-        if !updated_enabled || new_hash.is_some() {
+        if new_hash.is_some() {
+            revoke_reset_credentials(&mut tx, target_id)?;
+        } else if !updated_enabled {
             tx.execute(
                 "DELETE FROM public.codenexus_v2_sessions WHERE account_id = $1",
                 &[&target_id],
@@ -1049,16 +1130,13 @@ impl Store {
         let hash = hash_password(password)?;
         let mut tx = self.client.transaction()?;
         if tx.execute(
-            "UPDATE public.codenexus_v2_accounts SET password_hash=$2 WHERE id=$1",
+            "UPDATE public.codenexus_v2_accounts SET password_hash=$2, must_change_password=true WHERE id=$1",
             &[&id, &hash],
         )? == 0
         {
             return Err("unknown account".into());
         }
-        tx.execute(
-            "DELETE FROM public.codenexus_v2_sessions WHERE account_id=$1",
-            &[&id],
-        )?;
+        revoke_reset_credentials(&mut tx, id)?;
         tx.commit()?;
         Ok(())
     }

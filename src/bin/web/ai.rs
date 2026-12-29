@@ -15,8 +15,8 @@ use axum::{
 };
 use codenexus_core::{
     ai::{
-        generate_problem_draft, generate_student_hint, AiChatClient, ProblemDraftRequest,
-        StudentHintPromptInput,
+        generate_problem_draft, generate_student_hint, valid_ai_token, AiBackend, AiChatClient,
+        AiOperation, ProblemDraftRequest, RemoteAiClient, StudentHintPromptInput,
     },
     classroom::ProviderError,
     identity::Role,
@@ -29,8 +29,8 @@ use tokio::{sync::Semaphore, time::timeout};
 
 use super::{api_errors::ErrorCode, browser, WebState};
 
-const DRAFT_TIMEOUT: Duration = Duration::from_secs(30);
-const HINT_TIMEOUT: Duration = Duration::from_secs(20);
+const DRAFT_TIMEOUT: Duration = AiOperation::Draft.timeout();
+const HINT_TIMEOUT: Duration = AiOperation::Hint.timeout();
 const BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
@@ -41,7 +41,7 @@ const AI_RATE_WINDOW: Duration = Duration::from_secs(60);
 const AI_RATE_LIMIT_PER_USER: usize = 8;
 const AI_RATE_MAX_ACCOUNTS: usize = 4096;
 
-pub(super) fn allow_ai_user_request(account_id: &str) -> bool {
+fn allow_ai_user_request(account_id: &str) -> bool {
     static BUCKETS: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
     let map = BUCKETS.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
@@ -74,6 +74,64 @@ pub(super) fn allow_ai_user_request(account_id: &str) -> bool {
     true
 }
 
+fn daily_request_limit(value: Result<String, env::VarError>) -> Result<u32, StatusCode> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(100),
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+pub(super) struct AiQuota {
+    browser: browser::BrowserService,
+    account_id: String,
+}
+
+pub(super) enum AiCallError {
+    Quota(StatusCode),
+    Provider(ProviderError),
+}
+
+impl AiQuota {
+    pub(super) fn new(state: &WebState, account_id: &str) -> Self {
+        Self {
+            browser: state.browser.clone(),
+            account_id: account_id.to_owned(),
+        }
+    }
+
+    // Only called inside spawn_blocking, after client validation and before inference.
+    pub(super) fn reserve(&self) -> Result<(), StatusCode> {
+        let limit = daily_request_limit(env::var("CODENEXUS_AI_DAILY_REQUEST_LIMIT"))?;
+        if limit == 0 || !allow_ai_user_request(&self.account_id) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let id = self.account_id.clone();
+        let admitted = tokio::runtime::Handle::current().block_on(
+            self.browser
+                .dispatch(move |store| store.reserve_ai_request(&id, limit)),
+        )?;
+        if admitted {
+            Ok(())
+        } else {
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        }
+    }
+
+    pub(super) fn client(
+        &self,
+        config: &AiEndpointConfig,
+        timeout: Duration,
+    ) -> Result<Box<dyn AiBackend>, AiCallError> {
+        let client = config.client(timeout).map_err(AiCallError::Provider)?;
+        self.reserve().map_err(AiCallError::Quota)?;
+        Ok(client)
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum AiProviderConfig {
     Disabled,
@@ -82,9 +140,35 @@ pub(super) enum AiProviderConfig {
 }
 
 pub(super) struct AiEndpointConfig {
-    pub(super) endpoint: String,
     pub(super) model: String,
-    pub(super) api_key: Option<String>,
+    backend: Backend,
+}
+
+enum Backend {
+    Local {
+        endpoint: String,
+        api_key: Option<String>,
+    },
+    Remote {
+        base: String,
+        token: String,
+    },
+}
+
+impl AiEndpointConfig {
+    pub(super) fn client(&self, timeout: Duration) -> Result<Box<dyn AiBackend>, ProviderError> {
+        match &self.backend {
+            Backend::Local { endpoint, api_key } => Ok(Box::new(AiChatClient::new(
+                endpoint,
+                &self.model,
+                api_key.as_deref(),
+                timeout,
+            )?)),
+            Backend::Remote { base, token } => {
+                Ok(Box::new(RemoteAiClient::new(base, token, timeout)?))
+            }
+        }
+    }
 }
 
 fn env_first(primary: &str, fallback: &str) -> Result<Option<String>, ()> {
@@ -101,6 +185,25 @@ fn env_first(primary: &str, fallback: &str) -> Result<Option<String>, ()> {
 
 impl AiProviderConfig {
     pub(super) fn from_env() -> Self {
+        match env::var("CODENEXUS_AI_MODE").as_deref() {
+            Ok("disabled") => return Self::Disabled,
+            Ok("remote") => {
+                let (Ok(base), Ok(token)) =
+                    (env::var("CODENEXUS_AI_URL"), env::var("CODENEXUS_AI_TOKEN"))
+                else {
+                    return Self::Invalid;
+                };
+                if RemoteAiClient::endpoint(&base).is_err() || !valid_ai_token(&token) {
+                    return Self::Invalid;
+                }
+                return Self::Configured(Arc::new(AiEndpointConfig {
+                    model: "codenexus-ai".to_owned(),
+                    backend: Backend::Remote { base, token },
+                }));
+            }
+            Ok("local") | Err(env::VarError::NotPresent) => (),
+            _ => return Self::Invalid,
+        }
         let Ok(endpoint) = env_first("CODENEXUS_AI_ENDPOINT", "CODENEXUS_WEB_ANALYSIS_ENDPOINT")
         else {
             return Self::Invalid;
@@ -114,9 +217,11 @@ impl AiProviderConfig {
         };
         match (endpoint, model) {
             (Some(endpoint), Some(model)) => Self::Configured(Arc::new(AiEndpointConfig {
-                endpoint,
                 model,
-                api_key: api_key.filter(|k| !k.is_empty()),
+                backend: Backend::Local {
+                    endpoint,
+                    api_key: api_key.filter(|k| !k.is_empty()),
+                },
             })),
             (None, None) if api_key.is_none() => Self::Disabled,
             _ => Self::Invalid,
@@ -242,7 +347,6 @@ async fn teacher_problem_draft(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Verify teacher role and enforce per-user AI rate limit before acquiring AI concurrency slot.
     let teacher_id = state
         .browser
         .dispatch_authenticated(&token, |_, actor| {
@@ -253,15 +357,12 @@ async fn teacher_problem_draft(
             })
         })
         .await??;
-    if !allow_ai_user_request(&teacher_id) {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
 
     let config = match &state.ai {
         AiProviderConfig::Disabled => {
             return Ok(Json(json!({
                 "status": "disabled",
-                "message": "服务端尚未配置内置 AI 模型（请设置 CODENEXUS_AI_ENDPOINT 与 CODENEXUS_AI_MODEL）",
+                "message": "服务端尚未配置内置 AI 模型",
             }))
             .into_response());
         }
@@ -286,15 +387,11 @@ async fn teacher_problem_draft(
     };
 
     let model_name = config.model.clone();
+    let quota = AiQuota::new(&state, &teacher_id);
     let mut job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let client = AiChatClient::new(
-            &config.endpoint,
-            &config.model,
-            config.api_key.as_deref(),
-            DRAFT_TIMEOUT,
-        )?;
-        generate_problem_draft(&client, &input)
+        let client = quota.client(&config, DRAFT_TIMEOUT)?;
+        generate_problem_draft(client.as_ref(), &input).map_err(AiCallError::Provider)
     });
 
     let body = match timeout(DRAFT_TIMEOUT, &mut job).await {
@@ -313,7 +410,8 @@ async fn teacher_problem_draft(
                 "draft": draft,
             })
         }
-        Ok(Ok(Err(err))) => json!({
+        Ok(Ok(Err(AiCallError::Quota(status)))) => return Err(status),
+        Ok(Ok(Err(AiCallError::Provider(err)))) => json!({
             "status": "failed",
             "error": provider_error_label(err),
             "message": "AI 模型生成题目草稿失败，请检查模型服务或重试",
@@ -429,15 +527,12 @@ async fn student_hint(
         }
         Err((status, None)) => return Err(status),
     };
-    if !allow_ai_user_request(&actor_id) {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
 
     let config = match &state.ai {
         AiProviderConfig::Disabled => {
             return Ok(Json(json!({
                 "status": "disabled",
-                "message": "服务端尚未配置内置 AI 模型（请设置 CODENEXUS_AI_ENDPOINT 与 CODENEXUS_AI_MODEL）",
+                "message": "服务端尚未配置内置 AI 模型",
             }))
             .into_response());
         }
@@ -473,15 +568,11 @@ async fn student_hint(
         question: input.question,
     };
     let model_name = config.model.clone();
+    let quota = AiQuota::new(&state, &actor_id);
     let mut job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let client = AiChatClient::new(
-            &config.endpoint,
-            &config.model,
-            config.api_key.as_deref(),
-            HINT_TIMEOUT,
-        )?;
-        generate_student_hint(&client, &prompt_input)
+        let client = quota.client(&config, HINT_TIMEOUT)?;
+        generate_student_hint(client.as_ref(), &prompt_input).map_err(AiCallError::Provider)
     });
 
     let body = match timeout(HINT_TIMEOUT, &mut job).await {
@@ -491,7 +582,8 @@ async fn student_hint(
             "hint": hint,
             "disclaimer": "AI 引导仅提供思路启发与排查建议，不提供直接通过源码。",
         }),
-        Ok(Ok(Err(err))) => json!({
+        Ok(Ok(Err(AiCallError::Quota(status)))) => return Err(status),
+        Ok(Ok(Err(AiCallError::Provider(err)))) => json!({
             "status": "failed",
             "error": provider_error_label(err),
             "message": "AI 引导生成失败，请稍后重试",
@@ -511,4 +603,31 @@ async fn student_hint(
         }
     };
     Ok(Json(body).into_response())
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn daily_limit_defaults_only_when_absent() {
+        assert_eq!(daily_request_limit(Err(env::VarError::NotPresent)), Ok(100));
+        assert_eq!(daily_request_limit(Ok("0".into())), Ok(0));
+        assert_eq!(daily_request_limit(Ok(" 25 ".into())), Ok(25));
+        for invalid in ["", "-1", "4294967296", "unlimited"] {
+            assert_eq!(
+                daily_request_limit(Ok(invalid.into())),
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            );
+        }
+    }
+
+    #[test]
+    fn minute_bucket_is_per_account() {
+        for _ in 0..8 {
+            assert!(allow_ai_user_request("quota-minute-a"));
+        }
+        assert!(!allow_ai_user_request("quota-minute-a"));
+        assert!(allow_ai_user_request("quota-minute-b"));
+    }
 }

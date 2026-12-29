@@ -173,6 +173,11 @@ impl Store {
                          SELECT $5,$6,t.submission_id,t.attempt,t.result,t.partial_score FROM {table} t
                          JOIN public.codenexus_v2_submissions s ON s.id=t.submission_id WHERE {filter}
                          RETURNING submission_id,previous_attempt,previous_result
+                     ), revoked AS (
+                         INSERT INTO public.codenexus_v2_outbox(event_type,submission_id,attempt,payload)
+                         SELECT $7,submission_id,previous_attempt,
+                                jsonb_build_object('submission_id',submission_id,'attempt',previous_attempt)
+                         FROM audited WHERE previous_result IS NOT NULL
                      ), faults AS (
                          INSERT INTO public.codenexus_v2_judge_faults(submission_id,attempt,reason,recorded_at)
                          SELECT submission_id,previous_attempt,'unspecified',NULL FROM audited
@@ -182,7 +187,8 @@ impl Store {
                          lease_until=CASE WHEN attempt=0 THEN NULL ELSE '-infinity'::timestamptz END
                      FROM audited WHERE t.submission_id=audited.submission_id"
                 ),
-                &[&request.problem_id, &request.original_revision, &scope_id, &assignment_id, &actor.id(), &request.key],
+                &[&request.problem_id, &request.original_revision, &scope_id, &assignment_id,
+                  &actor.id(), &request.key, &codenexus_contracts::SubmissionJudgmentRevokedV1::EVENT_TYPE],
             )?;
         }
         tx.execute(

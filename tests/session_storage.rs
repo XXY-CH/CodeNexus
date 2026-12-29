@@ -34,12 +34,15 @@ fn session_lifecycle_survives_reconnect() {
         .unwrap();
     assert!(store.session_principal(&second.token).unwrap().is_none());
     assert!(store.open_session("one", "initial-example").is_err());
-    let third = store.open_session("one", "changed-example").unwrap();
-    store.set_account_enabled("one", false).unwrap();
     assert!(store.open_session("one", "changed-example").is_err());
+    let third = store
+        .login_session("one", "changed-example", Some("personal-example"))
+        .unwrap();
+    store.set_account_enabled("one", false).unwrap();
+    assert!(store.open_session("one", "personal-example").is_err());
     store.set_account_enabled("one", true).unwrap();
     assert!(store.session_principal(&third.token).unwrap().is_none());
-    let last = store.open_session("one", "changed-example").unwrap();
+    let last = store.open_session("one", "personal-example").unwrap();
     Client::connect(&url,NoTls).unwrap().execute(
         "UPDATE public.codenexus_v2_sessions SET expires_at=now()-interval '1 second' WHERE account_id='one'", &[]
     ).unwrap();

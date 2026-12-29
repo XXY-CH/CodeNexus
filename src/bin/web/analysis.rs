@@ -1,4 +1,4 @@
-use std::{env, sync::Arc, time::Duration};
+use std::time::Duration;
 
 use axum::{
     body::to_bytes,
@@ -10,67 +10,45 @@ use axum::{
     Json, Router,
 };
 use codenexus_core::{
-    classroom::{analyze, ClassroomAggregate, InsightResult, OpenAiProvider, ProviderError},
+    ai::AiOperation,
+    classroom::{
+        analyze, ClassroomAggregate, Insight, InsightInput, InsightProvider, InsightResult,
+        OpenAiProvider, ProviderError,
+    },
     identity::Role,
 };
 use serde_json::json;
 use tokio::{sync::Semaphore, time::timeout};
 
-use super::{browser, teaching, WebState};
+use super::{ai::AiQuota, browser, teaching, WebState};
 
-const MODEL_TIMEOUT: Duration = Duration::from_secs(10);
+const MODEL_TIMEOUT: Duration = AiOperation::Analysis.timeout();
 static MODEL_JOBS: Semaphore = Semaphore::const_new(2);
 
-#[derive(Clone)]
-pub(super) enum Model {
-    Disabled,
-    Invalid,
-    Configured(Arc<ModelConfig>),
+pub(super) type Model = super::ai::AiProviderConfig;
+
+// analyze skips the provider entirely when there is no usable evidence.
+struct MeteredProvider {
+    inner: OpenAiProvider,
+    quota: AiQuota,
 }
 
-pub(super) struct ModelConfig {
-    endpoint: String,
-    model: String,
-    api_key: Option<String>,
+impl InsightProvider for MeteredProvider {
+    fn insights(&self, input: &InsightInput) -> Result<Vec<Insight>, ProviderError> {
+        self.quota
+            .reserve()
+            .map_err(|status| ProviderError::HttpStatus(status.as_u16()))?;
+        self.inner.insights(input)
+    }
 }
 
 impl Model {
-    pub(super) fn from_env() -> Self {
-        let endpoint = env::var("CODENEXUS_AI_ENDPOINT")
-            .or_else(|_| env::var("CODENEXUS_WEB_ANALYSIS_ENDPOINT"));
-        let model =
-            env::var("CODENEXUS_AI_MODEL").or_else(|_| env::var("CODENEXUS_WEB_ANALYSIS_MODEL"));
-        let api_key = match env::var("CODENEXUS_AI_API_KEY") {
-            Ok(value) => Some(value),
-            Err(env::VarError::NotPresent) => match env::var("CODENEXUS_WEB_ANALYSIS_API_KEY") {
-                Ok(value) => Some(value),
-                Err(env::VarError::NotPresent) => None,
-                Err(env::VarError::NotUnicode(_)) => return Self::Invalid,
-            },
-            Err(env::VarError::NotUnicode(_)) => return Self::Invalid,
-        };
-        let api_key = api_key.filter(|k| !k.is_empty());
-        match (endpoint, model) {
-            (Ok(endpoint), Ok(model)) => Self::Configured(Arc::new(ModelConfig {
-                endpoint,
-                model,
-                api_key,
-            })),
-            (Err(env::VarError::NotPresent), Err(env::VarError::NotPresent))
-                if api_key.is_none() =>
-            {
-                Self::Disabled
-            }
-            _ => Self::Invalid,
-        }
-    }
-
-    async fn suggest(self, aggregate: &ClassroomAggregate) -> serde_json::Value {
+    async fn suggest(&self, quota: AiQuota, aggregate: &ClassroomAggregate) -> serde_json::Value {
         let failed = |error| json!(InsightResult::Failed { error });
         let config = match self {
             Self::Disabled => return json!(InsightResult::Disabled),
             Self::Invalid => return failed(ProviderError::InvalidConfiguration),
-            Self::Configured(config) => config,
+            Self::Configured(config) => config.clone(),
         };
         let Ok(permit) = MODEL_JOBS.try_acquire() else {
             return json!({"status": "failed", "error": "busy"});
@@ -79,12 +57,11 @@ impl Model {
         let mut job = tokio::task::spawn_blocking(move || {
             // Hold the permit until the blocking work really ends, even if the request times out.
             let _permit = permit;
-            let provider = OpenAiProvider::new(
-                &config.endpoint,
-                &config.model,
-                config.api_key.as_deref(),
-                MODEL_TIMEOUT,
-            )?;
+            let provider = OpenAiProvider::from_backend(config.client(MODEL_TIMEOUT)?);
+            let provider = MeteredProvider {
+                inner: provider,
+                quota,
+            };
             Ok::<_, ProviderError>(analyze(aggregate, Some(&provider)).model)
         });
         match timeout(MODEL_TIMEOUT, &mut job).await {
@@ -135,7 +112,7 @@ async fn analysis(
         }
     }
 
-    let aggregate = state
+    let (teacher_id, aggregate) = state
         .browser
         .dispatch_authenticated(&token, move |store, actor| {
             if actor.role() != Role::Teacher {
@@ -143,11 +120,15 @@ async fn analysis(
             }
             Ok(store
                 .assignment_aggregate(actor, &class, &assignment)?
+                .map(|aggregate| (actor.id().to_owned(), aggregate))
                 .ok_or(StatusCode::NOT_FOUND))
         })
         .await??;
     let model = if requested {
-        state.analysis.suggest(&aggregate).await
+        state
+            .analysis
+            .suggest(AiQuota::new(&state, &teacher_id), &aggregate)
+            .await
     } else {
         json!({"status": "not_requested"})
     };

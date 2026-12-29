@@ -21,6 +21,28 @@ use crate::identity::Role;
 mod correction;
 pub use correction::{CorrectionContext, CorrectionOutcome, CorrectionRequest};
 
+pub(super) fn rejudge_sql(language: Language) -> (&'static str, &'static str) {
+    match language {
+        Language::Python3 => (REJUDGE_LOCK_PYTHON_SQL, REJUDGE_RESET_PYTHON_SQL),
+        _ => (REJUDGE_LOCK_CPP_SQL, REJUDGE_RESET_CPP_SQL),
+    }
+}
+
+pub(super) fn reset_locked_task(
+    tx: &mut Transaction<'_>,
+    reset_sql: &str,
+    id: &str,
+    task: &postgres::Row,
+) -> Result<()> {
+    // The locked task remains authoritative after outbox archival.
+    if task.get::<_, Option<Value>>(1).is_some() {
+        super::outbox::record_revocation(tx, id, task.get(0))?;
+    }
+    // Expire the lease immediately. The next claim increments the attempt.
+    tx.execute(reset_sql, &[&id])?;
+    Ok(())
+}
+
 /// School grants apply to that school's classroom submissions. Site grants also
 /// cover public practice and contests, which have no owning school in this store.
 #[derive(Clone, Copy)]
@@ -313,10 +335,7 @@ impl Store {
         };
         let language =
             Language::from_id(row.get::<_, &str>(0)).ok_or("unknown submission language")?;
-        let (lock_sql, reset_sql) = match language {
-            Language::Python3 => (REJUDGE_LOCK_PYTHON_SQL, REJUDGE_RESET_PYTHON_SQL),
-            _ => (REJUDGE_LOCK_CPP_SQL, REJUDGE_RESET_CPP_SQL),
-        };
+        let (lock_sql, reset_sql) = rejudge_sql(language);
         let task = tx.query_one(lock_sql, &[&id])?;
         let attempt: i64 = task.get(0);
         let previous: Option<Value> = task.get(1);
@@ -338,9 +357,7 @@ impl Store {
                 &[&id, &attempt],
             )?;
         }
-        // An expired lease fences the old worker immediately. The next claim
-        // increments the original attempt counter, even across a process restart.
-        tx.execute(reset_sql, &[&id])?;
+        reset_locked_task(&mut tx, reset_sql, id, &task)?;
         tx.commit()?;
         Ok(RejudgeOutcome::Requeued)
     }

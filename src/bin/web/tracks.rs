@@ -15,7 +15,7 @@ use codenexus_core::runtime::store::{TrackMediaError, TrainingTrackInput, MAX_ME
 use serde_json::json;
 use tokio::time::timeout;
 
-use super::{browser, WebState};
+use super::{browser, feature_service::FeatureState, WebState};
 
 pub(super) fn router() -> Router<WebState> {
     let media_upload = Router::new()
@@ -25,16 +25,15 @@ pub(super) fn router() -> Router<WebState> {
 
     let media_read = Router::new().route("/v2/media/{media_id}", get(get_media));
 
+    media_upload.merge(media_read)
+}
+
+pub(super) fn learning_routes() -> Router<FeatureState> {
     Router::new()
         .route("/v2/tracks", get(list_tracks).post(upsert_track))
-        .route(
-            "/v2/tracks/{track_id}",
-            get(get_track).delete(delete_track),
-        )
+        .route("/v2/tracks/{track_id}", get(get_track).delete(delete_track))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .route_layer(middleware::from_fn(browser::no_store))
-        .merge(media_upload)
-        .merge(media_read)
 }
 
 fn track_media_err(err: codenexus_core::runtime::RuntimeError) -> Response {
@@ -66,7 +65,10 @@ fn optional_token(request: &Request) -> Option<String> {
     browser::session_token(request.headers()).map(str::to_owned)
 }
 
-async fn list_tracks(State(state): State<WebState>, request: Request) -> Result<Response, StatusCode> {
+async fn list_tracks(
+    State(state): State<FeatureState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
     let token = optional_token(&request);
     state
         .browser
@@ -82,7 +84,7 @@ async fn list_tracks(State(state): State<WebState>, request: Request) -> Result<
 }
 
 async fn get_track(
-    State(state): State<WebState>,
+    State(state): State<FeatureState>,
     path: Result<Path<String>, PathRejection>,
     request: Request,
 ) -> Result<Response, StatusCode> {
@@ -103,13 +105,19 @@ async fn get_track(
         .await
 }
 
-async fn upsert_track(State(state): State<WebState>, request: Request) -> Result<Response, StatusCode> {
+async fn upsert_track(
+    State(state): State<FeatureState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
     let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
         .to_owned();
-    let bytes = timeout(Duration::from_secs(10), to_bytes(request.into_body(), 128 * 1024))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let bytes = timeout(
+        Duration::from_secs(10),
+        to_bytes(request.into_body(), 128 * 1024),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let input: TrainingTrackInput =
         serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     state
@@ -124,7 +132,7 @@ async fn upsert_track(State(state): State<WebState>, request: Request) -> Result
 }
 
 async fn delete_track(
-    State(state): State<WebState>,
+    State(state): State<FeatureState>,
     path: Result<Path<String>, PathRejection>,
     request: Request,
 ) -> Result<Response, StatusCode> {
@@ -143,7 +151,10 @@ async fn delete_track(
         .await
 }
 
-async fn upload_media(State(state): State<WebState>, request: Request) -> Result<Response, StatusCode> {
+async fn upload_media(
+    State(state): State<WebState>,
+    request: Request,
+) -> Result<Response, StatusCode> {
     let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
         .to_owned();
     let bytes = timeout(

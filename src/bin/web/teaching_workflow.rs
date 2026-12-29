@@ -24,8 +24,8 @@ use serde_json::json;
 use super::{
     api_errors::ErrorCode,
     browser,
+    feature_service::FeatureState,
     teaching::{found, parse_body, valid_escapes, valid_id, MAX_ID_BYTES},
-    WebState,
 };
 
 const ASSIGNMENT: &str = "/v2/classes/{class}/assignments/{assignment}";
@@ -48,7 +48,7 @@ enum Resource {
     TiersPut,
 }
 
-pub(super) fn router() -> Router<WebState> {
+pub(super) fn router() -> Router<FeatureState> {
     use MethodFilter as M;
     use Resource::*;
     Router::new()
@@ -93,10 +93,10 @@ pub(super) fn router() -> Router<WebState> {
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
-fn route(method: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
+fn route(method: MethodFilter, resource: Resource) -> MethodRouter<FeatureState> {
     on(
         method,
-        move |State(state): State<WebState>, params, request| async move {
+        move |State(state): State<FeatureState>, params, request| async move {
             match serve(state, resource, params, request).await {
                 Ok(response) => response,
                 Err(status) => status.into_response(),
@@ -279,7 +279,7 @@ fn workflow_response<T: IntoResponse>(result: Result<T>) -> Result<Response> {
 }
 
 async fn serve(
-    state: WebState,
+    state: FeatureState,
     resource: Resource,
     params: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,
@@ -426,7 +426,10 @@ impl Action {
                     BatchWorkflowInput::RequestRevision {
                         learner_ids,
                         teacher_note,
-                    } => (learner_ids, BatchWorkflowAction::RequestRevision { teacher_note }),
+                    } => (
+                        learner_ids,
+                        BatchWorkflowAction::RequestRevision { teacher_note },
+                    ),
                     BatchWorkflowInput::SetExtension {
                         learner_ids,
                         extended_deadline,

@@ -164,6 +164,7 @@ pub fn judge_interactive_case_measured(
     interactor: &str,
     metrics: &mut CaseMetrics,
 ) -> Outcome {
+    *metrics = CaseMetrics::default();
     // Guest supervisors provide a hard stop even if the worker vanishes. The
     // interactor separately bills only dialogue waits to the learner's budget.
     let hard_limits = ExecutionLimits {

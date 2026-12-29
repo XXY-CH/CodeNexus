@@ -2,7 +2,8 @@ use std::{collections::HashMap, time::Duration};
 
 use axum::{
     extract::{
-        rejection::PathRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
+        rejection::PathRejection, DefaultBodyLimit, FromRef, FromRequest, Path, Query, Request,
+        State,
     },
     http::{header, StatusCode, Uri},
     middleware,
@@ -25,7 +26,7 @@ use percent_encoding::percent_decode_str;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 
-use super::{api_errors::ErrorCode, browser, WebState};
+use super::{api_errors::ErrorCode, browser, feature_service::FeatureState, WebState};
 
 const ASSIGNMENTS: &str = "/v2/classes/{class}/assignments";
 const ASSIGNMENT: &str = "/v2/classes/{class}/assignments/{assignment}";
@@ -55,16 +56,11 @@ pub(super) fn router() -> Router<WebState> {
     use Resource::*;
     Router::new()
         .route("/v2/me/classes", route(M::GET, Classes))
-        .route(
-            ASSIGNMENTS,
-            route(M::GET, Assignments).merge(route(M::POST, Publish)),
-        )
+        .route(ASSIGNMENTS, route(M::GET, Assignments))
         .route(ASSIGNMENT, route(M::GET, Detail))
         .route(&format!("{ASSIGNMENT}/problem"), route(M::GET, Problem))
         .route(&format!("{ASSIGNMENT}/submissions"), route(M::POST, Submit))
         .route(&format!("{ASSIGNMENT}/grade"), route(M::GET, Grade))
-        .route(&format!("{ASSIGNMENT}/report"), route(M::GET, Report))
-        .route(&format!("{ASSIGNMENT}/report.csv"), route(M::GET, Csv))
         .route(
             &format!("{ASSIGNMENT}/learners/{{learner}}/submissions"),
             route(M::GET, History),
@@ -77,10 +73,25 @@ pub(super) fn router() -> Router<WebState> {
         .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
 }
 
-fn route(method: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
+pub(super) fn teaching_routes() -> Router<FeatureState> {
+    use MethodFilter as M;
+    use Resource::*;
+    Router::new()
+        .route(ASSIGNMENTS, route(M::POST, Publish))
+        .route(&format!("{ASSIGNMENT}/report"), route(M::GET, Report))
+        .route(&format!("{ASSIGNMENT}/report.csv"), route(M::GET, Csv))
+        .route_layer(middleware::from_fn(browser::no_store))
+        .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
+}
+
+fn route<S>(method: MethodFilter, resource: Resource) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    FeatureState: FromRef<S>,
+{
     on(
         method,
-        move |State(state): State<WebState>, params, request| async move {
+        move |State(state): State<FeatureState>, params, request| async move {
             match serve(state, resource, params, request).await {
                 Ok(response) => response,
                 Err(error) => error.into_response(),
@@ -90,7 +101,7 @@ fn route(method: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
 }
 
 async fn serve(
-    state: WebState,
+    state: FeatureState,
     resource: Resource,
     params: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,
@@ -244,7 +255,7 @@ fn parse_query<T: DeserializeOwned>(uri: &Uri) -> HttpResult<T> {
 }
 
 pub(super) async fn parse_body<T: DeserializeOwned>(
-    state: &WebState,
+    state: &(impl Send + Sync),
     request: Request,
 ) -> HttpResult<Json<T>> {
     tokio::time::timeout(

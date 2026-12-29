@@ -90,9 +90,16 @@ def verify(address, sql):
             "user_id": "bench-student-2",
             "public_solved": 1,
             "solved_by_difficulty": {"basic": 1},
+            "practice_score": 2,
             "level": "起步",
             "color": "gray",
-            "remaining_to_next": 9,
+            "remaining_to_next": 18,
+            "contest_rating": None,
+            "contest_max_rating": None,
+            "contests_rated": 0,
+            "contest_last_delta": None,
+            "contest_tier_id": None,
+            "contest_tier": None,
         }
         other = get(history + "?before=" + first["next"], user=1)
         assert [x["submission_id"] for x in other["entries"]] == ["bench-sub-1"]

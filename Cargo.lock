@@ -201,17 +201,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "codenexus-analysis"
+version = "2.0.0"
+dependencies = [
+ "axum",
+ "codenexus-contracts",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tree-sitter",
+ "tree-sitter-cpp",
+ "tree-sitter-python",
+]
+
+[[package]]
+name = "codenexus-contracts"
+version = "2.0.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "codenexus-core"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
  "bytes",
+ "codenexus-analysis",
+ "codenexus-contracts",
+ "codenexus-judging",
  "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "percent-encoding",
  "postgres",
  "rand_core 0.6.4",
@@ -223,11 +250,12 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
- "tree-sitter",
- "tree-sitter-cpp",
- "tree-sitter-python",
  "url",
 ]
+
+[[package]]
+name = "codenexus-judging"
+version = "2.0.0"
 
 [[package]]
 name = "const-oid"

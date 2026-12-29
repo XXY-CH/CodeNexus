@@ -7,6 +7,8 @@ import json
 import os
 import socket
 import subprocess
+import sys
+from tempfile import TemporaryFile
 from time import monotonic, sleep
 from urllib.parse import quote, urlencode
 from uuid import uuid4
@@ -47,21 +49,33 @@ def samples_fixture(database_url, address, token, *, python_image=None):
         "CODENEXUS_PYTHON_IMAGE": python_image or image_id("CODENEXUS_PYTHON_IMAGE", PYTHON_IMAGE),
         "CODENEXUS_CPP_IMAGE": image_id("CODENEXUS_CPP_IMAGE", CPP_IMAGE),
     }
-    process = subprocess.Popen([ROOT / "target/release/codenexus-samples"], cwd=ROOT, env=env)
-    try:
-        host, port = address.rsplit(":", 1)
-        deadline = monotonic() + 10
-        while True:
-            try:
-                with socket.create_connection((host, int(port)), timeout=1):
-                    break
-            except OSError:
-                if process.poll() is not None or monotonic() >= deadline:
-                    raise RuntimeError("sample service did not start listening") from None
-                sleep(0.1)
-        yield
-    finally:
-        stop_process(process)
+    with TemporaryFile(mode="w+t", errors="replace") as stderr:
+        process = subprocess.Popen(
+            [ROOT / "target/release/codenexus-samples"], cwd=ROOT, env=env, stderr=stderr
+        )
+        try:
+            wait_for_samples(process, address)
+            yield
+        finally:
+            stop_process(process)
+            stderr.seek(0)
+            diagnostics = stderr.read()
+            sys.stderr.write(diagnostics)
+            if process.returncode or "panicked at" in diagnostics:
+                raise RuntimeError(f"sample service panicked or failed to exit cleanly (exit {process.returncode})")
+
+
+def wait_for_samples(process, address):
+    host, port = address.rsplit(":", 1)
+    deadline = monotonic() + 10
+    while True:
+        try:
+            with socket.create_connection((host, int(port)), timeout=1):
+                return
+        except OSError:
+            if process.poll() is not None or monotonic() >= deadline:
+                raise RuntimeError("sample service did not start listening") from None
+            sleep(0.1)
 
 
 def verify_samples(api, sample_address, alice, bob, sql):

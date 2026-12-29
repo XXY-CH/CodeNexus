@@ -199,6 +199,115 @@ impl Proxy {
 }
 
 #[derive(Clone)]
+pub(super) struct FeatureProxy {
+    authority: Authority,
+    token: HeaderValue,
+    feature: super::feature_service::Feature,
+    origin: HeaderValue,
+    requests: Pool,
+    streams: Pool,
+}
+
+impl FeatureProxy {
+    pub(super) fn new(
+        feature: super::feature_service::Feature,
+        upstream: SocketAddr,
+        token: HeaderValue,
+        origin: HeaderValue,
+    ) -> Self {
+        Self {
+            authority: upstream
+                .to_string()
+                .parse()
+                .expect("socket address authority"),
+            feature,
+            token,
+            origin,
+            requests: Pool::new(64),
+            streams: Pool::new(512),
+        }
+    }
+
+    pub(super) async fn forward(
+        &self,
+        request: Request<Body>,
+    ) -> Result<Response<Body>, StatusCode> {
+        let (parts, body) = request.into_parts();
+        let pool = if parts.uri.path() == "/v2/events/stream" {
+            &self.streams
+        } else {
+            &self.requests
+        };
+        let slot = pool
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let uri = Uri::builder()
+            .scheme(Scheme::HTTP)
+            .authority(self.authority.clone())
+            .path_and_query(
+                parts
+                    .uri
+                    .path_and_query()
+                    .ok_or(StatusCode::BAD_REQUEST)?
+                    .clone(),
+            )
+            .build()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let mut outgoing = Request::builder()
+            .method(parts.method.clone())
+            .uri(uri)
+            .header(self.feature.token_header(), self.token.clone());
+        // Validate cookie Origin here. Forward only the selected credential, never
+        // unrelated cookies or user-supplied internal headers. Some reads are public.
+        match super::browser::authenticated_token(&parts.headers, &self.origin, &parts.method) {
+            Ok(session) => {
+                let mut value = HeaderValue::from_str(&format!("Bearer {session}"))
+                    .map_err(|_| StatusCode::UNAUTHORIZED)?;
+                value.set_sensitive(true);
+                outgoing = outgoing.header(header::AUTHORIZATION, value);
+            }
+            Err(_) if matches!(parts.method, Method::GET | Method::HEAD) => {}
+            Err(status) => return Err(status),
+        }
+        if let Some(value) = parts.headers.get(header::CONTENT_TYPE) {
+            outgoing = outgoing.header(header::CONTENT_TYPE, value);
+        }
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(5),
+            to_bytes(body, self.feature.body_limit()),
+        )
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        let outgoing = outgoing
+            .body(Body::from(bytes))
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let upstream = tokio::time::timeout(Duration::from_secs(10), pool.client.request(outgoing))
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let (mut parts, body) = upstream.into_parts();
+        // The service formats application errors. A missing request ID indicates
+        // an internal authentication failure or an incompatible endpoint.
+        if !parts.headers.contains_key("x-request-id") {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        strip_hop_headers(&mut parts.headers, false);
+        parts.headers.remove(header::SET_COOKIE);
+        parts.headers.remove(self.feature.token_header());
+        Ok(Response::from_parts(
+            parts,
+            Body::new(StreamBody {
+                body,
+                _slot: Some(slot),
+            }),
+        ))
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct SampleProxy {
     authority: Authority,
     authorization: HeaderValue,
@@ -264,7 +373,12 @@ impl SampleProxy {
             Body::empty()
         };
         let request = request.body(body).expect("validated sample request");
-        let result = tokio::time::timeout(Duration::from_secs(40), async {
+        let budget = if parts.method == Method::POST {
+            Duration::from_secs(80)
+        } else {
+            Duration::from_secs(40)
+        };
+        let result = tokio::time::timeout(budget, async {
             let response = self.pool.client.request(request).await.ok()?;
             let (parts, body) = response.into_parts();
             let body = to_bytes(Body::new(body), SAMPLE_RESPONSE_LIMIT)

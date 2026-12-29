@@ -17,6 +17,7 @@ Verifies:
       from public listing & feed, immutable audit (re-resolve 400), and reporter notification.
 """
 
+from contextlib import contextmanager
 from http.cookies import SimpleCookie
 import json
 from urllib.parse import quote
@@ -34,7 +35,7 @@ OUTSIDER = "pc-outsider"
 OK_PY = "print(int(input()) + 1)\n"
 
 
-def setup_accounts(request, origin, sql):
+def setup_accounts(request, origin, sql, cookie_name=COOKIE):
     headers = {"Origin": origin}
     accounts = (TEACHER, FOREIGN_TEACHER, ALICE, BOB, OUTSIDER)
     for account in accounts:
@@ -48,11 +49,12 @@ def setup_accounts(request, origin, sql):
     cookies = {}
     for account in accounts:
         resp, _ = request("POST", SESSION, 204, payload={"id": account, "password": PASSWORD}, headers=headers)
-        cookies[account] = SimpleCookie(resp["Set-Cookie"])[COOKIE].value
+        cookies[account] = SimpleCookie(resp["Set-Cookie"])[cookie_name].value
     return cookies
 
 
-def main():
+@contextmanager
+def phase_c_fixture(gateway=web_fixture, *, cookie_name=COOKIE):
     with practice_fixture() as (_, database_url, upstream, sql):
         sql("""
             INSERT INTO public.codenexus_v2_problem_versions (problem_id, revision, cases, subtasks) VALUES
@@ -61,9 +63,9 @@ def main():
               ('P-C101', 'v1', 'Community Plus One', 'Print x+1', 'basic', ARRAY['math'], '[{"id":"s1","input":"5\\n","expected":"6\\n"}]');
         """)
 
-        with web_fixture(database_url, upstream) as (address, origin):
-            request = http_requests(address)
-            cookies = setup_accounts(request, origin, sql)
+        with gateway(database_url, upstream, {"CODENEXUS_GUEST_PUBLIC_ACCESS": "1"}) as (address, origin):
+            request = http_requests(address, cookie_name=cookie_name)
+            cookies = setup_accounts(request, origin, sql, cookie_name)
 
             def api(method, path, expected=200, *, actor=None, payload=None):
                 headers = {"Origin": origin}
@@ -146,6 +148,8 @@ def main():
             print("[PASS] C2: class & grade scoped announcements, strict isolation, and auto notifications")
 
             # ─── C1: Direct Messages & Unified Notification Center ───────────
+            request("POST", "/v2/me/messages", 403, cookie=cookies[ALICE],
+                    payload={"recipient_id": BOB, "body": "Missing Origin"})
             api("POST", "/v2/me/messages", 400, actor=ALICE, payload={"recipient_id": ALICE, "body": "self"})
             api("POST", "/v2/me/messages", 404, actor=ALICE, payload={"recipient_id": "no-such-user", "body": "hi"})
             dm = api("POST", "/v2/me/messages", 201, actor=ALICE, payload={"recipient_id": BOB, "body": "Ready for DP practice?"})
@@ -184,7 +188,7 @@ def main():
                 payload={"title": "Week 1", "problem_ids": ["P-C101"]},
             )
             # Alice solves P-C101 via Docker worker -> leaderboard reflects checkin progress
-            api(
+            submission = api(
                 "POST",
                 "/v2/practice/submissions",
                 202,
@@ -266,7 +270,12 @@ def main():
             assert api("GET", "/v2/me/feed", 200, actor=BOB)["items"] == []
             print("[PASS] C5: discussion reporting, teacher moderation hide, audit immutability, and feed scrub")
 
-            print("ALL PHASE C (C1-C5) CHECKS PASSED!")
+            yield address, origin, cookies, submission["submission_id"], database_url, upstream
+
+
+def main():
+    with phase_c_fixture():
+        print("ALL PHASE C (C1-C5) CHECKS PASSED!")
 
 
 if __name__ == "__main__":

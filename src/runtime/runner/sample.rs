@@ -43,6 +43,10 @@ pub struct SampleExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learner_wall_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_memory_bytes: Option<u64>,
 }
 
@@ -126,6 +130,8 @@ pub(crate) fn execute_judged_sample(
             diagnostic: None,
             judge_mode: SampleJudgeMode::AnswerOnly,
             elapsed_ms: Some(0),
+            learner_wall_ms: None,
+            cpu_time_us: None,
             peak_memory_bytes: None,
         });
     }
@@ -208,21 +214,38 @@ pub(crate) fn execute_judged_sample(
                     CompiledProgram::Cpp(p) => {
                         run_cpp(image, p, sample.input(), limits, OUTPUT_LIMIT, io_filename)?
                     }
-                    CompiledProgram::Java(p) => {
-                        run_java(image, &p.0, sample.input(), limits, OUTPUT_LIMIT, io_filename)?
-                    }
-                    CompiledProgram::Rust(p) => {
-                        run_elf(image, &p.0, sample.input(), limits, OUTPUT_LIMIT, io_filename)?
-                    }
-                    CompiledProgram::Go(p) => {
-                        run_elf(image, &p.0, sample.input(), limits, OUTPUT_LIMIT, io_filename)?
-                    }
+                    CompiledProgram::Java(p) => run_java(
+                        image,
+                        &p.0,
+                        sample.input(),
+                        limits,
+                        OUTPUT_LIMIT,
+                        io_filename,
+                    )?,
+                    CompiledProgram::Rust(p) => run_elf(
+                        image,
+                        &p.0,
+                        sample.input(),
+                        limits,
+                        OUTPUT_LIMIT,
+                        io_filename,
+                    )?,
+                    CompiledProgram::Go(p) => run_elf(
+                        image,
+                        &p.0,
+                        sample.input(),
+                        limits,
+                        OUTPUT_LIMIT,
+                        io_filename,
+                    )?,
                 };
                 let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
                 (output, Some(elapsed_ms))
             }
             Err((result, stderr)) => (
                 CaseOutput {
+                    learner_wall_ms: None,
+                    cpu_time_us: None,
                     peak_memory_bytes: None,
                     failure: Some(result),
                     stdout: Vec::new(),
@@ -285,6 +308,8 @@ pub(crate) fn execute_judged_sample(
         .then(|| TextPreview::new(&String::from_utf8_lossy(&output.stderr))),
         judge_mode,
         elapsed_ms,
+        learner_wall_ms: output.learner_wall_ms,
+        cpu_time_us: output.cpu_time_us,
         peak_memory_bytes: output.peak_memory_bytes,
     })
 }
@@ -306,6 +331,8 @@ fn interactive_feedback(
         diagnostic,
         judge_mode: SampleJudgeMode::Interactive,
         elapsed_ms,
+        learner_wall_ms: None,
+        cpu_time_us: None,
         peak_memory_bytes: None,
     }
 }

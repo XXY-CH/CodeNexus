@@ -56,7 +56,9 @@ pub(super) fn router() -> Router<WebState> {
         )
         .route(
             "/v2/teacher/problems/{id}/testdata.zip",
-            get(download_testdata_zip).post(upload_testdata_zip).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            get(download_testdata_zip)
+                .post(upload_testdata_zip)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route(
             "/v2/teacher/problems/{id}/publish",
@@ -348,6 +350,17 @@ async fn save_judge(
     .await
 }
 
+fn invalid_testdata_zip(error: impl std::fmt::Display) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": "invalid_testdata_zip",
+            "message": error.to_string(),
+        })),
+    )
+        .into_response()
+}
+
 async fn download_testdata_zip(
     State(state): State<WebState>,
     path: std::result::Result<Path<String>, PathRejection>,
@@ -373,14 +386,23 @@ async fn download_testdata_zip(
             "io_filename": detail.problem.io_filename,
             "answer_only": detail.problem.answer_only,
         }))?;
-        let zip_bytes = testdata_zip::build_testdata_zip(
+        let zip_bytes = match testdata_zip::build_testdata_zip(
             &detail.hidden_cases,
             &detail.subtasks,
             Some(&cfg),
-        )?;
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => return Ok(invalid_testdata_zip(error)),
+        };
         let safe_name: String = format!("{id}-{revision}-testdata.zip")
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         Ok((
             [
@@ -424,26 +446,12 @@ async fn upload_testdata_zip(
     .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let parsed = match testdata_zip::parse_testdata_zip(&bytes) {
         Ok(p) => p,
-        Err(err) => {
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "invalid_testdata_zip",
-                    "message": err.to_string(),
-                })),
-            )
-                .into_response());
-        }
+        Err(error) => return Ok(invalid_testdata_zip(error)),
     };
     teacher(&state, &token, move |store, viewer| {
         let _upload = upload;
-        let res = store.replace_draft_testdata(
-            viewer,
-            &id,
-            &revision,
-            &parsed.cases,
-            &parsed.subtasks,
-        );
+        let res =
+            store.replace_draft_testdata(viewer, &id, &revision, &parsed.cases, &parsed.subtasks);
         match res {
             Ok(()) => Ok(Json(serde_json::json!({
                 "case_count": parsed.cases.len(),

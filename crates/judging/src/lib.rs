@@ -1,3 +1,4 @@
+//! Pure submission lifecycle and scoring rules.
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,7 +2,10 @@ use codenexus_core::{
     ide::Language,
     identity::{Principal, Role},
     runtime::{
-        store::{JudgeFault, OperationScope, RejudgeOutcome, Store},
+        store::{
+            CorrectionContext, CorrectionOutcome, CorrectionRequest, JudgeFault, OperationScope,
+            RejudgeOutcome, Store,
+        },
         RunResult,
     },
 };
@@ -15,6 +18,59 @@ fn account(store: &mut Store, id: &str, role: Role) -> Principal {
         .open_session(id, "fixture password")
         .unwrap()
         .principal
+}
+
+#[test]
+#[ignore = "requires a dedicated empty PostgreSQL database"]
+fn native_worker_leaves_unsupported_tasks_for_other_workers() {
+    let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
+    let mut store = Store::connect(&url).unwrap();
+    store.init().unwrap();
+    let mut db = Client::connect(&url, NoTls).unwrap();
+    db.batch_execute(
+        r#"
+        INSERT INTO public.codenexus_v2_problem_versions(problem_id,revision,cases,io_mode,io_filename)
+            VALUES ('task','file','[{"input":"","expected":""}]','file','data'),
+                   ('task','standard','[{"input":"","expected":""}]','stdio',NULL);
+        INSERT INTO public.codenexus_v2_submissions(id,learner_id,problem_id,revision,received_at,source)
+            VALUES ('a','s','task','standard',10,''), ('b','s','task','file',11,'');
+        UPDATE public.codenexus_v2_submissions
+            SET judge_revision = CASE id WHEN 'a' THEN 'file' ELSE 'standard' END;
+        INSERT INTO public.codenexus_v2_tasks(submission_id) VALUES ('a'), ('b');
+        INSERT INTO public.codenexus_v2_submissions(id,learner_id,problem_id,revision,received_at,source,language)
+            VALUES ('cpp-file','s','task','file',12,'','cpp'),
+                   ('cpp','s','task','standard',13,'','cpp'),
+                   ('cpp20','s','task','standard',14,'','cpp20'),
+                   ('c11','s','task','standard',15,'','c11'),
+                   ('go','s','task','standard',16,'','go');
+        INSERT INTO public.codenexus_v2_cpp_tasks(submission_id)
+            VALUES ('cpp-file'), ('cpp'), ('cpp20'), ('c11'), ('go');
+        "#,
+    ).unwrap();
+    assert_eq!(
+        store.claim_python_stdio(60).unwrap().unwrap().submission_id,
+        "b"
+    );
+    assert!(store.claim_python_stdio(60).unwrap().is_none());
+    let file = store.claim(60).unwrap().unwrap();
+    assert_eq!(file.submission_id, "a");
+    assert_eq!(file.attempt, 1);
+    for (language, id) in [
+        (Language::Cpp20, "cpp20"),
+        (Language::C11, "c11"),
+        (Language::Cpp, "cpp"),
+    ] {
+        let claim = store.claim_stdio_for(language, 60).unwrap().unwrap();
+        assert_eq!(claim.submission_id, id);
+        assert_eq!(claim.attempt, 1);
+        assert!(store.claim_stdio_for(language, 60).unwrap().is_none());
+    }
+    let file = store.claim_for(Language::Cpp, 60).unwrap().unwrap();
+    assert_eq!(file.submission_id, "cpp-file");
+    assert_eq!(file.attempt, 1);
+    let go = store.claim_for(Language::Go, 60).unwrap().unwrap();
+    assert_eq!(go.submission_id, "go");
+    assert_eq!(go.attempt, 1);
 }
 
 #[test]
@@ -82,7 +138,30 @@ fn case_renewal_refuses_a_lease_that_expires_while_waiting_for_a_row_lock() {
     let current = store.claim(60).unwrap().unwrap();
     assert!(current.attempt > claim.attempt);
     assert!(!store.finish(&claim, RunResult::Accepted).unwrap());
+    // A failed outbox write must roll back the verdict and allow the same lease to retry.
+    db.batch_execute(
+        "ALTER TABLE public.codenexus_v2_outbox ADD CONSTRAINT reject_event CHECK (false)",
+    )
+    .unwrap();
+    assert!(store.finish(&current, RunResult::Accepted).is_err());
+    db.batch_execute("ALTER TABLE public.codenexus_v2_outbox DROP CONSTRAINT reject_event")
+        .unwrap();
     assert!(store.finish(&current, RunResult::Accepted).unwrap());
+    assert!(store.finish(&current, RunResult::Accepted).unwrap());
+    let row = db
+        .query_one(
+            "SELECT event_type, payload FROM public.codenexus_v2_outbox",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "submission.judged.v1");
+    assert_eq!(
+        row.get::<_, serde_json::Value>(1),
+        serde_json::json!({
+            "submission_id": "lock-test", "attempt": current.attempt, "revision": "v",
+            "verdict": "accepted", "score_basis_points": 10000
+        })
+    );
 }
 
 #[test]
@@ -154,6 +233,19 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
         report(&mut store).on_time.unwrap().score_basis_points,
         10000
     );
+    db.batch_execute(
+        "ALTER TABLE public.codenexus_v2_outbox ADD CONSTRAINT reject_event CHECK (false)",
+    )
+    .unwrap();
+    assert!(store
+        .rejudge_submission(&admin, school, "class", "r1")
+        .is_err());
+    assert_eq!(
+        report(&mut store).on_time.unwrap().score_basis_points,
+        10000
+    );
+    db.batch_execute("ALTER TABLE public.codenexus_v2_outbox DROP CONSTRAINT reject_event")
+        .unwrap();
     assert_eq!(
         store
             .rejudge_submission(&admin, school, "class", "r1")
@@ -223,6 +315,22 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
     );
     let retry = store.claim_for(Language::Cpp, 60).unwrap().unwrap();
     assert!(store.finish(&retry, RunResult::WrongAnswer).unwrap());
+    let events = db
+        .query(
+            "SELECT attempt, payload FROM public.codenexus_v2_outbox
+             WHERE submission_id = 'class' AND event_type = 'submission.judged.v1' ORDER BY attempt",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].get::<_, i64>(0), current.attempt);
+    assert_eq!(events[1].get::<_, i64>(0), retry.attempt);
+    let failed: serde_json::Value = events[0].get(1);
+    assert_eq!(failed["verdict"], "system_error");
+    assert!(failed["score_basis_points"].is_null());
+    let judged: serde_json::Value = events[1].get(1);
+    assert_eq!(judged["verdict"], "wrong_answer");
+    assert_eq!(judged["score_basis_points"], 0);
     assert_eq!(report(&mut store).on_time.unwrap().score_basis_points, 0);
     assert_eq!(
         store
@@ -318,6 +426,65 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
         failed.last_fault.unwrap().reason,
         "execution_infrastructure"
     );
+    // A published judgment may already have left the outbox.
+    db.execute(
+        "DELETE FROM public.codenexus_v2_outbox
+         WHERE submission_id='contest' AND event_type='submission.judged.v1'",
+        &[],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        store
+            .rejudge_contest_submissions(&admin, "cup", None, None)
+            .unwrap();
+    }
+    db.batch_execute(
+        r#"INSERT INTO public.codenexus_v2_problem_versions(problem_id,revision,cases)
+           VALUES ('p','v2','[{"input":"","expected":""}]');
+           INSERT INTO public.codenexus_v2_submissions(id,learner_id,problem_id,revision,received_at,source,language)
+           VALUES ('unclaimed','s','p','v',11,'','cpp');
+           INSERT INTO public.codenexus_v2_cpp_tasks(submission_id) VALUES ('unclaimed');"#,
+    )
+    .unwrap();
+    let correction = CorrectionRequest {
+        context: CorrectionContext::Practice,
+        problem_id: "p",
+        original_revision: "v",
+        expected_judge_revision: "v",
+        judge_revision: "v2",
+        key: "fix",
+    };
+    assert_eq!(
+        store
+            .rejudge_with_correction(&site, OperationScope::Site, correction)
+            .unwrap(),
+        CorrectionOutcome::Requeued { submissions: 2 }
+    );
+    let revoked = db
+        .query(
+            "SELECT submission_id, attempt, payload FROM public.codenexus_v2_outbox
+             WHERE event_type='submission.judgment_revoked.v1' ORDER BY id",
+            &[],
+        )
+        .unwrap();
+    let expected = [
+        ("class", 1),
+        ("class", current.attempt),
+        ("public", 1),
+        ("contest", 1),
+        ("public", legacy.attempts),
+        ("contest", retry.attempt),
+        ("public", failed.attempts),
+    ];
+    assert_eq!(revoked.len(), expected.len());
+    for (row, (id, attempt)) in revoked.iter().zip(expected) {
+        assert_eq!(row.get::<_, &str>(0), id);
+        assert_eq!(row.get::<_, i64>(1), attempt);
+        assert_eq!(
+            row.get::<_, serde_json::Value>(2),
+            serde_json::json!({"submission_id": id, "attempt": attempt})
+        );
+    }
     store.set_school_admins("中:%", &[]).unwrap();
     assert!(store
         .rejudge_submission(&admin, school, "class", "r4")

@@ -178,7 +178,7 @@ struct CachedSession {
 
 /// Optional bounded short-TTL session cache keyed by SHA-256 of the bearer token
 /// (never stores raw bearer tokens in memory). Disabled by default (`ttl == 0`) so
-/// direct-DB revocation/expiry is immediately visible unless explicitly opted in.
+/// the full account lookup runs on each request. Hits still check session revocation.
 struct SessionCache {
     ttl: Duration,
     entries: Mutex<HashMap<[u8; 32], CachedSession>>,
@@ -363,14 +363,14 @@ impl BrowserService {
         token: &str,
         action: impl FnOnce(&mut Store, &Principal) -> Result<T> + Send + 'static,
     ) -> std::result::Result<T, StatusCode> {
-        if let Some(cache) = &self.session_cache {
-            if let Some(principal) = cache.get(token) {
-                return self.dispatch(move |store| action(store, &principal)).await;
-            }
-        }
         let cache = self.session_cache.clone();
         let token = token.to_owned();
         self.dispatch(move |store| {
+            if let Some(principal) = cache.as_ref().and_then(|cache| cache.get(&token)) {
+                if store.session_still_active(&token, principal.id())? {
+                    return action(store, &principal).map(Some);
+                }
+            }
             let principal = store.session_principal(&token)?;
             match principal {
                 Some(principal) => {

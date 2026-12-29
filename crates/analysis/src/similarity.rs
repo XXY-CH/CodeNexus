@@ -32,7 +32,7 @@ pub struct ReferenceSolution<'a> {
     pub source: &'a str,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceStatus {
     Usable,
@@ -41,7 +41,7 @@ pub enum ReferenceStatus {
     LimitExceeded,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SimilarityStatus {
     StructuralCandidate,
@@ -49,7 +49,8 @@ pub enum SimilarityStatus {
     InsufficientEvidence,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatchEvidence {
     pub left_index: usize,
     pub right_index: usize,
@@ -63,7 +64,8 @@ pub struct MatchEvidence {
     pub distinct_linked_fragments: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProblemSimilarity {
     pub status: SimilarityStatus,
     pub left_references: Vec<ReferenceStatus>,
@@ -81,15 +83,23 @@ pub fn compare_problems(
     left: &[ReferenceSolution<'_>],
     right: &[ReferenceSolution<'_>],
 ) -> ProblemSimilarity {
+    compare_until(left, right, None).expect("unlimited comparison")
+}
+
+pub(crate) fn compare_until(
+    left: &[ReferenceSolution<'_>],
+    right: &[ReferenceSolution<'_>],
+    deadline: Option<Instant>,
+) -> Option<ProblemSimilarity> {
+    let expired = || deadline.is_some_and(|end| Instant::now() >= end);
     let mut parsers = Parsers::default();
-    let left_profiles = left
-        .iter()
-        .map(|reference| profile(reference, &mut parsers))
-        .collect::<Vec<_>>();
-    let right_profiles = right
-        .iter()
-        .map(|reference| profile(reference, &mut parsers))
-        .collect::<Vec<_>>();
+    let mut profiles = |side: &[ReferenceSolution<'_>]| {
+        side.iter()
+            .map(|r| (!expired()).then(|| profile(r, &mut parsers)))
+            .collect::<Option<Vec<_>>>()
+    };
+    let left_profiles = profiles(left)?;
+    let right_profiles = profiles(right)?;
     let mut result = ProblemSimilarity {
         status: SimilarityStatus::InsufficientEvidence,
         left_references: left_profiles.iter().map(|(status, _)| *status).collect(),
@@ -109,17 +119,12 @@ pub fn compare_problems(
             if left[left_index].language != right[right_index].language {
                 continue;
             }
+            if expired() {
+                return None;
+            }
             result.comparable_pairs += 1;
-            let evidence = compare_profiles(left_profile, right_profile, left_index, right_index);
-            let status = if evidence.ordered_coverage >= 0.75
-                && evidence.linked_coverage >= 0.65
-                && evidence.distinct_shared_fragments >= MIN_DISTINCT_FRAGMENTS
-                && evidence.distinct_linked_fragments >= MIN_DISTINCT_FRAGMENTS
-            {
-                SimilarityStatus::StructuralCandidate
-            } else {
-                SimilarityStatus::WeakEvidence
-            };
+            let (status, evidence) =
+                compare_profiles(left_profile, right_profile, left_index, right_index);
             let replace = match &result.best_match {
                 None => true,
                 Some(best) if status == result.status => {
@@ -135,7 +140,7 @@ pub fn compare_problems(
             }
         }
     }
-    result
+    (!expired()).then_some(result)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -171,17 +176,24 @@ impl Parsers {
 }
 
 #[derive(Default)]
-struct Profile {
+pub(crate) struct Profile {
     fragments: Vec<Fragment>,
     local_distinct: Vec<u64>,
     linked_distinct: Vec<(u64, u64)>,
     signals: u8,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROFILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn profile(
     reference: &ReferenceSolution<'_>,
     parsers: &mut Parsers,
 ) -> (ReferenceStatus, Option<Profile>) {
+    #[cfg(test)]
+    PROFILE_CALLS.set(PROFILE_CALLS.get() + 1);
     if reference.source.len() > MAX_SOURCE_BYTES {
         return (ReferenceStatus::LimitExceeded, None);
     }
@@ -496,15 +508,25 @@ impl Fingerprint {
     }
 }
 
-fn compare_profiles(
+impl Profile {
+    pub(crate) fn from_source(language: Language, source: &str) -> Option<Self> {
+        profile(
+            &ReferenceSolution { language, source },
+            &mut Parsers::default(),
+        )
+        .1
+    }
+}
+
+pub(crate) fn compare_profiles(
     left: &Profile,
     right: &Profile,
     left_index: usize,
     right_index: usize,
-) -> MatchEvidence {
+) -> (SimilarityStatus, MatchEvidence) {
     let distinct_shared_fragments = ordered_overlap(&left.local_distinct, &right.local_distinct);
     let distinct_linked_fragments = ordered_overlap(&left.linked_distinct, &right.linked_distinct);
-    MatchEvidence {
+    let evidence = MatchEvidence {
         left_index,
         right_index,
         ordered_coverage: 2.0 * distinct_shared_fragments as f64
@@ -513,6 +535,29 @@ fn compare_profiles(
             / (left.linked_distinct.len() + right.linked_distinct.len()) as f64,
         distinct_shared_fragments,
         distinct_linked_fragments,
+    };
+    (evidence.status(), evidence)
+}
+
+impl MatchEvidence {
+    pub(crate) fn valid_for(&self, status: SimilarityStatus) -> bool {
+        (0.0..=1.0).contains(&self.ordered_coverage)
+            && (0.0..=self.ordered_coverage).contains(&self.linked_coverage)
+            && self.distinct_linked_fragments <= self.distinct_shared_fragments
+            && self.distinct_shared_fragments <= MAX_FRAGMENTS
+            && self.status() == status
+    }
+
+    fn status(&self) -> SimilarityStatus {
+        if self.ordered_coverage >= 0.75
+            && self.linked_coverage >= 0.65
+            && self.distinct_shared_fragments >= MIN_DISTINCT_FRAGMENTS
+            && self.distinct_linked_fragments >= MIN_DISTINCT_FRAGMENTS
+        {
+            SimilarityStatus::StructuralCandidate
+        } else {
+            SimilarityStatus::WeakEvidence
+        }
     }
 }
 
@@ -611,6 +656,69 @@ int score(int* values, int n) {
         ReferenceSolution {
             language: Language::Cpp,
             source,
+        }
+    }
+
+    #[test]
+    fn student_scan_matches_single_reference_pairs_and_profiles_each_snapshot_once() {
+        use crate::plagiarism::{
+            compute_plagiarism_report, PlagiarismSnapshotSet, StudentPlagiarismSnapshot,
+        };
+
+        let changed = PYTHON
+            .replace("* 2", "+ 2")
+            .replace("> largest", "< largest");
+        let renamed = CPP.replace("total", "result");
+        let references = [
+            python(PYTHON),
+            cpp(CPP),
+            python("def bad("),
+            cpp("int x;"),
+            python(&changed),
+            cpp(&renamed),
+            python(PYTHON),
+        ];
+        let set = PlagiarismSnapshotSet {
+            problem_id: "score".into(),
+            total_students: references.len(),
+            truncated: false,
+            snapshots: references
+                .iter()
+                .enumerate()
+                .map(|(i, reference)| StudentPlagiarismSnapshot {
+                    learner_id: i.to_string(),
+                    submission_id: format!("s{i}"),
+                    lang_str: match reference.language {
+                        Language::Python => "python3",
+                        Language::Cpp => "cpp",
+                    }
+                    .into(),
+                    source: reference.source.into(),
+                })
+                .collect(),
+        };
+        assert!(set.clone().compute_until(0.0, Instant::now()).is_none());
+        for threshold in [0.0, 1.0] {
+            PROFILE_CALLS.set(0);
+            let report = compute_plagiarism_report(set.clone(), threshold);
+            assert_eq!(PROFILE_CALLS.get(), references.len());
+            assert!(set.matches_report(&report));
+            assert_eq!(report.pairs_compared, 9);
+            let expected = [(0, 6), (1, 5), (0, 4), (4, 6)];
+            let count = if threshold == 1.0 { 2 } else { 4 };
+            assert_eq!(report.pairs.len(), count);
+            let round = |score: f64| (score * 1000.0).round() / 1000.0;
+            for (pair, (i, j)) in report.pairs.iter().zip(expected) {
+                let single = compare_problems(&[references[i]], &[references[j]]);
+                let ev = single.best_match.unwrap();
+                assert_eq!(pair.left_learner, i.to_string());
+                assert_eq!(pair.right_learner, j.to_string());
+                assert_eq!(pair.status, single.status);
+                assert_eq!(pair.ordered_coverage, round(ev.ordered_coverage));
+                assert_eq!(pair.linked_coverage, round(ev.linked_coverage));
+                assert_eq!(pair.shared_fragments, ev.distinct_shared_fragments);
+                assert_eq!(pair.linked_fragments, ev.distinct_linked_fragments);
+            }
         }
     }
 

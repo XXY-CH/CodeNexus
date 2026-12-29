@@ -26,9 +26,13 @@ cargo run --locked --bin codenexus-web
 
 浏览器使用相对 URL 和同源凭据。登录设置 `__Host-codenexus_session`，属性为 `Secure; HttpOnly; SameSite=Lax; Path=/`。数据库中的会话有效期为 12 小时。浏览器会话写请求以及使用 Cookie 鉴权的交题、试跑、收藏和题单写请求，均要求浏览器自动附带的 `Origin` 与配置完全匹配。前端直接使用浏览器管理的 Cookie。对网关发送显式 `Authorization` 时，`/v2/browser/*` 以外的路由优先使用该请求头，即使其值无效。
 
-`viewer.role` 取 `student` 或 `teacher`。学生可自助注册，教师账号由可信配置流程创建。游客可读公开题面和语言配置。个人状态、详情、历史和进度以当前账号为准，教师身份自身不授予读取别人的提交的权限。站点运维与校级权限由服务端另行判定。导航入口向游客提供 `practice`，对已登录账号增加 `classroom` 和 `contests`，对教师再增加 `authoring`。各接口独立校验权限。
+`viewer.role` 取 `student` 或 `teacher`。学生可自助注册，教师账号由可信配置流程创建。开启访客访问后，游客可读公开题面和语言配置。个人状态、详情、历史和进度以当前账号为准，教师身份自身不授予读取别人的提交的权限。站点运维与校级权限由服务端另行判定。导航入口向游客提供 `practice`，对已登录账号增加 `classroom` 和 `contests`，对教师再增加 `authoring`。各接口独立校验权限。
 
 直接接入 `codenexus-status` 的客户端向 `POST /v2/sessions` 发送同样的登录 JSON，读取 `200 {"token":"…"}`，再以 `Authorization: Bearer <token>` 调用个人接口。`POST /v2/students` 提供相同的注册操作。旧路由也可经网关使用，浏览器登录和注销使用上表的会话路由。
+
+管理员开户、批量开户或重置时设置的临时密码触发 `409 password_change_required`。浏览器与 Bearer 登录均须再次提交原有 `id`、`password` 和不同的 `new_password`（8 至 1024 个 UTF-8 字节）。服务在同一事务内更新密码并签发会话。原有账号不会因升级被强制改密。每个 Status 进程对每个账号提供 5 次登录突发额度，每 12 秒恢复一次，首次改密挑战返还本次额度。超限时遵循 `429` 的 `Retry-After`。
+
+登录后的段位展示优先按 `tier_id` 或 `contest_tier_id` 本地化，兼容字段 `tier` 和 `contest_tier` 保留中文。未定级时返回 `null`。
 
 ## 刷题和查分
 
@@ -112,7 +116,7 @@ const firstStatus = await api(statusUrl);
 
 成功时同步返回 `200`，字段为 `job_id`、`sample_id`、`result`、`judge_mode`、`input`、`expected`、`actual`、`first_different_line`、`diagnostic`。结果已持久化，可用同一账号调用 `GET /v2/sample-runs/{job_id}` 回查。文本预览为 `{text,truncated}`，最多 4096 UTF-8 字节。`actual`、`first_different_line` 和 `diagnostic` 可为 `null`。文本模式的首个差异行从 1 起算，在截断预览前计算。样例按绑定版本的文本比较、checker 或交互模式执行。前端读取 `result` 判断编译错误、运行时错误和超时。试跑独立于正式队列、通过数、课堂成绩和比赛榜单。
 
-请求体上限 400 KiB，源码和执行输出上限各为 64 KiB。请求体读取限时 5 秒，网关等待执行服务响应最多 40 秒。单个账号同时执行一个试跑。失败或断线后可以再次发起请求，每次试跑使用新的服务端编号。网关未配置执行服务时返回 `404`。
+请求体上限 400 KiB，源码和执行输出上限各为 64 KiB。请求体读取限时 5 秒，网关等待试跑响应最多 80 秒，查询历史结果最多 40 秒。原生 GCC 的编译与执行分开计时，Samples 为两阶段合计预留 75 秒，其他路径为 35 秒。浏览器试跑默认超时 90 秒。单个账号同时执行一个试跑。失败或断线后可以再次发起请求，每次试跑使用新的服务端编号。网关未配置执行服务时返回 `404`。
 
 试跑服务用 `cargo run --locked --bin codenexus-samples` 启动，使用与网关相同的 `CODENEXUS_DATABASE_URL`。服务仅监听回环地址，`CODENEXUS_SAMPLES_ADDR` 默认 `127.0.0.1:3013`，网关的 `CODENEXUS_WEB_SAMPLES_UPSTREAM` 填写该地址。两个进程通过部署环境注入相同的 `CODENEXUS_SAMPLES_TOKEN`，长度为 32–256 个无空格的可见 ASCII 字符。配置 `CODENEXUS_PYTHON_IMAGE` 或 `CODENEXUS_CPP_IMAGE` 后，对应语言仍须在数据库中启用。全局执行位和数据库并发分别由 `CODENEXUS_SAMPLES_CONCURRENCY`、`CODENEXUS_SAMPLES_DB_CONCURRENCY` 控制，默认分别是 2 和 4。
 

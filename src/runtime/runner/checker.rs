@@ -43,27 +43,62 @@ pub fn run_program_capture_io(
     io_filename: Option<&str>,
 ) -> std::result::Result<CapturedRun, (JudgeFault, RuntimeError)> {
     let output = match program {
-        LearnerProgram::Python(source) => {
-            run_python(image, source, input, limits, BATCH_STDOUT_LIMIT, io_filename)
-        }
-        LearnerProgram::Cpp(program) => {
-            run_cpp(image, program, input, limits, BATCH_STDOUT_LIMIT, io_filename)
-        }
-        LearnerProgram::Java(program) => {
-            run_java(image, &program.0, input, limits, BATCH_STDOUT_LIMIT, io_filename)
-        }
-        LearnerProgram::Rust(program) => {
-            run_elf(image, &program.0, input, limits, BATCH_STDOUT_LIMIT, io_filename)
-        }
-        LearnerProgram::Go(program) => {
-            run_elf(image, &program.0, input, limits, BATCH_STDOUT_LIMIT, io_filename)
-        }
-        LearnerProgram::NodeJs(source) => {
-            run_nodejs(image, source, input, limits, BATCH_STDOUT_LIMIT, io_filename)
-        }
-        LearnerProgram::PyPy3(source) => {
-            run_pypy(image, source, input, limits, BATCH_STDOUT_LIMIT, io_filename)
-        }
+        LearnerProgram::Python(source) => run_python(
+            image,
+            source,
+            input,
+            limits,
+            BATCH_STDOUT_LIMIT,
+            io_filename,
+        ),
+        LearnerProgram::Cpp(program) => run_cpp(
+            image,
+            program,
+            input,
+            limits,
+            BATCH_STDOUT_LIMIT,
+            io_filename,
+        ),
+        LearnerProgram::Java(program) => run_java(
+            image,
+            &program.0,
+            input,
+            limits,
+            BATCH_STDOUT_LIMIT,
+            io_filename,
+        ),
+        LearnerProgram::Rust(program) => run_elf(
+            image,
+            &program.0,
+            input,
+            limits,
+            BATCH_STDOUT_LIMIT,
+            io_filename,
+        ),
+        LearnerProgram::Go(program) => run_elf(
+            image,
+            &program.0,
+            input,
+            limits,
+            BATCH_STDOUT_LIMIT,
+            io_filename,
+        ),
+        LearnerProgram::NodeJs(source) => run_nodejs(
+            image,
+            source,
+            input,
+            limits,
+            BATCH_STDOUT_LIMIT,
+            io_filename,
+        ),
+        LearnerProgram::PyPy3(source) => run_pypy(
+            image,
+            source,
+            input,
+            limits,
+            BATCH_STDOUT_LIMIT,
+            io_filename,
+        ),
     }
     .map_err(|error| (JudgeFault::ExecutionInfrastructure, error))?;
     Ok(CapturedRun {
@@ -76,7 +111,11 @@ pub fn run_program_capture_io(
 /// - Single-case problems use the entire submission verbatim.
 /// - Multi-case problems accept JSON arrays/objects (`["ans1", ...]` or `{"1": "ans1"}`)
 ///   or NOI-style delimited blocks (`=== CASE 1 ===\n...\n=== CASE 2 ===`).
-pub fn extract_answer_for_case(source: &str, case_index: usize, case_count: usize) -> Option<String> {
+pub fn extract_answer_for_case(
+    source: &str,
+    case_index: usize,
+    case_count: usize,
+) -> Option<String> {
     if case_count <= 1 {
         return Some(source.to_owned());
     }
@@ -106,9 +145,7 @@ pub fn extract_answer_for_case(source: &str, case_index: usize, case_count: usiz
     let mut found = false;
     for line in source.lines() {
         let t = line.trim();
-        let stripped = t
-            .trim_matches(|c| c == '=' || c == '-')
-            .trim();
+        let stripped = t.trim_matches(|c| c == '=' || c == '-').trim();
         let lower = stripped.to_ascii_lowercase();
         if let Some(rest) = lower
             .strip_prefix("case")
@@ -198,6 +235,7 @@ pub fn judge_case_measured_io(
     io_filename: Option<&str>,
     metrics: &mut CaseMetrics,
 ) -> std::result::Result<RunResult, (JudgeFault, RuntimeError)> {
+    *metrics = CaseMetrics::default();
     let stdout_limit = if checker.is_some() {
         OUTPUT_LIMIT
     } else {
@@ -205,31 +243,68 @@ pub fn judge_case_measured_io(
     };
     let started = Instant::now();
     let output = match program {
-        LearnerProgram::Python(source) => {
-            run_python(image, source, &case.input, limits, stdout_limit, io_filename)
-        }
-        LearnerProgram::Cpp(program) => {
-            run_cpp(image, program, &case.input, limits, stdout_limit, io_filename)
-        }
-        LearnerProgram::Java(program) => {
-            run_java(image, &program.0, &case.input, limits, stdout_limit, io_filename)
-        }
-        LearnerProgram::Rust(program) => {
-            run_elf(image, &program.0, &case.input, limits, stdout_limit, io_filename)
-        }
-        LearnerProgram::Go(program) => {
-            run_elf(image, &program.0, &case.input, limits, stdout_limit, io_filename)
-        }
-        LearnerProgram::NodeJs(source) => {
-            run_nodejs(image, source, &case.input, limits, stdout_limit, io_filename)
-        }
-        LearnerProgram::PyPy3(source) => {
-            run_pypy(image, source, &case.input, limits, stdout_limit, io_filename)
-        }
+        LearnerProgram::Python(source) => run_python(
+            image,
+            source,
+            &case.input,
+            limits,
+            stdout_limit,
+            io_filename,
+        ),
+        LearnerProgram::Cpp(program) => run_cpp(
+            image,
+            program,
+            &case.input,
+            limits,
+            stdout_limit,
+            io_filename,
+        ),
+        LearnerProgram::Java(program) => run_java(
+            image,
+            &program.0,
+            &case.input,
+            limits,
+            stdout_limit,
+            io_filename,
+        ),
+        LearnerProgram::Rust(program) => run_elf(
+            image,
+            &program.0,
+            &case.input,
+            limits,
+            stdout_limit,
+            io_filename,
+        ),
+        LearnerProgram::Go(program) => run_elf(
+            image,
+            &program.0,
+            &case.input,
+            limits,
+            stdout_limit,
+            io_filename,
+        ),
+        LearnerProgram::NodeJs(source) => run_nodejs(
+            image,
+            source,
+            &case.input,
+            limits,
+            stdout_limit,
+            io_filename,
+        ),
+        LearnerProgram::PyPy3(source) => run_pypy(
+            image,
+            source,
+            &case.input,
+            limits,
+            stdout_limit,
+            io_filename,
+        ),
     }
     .map_err(|error| (JudgeFault::ExecutionInfrastructure, error))?;
     if output.failure != Some(RunResult::CompilationError) {
         metrics.elapsed_ms = Some(elapsed_ms(started));
+        metrics.learner_wall_ms = output.learner_wall_ms;
+        metrics.cpu_time_us = output.cpu_time_us;
         metrics.peak_memory_bytes = output.peak_memory_bytes;
     }
     if let Some(failure) = output.failure {

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{rejection::PathRejection, DefaultBodyLimit, Path, Request, State},
+    extract::{rejection::PathRejection, DefaultBodyLimit, FromRef, Path, Request, State},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -25,6 +25,7 @@ use serde_json::json;
 use super::{
     api_errors::ErrorCode,
     browser,
+    feature_service::FeatureState,
     teaching::{parse_body, valid_escapes, valid_id, MAX_ID_BYTES},
     WebState,
 };
@@ -48,11 +49,6 @@ pub(super) fn router() -> Router<WebState> {
     use MethodFilter as M;
     use Resource::*;
     Router::new()
-        .route("/v2/me/wrong-book", route(M::GET, WrongBookList))
-        .route(
-            "/v2/me/wrong-book/{problem}",
-            route(M::PUT, WrongBookPut).merge(route(M::DELETE, WrongBookDelete)),
-        )
         .route(
             "/v2/me/drafts",
             route(M::GET, DraftsList)
@@ -67,15 +63,32 @@ pub(super) fn router() -> Router<WebState> {
             "/v2/me/templates/{id}",
             route(M::PUT, TemplatesPut).merge(route(M::DELETE, TemplatesDelete)),
         )
+        .route_layer(middleware::from_fn(browser::no_store))
+        .layer(DefaultBodyLimit::max(128 * 1024))
+}
+
+pub(super) fn learning_routes() -> Router<FeatureState> {
+    use MethodFilter as M;
+    use Resource::*;
+    Router::new()
+        .route("/v2/me/wrong-book", route(M::GET, WrongBookList))
+        .route(
+            "/v2/me/wrong-book/{problem}",
+            route(M::PUT, WrongBookPut).merge(route(M::DELETE, WrongBookDelete)),
+        )
         .route("/v2/me/mastery", route(M::GET, MasteryGet))
         .route_layer(middleware::from_fn(browser::no_store))
         .layer(DefaultBodyLimit::max(128 * 1024))
 }
 
-fn route(method: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
+fn route<S>(method: MethodFilter, resource: Resource) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    FeatureState: FromRef<S>,
+{
     on(
         method,
-        move |State(state): State<WebState>, params, request| async move {
+        move |State(state): State<FeatureState>, params, request| async move {
             match serve(state, resource, params, request).await {
                 Ok(response) => response,
                 Err(status) => status.into_response(),
@@ -206,7 +219,7 @@ fn map_experience_result<T: IntoResponse>(result: Result<T>) -> Result<Response>
 }
 
 async fn serve(
-    state: WebState,
+    state: FeatureState,
     resource: Resource,
     params: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,
@@ -255,7 +268,7 @@ async fn serve(
             let mut q = parse_query_map(query_raw.as_deref())?;
             let scope_key = q.remove("scope_key").filter(|v| !v.is_empty());
             let problem_id = q.remove("problem_id").filter(|v| !v.is_empty());
-            let language = q.remove("language").filter(|v| !v.is_empty());
+            let language = q.remove("language");
             if !q.is_empty() {
                 return Err(StatusCode::BAD_REQUEST);
             }
@@ -288,7 +301,7 @@ async fn serve(
         }
         TemplatesList => {
             let mut q = parse_query_map(query_raw.as_deref())?;
-            let language = q.remove("language").filter(|v| !v.is_empty());
+            let language = q.remove("language");
             if !q.is_empty() {
                 return Err(StatusCode::BAD_REQUEST);
             }

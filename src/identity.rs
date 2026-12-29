@@ -166,6 +166,17 @@ impl fmt::Display for LoginError {
 
 impl std::error::Error for LoginError {}
 
+#[derive(Debug)]
+pub struct PasswordChangeRequired;
+
+impl fmt::Display for PasswordChangeRequired {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("password change required")
+    }
+}
+
+impl std::error::Error for PasswordChangeRequired {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PasswordHashError;
 

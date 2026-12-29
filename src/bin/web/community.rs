@@ -21,6 +21,7 @@ use serde_json::json;
 use super::{
     api_errors::ErrorCode,
     browser,
+    feature_service::FeatureState,
     teaching::{valid_escapes, valid_id, MAX_ID_BYTES},
     WebState,
 };
@@ -76,6 +77,12 @@ pub(super) fn router() -> Router<WebState> {
         .route("/v2/me/activity", get(my_activity))
         .route("/v2/users/{user_id}/profile", get(public_user_profile))
         .route("/v2/submissions/recent", get(recent_submissions))
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .route_layer(middleware::from_fn(browser::no_store))
+}
+
+pub(super) fn discussions() -> Router<FeatureState> {
+    Router::new()
         .route(
             "/v2/problems/{problem_id}/discussions",
             get(list_discussions).post(create_discussion),
@@ -158,7 +165,7 @@ async fn recent_submissions(
 }
 
 async fn list_discussions(
-    State(state): State<WebState>,
+    State(state): State<FeatureState>,
     path: std::result::Result<Path<String>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
@@ -189,7 +196,7 @@ async fn list_discussions(
 }
 
 async fn create_discussion(
-    State(state): State<WebState>,
+    State(state): State<FeatureState>,
     path: std::result::Result<Path<String>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
@@ -235,7 +242,7 @@ async fn create_discussion(
 }
 
 async fn delete_discussion(
-    State(state): State<WebState>,
+    State(state): State<FeatureState>,
     path: std::result::Result<Path<(String, i64)>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {

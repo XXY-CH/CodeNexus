@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{Result, Store};
+use crate::ide::Language;
 use crate::identity::Principal;
 use crate::progression::Difficulty;
 
-const VALID_LANGUAGES: [&str; 5] = ["python3", "cpp", "java", "rust", "go"];
 const MAX_DRAFT_BYTES: usize = 64 * 1024;
 const MAX_DRAFTS_PER_ACCOUNT: i64 = 200;
 const MAX_TEMPLATE_BYTES: usize = 32 * 1024;
@@ -117,7 +117,7 @@ pub struct MasteryReport {
 }
 
 fn valid_language(lang: &str) -> bool {
-    VALID_LANGUAGES.contains(&lang)
+    Language::from_id(lang).is_some()
 }
 
 fn valid_id(value: &str, max_bytes: usize) -> bool {
@@ -202,6 +202,12 @@ impl Store {
 
     pub(super) fn sync_wrong_book_from_submissions(&mut self, account_id: &str) -> Result<i64> {
         let mut tx = self.client.transaction()?;
+        // Rejudges can decrease counts. Take the snapshot only after any older
+        // refresh of this learner has committed, including across gateways.
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended('wrong-book:' || $1::text, 0))",
+            &[&account_id],
+        )?;
         let now_row = tx.query_one(
             "SELECT floor(extract(epoch FROM statement_timestamp()))::bigint",
             &[],
@@ -216,7 +222,7 @@ impl Store {
                         count(*)::int AS fail_count,
                         (array_agg(trim(both '\"' from t.result::text) ORDER BY s.received_at DESC, s.id DESC))[1] AS last_verdict
                  FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
                  JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = s.problem_id
                  WHERE s.learner_id = $1
                    AND s.class_id IS NULL
@@ -224,21 +230,24 @@ impl Store {
                    AND t.result IS NOT NULL
                    AND t.result NOT IN ('\"accepted\"'::jsonb, '\"system_error\"'::jsonb)
                  GROUP BY s.problem_id
+             ), cleared AS (
+                 UPDATE public.codenexus_v2_wrong_book wb
+                 SET fail_count = 0, last_verdict = 'manual', updated_at = $2
+                 WHERE wb.account_id = $1 AND wb.fail_count > 0
+                   AND EXISTS (SELECT FROM public.codenexus_v2_visible_catalog c
+                               WHERE c.problem_id = wb.problem_id)
+                   AND NOT EXISTS (SELECT FROM failed f WHERE f.problem_id = wb.problem_id)
              )
              INSERT INTO public.codenexus_v2_wrong_book
                  (account_id, problem_id, first_failed_at, last_failed_at, fail_count,
-                  last_verdict, next_review_at, review_stage, updated_at)
+                  last_verdict, next_review_at, review_stage, updated_at, user_managed)
              SELECT $1, f.problem_id, f.first_failed_at, f.last_failed_at, f.fail_count,
-                    COALESCE(f.last_verdict, 'wrong_answer'), f.last_failed_at + 86400, 0, $2
+                    f.last_verdict, f.last_failed_at + 86400, 0, $2, false
              FROM failed f
              ON CONFLICT (account_id, problem_id) DO UPDATE
-             SET first_failed_at = LEAST(public.codenexus_v2_wrong_book.first_failed_at, EXCLUDED.first_failed_at),
-                 fail_count = GREATEST(public.codenexus_v2_wrong_book.fail_count, EXCLUDED.fail_count),
-                 last_verdict = CASE
-                     WHEN EXCLUDED.last_failed_at > public.codenexus_v2_wrong_book.last_failed_at
-                     THEN EXCLUDED.last_verdict
-                     ELSE public.codenexus_v2_wrong_book.last_verdict
-                 END,
+             SET first_failed_at = EXCLUDED.first_failed_at,
+                 fail_count = EXCLUDED.fail_count,
+                 last_verdict = EXCLUDED.last_verdict,
                  mastered_at = CASE
                      WHEN public.codenexus_v2_wrong_book.mastered_at IS NOT NULL
                           AND EXCLUDED.last_failed_at > public.codenexus_v2_wrong_book.mastered_at
@@ -260,19 +269,22 @@ impl Store {
                      ELSE public.codenexus_v2_wrong_book.review_stage
                  END,
                  next_review_at = CASE
-                     WHEN (public.codenexus_v2_wrong_book.mastered_at IS NOT NULL
-                           AND EXCLUDED.last_failed_at > public.codenexus_v2_wrong_book.mastered_at)
-                       OR (public.codenexus_v2_wrong_book.dismissed_at IS NOT NULL
-                           AND EXCLUDED.last_failed_at > public.codenexus_v2_wrong_book.dismissed_at)
-                     THEN EXCLUDED.last_failed_at + 86400
+                     WHEN NOT public.codenexus_v2_wrong_book.user_managed
+                          AND public.codenexus_v2_wrong_book.fail_count = 0
+                     THEN EXCLUDED.next_review_at
+                     WHEN EXCLUDED.last_failed_at > public.codenexus_v2_wrong_book.mastered_at
+                       OR EXCLUDED.last_failed_at > public.codenexus_v2_wrong_book.dismissed_at
+                     THEN EXCLUDED.next_review_at
                      ELSE public.codenexus_v2_wrong_book.next_review_at
                  END,
-                 last_failed_at = GREATEST(public.codenexus_v2_wrong_book.last_failed_at, EXCLUDED.last_failed_at),
-                 updated_at = CASE
-                     WHEN EXCLUDED.last_failed_at > public.codenexus_v2_wrong_book.last_failed_at
-                     THEN $2
-                     ELSE public.codenexus_v2_wrong_book.updated_at
-                 END",
+                 last_failed_at = EXCLUDED.last_failed_at,
+                 updated_at = $2
+             WHERE (public.codenexus_v2_wrong_book.first_failed_at,
+                    public.codenexus_v2_wrong_book.last_failed_at,
+                    public.codenexus_v2_wrong_book.fail_count,
+                    public.codenexus_v2_wrong_book.last_verdict)
+                   IS DISTINCT FROM (EXCLUDED.first_failed_at, EXCLUDED.last_failed_at,
+                                     EXCLUDED.fail_count, EXCLUDED.last_verdict)",
             &[&account_id, &now],
         )?;
         tx.commit()?;
@@ -295,7 +307,7 @@ impl Store {
                     wb.mastered_at, wb.next_review_at, wb.review_stage, wb.notes, wb.updated_at,
                     EXISTS (
                         SELECT 1 FROM public.codenexus_v2_submissions s
-                        JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                        JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
                         WHERE s.learner_id = wb.account_id
                           AND s.problem_id = wb.problem_id
                           AND s.class_id IS NULL
@@ -306,6 +318,7 @@ impl Store {
              FROM public.codenexus_v2_wrong_book wb
              JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = wb.problem_id
              WHERE wb.account_id = $1 AND wb.dismissed_at IS NULL
+               AND (wb.fail_count > 0 OR wb.user_managed)
              ORDER BY (wb.mastered_at IS NOT NULL) ASC,
                       COALESCE(wb.next_review_at, wb.last_failed_at) ASC,
                       wb.last_failed_at DESC,
@@ -482,7 +495,8 @@ impl Store {
                   last_verdict, mastered_at, next_review_at, review_stage, notes, dismissed_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11)
              ON CONFLICT (account_id, problem_id) DO UPDATE
-             SET mastered_at = EXCLUDED.mastered_at,
+             SET user_managed = true,
+                 mastered_at = EXCLUDED.mastered_at,
                  next_review_at = EXCLUDED.next_review_at,
                  review_stage = EXCLUDED.review_stage,
                  notes = EXCLUDED.notes,
@@ -507,7 +521,7 @@ impl Store {
             .query_one(
                 "SELECT EXISTS (
                      SELECT 1 FROM public.codenexus_v2_submissions s
-                     JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                     JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
                      WHERE s.learner_id = $1 AND s.problem_id = $2
                        AND s.class_id IS NULL AND s.contest_id IS NULL
                        AND t.result = '\"accepted\"'::jsonb
@@ -544,9 +558,11 @@ impl Store {
         }
         let updated = self.client.execute(
             "UPDATE public.codenexus_v2_wrong_book
-             SET dismissed_at = floor(extract(epoch FROM statement_timestamp()))::bigint,
+             SET user_managed = true,
+                 dismissed_at = floor(extract(epoch FROM statement_timestamp()))::bigint,
                  updated_at = floor(extract(epoch FROM statement_timestamp()))::bigint
-             WHERE account_id = $1 AND problem_id = $2 AND dismissed_at IS NULL",
+             WHERE account_id = $1 AND problem_id = $2 AND dismissed_at IS NULL
+               AND (fail_count > 0 OR user_managed)",
             &[&actor.id(), &problem_id],
         )?;
         Ok(updated > 0)
@@ -883,7 +899,7 @@ impl Store {
                         count(*) FILTER (WHERE t.result = '\"accepted\"'::jsonb)::bigint AS accepted,
                         max(s.received_at)::bigint AS last_at
                  FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
                  WHERE s.learner_id = $1
                    AND s.class_id IS NULL
                    AND s.contest_id IS NULL

@@ -1,6 +1,6 @@
 use codenexus_core::ide::Language;
 use codenexus_core::runtime::{
-    runner,
+    runner::{self, Toolchains},
     store::{
         CaseState, Claim, HackClaim, JudgeAttemptDetails, JudgeCaseRecord, JudgeFault,
         JudgeGroupRecord, Store,
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::{env, thread, time::Duration};
 use tracing::error;
 
-const LEASE_SECONDS: i32 = 60;
+const LEASE_SECONDS: i32 = runner::JUDGE_LEASE_SECONDS;
 const MIN_IDLE_DELAY: Duration = Duration::from_millis(15);
 const MAX_IDLE_DELAY: Duration = Duration::from_millis(200);
 
@@ -25,33 +25,7 @@ enum Mode {
     CheckLanguages,
 }
 
-struct Images {
-    python: String,
-    cpp: Option<String>,
-    c11: Option<String>,
-    java: Option<String>,
-    rust: Option<String>,
-    go: Option<String>,
-    nodejs: Option<String>,
-    pypy3: Option<String>,
-}
-
-impl Images {
-    fn image_for(&self, language: Language) -> Option<&str> {
-        match language {
-            Language::Python3 => Some(self.python.as_str()),
-            Language::Cpp | Language::Cpp20 => self.cpp.as_deref(),
-            Language::C11 => self.c11.as_deref().or(self.cpp.as_deref()),
-            Language::Java => self.java.as_deref(),
-            Language::Rust => self.rust.as_deref(),
-            Language::Go => self.go.as_deref(),
-            Language::NodeJs => self.nodejs.as_deref(),
-            Language::PyPy3 => self.pypy3.as_deref(),
-        }
-    }
-}
-
-fn judge_hack(store: &mut Store, images: &Images, hack: &HackClaim) -> Result<()> {
+fn judge_hack(store: &mut Store, images: &Toolchains, hack: &HackClaim) -> Result<()> {
     let ref_choice = hack.references.iter().find_map(|r| {
         let lang = match r.language {
             RefLanguage::Python => Language::Python3,
@@ -185,10 +159,8 @@ fn judge_hack(store: &mut Store, images: &Images, hack: &HackClaim) -> Result<()
         (None, Language::PyPy3) => runner::LearnerProgram::PyPy3(&hack.target_source),
         (None, _) => runner::LearnerProgram::Python(&hack.target_source),
     };
-    let checker = hack
-        .checker_source
-        .as_deref()
-        .map(|src| (images.python.as_str(), src));
+    let python = images.python()?;
+    let checker = hack.checker_source.as_deref().map(|src| (python, src));
     let case = TestCase {
         input: hack.hack_input.clone(),
         expected: expected_output.clone(),
@@ -289,6 +261,8 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
                 state: CaseState::Skipped,
                 verdict: None,
                 elapsed_ms: None,
+                learner_wall_ms: None,
+                cpu_time_us: None,
                 peak_memory_bytes: None,
             };
             if !passed || aborted {
@@ -357,6 +331,8 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
             record.state = CaseState::Judged;
             record.verdict = Some(verdict);
             record.elapsed_ms = metrics.elapsed_ms;
+            record.learner_wall_ms = metrics.learner_wall_ms;
+            record.cpu_time_us = metrics.cpu_time_us;
             record.peak_memory_bytes = metrics.peak_memory_bytes;
             details.cases.push(record);
         }
@@ -398,48 +374,49 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
     Ok(())
 }
 
-fn process_queue(mut store: Store, images: &Images, mode: Mode, stop: &AtomicBool) -> Result<()> {
+fn process_queue(
+    mut store: Store,
+    images: &Toolchains,
+    mode: Mode,
+    stop: &AtomicBool,
+) -> Result<()> {
     let mut start_idx: usize = 0;
     let mut idle_delay = MIN_IDLE_DELAY;
-    let mut active_queues: Vec<(Language, &str)> =
-        vec![(Language::Python3, images.python.as_str())];
-    if let Some(img) = images.cpp.as_deref() {
-        active_queues.push((Language::Cpp, img));
-        active_queues.push((Language::Cpp20, img));
-    }
-    if let Some(img) = images.image_for(Language::C11) {
-        active_queues.push((Language::C11, img));
-    }
-    if let Some(img) = images.java.as_deref() {
-        active_queues.push((Language::Java, img));
-    }
-    if let Some(img) = images.rust.as_deref() {
-        active_queues.push((Language::Rust, img));
-    }
-    if let Some(img) = images.go.as_deref() {
-        active_queues.push((Language::Go, img));
-    }
-    if let Some(img) = images.nodejs.as_deref() {
-        active_queues.push((Language::NodeJs, img));
-    }
-    if let Some(img) = images.pypy3.as_deref() {
-        active_queues.push((Language::PyPy3, img));
-    }
+    let python = images.python()?;
+    let active_queues: Vec<_> = [
+        Language::Python3,
+        Language::Cpp,
+        Language::Cpp20,
+        Language::C11,
+        Language::Java,
+        Language::Rust,
+        Language::Go,
+        Language::NodeJs,
+        Language::PyPy3,
+    ]
+    .into_iter()
+    .filter_map(|language| images.image_for(language).map(|image| (language, image)))
+    .collect();
     let queue_len = active_queues.len();
     while !stop.load(Ordering::Relaxed) {
         let mut processed = false;
         for offset in 0..queue_len {
             let idx = (start_idx + offset) % queue_len;
             let (language, image) = active_queues[idx];
-            if let Some(claim) = store.claim_for(language, LEASE_SECONDS)? {
-                judge_claim(&mut store, image, &images.python, &claim)?;
+            let next = if images.is_native() {
+                store.claim_stdio_for(language, LEASE_SECONDS)?
+            } else {
+                store.claim_for(language, LEASE_SECONDS)?
+            };
+            if let Some(claim) = next {
+                judge_claim(&mut store, image, python, &claim)?;
                 start_idx = (idx + 1) % queue_len;
                 processed = true;
                 idle_delay = MIN_IDLE_DELAY;
                 break;
             }
         }
-        if !processed {
+        if !processed && !images.is_native() {
             if let Some(hack) = store.claim_hack(LEASE_SECONDS)? {
                 judge_hack(&mut store, images, &hack)?;
                 processed = true;
@@ -467,13 +444,28 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let mode = match env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => Mode::Serve,
-        [arg] if arg == "--once" => Mode::Once,
-        [arg] if arg == "--drain" => Mode::Drain,
-        [arg] if arg == "--check-languages" => Mode::CheckLanguages,
-        _ => return Err("usage: codenexus-worker [--once | --drain | --check-languages]".into()),
-    };
+    let mode =
+        match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+            [] => Mode::Serve,
+            [arg] if arg == "--once" => Mode::Once,
+            [arg] if arg == "--drain" => Mode::Drain,
+            [arg] if arg == "--check-sandbox" => {
+                let toolchains = Toolchains::configured()?;
+                if !toolchains.is_native() {
+                    return Err("--check-sandbox requires CODENEXUS_JUDGE_BACKEND=nsjail".into());
+                }
+                println!("nsjail Python probe passed");
+                if toolchains.cpp.is_some() {
+                    println!("nsjail C11, C++17 and C++20 probes passed");
+                }
+                return Ok(());
+            }
+            [arg] if arg == "--check-languages" => Mode::CheckLanguages,
+            _ => return Err(
+                "usage: codenexus-worker [--once | --drain | --check-languages | --check-sandbox]"
+                    .into(),
+            ),
+        };
     let count: usize = env::var("CODENEXUS_WORKER_CONCURRENCY")
         .unwrap_or_else(|_| "1".to_owned())
         .parse()?;
@@ -481,49 +473,8 @@ fn main() -> Result<()> {
         return Err("CODENEXUS_WORKER_CONCURRENCY must be between 1 and 64".into());
     }
     let url = env::var("CODENEXUS_DATABASE_URL")?;
-    let cpp = match env::var("CODENEXUS_CPP_IMAGE") {
-        Ok(image) => {
-            runner::validate_cpp_image(&image)?;
-            Some(image)
-        }
-        Err(env::VarError::NotPresent) => None,
-        Err(error) => return Err(error.into()),
-    };
-    let optional_image = |var: &str| -> Result<Option<String>> {
-        match env::var(var) {
-            Ok(image) if !image.trim().is_empty() => {
-                runner::validate_docker_image(&image)?;
-                Ok(Some(image))
-            }
-            Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    };
-    let c11 = match env::var("CODENEXUS_C_IMAGE") {
-        Ok(image) if !image.trim().is_empty() => {
-            runner::validate_cpp_image(&image)?;
-            Some(image)
-        }
-        Ok(_) | Err(env::VarError::NotPresent) => None,
-        Err(error) => return Err(error.into()),
-    };
-    let java = optional_image("CODENEXUS_JAVA_IMAGE")?;
-    let rust = optional_image("CODENEXUS_RUST_IMAGE")?;
-    let go = optional_image("CODENEXUS_GO_IMAGE")?;
-    let nodejs = optional_image("CODENEXUS_NODE_IMAGE")?;
-    let pypy3 = optional_image("CODENEXUS_PYPY_IMAGE")?;
-    let python = env::var("CODENEXUS_PYTHON_IMAGE")?;
-    runner::validate_docker_image(&python)?;
-    let images = Images {
-        python,
-        cpp,
-        c11,
-        java,
-        rust,
-        go,
-        nodejs,
-        pypy3,
-    };
+    let images = Toolchains::configured()?;
+    images.python()?;
     let mut first = Store::connect(&url)?;
     first.init()?;
     if mode == Mode::CheckLanguages {
@@ -532,8 +483,10 @@ fn main() -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     if mode == Mode::Serve {
         install_signal_handler(Arc::clone(&stop));
-        runner::spawn_container_reaper(60, 120, Arc::clone(&stop));
-    } else if mode == Mode::Drain {
+        if !images.is_native() {
+            runner::spawn_container_reaper(60, 120, Arc::clone(&stop));
+        }
+    } else if mode == Mode::Drain && !images.is_native() {
         let reaped = runner::reap_stale_containers(120);
         if reaped > 0 {
             tracing::info!(reaped, "reaped stale judge containers before drain");
@@ -563,13 +516,13 @@ fn install_signal_handler(stop: Arc<AtomicBool>) {
         });
 }
 
-fn check_languages(store: &mut Store, images: &Images) -> Result<()> {
+fn check_languages(store: &mut Store, images: &Toolchains) -> Result<()> {
     let languages = store.enabled_judge_languages()?;
     let case = TestCase {
         input: String::new(),
         expected: "42".into(),
     };
-    if runner::evaluate(&images.python, "print(42)", std::slice::from_ref(&case))?
+    if runner::evaluate(images.python()?, "print(42)", std::slice::from_ref(&case))?
         != RunResult::Accepted
     {
         return Err("the Python worker image did not pass the judge probe".into());
@@ -688,7 +641,7 @@ fn check_languages(store: &mut Store, images: &Images) -> Result<()> {
 
 fn run_pool(
     connections: Vec<Store>,
-    images: &Images,
+    images: &Toolchains,
     mode: Mode,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {

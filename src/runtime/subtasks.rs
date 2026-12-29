@@ -61,7 +61,10 @@ pub(crate) fn reachable_partial_score(subtasks: &[Subtask], points: u16) -> bool
             let mut sum: u32 = 0;
             for (i, s) in subtasks.iter().enumerate() {
                 if (mask & (1 << i)) != 0 {
-                    if s.depends_on.iter().any(|&d| (mask & (1 << usize::from(d))) == 0) {
+                    if s.depends_on
+                        .iter()
+                        .any(|&d| (mask & (1 << usize::from(d))) == 0)
+                    {
                         valid = false;
                         break;
                     }
@@ -96,16 +99,32 @@ mod tests {
     #[test]
     fn validates_dag_dependencies_and_reachability() {
         let valid = vec![
-            Subtask { case_count: 2, score_basis_points: 3000, depends_on: vec![] },
-            Subtask { case_count: 3, score_basis_points: 7000, depends_on: vec![0] },
+            Subtask {
+                case_count: 2,
+                score_basis_points: 3000,
+                depends_on: vec![],
+            },
+            Subtask {
+                case_count: 3,
+                score_basis_points: 7000,
+                depends_on: vec![0],
+            },
         ];
         assert!(validate_subtasks(&valid, 5).is_ok());
         assert!(reachable_partial_score(&valid, 3000));
         assert!(!reachable_partial_score(&valid, 7000));
 
         let cycle = vec![
-            Subtask { case_count: 2, score_basis_points: 5000, depends_on: vec![0] },
-            Subtask { case_count: 2, score_basis_points: 5000, depends_on: vec![] },
+            Subtask {
+                case_count: 2,
+                score_basis_points: 5000,
+                depends_on: vec![0],
+            },
+            Subtask {
+                case_count: 2,
+                score_basis_points: 5000,
+                depends_on: vec![],
+            },
         ];
         assert!(validate_subtasks(&cycle, 4).is_err());
     }

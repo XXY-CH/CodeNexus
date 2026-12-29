@@ -73,10 +73,7 @@ pub(super) fn router() -> Router<WebState> {
             "/v2/ops/site-policy",
             get(get_site_policy).post(update_site_policy),
         )
-        .route(
-            "/v2/ops/accounts",
-            get(list_accounts).post(create_account),
-        )
+        .route("/v2/ops/accounts", get(list_accounts).post(create_account))
         .route("/v2/ops/accounts/{account_id}", post(update_account))
         .route(
             "/v2/ops/announcements",
@@ -706,8 +703,8 @@ async fn export_audit(
 ) -> std::result::Result<Response, StatusCode> {
     let token = browser::authenticated_token(request.headers(), &state.origin, request.method())?
         .to_owned();
-    let Query(query) =
-        Query::<AuditExportQuery>::try_from_uri(request.uri()).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Query(query) = Query::<AuditExportQuery>::try_from_uri(request.uri())
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     let fmt = query
         .format
         .as_deref()

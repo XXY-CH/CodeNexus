@@ -34,6 +34,10 @@ pub struct JudgeCaseRecord {
     pub state: CaseState,
     pub verdict: Option<RunResult>,
     pub elapsed_ms: Option<u32>,
+    #[serde(default)]
+    pub learner_wall_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time_us: Option<u64>,
     pub peak_memory_bytes: Option<u64>,
 }
 

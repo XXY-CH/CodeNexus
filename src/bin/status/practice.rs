@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use bytes::Bytes;
 use codenexus_core::{
     api_keys::ApiScope,
-    identity::{zeroize_string, LoginError},
+    identity::{zeroize_string, LoginError, PasswordChangeRequired},
     runtime::store::{PracticeInput, PracticeReceipt, Registration, MAX_PRACTICE_BATCH},
 };
 use codenexus_core::{
@@ -27,13 +27,17 @@ use tokio::sync::oneshot;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoginInput {
-    id: String,
+    pub(super) id: String,
     password: String,
+    new_password: Option<String>,
 }
 
 impl Drop for LoginInput {
     fn drop(&mut self) {
         zeroize_string(&mut self.password);
+        if let Some(next) = &mut self.new_password {
+            zeroize_string(next);
+        }
     }
 }
 
@@ -137,16 +141,27 @@ impl Action {
 
     fn execute(self, store: &mut Store, token: &str) -> Result<(StatusCode, Bytes)> {
         if let Self::Login(credentials) = self {
-            return match store.open_session(&credentials.id, &credentials.password) {
+            return match store.login_session(
+                &credentials.id,
+                &credentials.password,
+                credentials.new_password.as_deref(),
+            ) {
                 Ok(session) => Ok((
                     StatusCode::OK,
                     serde_json::to_vec(&json!({"token":session.token}))?.into(),
+                )),
+                Err(err) if err.is::<PasswordChangeRequired>() => Ok((
+                    StatusCode::CONFLICT,
+                    Bytes::from_static(br#"{"error":"password_change_required"}"#),
                 )),
                 Err(err) if err.is::<LoginError>() => Ok((StatusCode::UNAUTHORIZED, Bytes::new())),
                 Err(err) => Err(err),
             };
         }
         if let Self::Register(credentials) = self {
+            if credentials.new_password.is_some() {
+                return Ok((StatusCode::BAD_REQUEST, Bytes::new()));
+            }
             return match store.register_student(&credentials.id, &credentials.password)? {
                 Registration::Created => Ok((StatusCode::CREATED, Bytes::from_static(b"{}"))),
                 Registration::IdUnavailable => Ok((StatusCode::CONFLICT, Bytes::new())),
@@ -212,6 +227,7 @@ impl Action {
                     "contest_max_rating": contest.as_ref().and_then(|c| c.max_rating),
                     "contests_rated": contest.as_ref().map(|c| c.contests_rated).unwrap_or(0),
                     "contest_last_delta": contest.as_ref().and_then(|c| c.last_delta),
+                    "contest_tier_id": contest.as_ref().and_then(|c| c.tier_id),
                     "contest_tier": contest.as_ref().and_then(|c| c.tier),
                 })
             }
@@ -245,7 +261,6 @@ const PROBLEM_CACHE_TTL: Duration = Duration::from_secs(3);
 #[derive(Default)]
 struct ReadCache {
     problems: HashMap<String, (Instant, Bytes)>,
-    languages: Option<(Instant, Bytes)>,
 }
 
 #[derive(Clone)]
@@ -360,32 +375,16 @@ impl PracticeService {
         {
             return (StatusCode::UNAUTHORIZED, Bytes::new());
         }
-        // Serve hot read-mostly public payloads from a bounded concurrent RwLock TTL cache
-        // so bursty traffic (e.g. contest/class start) avoids hammering PostgreSQL.
-        let cache_key = if token.is_empty() {
-            match &read {
-                Action::Problem(id) => Some(id.clone()),
-                _ => None,
-            }
-        } else {
-            None
+        // Language switches must be visible to the next request, including on another Status node.
+        let cache_key = match &read {
+            Action::Problem(id) if token.is_empty() => Some(id.clone()),
+            _ => None,
         };
-        let is_languages = token.is_empty() && matches!(&read, Action::Languages);
-        if token.is_empty() {
-            if is_languages {
-                if let Ok(guard) = self.cache.read() {
-                    if let Some((at, body)) = &guard.languages {
-                        if at.elapsed() < PROBLEM_CACHE_TTL {
-                            return (StatusCode::OK, body.clone());
-                        }
-                    }
-                }
-            } else if let Some(key) = &cache_key {
-                if let Ok(guard) = self.cache.read() {
-                    if let Some((at, body)) = guard.problems.get(key) {
-                        if at.elapsed() < PROBLEM_CACHE_TTL {
-                            return (StatusCode::OK, body.clone());
-                        }
+        if let Some(key) = &cache_key {
+            if let Ok(guard) = self.cache.read() {
+                if let Some((at, body)) = guard.problems.get(key) {
+                    if at.elapsed() < PROBLEM_CACHE_TTL {
+                        return (StatusCode::OK, body.clone());
                     }
                 }
             }
@@ -408,11 +407,7 @@ impl PracticeService {
                 tokio::time::timeout(Duration::from_secs(30), result).await
             {
                 if response.0 == StatusCode::OK {
-                    if is_languages {
-                        if let Ok(mut guard) = self.cache.write() {
-                            guard.languages = Some((Instant::now(), response.1.clone()));
-                        }
-                    } else if let Some(key) = cache_key {
+                    if let Some(key) = cache_key {
                         if let Ok(mut guard) = self.cache.write() {
                             if guard.problems.len() >= PROBLEM_CACHE_MAX
                                 && !guard.problems.contains_key(&key)

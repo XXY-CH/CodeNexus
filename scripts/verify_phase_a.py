@@ -20,7 +20,10 @@ Verifies:
       both student grade & teacher report immediately reflect 8500 bp.
 """
 
+from contextlib import contextmanager
+import csv
 from http.cookies import SimpleCookie
+from io import StringIO
 import json
 from time import time
 from urllib.parse import quote
@@ -53,7 +56,7 @@ WRONG_SOURCE = "# line 1 comment\nprint(0)\n"
 CORRECT_SOURCE = "# fixed\nprint(int(input()) + 1)\n"
 
 
-def setup_accounts(request, origin, sql):
+def setup_accounts(request, origin, sql, cookie_name=COOKIE):
     headers = {"Origin": origin}
     accounts = (TEACHER, FOREIGN_TEACHER, STU_ADV, STU_FND, STU_OUT)
     for account in accounts:
@@ -69,33 +72,42 @@ def setup_accounts(request, origin, sql):
         response, _ = request(
             "POST", SESSION, 204, payload={"id": account, "password": PASSWORD}, headers=headers
         )
-        cookies[account] = SimpleCookie(response["Set-Cookie"])[COOKIE].value
+        cookies[account] = SimpleCookie(response["Set-Cookie"])[cookie_name].value
     return cookies
 
 
-def main():
-    with practice_fixture() as (_, database_url, upstream, sql):
-        with web_fixture(database_url, upstream) as (address, origin):
-            request = http_requests(address)
-            cookies = setup_accounts(request, origin, sql)
+def phase_a_api(request, origin, cookies):
+    def api(method, path, expected=200, *, actor=None, payload=None, key=None):
+        headers = {"Origin": origin}
+        if key:
+            headers["Idempotency-Key"] = key
+        resp, body = request(
+            method,
+            path,
+            expected,
+            cookie=cookies[actor] if actor else None,
+            payload=payload,
+            headers=headers,
+        )
+        if not body:
+            return None
+        if path.endswith("/report.csv") and expected == 200:
+            assert resp.get_content_type() == "text/csv"
+            return list(csv.DictReader(StringIO(body.decode("utf-8-sig"))))
+        if "application/json" in (resp.get("Content-Type") or ""):
+            return json.loads(body)
+        return body.decode("utf-8", "replace")
 
-            def api(method, path, expected=200, *, actor=None, payload=None, key=None):
-                headers = {"Origin": origin}
-                if key:
-                    headers["Idempotency-Key"] = key
-                resp, body = request(
-                    method,
-                    path,
-                    expected,
-                    cookie=cookies[actor] if actor else None,
-                    payload=payload,
-                    headers=headers,
-                )
-                if not body:
-                    return None
-                if "application/json" in (resp.get("Content-Type") or ""):
-                    return json.loads(body)
-                return body.decode("utf-8", "replace")
+    return api
+
+
+@contextmanager
+def phase_a_fixture(gateway=web_fixture, *, cookie_name=COOKIE):
+    with practice_fixture() as (_, database_url, upstream, sql):
+        with gateway(database_url, upstream) as (address, origin):
+            request = http_requests(address, cookie_name=cookie_name)
+            cookies = setup_accounts(request, origin, sql, cookie_name)
+            api = phase_a_api(request, origin, cookies)
 
             # Seed problem & school rosters
             api("PUT", f"{AUTHOR_PROBLEM}/draft?revision={REVISION}", 204, actor=TEACHER, payload=DRAFT)
@@ -490,7 +502,12 @@ def main():
             assert len(wf_all_stu["appeals"]) == 1 and wf_all_stu["appeals"][0]["override_score_bp"] == 8500
             print("[PASS] A4: grade appeal creation, isolation, immutable resolution, and 8500 bp score override")
 
-            print("ALL PHASE A (A1-A5) CHECKS PASSED!")
+            yield api, cookies, class_id, wrong_sub_id, database_url, upstream
+
+
+def main():
+    with phase_a_fixture():
+        print("ALL PHASE A (A1-A5) CHECKS PASSED!")
 
 
 if __name__ == "__main__":

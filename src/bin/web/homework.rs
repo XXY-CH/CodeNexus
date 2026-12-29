@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use axum::{
-    extract::{rejection::PathRejection, DefaultBodyLimit, Path, Request, State},
+    extract::{rejection::PathRejection, DefaultBodyLimit, FromRef, Path, Request, State},
     http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -20,6 +20,7 @@ use serde_json::json;
 
 use super::{
     browser,
+    feature_service::FeatureState,
     teaching::{found, parse_body, valid_escapes, valid_id, MAX_ID_BYTES},
     WebState,
 };
@@ -57,20 +58,33 @@ pub(super) fn router() -> Router<WebState> {
     use Resource::*;
     Router::new()
         .route(HOMEWORK, route(M::GET, List))
-        .route(DETAIL, route(M::GET, Detail).merge(route(M::PUT, Draft)))
+        .route(DETAIL, route(M::GET, Detail))
+        .route(&format!("{DETAIL}/grade"), route(M::GET, Grade))
+        .route_layer(middleware::from_fn(browser::no_store))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+}
+
+pub(super) fn teaching_routes() -> Router<FeatureState> {
+    use MethodFilter as M;
+    use Resource::*;
+    Router::new()
+        .route(DETAIL, route(M::PUT, Draft))
         .route(&format!("{DETAIL}/publish"), route(M::POST, Publish))
         .route(&format!("{DETAIL}/clone"), route(M::POST, Clone))
-        .route(&format!("{DETAIL}/grade"), route(M::GET, Grade))
         .route(&format!("{DETAIL}/report"), route(M::GET, Report))
         .route(&format!("{DETAIL}/report.csv"), route(M::GET, Csv))
         .route_layer(middleware::from_fn(browser::no_store))
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
-fn route(method: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
+fn route<S>(method: MethodFilter, resource: Resource) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    FeatureState: FromRef<S>,
+{
     on(
         method,
-        move |State(state): State<WebState>, params, request| async move {
+        move |State(state): State<FeatureState>, params, request| async move {
             match serve(state, resource, params, request).await {
                 Ok(response) => response,
                 Err(status) => status.into_response(),
@@ -80,7 +94,7 @@ fn route(method: MethodFilter, resource: Resource) -> MethodRouter<WebState> {
 }
 
 async fn serve(
-    state: WebState,
+    state: FeatureState,
     resource: Resource,
     params: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,

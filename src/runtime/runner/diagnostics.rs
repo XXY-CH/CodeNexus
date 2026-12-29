@@ -29,6 +29,21 @@ pub fn compilation_diagnostic(
     language: Language,
     source: &str,
 ) -> Result<Option<CompilationDiagnostic>> {
+    if image == super::toolchains::NSJAIL_PYTHON {
+        // Use a trusted source-only syntax check. Never re-run a submission on hidden input.
+        let script = "import sys\ntry: compile(sys.stdin.read(), 'submission.py', 'exec')\nexcept SyntaxError as e: print(f'submission.py:{e.lineno}:{e.offset}: SyntaxError: {e.msg}')";
+        let result = super::native::run_python(
+            script,
+            source,
+            super::ExecutionLimits::default(),
+            OUTPUT_LIMIT,
+            None,
+        )?;
+        if result.failure.is_some() {
+            return Err("native syntax check failed".into());
+        }
+        return Ok(from_stderr(&result.stdout));
+    }
     let stderr = match language {
         Language::Cpp
         | Language::C11

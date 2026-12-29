@@ -16,13 +16,13 @@ use serde_json::Value;
 
 use super::catalog::problem_similarity::SavedReference;
 use super::judge_details::{CaseState, JudgeAttemptDetails};
-use super::plagiarism::compare_token_shingles;
 use super::practice_experience::TagMasteryItem;
 use super::{Result, Store};
 use crate::contest_rating::contest_tier;
 use crate::identity::{Principal, Role};
 use crate::progression::{user_level, Difficulty};
 use crate::similarity::{compare_problems, Language as SimLanguage, ReferenceSolution};
+use codenexus_analysis::plagiarism::compare_token_shingles;
 
 const MAX_CLUSTER_STUDENTS: usize = 200;
 const MAX_EXCERPT_CHARS: usize = 520;
@@ -212,6 +212,7 @@ pub struct PortfolioProfile {
     pub contest_rating: Option<i32>,
     pub contest_max_rating: Option<i32>,
     pub contests_rated: i32,
+    pub contest_tier_id: Option<&'static str>,
     pub contest_tier: Option<String>,
 }
 
@@ -1231,7 +1232,7 @@ impl Store {
         limit: usize,
     ) -> Result<RecommendationsResponse> {
         let limit = limit.clamp(1, 20);
-        let _ = self.sync_wrong_book_from_submissions(actor.id());
+        self.sync_wrong_book_from_submissions(actor.id())?;
         let mastery = self.knowledge_mastery_for_account(actor.id())?;
 
         // Build tag -> mastery score map & find weakest tags.
@@ -1260,7 +1261,8 @@ impl Store {
             "SELECT wb.problem_id, COALESCE(c.tags, ARRAY[]::text[])
              FROM public.codenexus_v2_wrong_book wb
              LEFT JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = wb.problem_id
-             WHERE wb.account_id = $1 AND wb.mastered_at IS NULL AND wb.dismissed_at IS NULL",
+             WHERE wb.account_id = $1 AND wb.mastered_at IS NULL AND wb.dismissed_at IS NULL
+               AND (wb.fail_count > 0 OR wb.user_managed)",
             &[&actor.id()],
         )?;
         let mut wb_problem_ids: HashSet<String> = HashSet::new();
@@ -1280,7 +1282,7 @@ impl Store {
             "WITH my_solved AS (
                  SELECT DISTINCT s.problem_id
                  FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
                  WHERE s.learner_id = $1 AND s.class_id IS NULL AND s.contest_id IS NULL
                    AND t.result = '\"accepted\"'::jsonb
                  UNION
@@ -1293,7 +1295,7 @@ impl Store {
                         count(*)::bigint AS total_subs,
                         count(*) FILTER (WHERE t.result = '\"accepted\"'::jsonb)::bigint AS ac_subs
                  FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
                  WHERE s.class_id IS NULL AND s.contest_id IS NULL
                    AND t.result IS NOT NULL AND t.result <> '\"system_error\"'::jsonb
                  GROUP BY s.problem_id
@@ -1690,7 +1692,7 @@ impl Store {
             "SELECT s.problem_id, s.language, s.received_at, t.result,
                     COALESCE(c.difficulty, 'unrated') AS difficulty
              FROM public.codenexus_v2_submissions s
-             JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+             JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
              INNER JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = s.problem_id
              WHERE s.learner_id = $1
                AND s.class_id IS NULL AND s.contest_id IS NULL
@@ -1774,12 +1776,12 @@ impl Store {
 
         // Wrong book stats (private study state: only exposed under full_visibility)
         let (wrong_book_active, wrong_book_mastered) = if full_visibility {
-            let _ = self.sync_wrong_book_from_submissions(target_user_id);
+            self.sync_wrong_book_from_submissions(target_user_id)?;
             let wb_stats = self.client.query_one(
                 "SELECT count(*) FILTER (WHERE mastered_at IS NULL AND dismissed_at IS NULL)::bigint,
                         count(*) FILTER (WHERE mastered_at IS NOT NULL)::bigint
                  FROM public.codenexus_v2_wrong_book
-                 WHERE account_id = $1",
+                 WHERE account_id = $1 AND (fail_count > 0 OR user_managed)",
                 &[&target_user_id],
             )?;
             (
@@ -1797,15 +1799,10 @@ impl Store {
              FROM public.codenexus_v2_contest_ratings WHERE account_id = $1",
             &[&target_user_id],
         )?;
-        let (contest_rating, contest_max_rating, contests_rated, contest_tier_name) =
+        let (contest_rating, contest_max_rating, contests_rated, tier) =
             if let Some(rr) = rating_row {
                 let r: i32 = rr.get(0);
-                (
-                    Some(r),
-                    Some(rr.get(1)),
-                    rr.get(2),
-                    Some(contest_tier(r).name.to_owned()),
-                )
+                (Some(r), Some(rr.get(1)), rr.get(2), Some(contest_tier(r)))
             } else {
                 (None, None, 0, None)
             };
@@ -2000,7 +1997,8 @@ impl Store {
                 contest_rating,
                 contest_max_rating,
                 contests_rated,
-                contest_tier: contest_tier_name,
+                contest_tier_id: tier.map(|t| t.id),
+                contest_tier: tier.map(|t| t.name.to_owned()),
             },
             metrics: PortfolioMetrics {
                 total_public_submissions,

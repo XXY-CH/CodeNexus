@@ -9,6 +9,9 @@ use rand_core::{OsRng, RngCore};
 
 use super::{Result, RunResult, TestCase};
 
+pub mod native;
+mod toolchains;
+pub use toolchains::Toolchains;
 mod checker;
 pub use checker::{
     extract_answer_for_case, judge_answer_only_case, judge_case, judge_case_measured,
@@ -66,6 +69,36 @@ const CPP_ARTIFACT_LIMIT: usize = 8 * 1024 * 1024;
 const COMPILED_ARTIFACT_LIMIT: usize = 20 * 1024 * 1024;
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(15);
 const DOCKER_RM_TIMEOUT: Duration = Duration::from_secs(10);
+pub const JUDGE_LEASE_SECONDS: i32 = 60;
+// Reserve two Docker removal attempts, their backoff and the final lease write.
+const COMPILE_WINDOW: Duration =
+    Duration::from_secs(JUDGE_LEASE_SECONDS as u64 - 2 * DOCKER_RM_TIMEOUT.as_secs() - 5);
+
+#[derive(Clone, Copy)]
+struct CompileBudget {
+    compiler: Duration,
+    container: Duration,
+}
+
+impl CompileBudget {
+    fn new(seconds: u64, overhead: Duration) -> Self {
+        let compiler = Duration::from_secs(seconds.clamp(1, COMPILE_WINDOW.as_secs() - 5));
+        let container = (compiler + overhead).min(COMPILE_WINDOW);
+        Self {
+            compiler,
+            container,
+        }
+    }
+
+    fn configured() -> Self {
+        let seconds = std::env::var("CODENEXUS_COMPILE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(15);
+        Self::new(seconds, docker_overhead_timeout())
+    }
+}
+
 const CONTAINER_LABEL_MANAGED: &str = "codenexus.managed=judge";
 const CONTAINER_NAME_PREFIX: &str = "codenexus-judge-";
 const RUN_FSIZE_LIMIT: &str = "--ulimit=fsize=16777216:16777216";
@@ -112,6 +145,21 @@ impl DockerSlotPool {
         }
         *active += 1;
         DockerSlotGuard { pool: self }
+    }
+
+    fn acquire_with_timeout(&self, wait: Duration) -> io::Result<DockerSlotGuard<'_>> {
+        let active = self.active.lock().unwrap_or_else(|err| err.into_inner());
+        let (mut active, _) = self
+            .available
+            .wait_timeout_while(active, wait, |count| *count >= self.limit)
+            .unwrap_or_else(|err| err.into_inner());
+        if *active >= self.limit {
+            return Err(io::Error::other(
+                "No Docker slot available within compile lease",
+            ));
+        }
+        *active += 1;
+        Ok(DockerSlotGuard { pool: self })
     }
 
     fn active_count(&self) -> usize {
@@ -212,10 +260,9 @@ fn select_stale_containers(ps_output: &str, now_secs: u64, max_age_secs: u64) ->
         }
         let created_raw = parts.next().map(str::trim).unwrap_or("");
         let state = parts.next().map(str::trim).unwrap_or("");
-        let is_dead_state = matches!(
-            state.to_ascii_lowercase().as_str(),
-            "exited" | "dead" | "created" | "removing"
-        );
+        // A normal docker run passes through created before the daemon starts
+        // the process. Only age can distinguish a stranded creation from a live one.
+        let is_dead_state = matches!(state, "exited" | "dead");
         let is_expired = created_raw
             .parse::<u64>()
             .ok()
@@ -268,8 +315,6 @@ pub fn reap_stale_containers(max_age_secs: u64) -> usize {
         "status=exited",
         "--filter",
         "status=dead",
-        "--filter",
-        "status=created",
         "--format",
         "{{.Names}}\t0\texited",
     ]);
@@ -337,7 +382,10 @@ pub fn spawn_container_reaper(interval_secs: u64, max_age_secs: u64, stop: Arc<A
                     elapsed = 0;
                     let reaped = reap_stale_containers(max_age_secs);
                     if reaped > 0 {
-                        tracing::warn!(reaped, "reaped orphaned judge containers during maintenance sweep");
+                        tracing::warn!(
+                            reaped,
+                            "reaped orphaned judge containers during maintenance sweep"
+                        );
                     }
                 }
             }
@@ -368,7 +416,12 @@ pub(super) fn force_remove_container(name: &str) -> bool {
 
 #[derive(Default)]
 pub struct CaseMetrics {
+    /// Worker elapsed time including container startup.
     pub elapsed_ms: Option<u32>,
+    /// Supervisor wall time from fork to observed exit or timeout, including waits.
+    pub learner_wall_ms: Option<u32>,
+    /// Whole sandbox cgroup including supervisor, when measured.
+    pub cpu_time_us: Option<u64>,
     pub peak_memory_bytes: Option<u64>,
 }
 
@@ -385,6 +438,44 @@ fn take_peak(stderr: &mut Vec<u8>) -> Option<u64> {
     bytes
 }
 
+// Only the batch supervisor uses +60. Never search learner diagnostics for
+// additional fields after consuming a trailer (including legacy +90 peaks).
+fn batch_exit(code: Option<i32>, stderr: &mut Vec<u8>) -> (Option<i32>, CaseMetrics) {
+    let mut metrics = CaseMetrics::default();
+    if let Some(status) = batch_supervisor_status(code) {
+        if let Some((wall, peak)) = take_batch_metrics(stderr) {
+            metrics.learner_wall_ms = Some(wall);
+            metrics.peak_memory_bytes = (peak > 0).then_some(peak);
+        }
+        return (Some(status), metrics);
+    }
+    let (status, has_peak) = learner_exit(code);
+    if has_peak {
+        metrics.peak_memory_bytes = take_peak(stderr);
+    }
+    (status, metrics)
+}
+
+fn batch_supervisor_status(code: Option<i32>) -> Option<i32> {
+    match code {
+        Some(code @ (60 | 102 | 104 | 184)) => Some(code - 60),
+        _ => None,
+    }
+}
+
+fn take_batch_metrics(stderr: &mut Vec<u8>) -> Option<(u32, u64)> {
+    let tail = stderr.strip_suffix(b"\n")?;
+    let start = tail.iter().rposition(|b| *b == b'\n')?;
+    let record = tail[start + 1..].strip_prefix(b"CODENEXUS_BATCH_V1=")?;
+    let (wall, peak) = std::str::from_utf8(record).ok()?.split_once(',')?;
+    if !wall.bytes().chain(peak.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let values = (wall.parse().ok()?, peak.parse().ok()?);
+    stderr.truncate(start);
+    Some(values)
+}
+
 // Python runs as PID 1 so the kernel stops the container's remaining processes
 // when the supervisor exits, including when the worker or Docker client dies.
 const LEARNER_SUPERVISOR: &str = r#"
@@ -392,6 +483,7 @@ import ctypes
 import os
 import selectors
 import signal
+import subprocess
 import sys
 import time
 
@@ -409,23 +501,70 @@ if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
     os._exit(125)
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 seconds = int(sys.argv[1]) / 1000
+native = len(sys.argv) > 2 and sys.argv[2] == 'native'
+if native:
+    cpu_limit_us = int(sys.argv[3]) * 1000
+    cpu_fd = int(sys.argv[4])
+
+def group_cpu_us():
+    # An open cgroup v2 seq_file must be reread from offset zero each time.
+    try:
+        for line in os.pread(cpu_fd, 4096, 0).splitlines():
+            if line.startswith(b'usage_usec '):
+                value = line[11:]
+                if value.isdigit():
+                    return int(value)
+    except OSError:
+        pass
+    os._exit(125)
+
 deadline = time.monotonic() + seconds
 signal.signal(signal.SIGALRM, lambda *_: os._exit(124))
 signal.setitimer(signal.ITIMER_REAL, seconds)
 cpp = len(sys.argv) > 3 and sys.argv[3] == 'cpp'
-if not cpp:
+native_stage = sys.argv[5] if native and len(sys.argv) > 5 else ''
+native_elf = native_stage == 'elf'
+native_java = native_stage == 'java'
+native_node = native_stage == 'node'
+native_pypy = native_stage == 'pypy'
+native_exec = native_elf or native_java or native_node or native_pypy
+if native_elf:
+    executable = os.memfd_create('submission', os.MFD_CLOEXEC)
+    remaining = int.from_bytes(read_exact(4), 'big')
+    while remaining:
+        chunk = read_exact(min(remaining, 65536))
+        if os.write(executable, chunk) != len(chunk):
+            os._exit(125)
+        remaining -= len(chunk)
+elif native_java:
+    payload = read_exact(int.from_bytes(read_exact(4), 'big'))
+    with open('/tmp/submission.jar', 'xb') as out: out.write(payload)
+elif native_node or native_pypy:
+    source = read_exact(int.from_bytes(read_exact(4), 'big'))
+    runtime_file = '/tmp/submission.js' if native_node else '/tmp/submission.py'
+    with open(runtime_file, 'xb') as out: out.write(source)
+    if native_pypy:
+        try: compile(source.decode('utf-8'), 'submission.py', 'exec')
+        except SyntaxError as error:
+            print(f'submission.py:{error.lineno}:{error.offset}: SyntaxError: {error.msg}', file=sys.stderr)
+            os._exit(43)
+    if native_node:
+        checked = subprocess.run(['/usr/bin/node', '--check', runtime_file], stdout=subprocess.DEVNULL)
+        if checked.returncode: os._exit(43)
+elif not cpp:
     source = read_exact(int.from_bytes(read_exact(4), "big"))
     try:
         code = compile(source.decode("utf-8"), "submission.py", "exec")
     except SyntaxError as error:
         print(f"submission.py:{error.lineno}:{error.offset}: SyntaxError: {error.msg}", file=sys.stderr)
         os._exit(43)
-if len(sys.argv) > 2 and sys.argv[2] == 'interactive':
+interactive = len(sys.argv) > 2 and sys.argv[2] == 'interactive'
+if interactive:
     os.write(1, b'R')
     if read_exact(1) != b'G': os._exit(125)
     deadline = time.monotonic() + seconds
 io_name = os.environ.get("CODENEXUS_IO_FILENAME", "")
-is_file_io = bool(io_name) and not (len(sys.argv) > 2 and sys.argv[2] == 'interactive')
+is_file_io = bool(io_name) and not interactive
 if is_file_io:
     in_chunks = []
     while True:
@@ -440,8 +579,15 @@ signal.setitimer(signal.ITIMER_REAL, 0)
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 
 stderr_read, stderr_write = os.pipe()
+if native_exec:
+    exec_read, exec_write = os.pipe()
+if native:
+    cpu_start_us = group_cpu_us()
+started_ns = time.monotonic_ns()
 child = os.fork()
 if child == 0:
+    if native:
+        os.close(cpu_fd)
     os.close(stderr_read)
     os.dup2(stderr_write, 2)
     os.close(stderr_write)
@@ -450,6 +596,21 @@ if child == 0:
         os.dup2(devnull, 0)
         os.dup2(devnull, 1)
         os.close(devnull)
+    if native_exec:
+        os.close(exec_read)
+        try:
+            if native_elf:
+                os.execve(executable, ['/tmp/submission'], {})
+            if native_java:
+                heap_mib = max(32, int(sys.argv[6]) - 48)
+                os.execve('/usr/bin/java', ['/usr/bin/java', '-Xms16m', f'-Xmx{heap_mib}m', '-XX:+UseSerialGC', '-XX:ActiveProcessorCount=1', '-cp', '/tmp/submission.jar', 'Main'], {})
+            if native_node:
+                heap_mib = max(32, int(sys.argv[6]) - 32)
+                os.execve('/usr/bin/node', ['/usr/bin/node', f'--max-old-space-size={heap_mib}', '/tmp/submission.js'], {})
+            os.execve('/usr/bin/pypy3', ['/usr/bin/pypy3', '-B', '-u', '/tmp/submission.py'], {})
+        except BaseException:
+            os.write(exec_write, b'!')
+            os._exit(125)
     if cpp:
         os.execv("/tmp/submission", ["/tmp/submission"])
     signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -462,6 +623,13 @@ if child == 0:
         os._exit(1)
     os._exit(0)
 
+if native_exec:
+    if native_elf:
+        os.close(executable)
+    os.close(exec_write)
+    if os.read(exec_read, 1):
+        os._exit(125)
+    os.close(exec_read)
 os.close(stderr_write)
 os.set_blocking(stderr_read, False)
 selector = selectors.DefaultSelector()
@@ -495,7 +663,7 @@ def forward_stderr(timeout=0.0):
         selector.unregister(stderr_read)
         stderr_open = False
 
-def finish(status):
+def finish(status, stopped_ns):
     if status == 0 and is_file_io:
         out_path = f"/tmp/{io_name}.out"
         if os.path.isfile(out_path):
@@ -515,6 +683,13 @@ def finish(status):
         value = 0
     # Forwarding stops before this trusted trailer. The child never inherits the
     # supervisor's stderr. Mark its presence in the supervisor's exit code.
+    if not interactive:
+        wall_ms = (stopped_ns - started_ns) // 1_000_000
+        trailer = f"\nCODENEXUS_BATCH_V1={wall_ms},{value}\n".encode("ascii")
+        if stderr_bytes + len(trailer) <= 65536:
+            if write_all(2, trailer) == len(trailer):
+                os._exit(status + 60)
+            os._exit(status)
     if value > 0:
         trailer = f"\nCODENEXUS_PEAK_BYTES={value}\n".encode("ascii")
         if stderr_bytes + len(trailer) <= 65536:
@@ -528,7 +703,15 @@ while True:
         break
     forward_stderr(0.0)
     pid, status = os.waitpid(child, os.WNOHANG)
+    if native:
+        # Charge the last interval even when the child exited between polls.
+        used_us = group_cpu_us() - cpu_start_us
+        if used_us < 0:
+            os._exit(125)
+        if used_us >= cpu_limit_us or time.monotonic() >= deadline:
+            break
     if pid != 0:
+        stopped_ns = time.monotonic_ns()
         for _ in range(9):
             if not stderr_open:
                 break
@@ -536,15 +719,15 @@ while True:
         try:
             with open("/sys/fs/cgroup/memory.events", encoding="ascii") as events:
                 if any(line.startswith("oom_kill ") and int(line.split()[1]) > 0 for line in events):
-                    finish(44)
+                    finish(44, stopped_ns)
         except OSError:
             pass
-        finish(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 42)
+        finish(0 if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 else 42, stopped_ns)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         break
     forward_stderr(min(0.005, remaining))
-finish(124)
+finish(124, time.monotonic_ns())
 "#;
 
 pub fn evaluate(image: &str, source: &str, cases: &[TestCase]) -> Result<RunResult> {
@@ -588,6 +771,9 @@ fn run_python(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
+    if image == toolchains::NSJAIL_PYTHON {
+        return native::run_python(source, input, limits, stdout_limit, io_filename);
+    }
     let (mut run, name, mut stdin) =
         python_command(image, source, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -645,6 +831,18 @@ fn run_pypy(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
+    if image == toolchains::NSJAIL_PYPY {
+        if io_filename.is_some() {
+            return Err("native PyPy3 requires standard I/O".into());
+        }
+        return native::run_language(
+            crate::ide::Language::PyPy3,
+            source,
+            input,
+            limits,
+            stdout_limit,
+        );
+    }
     let (mut run, name, mut stdin) =
         pypy_command(image, source, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -736,6 +934,18 @@ fn run_nodejs(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
+    if image == toolchains::NSJAIL_NODE {
+        if io_filename.is_some() {
+            return Err("native Node.js requires standard I/O".into());
+        }
+        return native::run_language(
+            crate::ide::Language::NodeJs,
+            source,
+            input,
+            limits,
+            stdout_limit,
+        );
+    }
     let (mut run, name, mut stdin) =
         nodejs_command(image, source, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -787,6 +997,8 @@ fn nodejs_command(
 }
 
 struct CaseOutput {
+    cpu_time_us: Option<u64>,
+    learner_wall_ms: Option<u32>,
     failure: Option<RunResult>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -820,7 +1032,7 @@ fn run_learner(
         DOCKER_TIMEOUT + limits.duration(),
     )? {
         CommandResult::Exited(status, stdout, mut stderr) => {
-            let (code, has_peak) = learner_exit(status.code());
+            let (code, metrics) = batch_exit(status.code(), &mut stderr);
             let failure = match code {
                 Some(0) => None,
                 Some(42 | 137) => Some(RunResult::RuntimeError),
@@ -830,13 +1042,17 @@ fn run_learner(
                 _ => return Err(io::Error::other("Docker could not run the submission").into()),
             };
             Ok(CaseOutput {
+                cpu_time_us: None,
                 failure,
                 stdout,
-                peak_memory_bytes: has_peak.then(|| take_peak(&mut stderr)).flatten(),
+                learner_wall_ms: metrics.learner_wall_ms,
+                peak_memory_bytes: metrics.peak_memory_bytes,
                 stderr,
             })
         }
         CommandResult::Overflow => Ok(CaseOutput {
+            cpu_time_us: None,
+            learner_wall_ms: None,
             failure: Some(RunResult::OutputLimitExceeded),
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -873,7 +1089,7 @@ impl CompiledProgram {
 
 const RUST_COMPILE: &str = r#"
 cat > /tmp/submission.rs || exit 125
-timeout -s KILL 15 rustc -O -C debuginfo=0 --edition 2021 /tmp/submission.rs -o /tmp/submission >&2
+timeout -s KILL "$1" rustc -O -C debuginfo=0 --edition 2021 /tmp/submission.rs -o /tmp/submission >&2
 status=$?
 case "$status" in
     0) cat /tmp/submission || exit 125 ;;
@@ -887,7 +1103,7 @@ const GO_COMPILE: &str = r#"
 mkdir -p /tmp/src /tmp/gocache /tmp/gopath || exit 125
 cat > /tmp/src/main.go || exit 125
 printf 'module submission\ngo 1.21\n' > /tmp/src/go.mod || exit 125
-cd /tmp/src && HOME=/tmp GOCACHE=/tmp/gocache GOPATH=/tmp/gopath GOMAXPROCS=1 CGO_ENABLED=0 timeout -s KILL 15 go build -p 1 -o /tmp/submission . >&2
+cd /tmp/src && HOME=/tmp GOCACHE=/tmp/gocache GOPATH=/tmp/gopath GOMAXPROCS=1 CGO_ENABLED=0 timeout -s KILL "$1" go build -p 1 -o /tmp/submission . >&2
 status=$?
 case "$status" in
     0) cat /tmp/submission || exit 125 ;;
@@ -900,7 +1116,7 @@ esac
 const JAVA_COMPILE: &str = r#"
 mkdir -p /tmp/jbuild || exit 125
 cat > /tmp/jbuild/Main.java || exit 125
-timeout -s KILL 15 javac -J-Xmx256m -J-XX:+UseSerialGC -J-XX:ActiveProcessorCount=1 -J-XX:CICompilerCount=2 -encoding UTF-8 -d /tmp/jbuild /tmp/jbuild/Main.java >&2
+timeout -s KILL "$1" javac -J-Xmx256m -J-XX:+UseSerialGC -J-XX:ActiveProcessorCount=1 -J-XX:CICompilerCount=2 -encoding UTF-8 -d /tmp/jbuild /tmp/jbuild/Main.java >&2
 status=$?
 case "$status" in
     0) (cd /tmp/jbuild && jar -J-Xmx128m -J-XX:+UseSerialGC -J-XX:ActiveProcessorCount=1 cf /tmp/submission.jar *.class) && cat /tmp/submission.jar || exit 125 ;;
@@ -998,7 +1214,7 @@ fn learner_exit(code: Option<i32>) -> (Option<i32>, bool) {
 const CPP_COMPILE: &str = r#"
 test -x /usr/local/bin/g++ || exit 125
 cat > submission.cpp || exit 125
-timeout --signal=KILL 5s /usr/local/bin/g++ -O2 -std=c++17 -pipe -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=1000000 -fmax-errors=20 submission.cpp -o submission >&2
+timeout --signal=KILL "$1" /usr/local/bin/g++ -O2 -std=c++17 -pipe -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=1000000 -fmax-errors=20 submission.cpp -o submission >&2
 status=$?
 case "$status" in
     0) cat submission || exit 125 ;;
@@ -1011,7 +1227,7 @@ esac
 const CPP20_COMPILE: &str = r#"
 test -x /usr/local/bin/g++ || exit 125
 cat > submission.cpp || exit 125
-timeout --signal=KILL 6s /usr/local/bin/g++ -O2 -std=c++20 -pipe -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=1000000 -fmax-errors=20 submission.cpp -o submission >&2
+timeout --signal=KILL "$1" /usr/local/bin/g++ -O2 -std=c++20 -pipe -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=1000000 -fmax-errors=20 submission.cpp -o submission >&2
 status=$?
 case "$status" in
     0) cat submission || exit 125 ;;
@@ -1024,7 +1240,7 @@ esac
 const C11_COMPILE: &str = r#"
 test -x /usr/local/bin/gcc || exit 125
 cat > submission.c || exit 125
-timeout --signal=KILL 5s /usr/local/bin/gcc -O2 -std=c11 -pipe -fmax-errors=20 submission.c -o submission -lm >&2
+timeout --signal=KILL "$1" /usr/local/bin/gcc -O2 -std=c11 -pipe -fmax-errors=20 submission.c -o submission -lm >&2
 status=$?
 case "$status" in
     0) cat submission || exit 125 ;;
@@ -1144,15 +1360,24 @@ pub fn compile_cpp_with_diagnostic(
 type CompileOutcome = std::result::Result<CppProgram, (RunResult, Vec<u8>)>;
 
 fn compile_cpp_output(image: &str, source: &str) -> Result<CompileOutcome> {
-    compile_gcc_script(image, source, CPP_COMPILE, "C++")
+    compile_gcc_script(image, source, crate::ide::Language::Cpp)
 }
 
 fn compile_gcc_script(
     image: &str,
     source: &str,
-    script: &str,
-    label: &str,
+    language: crate::ide::Language,
 ) -> Result<CompileOutcome> {
+    use crate::ide::Language;
+    if image == toolchains::NSJAIL_GCC {
+        return native::compile(language, source);
+    }
+    let (script, label) = match language {
+        Language::C11 => (C11_COMPILE, "C11"),
+        Language::Cpp => (CPP_COMPILE, "C++"),
+        Language::Cpp20 => (CPP20_COMPILE, "C++20"),
+        _ => return Err("unsupported GCC language".into()),
+    };
     validate_cpp_image(image)?;
     let (mut run, name) = docker_container(&[
         "--memory=512m",
@@ -1164,27 +1389,8 @@ fn compile_gcc_script(
         "--entrypoint=/bin/bash",
     ])?;
     run.args(["--", image, "--noprofile", "--norc", "-c", script]);
-    match run_container(
-        &mut run,
-        &name,
-        source.as_bytes().to_vec(),
-        CPP_ARTIFACT_LIMIT,
-        Duration::from_secs(15),
-    )? {
-        CommandResult::Exited(status, artifact, stderr) => match status.code() {
-            Some(0) if !artifact.is_empty() => Ok(Ok(CppProgram(artifact))),
-            Some(43) => Ok(Err((RunResult::CompilationError, stderr))),
-            Some(124) => Ok(Err((RunResult::TimeLimitExceeded, Vec::new()))),
-            _ => Err(io::Error::other(format!("Docker could not compile the {label} submission")).into()),
-        },
-        CommandResult::Overflow => Ok(Err((
-            RunResult::CompilationError,
-            b"Compiler output limit exceeded".to_vec(),
-        ))),
-        CommandResult::Timeout => {
-            Err(io::Error::other("Docker exceeded the compiler deadline").into())
-        }
-    }
+    compile_shell_artifact(&mut run, &name, source, CPP_ARTIFACT_LIMIT, label)
+        .map(|result| result.map(CppProgram))
 }
 
 pub fn evaluate_cpp_case(image: &str, program: &CppProgram, case: &TestCase) -> Result<RunResult> {
@@ -1197,7 +1403,15 @@ pub fn evaluate_cpp_case_with_limits(
     case: &TestCase,
     limits: ExecutionLimits,
 ) -> Result<RunResult> {
-    Ok(run_cpp(image, program, &case.input, limits, BATCH_STDOUT_LIMIT, None)?.verdict(&case.expected))
+    Ok(run_cpp(
+        image,
+        program,
+        &case.input,
+        limits,
+        BATCH_STDOUT_LIMIT,
+        None,
+    )?
+    .verdict(&case.expected))
 }
 
 fn run_cpp(
@@ -1208,6 +1422,9 @@ fn run_cpp(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
+    if image == toolchains::NSJAIL_GCC {
+        return native::run_gcc(program, input, limits, stdout_limit, io_filename);
+    }
     let (mut run, name, mut stdin) =
         cpp_command(image, program, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -1280,16 +1497,32 @@ pub(super) fn compile_for_language_output(
     source: &str,
 ) -> Result<std::result::Result<CompiledProgram, (RunResult, Vec<u8>)>> {
     use crate::ide::Language;
+    if image == toolchains::NSJAIL_JAVA {
+        return Ok(
+            native::compile_java(source)?.map(|bytes| CompiledProgram::Java(JavaProgram(bytes)))
+        );
+    }
+    if image == toolchains::NSJAIL_RUST || image == toolchains::NSJAIL_GO {
+        let language = if image == toolchains::NSJAIL_GO {
+            Language::Go
+        } else {
+            Language::Rust
+        };
+        let result = native::compile_elf(language, source)?;
+        return Ok(result.map(|bytes| {
+            if language == Language::Go {
+                CompiledProgram::Go(GoProgram(bytes))
+            } else {
+                CompiledProgram::Rust(RustProgram(bytes))
+            }
+        }));
+    }
     match language {
         Language::Python3 | Language::NodeJs | Language::PyPy3 => {
             Err("interpreted language does not use ahead-of-time compilation".into())
         }
-        Language::Cpp => Ok(compile_cpp_output(image, source)?.map(CompiledProgram::Cpp)),
-        Language::C11 => {
-            Ok(compile_gcc_script(image, source, C11_COMPILE, "C11")?.map(CompiledProgram::Cpp))
-        }
-        Language::Cpp20 => {
-            Ok(compile_gcc_script(image, source, CPP20_COMPILE, "C++20")?.map(CompiledProgram::Cpp))
+        Language::Cpp | Language::C11 | Language::Cpp20 => {
+            Ok(compile_gcc_script(image, source, language)?.map(CompiledProgram::Cpp))
         }
         Language::Rust => {
             validate_docker_image(image)?;
@@ -1348,17 +1581,53 @@ fn compile_shell_artifact(
     limit: usize,
     label: &str,
 ) -> Result<CompiledArtifactResult> {
-    match run_container(
+    let budget = CompileBudget::configured();
+    // sh -c SCRIPT takes $0 before the timeout in $1.
+    run.arg("compile")
+        .arg(budget.compiler.as_secs().to_string());
+    let deadline = Instant::now() + COMPILE_WINDOW;
+    let _slot = global_docker_pool().acquire_with_timeout(COMPILE_WINDOW - budget.container)?;
+    let result = run_container_attempts(
         run,
         name,
         source.as_bytes().to_vec(),
         limit,
-        Duration::from_secs(20),
-    )? {
+        budget.container,
+        Some(deadline),
+    )?;
+    compile_result(result, label, budget)
+}
+
+fn compilation_timeout(label: &str, limit: Duration, stage: &str, stderr: Vec<u8>) -> Vec<u8> {
+    let mut message = format!(
+        "{label} compilation timed out ({stage} limit: {}s).",
+        limit.as_secs()
+    )
+    .into_bytes();
+    if !stderr.is_empty() {
+        message.push(b'\n');
+        message.extend(stderr);
+    }
+    message
+}
+
+fn compile_result(
+    result: CommandResult,
+    label: &str,
+    budget: CompileBudget,
+) -> Result<CompiledArtifactResult> {
+    match result {
         CommandResult::Exited(status, artifact, stderr) => match status.code() {
             Some(0) if !artifact.is_empty() => Ok(Ok(artifact)),
+            Some(43) if stderr.iter().all(u8::is_ascii_whitespace) => Ok(Err((
+                RunResult::CompilationError,
+                format!("{label} compilation failed without compiler diagnostics.").into_bytes(),
+            ))),
             Some(43) => Ok(Err((RunResult::CompilationError, stderr))),
-            Some(124) => Ok(Err((RunResult::TimeLimitExceeded, Vec::new()))),
+            Some(124) => Ok(Err((
+                RunResult::CompilationError,
+                compilation_timeout(label, budget.compiler, "compiler", stderr),
+            ))),
             _ => Err(
                 io::Error::other(format!("Docker could not compile the {label} submission")).into(),
             ),
@@ -1367,9 +1636,10 @@ fn compile_shell_artifact(
             RunResult::CompilationError,
             b"Compiler output limit exceeded".to_vec(),
         ))),
-        CommandResult::Timeout => {
-            Err(io::Error::other("Docker exceeded the compiler deadline").into())
-        }
+        CommandResult::Timeout => Ok(Err((
+            RunResult::CompilationError,
+            compilation_timeout(label, budget.container, "container", Vec::new()),
+        ))),
     }
 }
 
@@ -1472,6 +1742,17 @@ fn run_elf(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
+    if Toolchains::is_native_image(image) {
+        if io_filename.is_some() {
+            return Err("native ELF execution requires standard I/O".into());
+        }
+        let language = if image == toolchains::NSJAIL_GO {
+            crate::ide::Language::Go
+        } else {
+            crate::ide::Language::Rust
+        };
+        return native::run_elf(language, binary, input, limits, stdout_limit);
+    }
     let (mut run, name, mut stdin) =
         elf_command(image, binary, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -1486,6 +1767,12 @@ fn run_java(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
+    if image == toolchains::NSJAIL_JAVA {
+        if io_filename.is_some() {
+            return Err("native Java requires standard I/O".into());
+        }
+        return native::run_java(jar, input, limits, stdout_limit);
+    }
     let (mut run, name, mut stdin) =
         java_command(image, jar, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -1573,10 +1860,8 @@ fn clone_command_with_new_name(template: &Command, old_name: &str, new_name: &st
 }
 
 fn is_normal_learner_exit(code: Option<i32>) -> bool {
-    matches!(
-        code,
-        Some(0 | 42 | 43 | 44 | 90 | 124 | 132 | 134 | 137 | 214)
-    )
+    batch_supervisor_status(code).is_some()
+        || matches!(learner_exit(code).0, Some(0 | 42 | 43 | 44 | 124 | 137))
 }
 
 fn is_transient_docker_error(result: &io::Result<CommandResult>) -> bool {
@@ -1597,9 +1882,26 @@ fn run_container(
     timeout: Duration,
 ) -> io::Result<CommandResult> {
     let _slot = acquire_docker_slot();
+    run_container_attempts(
+        run,
+        name,
+        stdin,
+        stdout_limit,
+        timeout.max(docker_overhead_timeout()),
+        None,
+    )
+}
+
+fn run_container_attempts(
+    run: &mut Command,
+    name: &str,
+    stdin: Vec<u8>,
+    stdout_limit: usize,
+    effective_timeout: Duration,
+    deadline: Option<Instant>,
+) -> io::Result<CommandResult> {
     let max_attempts = 3usize;
     let mut current_name = name.to_owned();
-    let effective_timeout = timeout.max(docker_overhead_timeout());
 
     for attempt in 0..max_attempts {
         CONTAINERS_SPAWNED.fetch_add(1, Ordering::Relaxed);
@@ -1621,9 +1923,12 @@ fn run_container(
             force_remove_container(&current_name);
         }
         if attempt + 1 < max_attempts && is_transient_docker_error(&result) {
+            let backoff = Duration::from_millis(60 * (attempt as u64 + 1).pow(2));
+            if deadline.is_some_and(|end| Instant::now() + backoff + effective_timeout > end) {
+                return result;
+            }
             CONTAINERS_RETRIED.fetch_add(1, Ordering::Relaxed);
-            let backoff_ms = 60u64 * (attempt as u64 + 1) * (attempt as u64 + 1);
-            thread::sleep(Duration::from_millis(backoff_ms));
+            thread::sleep(backoff);
             if let Ok(next_name) = generate_container_name() {
                 current_name = next_name;
                 continue;
@@ -1631,7 +1936,9 @@ fn run_container(
         }
         return result;
     }
-    Err(io::Error::other("Docker container execution exhausted retries"))
+    Err(io::Error::other(
+        "Docker container execution exhausted retries",
+    ))
 }
 
 fn output_matches(actual: &[u8], expected: &str) -> bool {
@@ -1782,6 +2089,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_metrics_require_matching_exit_and_complete_final_record() {
+        let fake = b"\nCODENEXUS_BATCH_V1=999,999\n";
+        for status in [0, 42, 44, 124] {
+            let mut stderr = fake.to_vec();
+            let (_, unmeasured) = batch_exit(Some(status), &mut stderr);
+            assert_eq!(unmeasured.learner_wall_ms, None);
+            stderr.extend_from_slice(b"\nCODENEXUS_PEAK_BYTES=123\n");
+            let (code, old) = batch_exit(Some(status + 90), &mut stderr);
+            assert_eq!(code, Some(status));
+            assert_eq!(old.peak_memory_bytes, Some(123));
+            assert_eq!(old.learner_wall_ms, None);
+            stderr.extend_from_slice(b"\nCODENEXUS_BATCH_V1=17,321\n");
+            assert!(is_normal_learner_exit(Some(status + 60)));
+            let (code, measured) = batch_exit(Some(status + 60), &mut stderr);
+            assert_eq!(code, Some(status));
+            assert_eq!(measured.learner_wall_ms, Some(17));
+            assert_eq!(measured.peak_memory_bytes, Some(321));
+            assert_eq!(stderr, fake);
+        }
+        for bad in ["1,2", "-1,2\n", "4294967296,2\n", "1,2,3\n", "1,\n"] {
+            let mut stderr = format!("\nCODENEXUS_BATCH_V1={bad}").into_bytes();
+            let (_, metrics) = batch_exit(Some(60), &mut stderr);
+            assert_eq!(metrics.learner_wall_ms, None);
+            assert_eq!(metrics.peak_memory_bytes, None);
+        }
+        let mut stderr = b"\nCODENEXUS_BATCH_V1=0,0\n".to_vec();
+        let (_, metrics) = batch_exit(Some(60), &mut stderr);
+        assert_eq!(metrics.learner_wall_ms, Some(0));
+        assert_eq!(metrics.peak_memory_bytes, None);
+    }
+
+    #[test]
+    #[ignore = "requires Docker and the Python Alpine image"]
+    fn python_batch_measures_wall_inside_container() {
+        let image = std::env::var("CODENEXUS_PYTHON_IMAGE")
+            .unwrap_or_else(|_| "public.ecr.aws/docker/library/python:3.12-alpine".into());
+        let mut metrics = CaseMetrics::default();
+        let case = TestCase {
+            input: String::new(),
+            expected: String::new(),
+        };
+        for (source, expected) in [
+            (
+                "import sys,time\nprint('\\nCODENEXUS_BATCH_V1=1,1',file=sys.stderr)\ntime.sleep(.08)",
+                RunResult::Accepted,
+            ),
+            ("raise ValueError()", RunResult::RuntimeError),
+            ("while True: pass", RunResult::TimeLimitExceeded),
+            ("if", RunResult::CompilationError),
+        ] {
+            let verdict = judge_case_measured(
+                &image,
+                LearnerProgram::Python(source),
+                &case,
+                ExecutionLimits::new(500, 128).unwrap(),
+                None,
+                &mut metrics,
+            )
+            .unwrap();
+            assert_eq!(verdict, expected);
+            if verdict == RunResult::CompilationError {
+                assert_eq!(metrics.learner_wall_ms, None);
+                assert_eq!(metrics.elapsed_ms, None);
+                assert_eq!(metrics.peak_memory_bytes, None);
+                continue;
+            }
+            let wall = metrics.learner_wall_ms.unwrap();
+            let elapsed = metrics.elapsed_ms.unwrap();
+            eprintln!("{verdict:?} learner={wall}ms elapsed={elapsed}ms");
+            assert!(wall < elapsed);
+            if verdict == RunResult::Accepted {
+                assert!(wall >= 79);
+            }
+        }
+    }
+
+    #[test]
     fn output_matches_normalizes_trailing_spaces_and_blank_lines() {
         assert!(output_matches(b"1 2  \r\n3\t\n\n", "1 2\n3\n"));
         assert!(!output_matches(b"1  2\n", "1 2\n"));
@@ -1864,17 +2248,85 @@ mod tests {
     }
 
     #[test]
+    fn compile_budget_reserves_cleanup_and_does_not_expand_to_docker_minimum() {
+        let budget = CompileBudget::new(15, Duration::from_secs(15));
+        assert_eq!(budget.container, Duration::from_secs(30));
+        let maximum = CompileBudget::new(u64::MAX, Duration::from_secs(60));
+        assert_eq!(maximum.compiler, Duration::from_secs(30));
+        assert_eq!(maximum.container, Duration::from_secs(35));
+        let minimum = CompileBudget::new(0, Duration::from_secs(5));
+        assert_eq!(minimum.compiler, Duration::from_secs(1));
+        assert_eq!(minimum.container, Duration::from_secs(6));
+        let pool = DockerSlotPool::new(1);
+        let _occupied = pool.acquire();
+        assert!(pool.acquire_with_timeout(Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn compiler_timeout_argument_reaches_shell_and_preserves_warning() {
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"echo "warning: budget=$1" >&2; exit 124"#]);
+        let (verdict, stderr) = compile_shell_artifact(&mut command, "test", "", 1024, "C++")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(verdict, RunResult::CompilationError);
+        let seconds = CompileBudget::configured().compiler.as_secs();
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!(
+                "C++ compilation timed out (compiler limit: {seconds}s).\nwarning: budget={seconds}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn compiler_failures_produce_source_only_diagnostics_without_retry() {
+        let budget = CompileBudget::new(7, Duration::from_secs(5));
+        let exit = |code: i32, stderr: &[u8]| {
+            let status = Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .status()
+                .unwrap();
+            CommandResult::Exited(status, Vec::new(), stderr.to_vec())
+        };
+        for (result, expected) in [
+            (exit(124, b""), "compilation timed out (compiler limit: 7s)"),
+            (exit(124, b"warning"), "7s).\nwarning"),
+            (
+                CommandResult::Timeout,
+                "compilation timed out (container limit: 12s)",
+            ),
+            (exit(43, b"  "), "failed without compiler diagnostics"),
+            (exit(43, b"syntax error"), "syntax error"),
+        ] {
+            let (verdict, stderr) = compile_result(result, "Rust", budget).unwrap().unwrap_err();
+            assert_eq!(verdict, RunResult::CompilationError);
+            let diagnostic = diagnostics::from_stderr(&stderr).unwrap();
+            assert!(diagnostic.preview().text.contains(expected));
+        }
+        assert!(!is_transient_docker_error(&Ok(exit(124, b""))));
+        assert!(!is_transient_docker_error(&Ok(CommandResult::Timeout)));
+        assert!(compile_result(exit(125, b""), "Rust", budget).is_err());
+    }
+
+    #[test]
     fn multi_language_compile_scripts_enforce_timeouts_and_exit_codes() {
         for (name, script) in [
+            ("CPP_COMPILE", CPP_COMPILE),
+            ("CPP20_COMPILE", CPP20_COMPILE),
+            ("C11_COMPILE", C11_COMPILE),
             ("RUST_COMPILE", RUST_COMPILE),
             ("GO_COMPILE", GO_COMPILE),
             ("JAVA_COMPILE", JAVA_COMPILE),
         ] {
-            assert!(script.contains("timeout "), "{name} missing timeout cap");
+            assert!(
+                script.contains("KILL \"$1\""),
+                "{name} missing timeout argument"
+            );
             assert!(script.contains("exit 43"), "{name} missing CE exit code 43");
             assert!(
-                script.contains("exit 124"),
-                "{name} missing TLE exit code 124"
+                script.contains("124|137) exit 124"),
+                "{name} missing compiler timeout exit code 124"
             );
         }
         assert!(GO_COMPILE.contains("CGO_ENABLED=0"));
@@ -1893,6 +2345,9 @@ codenexus-judge-aaaa\t1000\trunning
 codenexus-judge-bbbb\t1950\trunning
 codenexus-judge-cccc\t1999\texited
 codenexus-judge-dddd\t1999\tdead
+codenexus-judge-eeee\t1999\tcreated
+codenexus-judge-ffff\t1880\tcreated
+codenexus-judge-gggg\t\tcreated
 unrelated-postgres\t100\texited
 ";
         let stale = select_stale_containers(output, 2000, 120);
@@ -1902,6 +2357,7 @@ unrelated-postgres\t100\texited
                 "codenexus-judge-aaaa",
                 "codenexus-judge-cccc",
                 "codenexus-judge-dddd",
+                "codenexus-judge-ffff",
             ]
         );
     }
@@ -1939,10 +2395,19 @@ unrelated-postgres\t100\texited
             Some("42\n")
         );
         let json_arr = r#"["10", "20", 30]"#;
-        assert_eq!(extract_answer_for_case(json_arr, 1, 3).as_deref(), Some("20"));
-        assert_eq!(extract_answer_for_case(json_arr, 2, 3).as_deref(), Some("30"));
+        assert_eq!(
+            extract_answer_for_case(json_arr, 1, 3).as_deref(),
+            Some("20")
+        );
+        assert_eq!(
+            extract_answer_for_case(json_arr, 2, 3).as_deref(),
+            Some("30")
+        );
         let blocks = "=== CASE 1 ===\nalpha\n=== CASE 2 ===\nbeta\ngamma\n";
-        assert_eq!(extract_answer_for_case(blocks, 0, 2).as_deref(), Some("alpha"));
+        assert_eq!(
+            extract_answer_for_case(blocks, 0, 2).as_deref(),
+            Some("alpha")
+        );
         assert_eq!(
             extract_answer_for_case(blocks, 1, 2).as_deref(),
             Some("beta\ngamma")

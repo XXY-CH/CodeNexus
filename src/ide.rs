@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::identity::Principal;
 use crate::judging::{ClaimError, FinishStatus, Lease, Outcome, Submission, SubmissionContext};
 
-pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
+pub use codenexus_contracts::MAX_SOURCE_BYTES;
 pub const MAX_PUBLIC_SAMPLE_BYTES: usize = 64 * 1024;
 pub const MAX_PREVIEW_BYTES: usize = 4096;
 

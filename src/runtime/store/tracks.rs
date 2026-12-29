@@ -259,7 +259,8 @@ impl Store {
              FROM public.codenexus_v2_training_tracks
              WHERE track_id = $1 AND (published = true OR ($2 AND author_id = $3))",
             &[&track_id, &is_teacher, &viewer_id],
-        )? else {
+        )?
+        else {
             return Ok(None);
         };
 
@@ -325,7 +326,8 @@ impl Store {
             let effective_req = usize::try_from(req_pass.max(0))
                 .unwrap_or(0)
                 .min(problems.len());
-            let completed = stage_solved >= effective_req && (!problems.is_empty() || effective_req == 0);
+            let completed =
+                stage_solved >= effective_req && (!problems.is_empty() || effective_req == 0);
             prev_completed = prev_completed && completed;
             stages.push(TrackStageDetail {
                 position,
@@ -393,7 +395,10 @@ impl Store {
                 || stage.problem_ids.is_empty()
                 || stage.problem_ids.len() > MAX_PROBLEMS_PER_STAGE
                 || stage.required_pass_count < 0
-                || stage.problem_ids.iter().any(|p| p.trim().is_empty() || p.len() > 128 || p.contains('\0'))
+                || stage
+                    .problem_ids
+                    .iter()
+                    .any(|p| p.trim().is_empty() || p.len() > 128 || p.contains('\0'))
             {
                 return Err(TrackMediaError::Invalid("invalid track stage definition").into());
             }
@@ -427,7 +432,15 @@ impl Store {
                  is_official = EXCLUDED.is_official,
                  published = EXCLUDED.published,
                  updated_at = floor(extract(epoch FROM statement_timestamp()))::bigint",
-            &[&slug, &title, &desc, &band, &teacher.id(), &official, &input.published],
+            &[
+                &slug,
+                &title,
+                &desc,
+                &band,
+                &teacher.id(),
+                &official,
+                &input.published,
+            ],
         )?;
         tx.execute(
             "DELETE FROM public.codenexus_v2_track_stages WHERE track_id = $1",
@@ -585,7 +598,15 @@ mod tests {
         let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00";
         assert_eq!(detect_image_content_type(gif), Some("image/gif"));
 
-        assert_eq!(detect_image_content_type(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"), None);
-        assert_eq!(detect_image_content_type(b"<html><body>xss</body></html>"), None);
+        assert_eq!(
+            detect_image_content_type(
+                b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_image_content_type(b"<html><body>xss</body></html>"),
+            None
+        );
     }
 }

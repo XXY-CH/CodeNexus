@@ -383,7 +383,8 @@ impl Store {
         let updated = self.client.execute(
             "UPDATE public.codenexus_v2_contests
              SET unfrozen = true,
-                 standings_revision = standings_revision + 1
+                 standings_revision = CASE WHEN unfrozen THEN standings_revision
+                                           ELSE standings_revision + 1 END
              WHERE contest_id = $1 AND organizer_id = $2
                AND EXTRACT(EPOCH FROM statement_timestamp()) >= ends_at",
             &[&contest_id, &principal.id()],

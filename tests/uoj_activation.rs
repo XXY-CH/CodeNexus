@@ -99,16 +99,14 @@ fn uoj_activation_online_practice() {
         .is_err());
     store.set_account_enabled("uoj-ada", true).unwrap();
     let session = store
-        .open_session("uoj-ada", "activation-test-password")
+        .login_session("uoj-ada", "activation-test-password", Some("ada-personal"))
         .unwrap();
     assert_eq!(session.principal.role(), Role::Student);
     assert_eq!(store.public_solved_count(&session.principal).unwrap(), 0);
 
     activate();
     assert!(store.session_principal(&session.token).unwrap().is_some());
-    assert!(store
-        .open_session("uoj-ada", "activation-test-password")
-        .is_ok());
+    assert!(store.open_session("uoj-ada", "ada-personal").is_ok());
     let visible = store.public_problem("uoj-seven").unwrap().unwrap();
     assert_eq!(visible.statement, "Print 7.");
     assert_eq!(visible.samples, serde_json::json!([]));
@@ -127,7 +125,7 @@ fn uoj_activation_online_practice() {
         .unwrap();
     store.set_account_enabled("uoj-lin", true).unwrap();
     let lin = store
-        .open_session("uoj-lin", "another-test-password")
+        .login_session("uoj-lin", "another-test-password", Some("lin-personal"))
         .unwrap();
     let other = store
         .legacy_history(&lin.principal, "fixture", None, 10)

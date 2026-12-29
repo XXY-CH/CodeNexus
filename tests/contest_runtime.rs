@@ -418,6 +418,7 @@ fn weighted_ioi_worker(
     let groups = [3000, 7000].map(|score_basis_points| Subtask {
         case_count: 1,
         score_basis_points,
+        depends_on: vec![],
     });
     store
         .publish_judge_package(problem, "first", &cases, Default::default(), &groups)
