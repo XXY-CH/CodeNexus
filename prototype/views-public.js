@@ -1,5 +1,6 @@
 // Public & Learner Views (100% Real Backend Data, Concentric Rounded Geometry)
 import * as API from "./api.js";
+import { formatContestCount } from "./i18n.js";
 import { renderMarkdownCached } from "./markdown.js";
 import { buildSideBySideRows } from "./diff.js";
 import {
@@ -16,6 +17,7 @@ import {
   escapeHtml,
   safeHref,
   formatLangLabel,
+  formatJudgeTime,
   shortId,
   renderApiBanner,
   renderDifficultyBadge,
@@ -23,6 +25,7 @@ import {
   renderContestStatusBadge,
   renderUserLevel,
   renderContestTier,
+  formatContestStanding,
   renderStatePanel,
   renderUserAvatar,
   formatRelativeTime,
@@ -329,10 +332,11 @@ function renderWrongBookTabHtml(state) {
 function renderTemplatesTabHtml(state) {
   const templates = Array.isArray(state.live.codeTemplates) ? state.live.codeTemplates : [];
   const tf = state.templateForm || { id: null, language: "cpp", name: "", source: "", isDefault: false, busy: false, error: null, notice: "" };
-  const langs = ["python3", "cpp", "java", "rust", "go"];
+  const langs = ["python3", "cpp", "c11", "cpp20", "java", "rust", "go", "nodejs", "pypy3"];
 
   return `
     ${renderApiBanner(tf.error)}
+    ${state.live.templateLoadFailed ? '<button class="btn btn--quiet" type="button" data-action="retry-templates">模板加载失败，点击重试</button>' : ""}
     ${tf.notice ? renderApiBanner(tf.notice, "ok") : ""}
     <div class="split-panel-layout">
       <section class="split-panel-side" aria-label="${tf.id ? "编辑代码模板" : "新建代码模板"}">
@@ -922,6 +926,7 @@ export function renderHomeView(state, ctx) {
                   .slice(0, 8)
                   .map((r) => {
                     const verdict = API.mapBackendVerdict(r.result, r.score_basis_points);
+                    const judgeTime = formatJudgeTime(r, "");
                     const scoreStr = r.score_basis_points != null && verdict !== "AC" ? ` ${API.formatBasisPoints(r.score_basis_points)}` : "";
                     return `
                     <tr>
@@ -939,7 +944,7 @@ export function renderHomeView(state, ctx) {
                       </td>
                       <td>${renderVerdictBadge(verdict)}${scoreStr ? `<span class="cell-code page-head__sub">${escapeHtml(scoreStr)}</span>` : ""}</td>
                       <td class="hide-sm" style="text-align: right;">
-                        <span class="cell-code page-head__sub">${escapeHtml(formatLangLabel(r.language))}${r.elapsed_ms != null ? ` · ${r.elapsed_ms}ms` : ""}</span>
+                        <span class="cell-code page-head__sub">${escapeHtml(formatLangLabel(r.language))}${judgeTime ? " · " + judgeTime : ""}</span>
                       </td>
                     </tr>
                   `;
@@ -1900,6 +1905,7 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
       ${
         viewer.canSubmit && problem
           ? `
+        ${state.live.templateLoadFailed ? '<button class="btn btn--quiet btn--sm" type="button" data-action="retry-templates">模板加载失败，点击重试</button>' : ""}
         <select id="ide-template-select" class="editor-select" aria-label="代码模板">
           <option value="">插入模板…</option>
           ${langTemplates
@@ -1919,7 +1925,7 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
           <span class="cell-code ide-font-stepper__val">${Math.round(Number(state.ideFontSize || 13.5))}px</span>
           <button class="btn btn--quiet btn--sm" type="button" data-action="ide-font-inc" title="增大代码字号" ${Number(state.ideFontSize || 13.5) >= 20 ? "disabled" : ""}>A+</button>
         </div>
-        <input id="ide-code-file" type="file" accept=".py,.cpp,.cc,.cxx,.c,.java,.rs,.go,.txt" hidden>
+        <input id="ide-code-file" type="file" accept=".py,.cpp,.cc,.cxx,.c,.java,.rs,.go,.js,.mjs,.txt" hidden>
         <button class="btn btn--quiet btn--sm" type="button" data-action="upload-ide-code" title="导入本地代码文件">导入代码</button>
         <button class="btn btn--quiet btn--sm" type="button" data-action="download-ide-code" title="下载当前代码文件">下载代码</button>
       `
@@ -1931,7 +1937,14 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
       ${
         viewer.canSubmit && problem
           ? conflict
-            ? `<button class="draft-sync-pill draft-sync-pill--conflict" type="button" data-action="restore-cloud-draft" title="云端有更新草稿">恢复云端草稿</button>`
+            ? `<button class="draft-sync-pill draft-sync-pill--conflict" type="button" data-action="restore-cloud-draft">恢复云端草稿</button>
+               <button class="draft-sync-pill" type="button" data-action="retry-save-draft">保留本地并上传</button>`
+            : syncStatus === "save-error"
+            ? `<button class="draft-sync-pill" type="button" data-action="retry-save-draft">云端保存失败，点击重试</button>`
+            : syncStatus === "load-error"
+            ? `<button class="draft-sync-pill" type="button" data-action="retry-load-draft">草稿加载失败，点击重试</button>`
+            : syncStatus === "unsynced"
+            ? `<button class="draft-sync-pill" type="button" data-action="retry-save-draft">上传本地草稿</button>`
             : syncStatus === "synced"
             ? `<span class="draft-sync-pill draft-sync-pill--synced" title="云端已同步">云端已同步</span>`
             : syncStatus === "syncing"
@@ -2019,7 +2032,7 @@ function renderLiveSampleRunHtml(state, problem) {
     const activeIdx = Math.min(batch.activeIdx || 0, batch.items.length - 1);
     const activeItem = batch.items[activeIdx];
     const run = activeItem?.res;
-    const msText = run?.elapsed_ms != null ? `${run.elapsed_ms} ms` : "";
+    const msText = formatJudgeTime(run, "");
     const kbText = run?.peak_memory_bytes != null ? `${Math.round(run.peak_memory_bytes / 1024)} KiB` : "";
     const metricsStr = [msText, kbText].filter(Boolean).join(" · ");
     return `${customBox}
@@ -2073,7 +2086,7 @@ function renderLiveSampleRunHtml(state, problem) {
 
   const vCode = API.mapBackendVerdict(run.result);
   const vLabel = run.judge_mode === "custom" && vCode === "AC" ? "运行完成" : API.formatBackendVerdictLabel(run.result);
-  const msText = run.elapsed_ms != null ? `${run.elapsed_ms} ms` : "";
+  const msText = formatJudgeTime(run, "");
   const kbText = run.peak_memory_bytes != null ? `${Math.round(run.peak_memory_bytes / 1024)} KiB` : "";
   const metricsStr = [msText, kbText].filter(Boolean).join(" · ");
   const isCustomRun = run.sample_id === "__custom__" || run.judge_mode === "custom";
@@ -2231,7 +2244,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
                         ${gCases
                           .map((tc, idx) => {
                             const vc = tc.state === "skipped" ? "SKIPPED" : API.mapBackendVerdict(tc.verdict || tc.status);
-                            const ms = tc.time_ms ?? tc.elapsed_ms;
+                            const ms = formatJudgeTime(tc);
                             const rawMem = tc.peak_memory_bytes ?? tc.memory_bytes;
                             const kb = rawMem != null ? Math.round(rawMem / 1024) : null;
                             return `
@@ -2240,7 +2253,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
                                   <span class="cell-code">#${(tc.case_index ?? idx) + 1}</span>
                                   ${renderVerdictBadge(vc)}
                                 </div>
-                                <span class="tc-cell__metrics">${ms != null ? `${ms}&nbsp;ms` : "—"}${kb != null ? ` · ${kb}&nbsp;KiB` : ""}</span>
+                                <span class="tc-cell__metrics">${ms}${kb != null ? ` · ${kb}&nbsp;KiB` : ""}</span>
                               </div>
                             `;
                           })
@@ -2256,7 +2269,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
             ${liveCases
               .map((tc, idx) => {
                 const vc = tc.state === "skipped" ? "SKIPPED" : API.mapBackendVerdict(tc.verdict || tc.status);
-                const ms = tc.time_ms ?? tc.elapsed_ms;
+                const ms = formatJudgeTime(tc);
                 const rawMem = tc.peak_memory_bytes ?? tc.memory_bytes;
                 const kb = rawMem != null ? Math.round(rawMem / 1024) : null;
                 return `
@@ -2265,7 +2278,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
                       <span class="cell-code">#${tc.case_index ?? idx + 1}</span>
                       ${renderVerdictBadge(vc)}
                     </div>
-                    <span class="tc-cell__metrics">${ms != null ? `${ms}&nbsp;ms` : "—"}${kb != null ? ` · ${kb}&nbsp;KiB` : ""}</span>
+                    <span class="tc-cell__metrics">${ms}${kb != null ? ` · ${kb}&nbsp;KiB` : ""}</span>
                   </div>
                 `;
               })
@@ -2383,7 +2396,12 @@ export function renderLeaderboardView(state, ctx) {
   `;
 
   if (lbTab === "contests") {
-    const players = ctx.getSortedContestPlayers();
+    const myTierId = state.live.myContestRating?.tier_id ?? state.live.profile?.contest_tier_id;
+    const players = ctx.getSortedContestPlayers().map((player, index) => {
+      const entry = state.live.contestRankings?.[index];
+      if (!entry?.tier_id && !entry?.tier) return player;
+      return { ...player, tier: resolveContestTier(player.rating, entry.tier_id, entry.tier) };
+    });
     const tierCounts = Object.fromEntries(CONTEST_TIERS.map((t) => [String(t.tier), 0]));
     for (const p of players) {
       tierCounts[String(p.tier.tier)] = (tierCounts[String(p.tier.tier)] || 0) + 1;
@@ -2413,7 +2431,7 @@ export function renderLeaderboardView(state, ctx) {
             <span class="rank-bar__pos">${myRow >= 0 ? `我的名次 #${players[myRow].rank}` : viewer.contestsRated > 0 ? "已定级（未公开）" : "未定级"}</span>
             ${
               viewer.contestRating !== null
-                ? `${renderContestTier(myMatchName, viewer.contestRating)} <span class="rank-bar__meta">Rating ${viewer.contestRating} · ${viewer.contestsRated} 场</span>`
+                ? `${renderContestTier(myMatchName, viewer.contestRating, myTierId)} <span class="rank-bar__meta">Rating ${viewer.contestRating} · ${escapeHtml(formatContestCount(viewer.contestsRated))}</span>`
                 : `<span class="rank-bar__meta">参加至少 2 人的正式比赛并结算后生成 Rating</span>`
             }
             ${state.live.rankingPrefNotice ? `<span class="rank-bar__rule">${escapeHtml(state.live.rankingPrefNotice)}</span>` : ""}
@@ -2498,7 +2516,7 @@ export function renderLeaderboardView(state, ctx) {
                         return `
                         <tr class="${rowCls}" data-select-contest-player="${escapeHtml(entry.handle)}">
                           <td><span class="rank-num ${entry.rank <= 3 ? "is-top" : ""}">#${entry.rank}</span></td>
-                          <td>${renderContestTier(entry.name, entry.rating)}</td>
+                          <td>${renderContestTier(entry.name, entry.rating, entry.tier.id)}</td>
                           <td class="num rank-num">${entry.rating}</td>
                           <td class="num cell-code hide-sm">${entry.maxRating}</td>
                           <td class="num hide-sm">${formatRatingDelta(entry.lastDelta)}</td>
@@ -2868,7 +2886,7 @@ export function renderSubmissionsFeedView(state) {
                       ? "RUNNING"
                       : API.mapBackendVerdict(e.result, e.score_basis_points);
                     const scoreVal = API.formatBasisPoints(e.score_basis_points);
-                    const ms = e.elapsed_ms != null ? `${e.elapsed_ms} ms` : "—";
+                    const ms = formatJudgeTime(e);
                     const kb = e.peak_memory_bytes != null ? ` · ${Math.round(e.peak_memory_bytes / 1024)} KiB` : "";
                     return `
                   <tr>
@@ -3047,7 +3065,7 @@ function renderGrowthPortfolioHtml(portfolio, loading, error = null) {
         <div class="stat-cell">
           <span class="stat-cell__label">比赛 Rating</span>
           <span class="stat-cell__value">${prof.contest_rating != null ? prof.contest_rating : "—"}</span>
-          <span class="page-head__sub">${prof.contest_tier ? escapeHtml(prof.contest_tier) : "未定级"} · ${prof.contests_rated ?? 0} 场</span>
+          <span class="page-head__sub">${escapeHtml(formatContestStanding(prof))}</span>
         </div>
         <div class="stat-cell">
           <span class="stat-cell__label">首次通过率 (First-Try AC)</span>
@@ -3186,7 +3204,9 @@ export function renderProfileView(state, ctx) {
   const progressPct = lvl.next ? Math.min(100, Math.round((practiceScore / lvl.next) * 100)) : 100;
   const myContest = state.live.myContestRating;
   const contestRating = myContest?.rating ?? profile?.contest_rating ?? null;
-  const contestTierInfo = contestRating !== null ? resolveContestTier(contestRating) : null;
+  const contestTierInfo = contestRating !== null
+    ? resolveContestTier(contestRating, myContest?.tier_id ?? profile?.contest_tier_id, myContest?.tier ?? profile?.contest_tier)
+    : null;
   const contestMaxRating = myContest?.max_rating ?? profile?.contest_max_rating ?? null;
   const contestsRated = myContest?.contests_rated ?? profile?.contests_rated ?? 0;
   const contestLastDelta = myContest?.last_delta ?? profile?.contest_last_delta ?? null;
@@ -3943,7 +3963,9 @@ export function renderPublicUserView(state, ctx) {
   const breakdown = DIFF_ORDER.map((key) => ({ key, count: user.solved_by_difficulty?.[key] ?? 0 }));
   const maxBar = Math.max(...breakdown.map((b) => b.count), 1);
   const subs = user.recent_submissions || [];
-  const tierInfo = user.contest_rating != null ? resolveContestTier(user.contest_rating) : null;
+  const tierInfo = user.contest_rating != null
+    ? resolveContestTier(user.contest_rating, user.contest_tier_id, user.contest_tier)
+    : null;
   const viewer = ctx.getViewer();
   const follow = state.live.publicUserFollow && state.live.publicUserFollow.account_id === user.user_id
     ? state.live.publicUserFollow
@@ -4054,7 +4076,7 @@ export function renderPublicUserView(state, ctx) {
                         ? "RUNNING"
                         : API.mapBackendVerdict(e.result, e.score_basis_points);
                       const scoreVal = API.formatBasisPoints(e.score_basis_points);
-                      const ms = e.elapsed_ms != null ? `${e.elapsed_ms} ms` : "—";
+                      const ms = formatJudgeTime(e);
                       const kb = e.peak_memory_bytes != null ? ` · ${Math.round(e.peak_memory_bytes / 1024)} KiB` : "";
                       return `
                         <tr>

@@ -1,5 +1,6 @@
 // CodeNexus V2 Domain Taxonomy & Pure UI Helpers (Zero Mock Data)
 import * as API from "./api.js";
+import { contestTierLabel, formatContestCount, tr } from "./i18n.js";
 
 export const DIFFICULTIES = {
   unrated: { key: "unrated", label: "待评定", cls: "diff--unrated", points: 0 },
@@ -43,16 +44,27 @@ export function resolveUserLevel(practiceScore) {
 }
 
 export const CONTEST_TIERS = [
-  { tier: 6, name: "特级大师", cls: "ctier--6", min: 2400, range: "2400+" },
-  { tier: 5, name: "大师", cls: "ctier--5", min: 2100, range: "2100+" },
-  { tier: 4, name: "候选大师", cls: "ctier--4", min: 1900, range: "1900+" },
-  { tier: 3, name: "专家", cls: "ctier--3", min: 1600, range: "1600+" },
-  { tier: 2, name: "专精", cls: "ctier--2", min: 1400, range: "1400+" },
-  { tier: 1, name: "见习", cls: "ctier--1", min: 1200, range: "1200+" },
-  { tier: 0, name: "新手", cls: "ctier--0", min: 0, range: "<1200" },
-];
+  { tier: 6, id: "grandmaster", zh: "特级大师", cls: "ctier--6", min: 2400, range: "2400+" },
+  { tier: 5, id: "master", zh: "大师", cls: "ctier--5", min: 2100, range: "2100+" },
+  { tier: 4, id: "candidate_master", zh: "候选大师", cls: "ctier--4", min: 1900, range: "1900+" },
+  { tier: 3, id: "expert", zh: "专家", cls: "ctier--3", min: 1600, range: "1600+" },
+  { tier: 2, id: "specialist", zh: "专精", cls: "ctier--2", min: 1400, range: "1400+" },
+  { tier: 1, id: "pupil", zh: "见习", cls: "ctier--1", min: 1200, range: "1200+" },
+  { tier: 0, id: "newbie", zh: "新手", cls: "ctier--0", min: 0, range: "<1200" },
+].map((tier) => ({
+  ...tier,
+  get name() {
+    return contestTierLabel(this.id, this.zh);
+  },
+}));
 
-export function resolveContestTier(rating) {
+export function resolveContestTier(rating, tierId, legacyName) {
+  const byId = CONTEST_TIERS.find((tier) => tier.id === tierId);
+  if (byId) return byId;
+  if (legacyName) {
+    const legacy = CONTEST_TIERS.find((tier) => tier.zh === legacyName);
+    if (legacy) return legacy;
+  }
   const r = Number(rating);
   if (!Number.isFinite(r)) return CONTEST_TIERS[CONTEST_TIERS.length - 1];
   for (const t of CONTEST_TIERS) {
@@ -194,6 +206,13 @@ export function safeHref(url, fallback = "#") {
   return escapeHtml(API.sanitizeUrl(url, fallback));
 }
 
+export function formatJudgeTime(run, fallback = "—") {
+  const wall = run?.learner_wall_ms ?? run?.time_ms;
+  if (Number.isFinite(wall)) return `${wall} ms`;
+  if (Number.isFinite(run?.elapsed_ms)) return `${run.elapsed_ms} ms (Worker)`;
+  return fallback;
+}
+
 export function formatLangLabel(lang) {
   if (lang === "python3" || lang === "python") return "Python 3";
   if (lang === "cpp") return "C++17";
@@ -275,8 +294,16 @@ export function renderUserLevel(name, practiceScore) {
   return `<span class="user-level ${lvl.cls}"><span class="user-level__name">${escapeHtml(name)}</span><span class="user-level__tier">${escapeHtml(lvl.name)}</span></span>`;
 }
 
-export function renderContestTier(name, rating) {
-  const tier = resolveContestTier(rating);
+export function formatContestStanding(profile) {
+  const { contest_rating, contest_tier_id, contest_tier, contests_rated } = profile;
+  const label = contest_rating != null || contest_tier_id || contest_tier
+    ? resolveContestTier(contest_rating, contest_tier_id, contest_tier).name
+    : tr("未定级");
+  return label + " · " + formatContestCount(contests_rated ?? 0);
+}
+
+export function renderContestTier(name, rating, tierId) {
+  const tier = resolveContestTier(rating, tierId);
   return `<span class="user-level ${tier.cls}"><span class="user-level__name">${escapeHtml(name)}</span><span class="user-level__tier">${escapeHtml(tier.name)}</span></span>`;
 }
 

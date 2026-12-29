@@ -26,6 +26,25 @@ export function isEnglish() {
   return currentLocale === "en";
 }
 
+const CONTEST_TIER_EN = new Map([
+  ["newbie", "Newbie"],
+  ["pupil", "Pupil"],
+  ["specialist", "Specialist"],
+  ["expert", "Expert"],
+  ["candidate_master", "Candidate Master"],
+  ["master", "Master"],
+  ["grandmaster", "Grandmaster"],
+]);
+
+export function contestTierLabel(id, chineseName) {
+  return isEnglish() ? CONTEST_TIER_EN.get(id) ?? chineseName : chineseName;
+}
+
+export function formatContestCount(count) {
+  if (!isEnglish()) return `${count} 场`;
+  return `${count} ${count === 1 ? "contest" : "contests"}`;
+}
+
 export function setLocale(next, persist = true) {
   const normalized = next === "en" ? "en" : "zh-CN";
   currentLocale = normalized;
@@ -1921,7 +1940,6 @@ const DYNAMIC_PATTERNS = [
   [/^我的排名 #(\d+)$/, (_, n) => `My Rank #${n}`],
   [/^我的名次 #(\d+)$/, (_, n) => `My Rank #${n}`],
   [/^Rating (\d+) · (\d+) 场$/, (_, r, c) => `Rating ${r} · ${c} ${c === "1" ? "contest" : "contests"}`],
-  [/^(特级大师|大师|候选大师|专家|专精|见习|新手) \((\d+)\)$/, (_, tier, r) => `${ZH_TO_EN.get(tier) || tier} (${r})`],
   [/^选手 \/ (.+)$/, (_, u) => `User / ${u}`],
   [/^近 26 周公开练习：(\d+) 次提交 · (\d+) 次通过$/, (_, s, a) => `Last 26 weeks public practice: ${s} submissions · ${a} accepted`],
   [/^阈值 ≥ (\d+)%$/, (_, n) => `Threshold ≥ ${n}%`],

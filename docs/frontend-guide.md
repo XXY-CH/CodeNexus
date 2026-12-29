@@ -1,6 +1,15 @@
 # CodeNexus V2 Web 前端说明
 
-`prototype/` 是与 `codenexus-web` 同源部署的零构建 Web 前端（原生 ES Modules + CSS Custom Properties），全部视图与操作均直连 CodeNexus V2 后端 HTTP 接口，不含离线 Mock 数据或演示角色切换。
+`prototype/` 使用 ES Modules 与 CSS Custom Properties。Compose 和发行包通过 Vite 生成带内容哈希的资源，浏览器加载本地 DOMPurify，在写入 Markdown 渲染缓存前净化输出。使用 Node 22.12+ 运行以下命令，再将 `CODENEXUS_WEB_STATIC_DIR` 指向 `dist/web`。
+
+~~~sh
+npm ci
+npm run lint
+npm test
+npm run build
+~~~
+
+`scripts/dev_web.py` 和源码开发模式可直接加载 `prototype/`，使用渲染器原有的转义及链接协议限制。DOMPurify 由 Vite 在打包时接入。浏览器验收使用 [Compose 整机流程](v2.0.0-refactor.md)。
 
 ## 目录结构
 

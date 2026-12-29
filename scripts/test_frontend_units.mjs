@@ -18,8 +18,12 @@ import {
 } from "../prototype/ide-editor.js";
 import {
   avatarToneIndex,
+  formatContestStanding,
+  renderContestTier,
+  resolveContestTier,
   getAvatarInitials,
   formatRelativeTime,
+  formatJudgeTime,
   formatDeadlineStatus,
   formatLocalDateTimeOffset,
 } from "../prototype/data.js";
@@ -31,6 +35,10 @@ import {
   pollSubmission,
   sanitizeUrl,
 } from "../prototype/api.js";
+
+assert.equal(formatJudgeTime({ learner_wall_ms: 0, elapsed_ms: 122 }), "0 ms");
+assert.equal(formatJudgeTime({ elapsed_ms: 122 }), "122 ms (Worker)");
+assert.equal(formatJudgeTime({ state: "skipped" }), "—");
 
 // 1. Markdown + LaTeX math, LRU caching, XSS/URL sanitization & recursion DoS guard
 clearMarkdownCache();
@@ -52,6 +60,28 @@ const deepOut = renderMarkdownCached(deepNested);
 assert.ok(deepOut.includes("x"), "Deep math nesting must degrade safely without RangeError");
 
 // 2. i18n dictionary & dynamic translation rules
+for (const [rating, id, zh, en] of [
+  [0, "newbie", "新手", "Newbie"],
+  [1200, "pupil", "见习", "Pupil"],
+  [1400, "specialist", "专精", "Specialist"],
+  [1600, "expert", "专家", "Expert"],
+  [1900, "candidate_master", "候选大师", "Candidate Master"],
+  [2100, "master", "大师", "Master"],
+  [2400, "grandmaster", "特级大师", "Grandmaster"],
+]) {
+  const tier = resolveContestTier(rating);
+  assert.equal(tier.id, id);
+  setLocale("zh-CN");
+  assert.equal(tier.name, zh);
+  assert.equal(formatContestStanding({ contest_tier_id: id, contests_rated: 2 }), zh + " · 2 场");
+  setLocale("en");
+  assert.equal(tier.name, en);
+  assert.equal(formatContestStanding({ contest_tier: zh, contests_rated: 1 }), en + " · 1 contest");
+  assert.ok(renderContestTier("player", 100, id).includes(">" + en + "</span>"));
+}
+assert.equal(formatContestStanding({}), "Unrated · 0 contests");
+assert.equal(resolveContestTier(1500, "unknown").name, "Specialist");
+assert.equal(resolveContestTier(1500, "master", "新手").name, "Master");
 setLocale("en");
 assert.equal(tr("我的排名 #2"), "My Rank #2");
 assert.equal(tr("我的名次 #1"), "My Rank #1");

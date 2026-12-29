@@ -1,0 +1,18 @@
+{
+  "name": "codenexus-web",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build prototype --outDir ../dist/web --emptyOutDir --target chrome109,safari15.4",
+    "lint": "eslint prototype",
+    "test": "node scripts/test_frontend_units.mjs"
+  },
+  "dependencies": {
+    "dompurify": "^3.3.0"
+  },
+  "devDependencies": {
+    "eslint": "^10.0.0",
+    "vite": "8.4.6"
+  }
+}

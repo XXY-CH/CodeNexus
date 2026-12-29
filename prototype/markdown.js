@@ -4,6 +4,19 @@
 //   re-parsing statements/discussions across polling ticks, countdowns, and tab switches.
 // - Strict HTML escaping before formatting; zero eval, zero external CDN, Chrome 109+ safe.
 
+// Vite resolves the local dependency for packaged builds. The raw development
+// modules and Node formatter tests still run directly from the checkout.
+const purifier = import.meta.env?.PROD ? (await import("dompurify")).default : null;
+const markdownPolicy = {
+  ALLOWED_TAGS: [
+    "a", "blockquote", "br", "code", "del", "div", "em", "h1", "h2", "h3", "h4", "h5", "h6",
+    "hr", "li", "ol", "p", "pre", "span", "strong", "sub", "sup", "table", "tbody", "td",
+    "th", "thead", "tr", "ul",
+  ],
+  ALLOWED_ATTR: ["class", "data-lang", "href", "target", "rel"],
+  ALLOW_DATA_ATTR: false,
+};
+
 const MAX_CACHE_ENTRIES = 256;
 const MAX_CACHE_CHARS = 2_000_000;
 
@@ -559,7 +572,8 @@ export function renderMarkdownCached(source) {
     return cached.html;
   }
   cacheMisses += 1;
-  const html = renderMarkdownUncached(text);
+  const rendered = renderMarkdownUncached(text);
+  const html = purifier ? purifier.sanitize(rendered, markdownPolicy) : rendered;
   const weight = text.length + html.length;
   while (
     renderCache.size >= MAX_CACHE_ENTRIES ||

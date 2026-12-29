@@ -828,6 +828,7 @@ export function runSample(
   }
   return api("/v2/sample-runs", {
     method: "POST",
+    timeoutMs: opts.timeoutMs ?? 90000,
     json: payload,
     signal: opts.signal,
   });

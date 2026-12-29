@@ -8,6 +8,7 @@ import {
   escapeHtml,
   safeHref,
   formatLangLabel,
+  formatJudgeTime,
   formatBytesSize,
   shortId,
   formatTimeRange,
@@ -235,11 +236,13 @@ function renderPlagiarismPanelHtml(state, opts) {
           report
             ? `
           <p class="page-head__sub" style="margin-bottom: var(--space-sm);">
-            题目 <span class="cell-code">${escapeHtml(report.problem_id)}</span>：已扫描 <span class="cell-code">${report.submissions_scanned}</span> 份学生代码，两两比对 <span class="cell-code">${report.pairs_compared}</span> 对，检出 <span class="cell-code">${pairs.length}</span> 对相似记录。
+            题目 <span class="cell-code">${escapeHtml(report.problem_id)}</span>：已扫描 ${report.submissions_scanned} / ${report.total_students} 人，同语言比对 ${report.pairs_compared} 对，检出 ${report.pairs_matched ?? pairs.length} 对相似记录。
+            ${report.truncated ? `<strong>扫描不完整，另有 ${report.total_students - report.submissions_scanned} 人未扫描。</strong>` : ""}
+            ${report.pairs_truncated ? `<strong>已达报告上限，仅展示相似度最高的 ${pairs.length} 对。</strong>` : ""}
           </p>
           ${
             pairs.length === 0
-              ? `<p class="page-head__sub">未检出高于当前阈值的雷同代码对。</p>`
+              ? `<p class="page-head__sub">已扫描范围内未检出达到当前阈值的相似代码对。</p>`
               : `
             <div class="table-wrap">
               <table class="data-table">
@@ -4231,7 +4234,7 @@ export function renderOpsView(state, ctx) {
                     ${sub.cases
                       .map((tc, idx) => {
                         const vc = tc.state === "skipped" ? "SKIPPED" : API.mapBackendVerdict(tc.verdict);
-                        const ms = tc.elapsed_ms != null ? `${tc.elapsed_ms}&nbsp;ms` : "—";
+                        const ms = formatJudgeTime(tc);
                         const kb = tc.peak_memory_bytes != null ? ` · ${Math.round(tc.peak_memory_bytes / 1024)}&nbsp;KiB` : "";
                         return `
                           <div class="tc-cell">

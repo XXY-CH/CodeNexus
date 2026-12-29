@@ -968,16 +968,17 @@ function formatApiErr(err) {
 }
 
 function toEditorLang(lang) {
-  if (["cpp", "c11", "cpp20", "java", "rust", "go", "nodejs", "pypy3"].includes(lang)) return lang;
-  return "python";
+  return lang === "python3" ? "python" : lang;
 }
 
 function toApiLang(lang) {
-  const enabled = state.live.languages.length ? state.live.languages : ["python3", "cpp"];
-  if (enabled.includes(lang)) return lang;
-  if (lang === "python" && enabled.includes("python3")) return "python3";
-  if (lang === "python3" && enabled.includes("python")) return "python";
-  return enabled[0];
+  return lang === "python" ? "python3" : lang;
+}
+
+function checkIdeLanguage(lang) {
+  if (state.live.languages.includes(toApiLang(lang))) return true;
+  showToast("该语言未启用，请选择已启用的语言。", "error");
+  return false;
 }
 
 // ─── Real Data Normalizers & View-Model Helpers ──────────────────────────
@@ -1258,7 +1259,25 @@ function getStarterFor(problem, editorLang) {
 }
 
 const LOCAL_DRAFTS_STORAGE_KEY = "codenexus_v2_local_drafts_v1";
-let cloudDraftSyncTimer = null;
+const draftWrites = new Map();
+let draftReadVersion = 0;
+let templateReadVersion = 0;
+let ideTemplateSave = null;
+let fileImportVersion = 0;
+
+function resetIdeDraftState() {
+  draftReadVersion++;
+  fileImportVersion++;
+  ideTemplateSave = null;
+  state.ideTemplateSaveOpen = false;
+  state.live.draftSyncStatus = "idle";
+  state.live.cloudDraftConflict = null;
+}
+
+function currentIdeKey() {
+  if (state.view !== "ide") return null;
+  return getCodeDraftKey(state.problemId, toEditorLang(state.language));
+}
 
 function getCurrentDraftScopeKey() {
   if (state.ideContext === "contest" && state.activeContestId) {
@@ -1362,38 +1381,48 @@ function refreshIdeEditorBarOnly() {
   }
 }
 
-function scheduleCloudDraftSync(problemId, editorLang, source) {
+function scheduleCloudDraftSync(problemId, editorLang, source, delay = 2000) {
   const apiLang = toApiLang(editorLang);
   const scopeKey = getCurrentDraftScopeKey();
+  const key = getCodeDraftKey(problemId, editorLang, scopeKey);
+  const owner = getLocalDraftOwnerPrefix();
+  draftReadVersion++;
+  fileImportVersion++;
   writeLocalDraftRecord(scopeKey, problemId, apiLang, source);
   state.live.cloudDraftConflict = null;
-  if (!state.live.backendOnline || !state.live.viewer) {
-    state.live.draftSyncStatus = "dirty";
-    return;
-  }
   state.live.draftSyncStatus = "dirty";
   refreshIdeEditorBarOnly();
-  if (cloudDraftSyncTimer) clearTimeout(cloudDraftSyncTimer);
-  cloudDraftSyncTimer = setTimeout(() => {
-    cloudDraftSyncTimer = null;
-    if (!state.live.backendOnline || !state.live.viewer) return;
-    state.live.draftSyncStatus = "syncing";
-    refreshIdeEditorBarOnly();
-    API.upsertCodeDraft({
-      scope_key: scopeKey,
-      problem_id: problemId,
-      language: apiLang,
-      source,
-    })
-      .then(() => {
-        state.live.draftSyncStatus = "synced";
-        refreshIdeEditorBarOnly();
-      })
-      .catch(() => {
-        state.live.draftSyncStatus = "dirty";
-        refreshIdeEditorBarOnly();
+  if (!state.live.viewer) return;
+
+  // Debounce per draft and serialize PUTs so an older write cannot land last.
+  const previous = draftWrites.get(key);
+  clearTimeout(previous?.timer);
+  const write = { pending: previous?.pending };
+  draftWrites.set(key, write);
+  const latest = () => draftWrites.get(key) === write && owner === getLocalDraftOwnerPrefix();
+  function setStatus(status) {
+    if (latest() && currentIdeKey() === key) {
+      state.live.draftSyncStatus = status;
+      refreshIdeEditorBarOnly();
+    }
+  }
+  write.timer = setTimeout(async () => {
+    await write.pending;
+    if (!latest()) return;
+    setStatus("syncing");
+    try {
+      write.pending = API.upsertCodeDraft({
+        scope_key: scopeKey, problem_id: problemId, language: apiLang, source,
+      }).catch((error) => {
+        if (latest() && currentIdeKey() === key) showToast(formatApiErr(error).message, "error");
+        return null;
       });
-  }, 2000);
+      const saved = await write.pending;
+      setStatus(saved ? "synced" : "save-error");
+    } finally {
+      if (latest()) draftWrites.delete(key);
+    }
+  }, delay);
 }
 
 async function loadCloudDraftForCurrentIde() {
@@ -1403,6 +1432,10 @@ async function loadCloudDraftForCurrentIde() {
   const apiLang = toApiLang(editorLang);
   const scopeKey = getCurrentDraftScopeKey();
   const key = getCodeDraftKey(problem.id, editorLang, scopeKey);
+  if (currentIdeKey() !== key) return;
+  const version = ++draftReadVersion;
+  const owner = getLocalDraftOwnerPrefix();
+  const current = () => version === draftReadVersion && currentIdeKey() === key && owner === getLocalDraftOwnerPrefix();
   state.live.cloudDraftConflict = null;
 
   // Hydrate from localStorage first if in-memory draft is empty
@@ -1414,20 +1447,28 @@ async function loadCloudDraftForCurrentIde() {
     }
   }
 
-  if (!state.live.backendOnline || !state.live.viewer) return;
+  const hasLocal = state.codeDrafts[key] !== undefined;
+  state.live.draftSyncStatus = hasLocal ? "dirty" : "idle";
+  refreshIdeEditorBarOnly();
+  if (!state.live.viewer || draftWrites.has(key)) return;
   try {
     const res = await API.listCodeDrafts({
       scope_key: scopeKey,
       problem_id: problem.id,
       language: apiLang,
     });
-    const cloud = res?.drafts?.[0];
-    if (!cloud) return;
-    if (
-      state.problemId !== problem.id ||
-      toEditorLang(state.language) !== editorLang ||
-      getCurrentDraftScopeKey() !== scopeKey
-    ) return;
+    if (!current()) return;
+    const cloud = res.drafts[0];
+    if (cloud && (cloud.scope_key !== scopeKey || cloud.problem_id !== problem.id || cloud.language !== apiLang)) {
+      throw new Error("草稿与当前题目或语言不匹配");
+    }
+    if (!cloud) {
+      if (hasLocal) {
+        state.live.draftSyncStatus = "unsynced";
+        refreshIdeEditorBarOnly();
+      }
+      return;
+    }
     const currentVal = state.codeDrafts[key];
     if (currentVal === undefined) {
       state.codeDrafts[key] = cloud.source;
@@ -1440,7 +1481,7 @@ async function loadCloudDraftForCurrentIde() {
     } else if (currentVal === cloud.source) {
       state.live.draftSyncStatus = "synced";
       refreshIdeEditorBarOnly();
-    } else if (!localRec || cloud.updated_at > (localRec.updatedAt || 0)) {
+    } else {
       state.live.cloudDraftConflict = {
         problemId: problem.id,
         editorLang,
@@ -1452,7 +1493,9 @@ async function loadCloudDraftForCurrentIde() {
       refreshIdeEditorBarOnly();
     }
   } catch {
-    // non-fatal cloud sync lookup error
+    if (!current()) return;
+    state.live.draftSyncStatus = "load-error";
+    refreshIdeEditorBarOnly();
   }
 }
 
@@ -1468,12 +1511,21 @@ async function loadLiveWrongBook(filter = state.wrongBookFilter || "all") {
 }
 
 async function loadLiveCodeTemplates() {
-  if (!state.live.backendOnline || !state.live.viewer) return;
+  if (!state.live.viewer) return;
+  const version = ++templateReadVersion;
+  const owner = getLocalDraftOwnerPrefix();
+  const current = () => version === templateReadVersion && owner === getLocalDraftOwnerPrefix();
   try {
     const res = await API.listCodeTemplates();
-    state.live.codeTemplates = res?.templates || [];
+    if (!current()) return;
+    state.live.codeTemplates = res.templates;
+    state.live.templateLoadFailed = false;
+    const key = currentIdeKey();
+    if (key && ideMountedKey === key && state.codeDrafts[key] === undefined) {
+      ideEditor.setValue(getCodeFor(getProblem(state.problemId), state.language));
+    }
   } catch {
-    // ignore template fetch failures
+    if (current()) state.live.templateLoadFailed = true;
   }
 }
 
@@ -1898,10 +1950,11 @@ function clearLiveUserCaches() {
   state.activeGroupId = "";
   state.reportDiscId = 0;
   state.scopedAnnForm = { busy: false, error: null, notice: "" };
-  if (cloudDraftSyncTimer) {
-    clearTimeout(cloudDraftSyncTimer);
-    cloudDraftSyncTimer = null;
-  }
+  resetIdeDraftState();
+  templateReadVersion++;
+  state.live.templateLoadFailed = false;
+  for (const write of draftWrites.values()) clearTimeout(write.timer);
+  draftWrites.clear();
   stopReplayTimer();
   state.live.contests = [];
   state.live.contestsNext = null;
@@ -1992,7 +2045,12 @@ async function hydrateLiveInitialData() {
         if (Array.isArray(res?.languages) && res.languages.length > 0) {
           state.live.languages = res.languages;
           if (!res.languages.includes(toApiLang(state.language))) {
+            resetIdeDraftState();
             state.language = toEditorLang(res.languages[0]);
+            if (state.view === "ide") {
+              render();
+              loadCloudDraftForCurrentIde();
+            }
           }
         }
       })
@@ -3092,6 +3150,7 @@ async function toggleLiveFavorite(problemId) {
 }
 
 async function runLiveSample() {
+  if (!checkIdeLanguage(state.language)) return;
   if (!state.live.backendOnline || !state.live.viewer || state.live.sampleRunBusy) return;
   const problem = getProblem(state.problemId);
   if (!problem) return;
@@ -3151,6 +3210,7 @@ async function runLiveSample() {
 }
 
 async function runAllLiveSamples() {
+  if (!checkIdeLanguage(state.language)) return;
   if (!state.live.backendOnline || !state.live.viewer || state.live.sampleRunBusy || state.live.sampleBatchBusy) return;
   const problem = getProblem(state.problemId);
   const samples = Array.isArray(problem?.samples) ? problem.samples : [];
@@ -3251,6 +3311,7 @@ function closeShortcutsDialog() {
 }
 
 async function runLiveSubmission() {
+  if (!checkIdeLanguage(state.language)) return;
   if (!state.live.backendOnline || !state.live.viewer || state.isJudging) return;
   const problem = getProblem(state.problemId);
   if (!problem) return;
@@ -3847,6 +3908,7 @@ async function exportRevisionToJson(pid, rev, isPublished) {
 // ─── IDE Editor Lifecycle ────────────────────────────────────────────────
 function destroyIdeEditor() {
   if (ideEditor) {
+    resetIdeDraftState();
     try { ideEditor.destroy(); } catch {}
     ideEditor = null;
     ideMountedKey = null;
@@ -3877,7 +3939,8 @@ function mountOrSyncIdeEditor() {
         const curProb = getProblem(state.problemId);
         if (!curProb) return;
         const eLang = toEditorLang(state.language);
-        state.codeDrafts[getCodeDraftKey(curProb.id, eLang)] = nextCode;
+        if (ideMountedKey !== currentIdeKey()) return;
+        state.codeDrafts[ideMountedKey] = nextCode;
         state.live.pendingSubmit = null;
         scheduleCloudDraftSync(curProb.id, eLang, nextCode);
       },
@@ -4185,8 +4248,7 @@ function resetIdeLiveTransient() {
   state.live.pendingSubmit = null;
   state.live.selectedSampleId = null;
   state.live.drawerMode = "submission";
-  state.live.draftSyncStatus = "idle";
-  state.live.cloudDraftConflict = null;
+  resetIdeDraftState();
   state.live.problemNotice = "";
   state.live.reportDiscError = null;
   state.reportDiscId = 0;
@@ -5440,6 +5502,7 @@ document.addEventListener("click", (e) => {
 
   const editTplBtn = e.target.closest("[data-edit-template]");
   if (editTplBtn) {
+    if (state.templateForm.busy) return;
     const id = Number(editTplBtn.dataset.editTemplate);
     const tpl = (state.live.codeTemplates || []).find((t) => t.id === id);
     if (tpl) {
@@ -5462,37 +5525,41 @@ document.addEventListener("click", (e) => {
   if (defaultTplBtn) {
     const id = Number(defaultTplBtn.dataset.defaultTemplate);
     const tpl = (state.live.codeTemplates || []).find((t) => t.id === id);
-    if (!tpl || state.templateForm.busy) return;
-    state.templateForm.busy = true;
-    state.templateForm.error = null;
+    const form = state.templateForm;
+    if (!tpl || form.busy) return;
+    form.busy = true;
+    form.error = null;
     render();
     API.updateCodeTemplate(id, { name: tpl.name, source: tpl.source, is_default: true })
       .then(() => {
-        state.templateForm.notice = "已更新代码模板。";
+        if (form !== state.templateForm) return;
+        form.notice = "已更新代码模板。";
         return loadLiveCodeTemplates();
       })
-      .catch((err) => { state.templateForm.error = formatApiErr(err); })
-      .finally(() => { state.templateForm.busy = false; render(); });
+      .catch((err) => { form.error = formatApiErr(err); })
+      .finally(() => { form.busy = false; render(); });
     return;
   }
 
   const delTplBtn = e.target.closest("[data-delete-template]");
   if (delTplBtn) {
     const id = Number(delTplBtn.dataset.deleteTemplate);
-    if (!id || state.templateForm.busy) return;
+    const form = state.templateForm;
+    if (!id || form.busy) return;
     if (!armConfirmButton(delTplBtn, "确认删除？")) return;
-    state.templateForm.busy = true;
-    state.templateForm.error = null;
+    form.busy = true;
+    form.error = null;
     render();
     API.deleteCodeTemplate(id)
       .then(() => {
-        if (state.templateForm.id === id) state.templateForm.id = null;
-        state.templateForm.notice = "已删除代码模板。";
+        if (form !== state.templateForm) return;
+        if (form.id === id) form.id = null;
+        form.notice = "已删除代码模板。";
         showToast("已删除代码模板。", "info");
         return loadLiveCodeTemplates();
       })
-      .catch((err) => { state.templateForm.error = formatApiErr(err); })
-      .finally(() => { state.templateForm.busy = false; render(); });
+      .catch((err) => { form.error = formatApiErr(err); })
+      .finally(() => { form.busy = false; render(); });
     return;
   }
 
@@ -6759,6 +6826,8 @@ document.addEventListener("click", (e) => {
     const sub = state.live.activeSubmission;
     if (sub && typeof sub.source === "string") {
       const eLang = sub.rawLanguage ? toEditorLang(sub.rawLanguage) : toEditorLang(state.language);
+      if (!checkIdeLanguage(eLang)) return;
+      resetIdeDraftState();
       state.language = eLang;
       const draftKey = getCodeDraftKey(state.problemId, eLang);
       state.codeDrafts[draftKey] = sub.source;
@@ -6770,6 +6839,7 @@ document.addEventListener("click", (e) => {
         ideEditor.setValue(sub.source);
         ideMountedKey = draftKey;
       }
+      scheduleCloudDraftSync(state.problemId, eLang, sub.source);
     }
   } else if (act === "live-logout") {
     handleLiveLogout();
@@ -7237,10 +7307,21 @@ document.addEventListener("click", (e) => {
     state.ideTemplateDefault = false;
     refreshIdeEditorBarOnly();
     if (state.ideTemplateSaveOpen) document.getElementById("ide-tpl-name")?.focus();
+  } else if (act === "retry-templates") {
+    loadLiveCodeTemplates().then(() => render());
+  } else if (act === "retry-load-draft") {
+    loadCloudDraftForCurrentIde();
+  } else if (act === "retry-save-draft") {
+    const key = currentIdeKey();
+    if (key && typeof state.codeDrafts[key] === "string") {
+      scheduleCloudDraftSync(state.problemId, toEditorLang(state.language), state.codeDrafts[key], 0);
+    }
   } else if (act === "restore-cloud-draft") {
     const conflict = state.live.cloudDraftConflict;
     if (conflict) {
       const key = getCodeDraftKey(conflict.problemId, conflict.editorLang, conflict.scopeKey);
+      if (key !== currentIdeKey()) return;
+      draftReadVersion++;
       state.codeDrafts[key] = conflict.source;
       writeLocalDraftRecord(conflict.scopeKey, conflict.problemId, conflict.apiLang, conflict.source);
       state.live.cloudDraftConflict = null;
@@ -7249,6 +7330,7 @@ document.addEventListener("click", (e) => {
       refreshIdeEditorBarOnly();
     }
   } else if (act === "reset-template-form") {
+    if (state.templateForm.busy) return;
     state.templateForm = {
       ...state.templateForm,
       id: null,
@@ -7292,7 +7374,7 @@ document.addEventListener("click", (e) => {
     const problem = getProblem(state.problemId);
     if (!problem) return;
     const eLang = toEditorLang(state.language);
-    const extMap = { python: "py", cpp: "cpp", java: "java", rust: "rs", go: "go" };
+    const extMap = { python: "py", pypy3: "py", cpp: "cpp", cpp20: "cpp", c11: "c", java: "java", rust: "rs", go: "go", nodejs: "js" };
     const code = ideEditor ? ideEditor.getValue() : getCodeFor(problem, eLang);
     const blob = new Blob([code], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -7714,10 +7796,13 @@ document.addEventListener("change", (e) => {
     return;
   }
   if (id === "ide-lang") {
+    if (!checkIdeLanguage(e.target.value)) {
+      e.target.value = toApiLang(state.language);
+      return;
+    }
+    resetIdeDraftState();
     state.language = toEditorLang(e.target.value);
     state.live.pendingSubmit = null;
-    state.live.draftSyncStatus = "idle";
-    state.live.cloudDraftConflict = null;
     render();
     loadCloudDraftForCurrentIde();
     return;
@@ -7727,7 +7812,7 @@ document.addEventListener("change", (e) => {
     e.target.value = "";
     const tpl = (state.live.codeTemplates || []).find((t) => t.id === tplId);
     const problem = getProblem(state.problemId);
-    if (tpl && problem) {
+    if (tpl && problem && tpl.language === toApiLang(state.language)) {
       const eLang = toEditorLang(state.language);
       const key = getCodeDraftKey(problem.id, eLang);
       state.codeDrafts[key] = tpl.source;
@@ -7788,22 +7873,20 @@ document.addEventListener("change", (e) => {
       return;
     }
     const ext = (file.name.split(".").pop() || "").toLowerCase();
+    const current = toApiLang(state.language);
+    const python = current === "pypy3" ? current : "python3";
+    const cpp = current === "cpp20" ? current : "cpp";
     const extLang = {
-      py: "python3",
-      cpp: "cpp",
-      cc: "cpp",
-      cxx: "cpp",
-      c: state.live.languages.includes("c11") ? "c11" : "cpp",
-      java: "java",
-      rs: "rust",
-      go: "go",
-      js: "nodejs",
-      mjs: "nodejs",
-    }[ext];
-    if (extLang && state.live.languages.includes(extLang)) {
-      state.language = toEditorLang(extLang);
-    }
+      py: python, cpp, cc: cpp, cxx: cpp, c: "c11", java: "java",
+      rs: "rust", go: "go", js: "nodejs", mjs: "nodejs",
+    }[ext] || current;
+    if (!checkIdeLanguage(extLang)) return;
+    const originalKey = currentIdeKey();
+    const version = ++fileImportVersion;
     file.text().then((content) => {
+      if (version !== fileImportVersion || originalKey !== currentIdeKey()) return;
+      resetIdeDraftState();
+      state.language = toEditorLang(extLang);
       const eLang = toEditorLang(state.language);
       const key = getCodeDraftKey(problem.id, eLang);
       state.codeDrafts[key] = content;
@@ -7816,6 +7899,10 @@ document.addEventListener("change", (e) => {
       scheduleCloudDraftSync(problem.id, eLang, content);
       showToast("已载入本地代码文件", "ok");
       render();
+    }, () => {
+      if (version === fileImportVersion && originalKey === currentIdeKey()) {
+        showToast("代码文件读取失败，请重新选择。", "error");
+      }
     });
     return;
   }
@@ -8657,6 +8744,9 @@ document.addEventListener("submit", async (e) => {
       render();
       return;
     }
+    if (ideTemplateSave || !checkIdeLanguage(apiLang)) return;
+    const save = { key: currentIdeKey(), drafts: state.codeDrafts };
+    ideTemplateSave = save;
     try {
       await API.createCodeTemplate({
         language: apiLang,
@@ -8664,14 +8754,20 @@ document.addEventListener("submit", async (e) => {
         source,
         is_default: Boolean(state.ideTemplateDefault),
       });
-      state.ideTemplateSaveOpen = false;
-      state.ideTemplateName = "";
-      state.ideTemplateDefault = false;
+      if (save.drafts !== state.codeDrafts) return;
+      if (ideTemplateSave === save && save.key === currentIdeKey()) {
+        state.ideTemplateSaveOpen = false;
+        state.ideTemplateName = "";
+        state.ideTemplateDefault = false;
+      }
       await loadLiveCodeTemplates();
       refreshIdeEditorBarOnly();
     } catch (err) {
-      state.live.problemError = formatApiErr(err);
-      render();
+      if (ideTemplateSave === save && save.key === currentIdeKey()) {
+        showToast(formatApiErr(err).message + "，请重试。", "error");
+      }
+    } finally {
+      if (ideTemplateSave === save) ideTemplateSave = null;
     }
     return;
   }
@@ -8701,13 +8797,14 @@ document.addEventListener("submit", async (e) => {
         tf.notice = "已更新代码模板。";
       } else {
         await API.createCodeTemplate({
-          language: tf.language || "cpp",
+          language: tf.language,
           name,
           source,
           is_default: Boolean(tf.isDefault),
         });
         tf.notice = "已保存代码模板。";
       }
+      if (tf !== state.templateForm) return;
       tf.id = null;
       tf.name = "";
       tf.source = "";
@@ -8875,7 +8972,13 @@ document.addEventListener("submit", async (e) => {
         await API.loginSession(handle, pass);
         await API.setRankingPreferences(handle).catch(() => {});
       } else {
-        await API.loginSession(handle, pass);
+        try {
+          await API.loginSession(handle, pass);
+        } catch (err) {
+          if (err?.status !== 409 || err.code !== "password_change_required") throw err;
+          const { completeFirstLogin } = await import("./first-login.js");
+          if (!await completeFirstLogin(handle, pass)) return;
+        }
       }
       const bs = await API.getBootstrap();
       applyBootstrap(bs);
