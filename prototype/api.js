@@ -136,8 +136,9 @@ export function mapApiErrorMessage(status, code = null, retryAfter = null) {
     editorial_requires_solve: "需先在公开题库通过本题，方可发布题解（普通讨论不限）",
     contest_ai_disabled: "正式比赛期间已禁用辅助提示",
     language_disabled: "当前评测环境未启用所选语言",
+    password_change_required: "首次登录须先修改初始密码",
     wrong_current_password: "当前密码不正确，请重试",
-    invalid_password: "新密码长度须在 8 到 128 个字符之间",
+    invalid_password: "新密码长度须在 8 到 1024 字节之间",
     cannot_modify_self: "不能禁用或降级当前登录的运维账号",
     invalid_announcement: "请填写有效的公告标题、正文与级别",
     invalid_annotation: "批注行号或评语内容无效",
@@ -225,11 +226,11 @@ export function mapApiErrorMessage(status, code = null, retryAfter = null) {
       if (retryAfter !== null && retryAfter !== undefined && retryAfter !== "") {
         return `请求过于频繁，请在 ${retryAfter} 秒后重试`;
       }
-      return "请求过于频繁或已有试跑正在执行，请稍后再试";
+      return "请求过于频繁、已达调用额度上限，或已有试跑正在执行，请稍后再试";
     case 502:
       return "上游服务返回异常响应，请稍后重试";
     case 503:
-      return "判题或数据服务暂不可用，请稍后重试";
+      return "当前功能对应的服务暂不可用或已关闭，请稍后重试";
     default:
       if (status >= 500) {
         return `服务内部异常（HTTP ${status}）`;

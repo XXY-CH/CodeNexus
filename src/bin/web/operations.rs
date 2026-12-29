@@ -171,10 +171,24 @@ async fn status(
         .to_owned();
     let query = parse_scope_query(request.uri())?;
     let samples_enabled = state.gateway.samples.is_some();
+    let services = state.services;
     state
         .browser
         .dispatch_authenticated(&token, move |store, actor| {
             let res = store.operational_health(actor, query.scope()).map(|h| {
+                let events = store.judge_events_status().ok().map(
+                    |(pending, oldest_age, latest_published)| {
+                        let oldest_pending_age_seconds = oldest_age.map(|d| d.as_secs());
+                        let latest_published_at = latest_published
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs());
+                        json!({
+                            "pending": pending,
+                            "oldest_pending_age_seconds": oldest_pending_age_seconds,
+                            "latest_published_at": latest_published_at,
+                        })
+                    },
+                );
                 Json(json!({
                     "queued_python": h.queued_python,
                     "running_python": h.running_python,
@@ -184,6 +198,8 @@ async fn status(
                     "system_errors_last_hour": h.system_errors_last_hour,
                     "enabled_languages": h.enabled_languages,
                     "samples_enabled": samples_enabled,
+                    "services": services,
+                    "events": events,
                 }))
                 .into_response()
             });

@@ -141,6 +141,9 @@ function renderSubmissionDiffSectionHtml(state, subs, scopeTag) {
 }
 
 function renderKnowledgeMasteryHtml(state) {
+  if (state.live.masteryError) {
+    return renderApiBanner(state.live.masteryError);
+  }
   const report = state.live.mastery;
   const tags = Array.isArray(report?.tags) ? report.tags : [];
   const practiced = tags.filter((t) => t.attempted_count > 0);
@@ -1940,9 +1943,9 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
             ? `<button class="draft-sync-pill draft-sync-pill--conflict" type="button" data-action="restore-cloud-draft">恢复云端草稿</button>
                <button class="draft-sync-pill" type="button" data-action="retry-save-draft">保留本地并上传</button>`
             : syncStatus === "save-error"
-            ? `<button class="draft-sync-pill" type="button" data-action="retry-save-draft">云端保存失败，点击重试</button>`
+            ? `<button class="draft-sync-pill draft-sync-pill--error" type="button" data-action="retry-save-draft">云端保存失败，点击重试</button>`
             : syncStatus === "load-error"
-            ? `<button class="draft-sync-pill" type="button" data-action="retry-load-draft">草稿加载失败，点击重试</button>`
+            ? `<button class="draft-sync-pill draft-sync-pill--error" type="button" data-action="retry-load-draft">草稿加载失败，点击重试</button>`
             : syncStatus === "unsynced"
             ? `<button class="draft-sync-pill" type="button" data-action="retry-save-draft">上传本地草稿</button>`
             : syncStatus === "synced"
@@ -2275,7 +2278,7 @@ export function renderIdeJudgeDrawerInner(state, vm) {
                 return `
                   <div class="tc-cell">
                     <div class="tc-cell__top">
-                      <span class="cell-code">#${tc.case_index ?? idx + 1}</span>
+                      <span class="cell-code">#${(tc.case_index ?? idx) + 1}</span>
                       ${renderVerdictBadge(vc)}
                     </div>
                     <span class="tc-cell__metrics">${ms}${kb != null ? ` · ${kb}&nbsp;KiB` : ""}</span>

@@ -93,6 +93,9 @@ Multi-problem homework grading with CSV export, academic roster transitions, liv
 | Optional analysis | `codenexus-analysis` | Student code comparison and reference solution similarity |
 | Optional AI | `codenexus-ai` | Model requests, provider credentials and inference concurrency |
 | Optional community | `codenexus-web --community` | Messages, notifications, user SSE, follows, discussions, groups and moderation |
+| Optional learning | `codenexus-web --learning` | Wrong book, mastery, bookmarks, lists, training tracks, recommendations and growth portfolios |
+| Optional teaching | `codenexus-web --teaching` | Academic rosters, classroom workflows, homework authoring, reports and CSV exports |
+| Events consumer | `codenexus-events` | Transactional judge outbox consumer maintaining Learning judgment projections (`--status`, `--backfill`, `--prune`) |
 | Schema Initializer | `codenexus-init` | Transactional PostgreSQL 16 schema initialization, 9-language toggles, cold-start account provisioning (`--create-account`), role grants (`--grant-site-operator`, `--set-school-admins`), and site policy (`--disable-registration`, `--restrict-guest-access`) |
 | Domain Core | `src/` (`codenexus-core`) | Shared library for rosters, assignments, judge state machine, Subtask DAGs, pure-Rust `.zip` codec, weighted progression, Elo ratings, Tree-sitter AST similarity, and UOJ migration |
 | MCP Server | `mcp/codenexus-mcp/` | Official stdio Model Context Protocol bridge authenticating with scoped `cn_ak_...` API keys |
@@ -111,7 +114,7 @@ docker compose build init
 docker compose up -d --no-build --wait
 ~~~
 
-Open `http://127.0.0.1:8080`. The stack includes Samples and starts with an empty catalog. On a dedicated empty test instance, `python3 scripts/verify_compose.py` creates a student and a problem and verifies all nine languages. Docker remains the default judge. A separate Linux node can run the [experimental nsjail Python stdio backend](docs/native-judge.md).
+Open `http://127.0.0.1:8080`. The stack includes Samples and starts with an empty catalog. On a dedicated empty test instance, `python3 scripts/verify_compose.py` creates a student and a problem and verifies all nine languages. Docker remains the default judge. A separate Linux node can run the [experimental nsjail Python / C11 / C++17 / C++20 stdio backend](docs/native-judge.md).
 
 ### 1. Local Full-Stack Development
 

@@ -269,6 +269,7 @@ function renderSocialFeedTab(state, viewer) {
   return `
     <div class="social-layout">
       <div class="social-feed-col">
+        ${renderApiBanner(state.live.communityFeedError)}
         <div class="social-filter-bar">
           <div class="social-segment" role="group" aria-label="动态范围">
             <button class="social-segment__btn" type="button" aria-pressed="${scope === "all"}" data-feed-scope="all">综合广场</button>
@@ -786,6 +787,7 @@ function renderNotificationsTab(state) {
   });
 
   return `
+    ${renderApiBanner(state.live.notifError)}
     <div class="social-filter-bar" style="margin-bottom: var(--space-md);">
       <div class="social-kind-pills" role="group" aria-label="通知筛选">
         <button class="social-chip" type="button" aria-pressed="${filter === "all"}" data-notif-filter="all">全部 (${items.length})</button>

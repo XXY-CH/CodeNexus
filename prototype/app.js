@@ -94,6 +94,7 @@ let activePollController = null;
 let liveProblemsController = null;
 let userEventSource = null;
 let lastUserEventSnap = null;
+let userEventErrors = 0;
 let liveSearchTimer = null;
 let lbSearchTimer = null;
 let importUidCounter = 1;
@@ -233,9 +234,11 @@ const state = {
     wrongBookNotice: "",
     codeTemplates: [],
     mastery: null,
+    masteryError: null,
     draftSyncStatus: "idle",
     cloudDraftConflict: null,
     notifications: null,
+    notifError: null,
     directMessages: null,
     dmBusy: false,
     dmError: null,
@@ -246,6 +249,7 @@ const state = {
     groupsNotice: "",
     followingUsers: [],
     followingFeed: [],
+    communityFeedError: null,
     publicUserFollow: null,
     moderationReports: [],
     moderationBusy: false,
@@ -1533,8 +1537,9 @@ async function loadLiveMastery() {
   if (!state.live.backendOnline || !state.live.viewer) return;
   try {
     state.live.mastery = await API.getKnowledgeMastery();
-  } catch {
-    // ignore mastery fetch failures
+    state.live.masteryError = null;
+  } catch (err) {
+    state.live.masteryError = formatApiErr(err);
   }
 }
 
@@ -1582,8 +1587,9 @@ async function loadLiveNotifications() {
   if (!state.live.backendOnline || !state.live.viewer) return;
   try {
     state.live.notifications = await API.listNotifications({ limit: 50 });
-  } catch {
-    // ignore
+    state.live.notifError = null;
+  } catch (err) {
+    state.live.notifError = formatApiErr(err);
   }
 }
 
@@ -1649,12 +1655,20 @@ async function loadLiveStudyGroupDetail(groupId) {
 
 async function loadLiveFollowingAndFeed() {
   if (!state.live.backendOnline || !state.live.viewer) return;
+  let feedErr = null;
   const [fRes, feedRes] = await Promise.all([
-    API.listFollowing().catch(() => ({ following: [] })),
-    API.getFollowingFeed(40).catch(() => ({ items: [] })),
+    API.listFollowing().catch((err) => {
+      feedErr = feedErr || err;
+      return { following: [] };
+    }),
+    API.getFollowingFeed(40).catch((err) => {
+      feedErr = feedErr || err;
+      return { items: [] };
+    }),
   ]);
   state.live.followingUsers = fRes?.following || [];
   state.live.followingFeed = feedRes?.items || [];
+  state.live.communityFeedError = feedErr ? formatApiErr(feedErr) : null;
 }
 
 async function loadLiveModerationReports(status = state.moderationFilter || "open") {
@@ -1920,6 +1934,7 @@ function clearLiveUserCaches() {
   state.live.wrongBookNotice = "";
   state.live.codeTemplates = [];
   state.live.mastery = null;
+  state.live.masteryError = null;
   state.live.draftSyncStatus = "idle";
   state.live.cloudDraftConflict = null;
   state.wrongBookFilter = "all";
@@ -1929,6 +1944,7 @@ function clearLiveUserCaches() {
   state.templateForm = { id: null, language: "cpp", name: "", source: "", isDefault: false, busy: false, error: null, notice: "" };
   state.subDiff = { scope: "", leftId: "", rightId: "", mode: "unified", busy: false, error: null, result: null };
   state.live.notifications = null;
+  state.live.notifError = null;
   state.live.directMessages = null;
   state.live.dmBusy = false;
   state.live.dmError = null;
@@ -1939,6 +1955,7 @@ function clearLiveUserCaches() {
   state.live.groupsNotice = "";
   state.live.followingUsers = [];
   state.live.followingFeed = [];
+  state.live.communityFeedError = null;
   state.live.publicUserFollow = null;
   state.live.moderationReports = [];
   state.live.moderationBusy = false;
@@ -2963,6 +2980,7 @@ function disconnectUserEventStream() {
     userEventSource = null;
   }
   lastUserEventSnap = null;
+  userEventErrors = 0;
 }
 
 function connectUserEventStream() {
@@ -2972,9 +2990,18 @@ function connectUserEventStream() {
   }
   if (userEventSource && userEventSource.readyState !== EventSource.CLOSED) return;
   try {
+    userEventErrors = 0;
     const es = new EventSource("/v2/events/stream");
     userEventSource = es;
+    es.addEventListener("error", () => {
+      userEventErrors += 1;
+      if (userEventErrors >= 3 && userEventSource === es) {
+        try { es.close(); } catch {}
+        userEventSource = null;
+      }
+    });
     es.addEventListener("sync", (ev) => {
+      userEventErrors = 0;
       let snap = null;
       try { snap = JSON.parse(ev.data); } catch { return; }
       if (!snap || typeof snap !== "object") return;

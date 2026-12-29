@@ -542,6 +542,99 @@ strong, b {
   white-space: nowrap;
 }
 
+/* ─── Modal Dialog Scroll Containment & Concentric Overlays ─────────── */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* ─── First-Login Forced Password Change Dialog ─────────────────────── */
+dialog.first-login-dialog {
+  width: min(440px, calc(100% - 24px));
+  max-height: 86vh;
+  max-height: 86dvh;
+  margin: auto;
+  padding: var(--tray-pad);
+  border: var(--rule-hair) solid var(--color-rule-2);
+  border-radius: var(--radius-tray);
+  background: var(--color-paper-2);
+  color: var(--color-ink);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+}
+dialog.first-login-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog.first-login-dialog::backdrop {
+  background: var(--backdrop-scrim);
+}
+.first-login-dialog__surface {
+  display: flex;
+  flex-direction: column;
+  background: var(--color-paper);
+  border: var(--rule-hair) solid var(--color-rule);
+  border-radius: var(--radius-card);
+  overflow-y: auto;
+}
+.first-login-dialog__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: var(--rule-hair) solid var(--color-rule);
+}
+.first-login-dialog__title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.first-login-dialog__head h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-md);
+  font-weight: 700;
+  color: var(--color-ink);
+}
+.first-login-dialog__account {
+  padding: 2px 7px;
+  border-radius: var(--radius-chip);
+  background: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule);
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+}
+.first-login-dialog__body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+}
+.first-login-dialog__label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.first-login-dialog__toggle {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 0.72rem;
+}
+.first-login-dialog__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
 /* ─── Concentric Command Palette (18px Tray -> 6px pad -> 12px Surface) ─ */
 dialog.cmd-dialog {
   width: min(560px, calc(100% - 24px));
@@ -6095,12 +6188,77 @@ body.is-resizing-y * {
   gap: 10px;
 }
 
-/* ─── Ops Queue Health Strip ────────────────────────────────────────── */
+/* ─── Ops Queue Health Strip & v2 Service Topology ──────────────────── */
 .ops-health-strip {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   gap: 8px;
   margin-bottom: var(--space-md);
+}
+.ops-lang-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+.ops-lang-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-chip);
+  background: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: var(--color-ink-2);
+}
+.ops-topology-panel {
+  margin-bottom: var(--space-md);
+}
+.ops-topology-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ops-services-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.ops-service-tile {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-input);
+  background: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule);
+}
+.ops-service-tile__name {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.ops-events-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-input);
+  background: var(--color-paper-2);
+  border: var(--rule-hair) solid var(--color-rule);
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+.ops-events-bar__title {
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.ops-events-bar__sep {
+  color: var(--color-rule-2);
 }
 .roster-students-list {
   font-family: var(--font-outlier);
@@ -7052,10 +7210,20 @@ body.is-resizing-y * {
   border: var(--rule-hair) solid var(--color-rule);
   white-space: nowrap;
 }
+button.draft-sync-pill {
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+button.draft-sync-pill:hover {
+  border-color: var(--color-rule-2);
+  color: var(--color-ink);
+}
 .draft-sync-pill--synced { color: #15803d; border-color: rgba(22, 163, 74, 0.25); }
 .draft-sync-pill--conflict { color: #b45309; border-color: rgba(217, 119, 6, 0.35); background: rgba(245, 158, 11, 0.1); }
+.draft-sync-pill--error { color: var(--color-error); border-color: rgba(180, 40, 45, 0.35); background: var(--color-error-wash); }
 [data-mode="dark"] .draft-sync-pill--synced { color: #86efac; }
 [data-mode="dark"] .draft-sync-pill--conflict { color: #fcd34d; }
+[data-mode="dark"] .draft-sync-pill--error { color: var(--color-error); border-color: rgba(240, 123, 118, 0.4); }
 
 .tpl-inline-bar {
   display: flex;

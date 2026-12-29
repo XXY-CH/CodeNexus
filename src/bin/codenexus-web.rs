@@ -102,12 +102,23 @@ struct GatewayState {
     static_files: ServeDir,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+struct ServiceModes {
+    community: &'static str,
+    learning: &'static str,
+    teaching: &'static str,
+    analysis: &'static str,
+    ai: &'static str,
+    samples: &'static str,
+}
+
 #[derive(Clone)]
 struct WebState {
     browser: BrowserService,
     analysis: analysis::Model,
     scans: Option<Arc<ScanBackend>>,
     ai: ai::AiProviderConfig,
+    services: ServiceModes,
     origin: HeaderValue,
     site_policy: Arc<std::sync::RwLock<codenexus_core::runtime::store::SitePolicy>>,
     gateway: Arc<GatewayState>,
@@ -718,13 +729,32 @@ async fn main() -> Result<()> {
         })
         .await
         .unwrap_or_default();
+    let scans = ScanBackend::configured(std::env::var("CODENEXUS_ANALYSIS_MODE"))
+        .ok()
+        .map(Arc::new);
+    let analysis_mode = match scans.as_deref() {
+        Some(ScanBackend::Local) => "local",
+        Some(ScanBackend::Remote { .. }) => "remote",
+        None => match optional_setting("CODENEXUS_ANALYSIS_MODE")?.as_deref() {
+            Some("off") => "off",
+            _ => "invalid",
+        },
+    };
+    let ai_config = ai::AiProviderConfig::from_env();
+    let services = ServiceModes {
+        community: Feature::Community.configured_mode()?,
+        learning: Feature::Learning.configured_mode()?,
+        teaching: Feature::Teaching.configured_mode()?,
+        analysis: analysis_mode,
+        ai: ai_config.mode_label(),
+        samples: if samples.is_some() { "remote" } else { "off" },
+    };
     let web_state = WebState {
         browser,
         analysis: analysis::Model::from_env(),
-        scans: ScanBackend::configured(std::env::var("CODENEXUS_ANALYSIS_MODE"))
-            .ok()
-            .map(Arc::new),
-        ai: ai::AiProviderConfig::from_env(),
+        scans,
+        ai: ai_config,
+        services,
         origin,
         site_policy: Arc::new(std::sync::RwLock::new(initial_policy)),
         gateway: Arc::new(GatewayState {

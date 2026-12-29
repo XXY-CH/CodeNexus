@@ -4378,16 +4378,43 @@ paths:
   /v2/ops/status:
     get:
       operationId: getOpsStatus
-      summary: Queue depth, enabled judge languages, and recent operational health metrics
+      summary: Queue depth, enabled judge languages, optional service modes, outbox status, and recent operational health metrics
       security:
         - BrowserSession: []
         - Bearer: []
       responses:
         '200':
-          description: Live judge queue status and enabled languages
+          description: Live judge queue status, enabled languages, service topology, and judge outbox snapshot
           content:
             application/json:
-              schema: { type: object }
+              schema:
+                type: object
+                properties:
+                  queued_python: { type: integer, minimum: 0 }
+                  running_python: { type: integer, minimum: 0 }
+                  queued_cpp: { type: integer, minimum: 0 }
+                  running_cpp: { type: integer, minimum: 0 }
+                  finished_last_hour: { type: integer, minimum: 0 }
+                  system_errors_last_hour: { type: integer, minimum: 0 }
+                  enabled_languages:
+                    type: array
+                    items: { $ref: '#/components/schemas/Language' }
+                  samples_enabled: { type: boolean }
+                  services:
+                    type: object
+                    properties:
+                      community: { type: string, enum: [local, remote, off] }
+                      learning: { type: string, enum: [local, remote, off] }
+                      teaching: { type: string, enum: [local, remote, off] }
+                      analysis: { type: string, enum: [local, remote, off, invalid] }
+                      ai: { type: string, enum: [local, remote, disabled, invalid] }
+                      samples: { type: string, enum: [remote, off] }
+                  events:
+                    type: [object, 'null']
+                    properties:
+                      pending: { type: integer, minimum: 0 }
+                      oldest_pending_age_seconds: { type: [integer, 'null'], minimum: 0 }
+                      latest_published_at: { type: [integer, 'null'], minimum: 0 }
         '403': { description: Operator or school-admin privileges required }
   /v2/ops/audit-export:
     get:

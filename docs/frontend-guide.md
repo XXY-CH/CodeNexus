@@ -15,18 +15,23 @@ npm run build
 
 | 文件 | 职责 |
 |---|---|
-| `prototype/index.html` | 文档外壳、侧栏与顶栏框架、命令面板 `<dialog>` 与应用挂载点 |
+| `prototype/index.html` | 文档外壳、侧栏与顶栏框架、命令面板 `<dialog>`、快捷键帮助对话框与应用挂载点 |
 | `prototype/assets/logo.svg` | `<CN>` 矢量标识（`currentColor` 自适应浅/深主题） |
 | `prototype/tokens.css` | 同心圆角几何令牌（`R_outer = R_inner + padding`）、冷灰三层表面色阶、Chrome 109+ sRGB 默认色表与 `@supports (color: oklch(...))` 渐进增强 |
 | `prototype/base.css` | 基础排版、焦点环、选区与减弱动效规则 |
-| `prototype/styles.css` | 全部 12 个视图的圆角嵌套结构样式、独立居中登录页、可折叠侧栏与响应式适配 |
-| `prototype/ide-editor.js` / `ide-editor.css` | 零依赖双层语法高亮代码编辑器（Python 3 / C++20）、同步滚动行号槽、光标行高亮与编辑快捷键 |
-| `prototype/data.js` | 纯领域枚举与格式化工具（8 档题目难度、6 档用户等级、判题状态映射、SVG 图标与安全 HTML 转义） |
-| `prototype/views-public.js` | 首页、公开题库、分栏做题 IDE、公开练习排行榜、个人主页与登录/注册视图渲染 |
-| `prototype/views-manage.js` | 竞赛列表、赛场、建赛、班级作业与名册、布置作业、教师出题/导入/查重、判题运维与核对抽屉渲染 |
-| `prototype/api.js` | 同源 API 客户端、`probeBackend()` 探测、`ApiError` 中文映射、幂等提交与 `pollSubmission` 状态轮询 |
+| `prototype/styles.css` | 全部 15 个视图、首次登录改密对话框、v2 运维拓扑面板、独立居中登录页、可折叠侧栏与响应式适配样式 |
+| `prototype/ide-editor.js` / `ide-editor.css` | 零依赖双层语法高亮代码编辑器（覆盖全部 9 种评测语言）、同步滚动行号槽、光标行高亮与编辑快捷键 |
+| `prototype/data.js` | 纯领域枚举与格式化工具（8 档题目难度、6 档用户等级、7 档竞赛段位、判题耗时与状态映射、SVG 图标与安全 HTML 转义） |
+| `prototype/i18n.js` | 原生中/英双语词典（`zh-CN` / `en`）、动态句式翻译与 DOM 树双向切换 |
+| `prototype/markdown.js` | Markdown + LaTeX 数学渲染、有界 `O(1)` LRU 缓存与打包态 DOMPurify 净化 |
+| `prototype/first-login.js` | 首次登录临时密码强制改密原生 `<dialog>` 流程（支持双语、密码显隐与内联错误恢复） |
+| `prototype/diff.js` / `contest-replay.js` / `focus-trap.js` | 提交源码统一/并排 Diff、赛后动态榜单回放引擎与辅助焦点管理 |
+| `prototype/views-public.js` | 首页、公开题库、分栏做题 IDE、公开评测流、训练营、公开练习/比赛双榜、个人主页、公开选手名片与登录/注册视图渲染 |
+| `prototype/views-community.js` | 社区广场动态流、私信聊天、学习小组、消息通知与内容审核队列渲染 |
+| `prototype/views-manage.js` | 竞赛列表、赛场、建赛、班级作业与名册、布置作业、教师出题/导入/查重、判题运维（含 v2 服务拓扑与 Outbox 状态）与核对抽屉渲染 |
+| `prototype/api.js` | 同源 API 客户端、`probeBackend()` 探测、`ApiError` 错误映射（含可选服务 503 与配额 429）、幂等提交与 `pollSubmission` 状态轮询 |
 | `prototype/problem-import.js` | 浏览器端多格式题目解析引擎（`.zip`、批量 `.in`/`.out`/`.ans`、FPS `.xml`、CodeNexus `.json`、Markdown、16 MiB 校验与 10000 基点 Subtask 配平） |
-| `prototype/app.js` | 状态管理、真实接口同步、IDE 生命周期、命令面板与事件委托 |
+| `prototype/app.js` | 状态管理、真实接口同步、可选服务降级感知与 SSE 连接退避、IDE 生命周期、命令面板与事件委托 |
 
 ## 启动方式
 
@@ -51,18 +56,20 @@ python3 scripts/dev_web.py --port 8080
 
 ## 页面与后端接口覆盖
 
-前端 12 个视图完整覆盖 [HTTP 接入指南](backend-api.md)、[排行榜](rankings.md)、[多题作业](multi-assignments.md)、[相似题接口](similarity-api.md) 与 [判题配置与校正重判](judge-admin-api.md)：
+前端 15 个视图完整覆盖 [HTTP 接入指南](backend-api.md)、[排行榜](rankings.md)、[多题作业](multi-assignments.md)、[相似题接口](similarity-api.md)、[判题配置与校正重判](judge-admin-api.md) 与 [v2.0.0 重构验收](v2.0.0-refactor.md)：
 
 | 路由 | 主要能力 |
 |---|---|
 | `#view=home` | 公开题库速览、近期竞赛、最近提交、教师任课班级、个人成长进度、公开榜 Top 5 与 8 档难度直达 |
-| `#view=auth` | 居中登录与学生注册表单，注册成功后自动登录并开启公开练习榜单展示 |
-| `#view=problems` | 公开题库：8 档难度速筛、关键词/标签/状态筛选、游标翻页与题目收藏 |
-| `#view=ide` | 左右/上下可拖拽分栏做题工作区（支持双击复位、键盘微调与比例持久化）：侧栏在进入 IDE 时自动收起、离开时恢复；语法高亮、样例复制、隔离样例试跑（`POST /v2/sample-runs`）、幂等交题轮询、逐点评测详情与编译诊断 |
-| `#view=profile` | 公开练习积分与 6 档等级、8 档难度积分分布、独立比赛 Rating 汇总与历史、收藏夹、个人题单管理、提交记录分页与 UOJ 历史提交查询 |
+| `#view=auth` | 居中登录与学生注册表单，支持受限访客门户与首次登录临时密码强制改密弹窗 |
+| `#view=problems` / `#view=submissions` | 公开题库（8 档难度/标签/进度筛选、游标翻页、收藏与薄弱项推荐）与全站脱敏公开评测流 |
+| `#view=tracks` | 官方与教师自定义阶段式训练营，按关卡顺序解锁并实时追踪进度 |
+| `#view=ide` | 左右/上下可拖拽分栏做题工作区（支持专注模式、快速切题、双击复位与比例持久化）：9 语言高亮、云端草稿与自定义模板、样例批量试跑与自定义 `stdin`、幂等交题与 SSE 查分、逐点耗时（优先 `learner_wall_ms`）与编译诊断 |
+| `#view=profile` / `#view=user` | 公开练习积分与 6 档等级、长期成长档案、错题本、代码模板、个人题单、UOJ 历史提交、受限 API 密钥、账号安全及公开选手名片 |
+| `#view=community` | 动态广场、站内私信、学习小组、消息通知、内容审核与用户级 SSE 实时同步（社区服务停用时降级提示且不影响核心做题） |
 | `#view=leaderboard` | 双页签全站榜单：「公开练习榜」（按 8 档题目难度加分排名）与「比赛 Ranking」（独立 Elo Rating 总榜与 7 档赛场段位），共享展示昵称设置/隐藏与游标翻页 |
-| `#view=contests` / `#view=contest-room` | 竞赛列表与翻页、报名、赛题、ACM/IOI 榜单、组织者解榜与受邀资格确认 |
-| `#view=classroom` | 班级与单题/多题作业切换、草稿发布、提交汇总与按人核分、CSV 导出、源码与提交历史抽屉、标签分析与教学建议、校级学年名册管理 |
-| `#view=create-assignment` / `#view=create-contest` | 教师新建单题/多题作业（含实时标签分布预览）与新建 ACM/IOI 赛事（支持公开或班级/邀请名单受限资格） |
-| `#view=create-problem` | 我的题目与版本管理、草稿与自定义 Checker/Interactor 判题配置、多格式快捷导入、参考解维护与结构查重 |
-| `#view=ops` | 健康探针（`/healthz`）、提交故障诊断、单条幂等重判与批量判题版本校正 |
+| `#view=contests` / `#view=contest-room` | 竞赛列表与翻页、报名/组队、赛题、ACM/IOI/OI 榜单、赛后回放、Hack、申诉、组织者解榜与虚拟参赛 |
+| `#view=classroom` | 班级与单题/多题作业切换、草稿发布、跨班克隆、批量订正/延期、提交汇总与按人核分、CSV 导出、源码批注抽屉、错因聚类与讲评教案、校级学年名册管理 |
+| `#view=create-assignment` / `#view=create-contest` | 教师新建单题/多题作业（含实时标签分布预览）与新建 ACM/IOI/OI 赛事（支持公开或班级/邀请名单受限资格） |
+| `#view=create-problem` | 我的题目与版本管理、草稿与自定义 Checker/Interactor/文件 I/O/提交答案配置、多格式与 ZIP 导入、参考解维护与结构查重 |
+| `#view=ops` | 健康探针（`/healthz`）、多语言队列监控、v2 可选服务拓扑与判题事件 Outbox 状态、提交故障诊断、单条/批量重判、全站公告、站点策略、账号管理与合规审计导出 |

@@ -38,6 +38,7 @@ import {
 
 assert.equal(formatJudgeTime({ learner_wall_ms: 0, elapsed_ms: 122 }), "0 ms");
 assert.equal(formatJudgeTime({ elapsed_ms: 122 }), "122 ms (Worker)");
+assert.equal(formatJudgeTime({ cpu_time_us: 14800 }), "15 ms (CPU)");
 assert.equal(formatJudgeTime({ state: "skipped" }), "—");
 
 // 1. Markdown + LaTeX math, LRU caching, XSS/URL sanitization & recursion DoS guard
@@ -121,6 +122,9 @@ assert.equal(sanitizeUrl("#view=home"), "#view=home");
 assert.match(createRequestId(), /^[A-Za-z0-9._-]{1,128}$/);
 assert.ok(mapApiErrorMessage(403, "contest_ai_disabled").includes("比赛"));
 assert.ok(mapApiErrorMessage(403, "wrong_current_password").includes("密码"));
+assert.ok(mapApiErrorMessage(409, "password_change_required").includes("首次登录"));
+assert.ok(mapApiErrorMessage(503).includes("服务暂不可用"));
+assert.ok(mapApiErrorMessage(429).includes("额度"));
 
 // Test cacheEpoch race: a pre-mutation GET settling after a POST must NOT poison getCache
 const origFetch = globalThis.fetch;
@@ -330,6 +334,17 @@ assert.equal(
   tr("知识点「dp」掌握度 40%，难度略高于当前舒适区（+1 档），推荐作为下一题突破。"),
   '"dp" mastery at 40% · +1 stretch difficulty for next breakthrough.'
 );
+// v2.0.0 i18n checks (first-login, drafts, plagiarism truncation, Ops topology)
+assert.equal(tr("首次登录，请修改密码"), "First Sign-In: Change Password");
+assert.equal(tr("云端保存失败，点击重试"), "Cloud save failed — retry");
+assert.equal(tr("启用语言 (9)"), "Enabled Languages (9)");
+assert.equal(tr("v2 服务拓扑与事件投影"), "v2 Service Topology & Event Projection");
+assert.equal(
+  tr("：已扫描 60 / 61 人，同语言比对 1770 对，检出 66 对相似记录。"),
+  ": scanned 60 / 61 student(s), compared 1770 same-language pair(s), matched 66 similar pair(s)."
+);
+assert.equal(tr("扫描不完整，另有 1 人未扫描。"), "Scan incomplete: 1 additional student(s) not scanned.");
+assert.equal(tr("已达报告上限，仅展示相似度最高的 50 对。"), "Report cap reached: showing top 50 most similar pair(s).");
 setLocale("zh-CN");
 
 console.log("FRONTEND_UNIT_TESTS_OK");

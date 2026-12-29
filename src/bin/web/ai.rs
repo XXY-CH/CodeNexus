@@ -184,6 +184,17 @@ fn env_first(primary: &str, fallback: &str) -> Result<Option<String>, ()> {
 }
 
 impl AiProviderConfig {
+    pub(super) fn mode_label(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Invalid => "invalid",
+            Self::Configured(cfg) => match cfg.backend {
+                Backend::Local { .. } => "local",
+                Backend::Remote { .. } => "remote",
+            },
+        }
+    }
+
     pub(super) fn from_env() -> Self {
         match env::var("CODENEXUS_AI_MODE").as_deref() {
             Ok("disabled") => return Self::Disabled,

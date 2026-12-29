@@ -4147,14 +4147,32 @@ export function renderOpsView(state, ctx) {
 
     ${
       qs
-        ? `
+        ? (() => {
+            const serviceMeta = [
+              ["community", "社区服务"],
+              ["learning", "学习投影服务"],
+              ["teaching", "课堂教学服务"],
+              ["analysis", "查重分析服务"],
+              ["ai", "智能辅助服务"],
+              ["samples", "样例试跑服务"],
+            ];
+            const modeBadge = (mode) => {
+              if (mode === "remote") return `<span class="rule-badge verdict--ac">独立进程</span>`;
+              if (mode === "local") return `<span class="rule-badge verdict--upsolve">内嵌模式</span>`;
+              if (mode === "invalid") return `<span class="rule-badge verdict--wa">配置异常</span>`;
+              return `<span class="rule-badge verdict--none">已关闭</span>`;
+            };
+            const enabledLangs = Array.isArray(qs.enabled_languages) ? qs.enabled_languages : [];
+            const svc = qs.services && typeof qs.services === "object" ? qs.services : null;
+            const ev = qs.events && typeof qs.events === "object" ? qs.events : null;
+            return `
       <div class="ops-health-strip" aria-label="评测队列与服务概览">
         <div class="stat-cell">
           <span class="stat-cell__label">Python 排队 / 运行</span>
           <span class="stat-cell__value">${qs.queued_python ?? 0} / ${qs.running_python ?? 0}</span>
         </div>
         <div class="stat-cell">
-          <span class="stat-cell__label">C++ 排队 / 运行</span>
+          <span class="stat-cell__label">编译与其他语言 排队 / 运行</span>
           <span class="stat-cell__value">${qs.queued_cpp ?? 0} / ${qs.running_cpp ?? 0}</span>
         </div>
         <div class="stat-cell">
@@ -4166,15 +4184,65 @@ export function renderOpsView(state, ctx) {
           <span class="stat-cell__value">${qs.system_errors_last_hour ?? 0}</span>
         </div>
         <div class="stat-cell">
-          <span class="stat-cell__label">启用语言</span>
-          <span class="stat-cell__value" style="font-size: var(--text-sm);">${escapeHtml((qs.enabled_languages || []).join(", ") || "—")}</span>
+          <span class="stat-cell__label">启用语言 (${enabledLangs.length})</span>
+          <div class="ops-lang-pills">
+            ${
+              enabledLangs.length > 0
+                ? enabledLangs.map((lang) => `<span class="ops-lang-pill">${escapeHtml(formatLangLabel(lang))}</span>`).join("")
+                : `<span class="cell-code">—</span>`
+            }
+          </div>
         </div>
         <div class="stat-cell">
           <span class="stat-cell__label">样例自测服务</span>
           <span class="stat-cell__value" style="font-size: var(--text-sm);">${qs.samples_enabled ? "已启用" : "未连接"}</span>
         </div>
       </div>
-    `
+      ${
+        svc || ev
+          ? `
+        <section class="form-section ops-topology-panel" aria-label="服务拓扑与事件投影">
+          <div class="tray__head"><h2 class="tray__title">v2 服务拓扑与事件投影</h2></div>
+          <div class="form-section__card ops-topology-body">
+            ${
+              svc
+                ? `
+              <div class="ops-services-grid">
+                ${serviceMeta
+                  .map(
+                    ([key, label]) => `
+                  <div class="ops-service-tile">
+                    <span class="ops-service-tile__name">${label}</span>
+                    ${modeBadge(svc[key])}
+                  </div>
+                `
+                  )
+                  .join("")}
+              </div>
+            `
+                : ""
+            }
+            ${
+              ev
+                ? `
+              <div class="ops-events-bar" aria-label="判题事件 Outbox 状态">
+                <span class="ops-events-bar__title">判题事件 Outbox</span>
+                <span>待投递 <strong class="cell-code">${ev.pending ?? 0}</strong></span>
+                <span class="ops-events-bar__sep" aria-hidden="true">·</span>
+                <span>最老积压 <strong class="cell-code">${ev.oldest_pending_age_seconds != null ? `${ev.oldest_pending_age_seconds}s` : "无积压"}</strong></span>
+                <span class="ops-events-bar__sep" aria-hidden="true">·</span>
+                <span>最近确认 <strong class="cell-code">${ev.latest_published_at ? escapeHtml(API.formatUnixTime(ev.latest_published_at, { includeSeconds: true })) : "暂无"}</strong></span>
+              </div>
+            `
+                : ""
+            }
+          </div>
+        </section>
+      `
+          : ""
+      }
+    `;
+          })()
         : ""
     }
 
@@ -4239,7 +4307,7 @@ export function renderOpsView(state, ctx) {
                         return `
                           <div class="tc-cell">
                             <div class="tc-cell__top">
-                              <span class="cell-code">#${tc.case_index ?? idx}</span>
+                              <span class="cell-code">#${(tc.case_index ?? idx) + 1}</span>
                               ${renderVerdictBadge(vc)}
                             </div>
                             <span class="tc-cell__metrics">${ms}${kb}</span>
@@ -4488,6 +4556,7 @@ export function renderOpsView(state, ctx) {
                 <code class="cell-code">${escapeHtml(ops.lastCreatedCredential.id)}</code>
                 · ${ops.lastCreatedCredential.role === "teacher" ? "教师" : "学生"}
                 · 初始密码：<code class="cell-code">${escapeHtml(ops.lastCreatedCredential.initial_password)}</code>
+                <span class="page-head__sub">（首次登录须修改）</span>
               </div>
               <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
                 <button class="btn btn--sm" type="button" data-action="copy-ops-last-cred">复制账密</button>
@@ -4556,7 +4625,7 @@ export function renderOpsView(state, ctx) {
                   ? `
                 <div style="margin-top: 8px;">
                   <div class="wf-inline-row" style="justify-content: space-between; align-items: center;">
-                    <p class="page-head__sub" style="margin: 0;">新建 ${ops.batchReport.created.length} · 跳过已存在 ${ops.batchReport.skipped_existing.length} · 无效 ${ops.batchReport.invalid.length}（初始密码仅本次展示，请及时导出下发）</p>
+                    <p class="page-head__sub" style="margin: 0;">新建 ${ops.batchReport.created.length} · 跳过已存在 ${ops.batchReport.skipped_existing.length} · 无效 ${ops.batchReport.invalid.length}（初始密码仅本次展示，首次登录须修改，请及时导出下发）</p>
                   </div>
                   ${
                     ops.batchReport.created.length > 0
@@ -4668,7 +4737,7 @@ export function renderOpsView(state, ctx) {
                             <tr>
                               <td colspan="5">
                                 <form class="toolbar" data-ops-reset-form="${escapeHtml(acct.id)}" style="margin: 0;">
-                                  <input class="field-input" style="flex: 1; min-width: 160px;" type="password" name="new_password" placeholder="为 ${escapeHtml(acct.id)} 输入 8 位以上新密码…" autocomplete="new-password">
+                                  <input class="field-input" style="flex: 1; min-width: 160px;" type="password" name="new_password" placeholder="为 ${escapeHtml(acct.id)} 输入 8 位以上临时密码（下次登录须修改）…" autocomplete="new-password">
                                   <button class="btn btn--primary btn--sm" type="submit">确认重设</button>
                                   <button class="btn btn--quiet btn--sm" type="button" data-ops-open-reset="">取消</button>
                                 </form>

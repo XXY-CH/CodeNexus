@@ -103,20 +103,29 @@ impl Feature {
         Ok((addr, token))
     }
 
+    pub(super) fn configured_mode(self) -> Result<&'static str> {
+        let mode = self.key("MODE");
+        match optional_setting(&mode)?.as_deref() {
+            None | Some("local") => Ok("local"),
+            Some("off") => Ok("off"),
+            Some("remote") => Ok("remote"),
+            _ => Err(format!("{mode} must be local, remote or off").into()),
+        }
+    }
+
     pub(super) fn gateway_routes(self, web: &WebState) -> Result<Router<WebState>> {
         let router = self.routes().with_state(FeatureState::from_ref(web));
         // Gateway admission, site policy and API-key checks run before this layer.
         // A failed remote write is never replayed against the embedded handler.
-        let mode = self.key("MODE");
-        match optional_setting(&mode)?.as_deref() {
-            None | Some("local") => Ok(router),
-            Some("off") => Ok(router.route_layer(middleware::from_fn(unavailable))),
-            Some("remote") => {
+        match self.configured_mode()? {
+            "local" => Ok(router),
+            "off" => Ok(router.route_layer(middleware::from_fn(unavailable))),
+            "remote" => {
                 let (addr, token) = self.endpoint()?;
                 let proxy = FeatureProxy::new(self, addr, token, web.origin.clone());
                 Ok(router.route_layer(middleware::from_fn_with_state(proxy, forward)))
             }
-            _ => Err(format!("{mode} must be local, remote or off").into()),
+            _ => unreachable!("validated feature mode"),
         }
     }
 

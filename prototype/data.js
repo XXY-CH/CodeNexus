@@ -210,6 +210,7 @@ export function formatJudgeTime(run, fallback = "—") {
   const wall = run?.learner_wall_ms ?? run?.time_ms;
   if (Number.isFinite(wall)) return `${wall} ms`;
   if (Number.isFinite(run?.elapsed_ms)) return `${run.elapsed_ms} ms (Worker)`;
+  if (Number.isFinite(run?.cpu_time_us)) return `${Math.round(run.cpu_time_us / 1000)} ms (CPU)`;
   return fallback;
 }
 
