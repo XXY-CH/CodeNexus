@@ -1,88 +1,287 @@
-# CodeNexus V2 Full-Stack Local / Self-Hosted Production Deployment
-# Usage:
-#   docker compose up -d --build
-#   Open http://127.0.0.1:8080
+# Local development. Run python3 scripts/prepare_compose.py before the first start.
+x-app: &app
+  image: ${CODENEXUS_APP_IMAGE:-codenexus:local}
+  pull_policy: never
+  restart: unless-stopped
+  depends_on:
+    init:
+      condition: service_completed_successfully
+
+x-database: &database
+  CODENEXUS_DATABASE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+  CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
+  CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
+
+x-judge: &judge
+  <<: *database
+  CODENEXUS_PYTHON_IMAGE: ${CODENEXUS_PYTHON_IMAGE:?Missing Python image}
+  CODENEXUS_CPP_IMAGE: ${CODENEXUS_CPP_IMAGE:?Missing pinned GCC image}
+  CODENEXUS_JAVA_IMAGE: ${CODENEXUS_JAVA_IMAGE:?Missing Java image}
+  CODENEXUS_GO_IMAGE: ${CODENEXUS_GO_IMAGE:?Missing Go image}
+  CODENEXUS_RUST_IMAGE: ${CODENEXUS_RUST_IMAGE:?Missing Rust image}
+  CODENEXUS_NODE_IMAGE: ${CODENEXUS_NODE_IMAGE:?Missing Node image}
+  CODENEXUS_PYPY_IMAGE: ${CODENEXUS_PYPY_IMAGE:?Missing PyPy image}
+  CODENEXUS_COMPILE_TIMEOUT_SECS: ${CODENEXUS_COMPILE_TIMEOUT_SECS:-15}
 
 services:
   postgres:
-    image: public.ecr.aws/docker/library/postgres:16-alpine
+    image: ${CODENEXUS_POSTGRES_IMAGE:-postgres:16-alpine}
     restart: unless-stopped
     environment:
       POSTGRES_USER: codenexus
-      POSTGRES_PASSWORD: ${CODENEXUS_DB_PASSWORD:-codenexus_change_me}
+      POSTGRES_PASSWORD: ${CODENEXUS_DB_PASSWORD:?Missing database password}
       POSTGRES_DB: codenexus
     volumes:
       - codenexus_pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U codenexus -d codenexus"]
-      interval: 5s
+      interval: 3s
       timeout: 3s
       retries: 20
 
   init:
+    <<: *app
     build: .
+    depends_on:
+      database-roles:
+        condition: service_completed_successfully
+    environment: *database
+    command: ["codenexus-init", "--enable-cpp", "--enable-c11", "--enable-cpp20", "--enable-go", "--enable-java", "--enable-rust", "--enable-nodejs", "--enable-pypy3"]
+    restart: "no"
+
+  # codenexus remains the initdb/core owner and retains SUPERUSER. Feature roles are scoped runtime identities.
+  database-roles:
+    image: ${CODENEXUS_POSTGRES_IMAGE:-postgres:16-alpine}
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      CODENEXUS_DATABASE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:-codenexus_change_me}@postgres:5432/codenexus?sslmode=disable
-      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
-    command: ["codenexus-init", "--enable-cpp", "--enable-go", "--enable-java", "--enable-rust"]
+      PGPASSWORD: ${CODENEXUS_DB_PASSWORD:?Missing database password}
+      DB_PASSWORD: ${CODENEXUS_DB_PASSWORD:?Missing database password}
+      ROLE_ACTION: ${CODENEXUS_DB_ROLES_ACTION:-apply}
+      DB_ADMIN_PASSWORD: ${CODENEXUS_DB_ADMIN_PASSWORD:?Run scripts/prepare_compose.py}
+      COMMUNITY_PASSWORD: ${CODENEXUS_COMMUNITY_DB_PASSWORD:?Run scripts/prepare_compose.py}
+      LEARNING_PASSWORD: ${CODENEXUS_LEARNING_DB_PASSWORD:?Run scripts/prepare_compose.py}
+      TEACHING_PASSWORD: ${CODENEXUS_TEACHING_DB_PASSWORD:?Run scripts/prepare_compose.py}
+      EVENTS_PASSWORD: ${CODENEXUS_EVENTS_DB_PASSWORD:?Run scripts/prepare_compose.py}
+    volumes:
+      - ./src/runtime/store/service_role_grants.sql:/service_role_grants.sql:ro
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        ensure_admin() {
+          if PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -tAc "SELECT 1" >/dev/null 2>&1; then
+            PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -v role_name=codenexus_admin <<'SQL'
+        \getenv role_password DB_ADMIN_PASSWORD
+        SELECT format('ALTER ROLE %I WITH SUPERUSER LOGIN PASSWORD %L', :'role_name', :'role_password')
+        \gexec
+        SQL
+          else
+            PGPASSWORD="$$DB_PASSWORD" psql -h postgres -U codenexus -d codenexus -v ON_ERROR_STOP=1 -v role_name=codenexus_admin <<'SQL'
+        \getenv role_password DB_ADMIN_PASSWORD
+        SELECT format('CREATE ROLE %I WITH SUPERUSER LOGIN PASSWORD %L', :'role_name', :'role_password')
+        WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = :'role_name')
+        \gexec
+        SELECT format('ALTER ROLE %I WITH SUPERUSER LOGIN PASSWORD %L', :'role_name', :'role_password')
+        \gexec
+        SQL
+          fi
+        }
+        ensure_role() {
+          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -v role_name="$$1" <<'SQL'
+        SELECT format('CREATE ROLE %I WITH LOGIN', :'role_name')
+        WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = :'role_name')
+        \gexec
+        SQL
+          ROLE_PASSWORD="$$2" PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -v role_name="$$1" <<'SQL'
+        \getenv role_password ROLE_PASSWORD
+        SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'role_name', :'role_password')
+        \gexec
+        SQL
+        }
+        ensure_admin
+        if [ "$$ROLE_ACTION" = rollback ]; then
+          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -c "ALTER ROLE codenexus_community LOGIN; ALTER ROLE codenexus_learning LOGIN; ALTER ROLE codenexus_teaching LOGIN; ALTER ROLE codenexus_events LOGIN; ALTER ROLE codenexus_admin NOLOGIN NOSUPERUSER"
+          exit 0
+        fi
+        if [ "$$ROLE_ACTION" != apply ]; then
+          echo "CODENEXUS_DB_ROLES_ACTION must be apply or rollback" >&2
+          exit 2
+        fi
+        ensure_role codenexus_community "$$COMMUNITY_PASSWORD"
+        ensure_role codenexus_learning "$$LEARNING_PASSWORD"
+        ensure_role codenexus_teaching "$$TEACHING_PASSWORD"
+        ensure_role codenexus_events "$$EVENTS_PASSWORD"
+        PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /service_role_grants.sql
+        PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC"
     restart: "no"
 
-  status:
-    build: .
-    restart: unless-stopped
-    depends_on:
-      init:
-        condition: service_completed_successfully
-    environment:
-      CODENEXUS_DATABASE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:-codenexus_change_me}@postgres:5432/codenexus?sslmode=disable
-      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
-      CODENEXUS_STATUS_BIND: 127.0.0.1:8081
-    network_mode: "service:web"
-    command: ["codenexus-status"]
-
   web:
-    build: .
-    restart: unless-stopped
-    depends_on:
-      init:
-        condition: service_completed_successfully
+    <<: *app
     ports:
-      - "${CODENEXUS_PORT:-8080}:8080"
+      - "127.0.0.1:${CODENEXUS_PORT:-8080}:8080"
     environment:
-      CODENEXUS_DATABASE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:-codenexus_change_me}@postgres:5432/codenexus?sslmode=disable
-      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
+      <<: *database
       CODENEXUS_WEB_BIND: 0.0.0.0:8080
       CODENEXUS_WEB_UPSTREAM: 127.0.0.1:8081
-      CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:8080}
+      CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
       CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
       CODENEXUS_WEB_STATIC_DIR: /app/prototype
+      CODENEXUS_WEB_SAMPLES_UPSTREAM: 127.0.0.1:3013
+      CODENEXUS_SAMPLES_TOKEN: ${CODENEXUS_SAMPLES_TOKEN:?Missing samples token}
+      CODENEXUS_AI_MODE: ${CODENEXUS_AI_MODE:-disabled}
+      CODENEXUS_AI_TOKEN: ${CODENEXUS_AI_TOKEN:-}
+      CODENEXUS_AI_URL: http://127.0.0.1:8085
+      CODENEXUS_AI_DAILY_REQUEST_LIMIT: ${CODENEXUS_AI_DAILY_REQUEST_LIMIT:-100}
+      CODENEXUS_ANALYSIS_MODE: ${CODENEXUS_ANALYSIS_MODE:-local}
+      CODENEXUS_ANALYSIS_URL: http://127.0.0.1:8084
+      CODENEXUS_ANALYSIS_TOKEN: ${CODENEXUS_ANALYSIS_TOKEN:-}
+      CODENEXUS_COMMUNITY_MODE: ${CODENEXUS_COMMUNITY_MODE:-local}
+      CODENEXUS_COMMUNITY_TOKEN: ${CODENEXUS_COMMUNITY_TOKEN:-}
+      CODENEXUS_LEARNING_MODE: ${CODENEXUS_LEARNING_MODE:-local}
+      CODENEXUS_LEARNING_TOKEN: ${CODENEXUS_LEARNING_TOKEN:-}
+      CODENEXUS_TEACHING_MODE: ${CODENEXUS_TEACHING_MODE:-local}
+      CODENEXUS_TEACHING_TOKEN: ${CODENEXUS_TEACHING_TOKEN:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
-      interval: 10s
+      interval: 5s
       timeout: 3s
       retries: 10
     command: ["codenexus-web"]
 
-  worker:
-    build: .
-    restart: unless-stopped
-    depends_on:
-      init:
-        condition: service_completed_successfully
+  status:
+    <<: *app
+    environment:
+      <<: *database
+      CODENEXUS_STATUS_BIND: 127.0.0.1:8081
+    network_mode: "service:web"
+    command: ["codenexus-status"]
+
+  samples:
+    <<: *app
+    network_mode: "service:web"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
-      CODENEXUS_DATABASE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:-codenexus_change_me}@postgres:5432/codenexus?sslmode=disable
+      <<: *judge
+      CODENEXUS_SAMPLES_ADDR: 127.0.0.1:3013
+      CODENEXUS_SAMPLES_TOKEN: ${CODENEXUS_SAMPLES_TOKEN:?Missing samples token}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3013/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    command: ["codenexus-samples"]
+
+  community:
+    <<: *app
+    profiles: ["community"]
+    network_mode: "service:web"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
       CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
-      CODENEXUS_WORKERS: ${CODENEXUS_WORKERS:-2}
-      CODENEXUS_PYTHON_IMAGE: ${CODENEXUS_PYTHON_IMAGE:-public.ecr.aws/docker/library/python:3.12-alpine}
-      CODENEXUS_CPP_IMAGE: ${CODENEXUS_CPP_IMAGE:-}
-      CODENEXUS_GO_IMAGE: ${CODENEXUS_GO_IMAGE:-public.ecr.aws/docker/library/golang:alpine}
-      CODENEXUS_JAVA_IMAGE: ${CODENEXUS_JAVA_IMAGE:-public.ecr.aws/docker/library/eclipse-temurin:21-jdk-alpine}
-      CODENEXUS_RUST_IMAGE: ${CODENEXUS_RUST_IMAGE:-public.ecr.aws/docker/library/rust:alpine}
+      CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
+      CODENEXUS_COMMUNITY_DATABASE_URL: postgres://codenexus_community:${CODENEXUS_COMMUNITY_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
+      CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
+      CODENEXUS_COMMUNITY_TOKEN: ${CODENEXUS_COMMUNITY_TOKEN:-}
+    command: ["codenexus-web", "--community"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8086/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  learning:
+    <<: *app
+    profiles: ["learning"]
+    network_mode: "service:web"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
+      CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
+      CODENEXUS_LEARNING_DATABASE_URL: postgres://codenexus_learning:${CODENEXUS_LEARNING_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
+      CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
+      CODENEXUS_LEARNING_TOKEN: ${CODENEXUS_LEARNING_TOKEN:-}
+    command: ["codenexus-web", "--learning"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8087/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  teaching:
+    <<: *app
+    profiles: ["teaching"]
+    network_mode: "service:web"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
+      CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
+      CODENEXUS_TEACHING_DATABASE_URL: postgres://codenexus_teaching:${CODENEXUS_TEACHING_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
+      CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
+      CODENEXUS_TEACHING_TOKEN: ${CODENEXUS_TEACHING_TOKEN:-}
+    command: ["codenexus-web", "--teaching"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8088/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  events:
+    <<: *app
+    profiles: ["learning"]
+    environment:
+      CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
+      CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
+      CODENEXUS_EVENTS_DATABASE_URL: postgres://codenexus_events:${CODENEXUS_EVENTS_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+    command: ["codenexus-events"]
+
+  analysis:
+    <<: *app
+    profiles: ["analysis"]
+    network_mode: "service:web"
+    environment:
+      CODENEXUS_ANALYSIS_TOKEN: ${CODENEXUS_ANALYSIS_TOKEN:-}
+      CODENEXUS_ANALYSIS_CONCURRENCY: ${CODENEXUS_ANALYSIS_CONCURRENCY:-2}
+    command: ["codenexus-analysis"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8084/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ai:
+    <<: *app
+    profiles: ["ai"]
+    network_mode: "service:web"
+    environment:
+      CODENEXUS_AI_TOKEN: ${CODENEXUS_AI_TOKEN:-}
+      CODENEXUS_AI_ENDPOINT: ${CODENEXUS_AI_ENDPOINT:-}
+      CODENEXUS_AI_MODEL: ${CODENEXUS_AI_MODEL:-}
+      CODENEXUS_AI_API_KEY: ${CODENEXUS_AI_API_KEY:-}
+    command: ["codenexus-ai"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8085/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    <<: *app
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      <<: *judge
+      CODENEXUS_WORKER_CONCURRENCY: ${CODENEXUS_WORKER_CONCURRENCY:-2}
     command: ["codenexus-worker"]
 
 volumes:

@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main, v2]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -33,6 +34,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Build and check packaged frontend
+        run: |
+          npm ci
+          npm run lint
+          npm run build
+
       - name: Install PyYAML
         run: python3 -m pip install --quiet pyyaml
 
@@ -56,13 +63,69 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy on all targets
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run unit tests
-        run: cargo test --lib --locked
+        run: cargo test --workspace --lib --bins --locked
 
       - name: Verify release binaries compile
-        run: cargo check --release --bins --locked
+        run: cargo check --workspace --release --bins --locked
+
+  backend-acceptance:
+    name: Hosted Backend Acceptance (native check separate)
+    needs: [static-gates, rust-quality]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release services
+        run: cargo build --workspace --release --bins --locked
+
+      - name: Pull isolated PostgreSQL and Python runtime images
+        run: |
+          docker pull public.ecr.aws/docker/library/postgres:16-alpine
+          docker tag public.ecr.aws/docker/library/postgres:16-alpine postgres:16-alpine
+          docker pull public.ecr.aws/docker/library/python:3.12-alpine
+
+      - name: Run isolated backend acceptance gate
+        run: python3 scripts/verify_backend.py --full
+
+  native-backend-acceptance:
+    name: Native Backend Acceptance (required check)
+    needs: [static-gates, rust-quality]
+    runs-on: [self-hosted, linux, native-ready]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release services
+        run: cargo build --workspace --release --bins --locked
+
+      - name: Pull disposable PostgreSQL and Python runtime images
+        run: |
+          docker pull public.ecr.aws/docker/library/postgres:16-alpine
+          docker tag public.ecr.aws/docker/library/postgres:16-alpine postgres:16-alpine
+          docker pull public.ecr.aws/docker/library/python:3.12-alpine
+
+      - name: Run backend and required native nsjail acceptance
+        run: python3 scripts/verify_backend.py --quick --require-native
 
   e2e-docker:
     name: E2E HTTP & 5-Language Docker Suites
@@ -88,7 +151,7 @@ jobs:
           python-version: "3.12"
 
       - name: Build release binaries
-        run: cargo build --release --bins --locked
+        run: cargo build --workspace --release --bins --locked
 
       - name: Pull isolated runtime Docker images (ECR Public)
         run: |
@@ -102,6 +165,22 @@ jobs:
             docker pull "$img"
           done
           docker tag "$CODENEXUS_POSTGRES_IMAGE" postgres:16-alpine
+
+      - name: Verify migrations and transactional judge events
+        run: |
+          python3 scripts/verify_core.py --only schema_migrations
+          python3 scripts/verify_core.py --only judge_operations
+          python3 scripts/verify_core.py --only judge_corrections
+          python3 scripts/verify_core.py --only outbox_delivery
+          python3 scripts/verify_core.py --only learning_rejudge
+          python3 scripts/verify_core.py --only first_login
+          python3 scripts/verify_core.py --only ai_quota
+          python3 scripts/verify_multi_gateway.py
+          python3 scripts/verify_login_admission.py
+          python3 scripts/verify_ai_service.py
+
+      - name: Verify optional analysis service and core availability
+        run: python3 scripts/verify_analysis.py
 
       - name: Run verify_web (Phase 1)
         run: python3 scripts/verify_web.py
@@ -127,8 +206,46 @@ jobs:
       - name: Run verify_phase_c (Phase C Community & Collaboration C1-C5)
         run: python3 scripts/verify_phase_c.py
 
+      - name: Verify remote Community, live streams and outage handling
+        run: python3 scripts/verify_community.py
+
+      - name: Verify remote Learning and Teaching, including service outages
+        run: |
+          python3 scripts/verify_learning.py
+          python3 scripts/verify_teaching.py
+
       - name: Run verify_phase_d (Phase D Advanced Contests D1-D5)
         run: python3 scripts/verify_phase_d.py
 
       - name: Run verify_phase_e (Phase E Intelligent Teaching & Growth E1-E5)
         run: python3 scripts/verify_phase_e.py
+
+  compose:
+    name: Compose and nine-language IDE
+    needs: [static-gates, rust-quality]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COMPOSE_PROJECT_NAME: cn-ci
+      CODENEXUS_PORT: "18089"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Start an empty local stack
+        run: |
+          python3 scripts/prepare_compose.py
+          docker compose build init
+          docker compose up -d --no-build --wait --wait-timeout 90
+      - name: Verify gateway, Samples, worker, submissions and details
+        run: python3 scripts/verify_compose.py
+      - name: Exercise the IDE in Chromium and WebKit
+        run: |
+          python3 -m pip install playwright==1.66.1
+          python3 -m playwright install --with-deps chromium webkit
+          python3 scripts/verify_ide.py --origin http://127.0.0.1:18089 --browser chromium
+          python3 scripts/verify_ide.py --origin http://127.0.0.1:18089 --browser webkit
+      - name: Remove the disposable stack
+        if: always() && hashFiles('.env') != ''
+        run: docker compose down -v

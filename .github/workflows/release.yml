@@ -7,7 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Dry-run version label (no release published unless pushed as a v* tag)"
+        description: "Dry-run label (manual runs only upload workflow artifacts)"
+        type: string
         required: false
         default: "dev-snapshot"
 
@@ -15,7 +16,12 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    # Local reusable workflows run at the caller's commit and inherit its event SHA.
+    uses: ./.github/workflows/ci.yml
+
   build-artifacts:
+    needs: ci
     name: Build (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -29,8 +35,36 @@ jobs:
             asset_suffix: macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'dev-snapshot' }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build packaged frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Check source commit and version label
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ ! "$VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,99}$ ]]; then
+            echo 'Invalid archive label' >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9][a-zA-Z0-9.+-]*)?$ ]]; then
+            echo 'Expected a vMAJOR.MINOR.PATCH release tag' >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            workspace_version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "codenexus-core") | .version')
+            test "$VERSION" = "v$workspace_version"
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -42,7 +76,10 @@ jobs:
 
       - name: Build release binaries
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} \
+          cargo build --workspace --release --locked --target ${{ matrix.target }} \
+            --bin codenexus-ai \
+            --bin codenexus-analysis \
+            --bin codenexus-events \
             --bin codenexus-init \
             --bin codenexus-status \
             --bin codenexus-web \
@@ -52,19 +89,26 @@ jobs:
       - name: Package release archive
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME:-${{ inputs.tag || 'snapshot' }}}"
           PKG="codenexus-${VERSION}-${{ matrix.asset_suffix }}"
           mkdir -p "dist/${PKG}/bin"
-          for bin in codenexus-init codenexus-status codenexus-web codenexus-worker codenexus-samples; do
+          for bin in codenexus-init codenexus-status codenexus-web codenexus-worker codenexus-samples codenexus-analysis codenexus-ai codenexus-events; do
             cp "target/${{ matrix.target }}/release/${bin}" "dist/${PKG}/bin/"
           done
-          cp -R prototype "dist/${PKG}/prototype"
+          cp -R dist/web "dist/${PKG}/prototype"
           cp -R mcp "dist/${PKG}/mcp"
           mkdir -p "dist/${PKG}/scripts"
           cp scripts/backup_postgres.sh scripts/restore_postgres.sh "dist/${PKG}/scripts/"
           mkdir -p "dist/${PKG}/docs"
-          cp docs/openapi.yaml docs/backup-and-recovery.md "dist/${PKG}/docs/"
+          cp docs/openapi.yaml docs/*.md "dist/${PKG}/docs/"
           cp LICENSE README.md README.zh-CN.md "dist/${PKG}/"
+          cat > "dist/${PKG}/BUILD_INFO.txt" <<EOF
+          version=$VERSION
+          commit=$GITHUB_SHA
+          target=${{ matrix.target }}
+          event=$GITHUB_EVENT_NAME
+          run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT
+          rustc=$(rustc --version)
+          EOF
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
@@ -83,33 +127,58 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-artifacts]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Confirm release tag still points to the tested commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
       - name: Combine SHA256SUMS and prepare release notes
         run: |
-          cat dist/*.sha256 | sort > dist/SHA256SUMS.txt
-          cat dist/SHA256SUMS.txt
+          (
+            cd dist
+            linux="codenexus-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
+            macos="codenexus-$GITHUB_REF_NAME-macos-arm64.tar.gz"
+            sha256sum "$linux" "$macos" > SHA256SUMS.txt
+            cat "$linux.sha256" "$macos.sha256" | diff -u SHA256SUMS.txt -
+          )
           if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then
             cp "docs/releases/${GITHUB_REF_NAME}.md" dist/RELEASE_NOTES.md
           else
             printf '# CodeNexus %s\n\nSee full commit changelog below.\n' "${GITHUB_REF_NAME}" > dist/RELEASE_NOTES.md
           fi
+          printf '\n\nSource commit: %s/%s/commit/%s\nBuild: %s/%s/actions/runs/%s\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> dist/RELEASE_NOTES.md
+
+      - name: Attest official archives and checksum manifest
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
         with:
           name: CodeNexus ${{ github.ref_name }}
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS.txt

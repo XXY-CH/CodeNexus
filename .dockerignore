@@ -3,3 +3,9 @@ target/
 docs/assets/screenshots/
 *.log
 .DS_Store
+.env
+.env.*
+.gitnexus/
+.hallmark/
+/node_modules/
+/dist/

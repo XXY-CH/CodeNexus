@@ -1,0 +1,7 @@
+self-hosted-runner:
+  labels:
+    - native-ready
+
+config-variables: null
+
+paths: {}
