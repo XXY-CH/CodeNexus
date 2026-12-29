@@ -113,7 +113,7 @@ fn scoped_submit(
 
 ## 教师出题
 
-`PublicProblem` 包含 `problem_id, revision, title, statement, difficulty, tags, samples`。资源配置使用 `runtime::runner::ExecutionLimits`，隐藏测试使用 `runtime::TestCase { input, expected }`，可选子任务使用 `runtime::Subtask`。每个发布版本支持 1–256 个隐藏用例，输入与期望输出分别最多 1 MiB，全包最多 16 MiB，禁止 NUL。[判题题包及子任务](judge-operations.md#题包大小)
+`PublicProblem` 包含 `problem_id, revision, title, statement, difficulty, tags, samples`。资源配置使用 `runtime::runner::ExecutionLimits`，隐藏测试使用 `runtime::TestCase { input, expected }`，可选子任务使用 `runtime::Subtask`。每个发布版本支持 1–256 个隐藏用例，输入与期望输出分别最多 16 MiB，全包最多 128 MiB，禁止 NUL。[判题题包及子任务](judge-operations.md#题包大小)
 
 | 调用 | 返回和约束 |
 | --- | --- |

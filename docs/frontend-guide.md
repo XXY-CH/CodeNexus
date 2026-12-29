@@ -9,7 +9,7 @@ npm test
 npm run build
 ~~~
 
-`scripts/dev_web.py` 和源码开发模式可直接加载 `prototype/`，使用渲染器原有的转义及链接协议限制。DOMPurify 由 Vite 在打包时接入。浏览器验收使用 [Compose 整机流程](v2.0.0-refactor.md)。
+`scripts/dev_web.py`、Vite 开发态与 Vite 生产打包态均加载同一份本地 DOMPurify ESM（`prototype/vendor/purify.es.mjs`），保持开发与生产一致的 XSS 净化姿态，并由 `scripts/check_static_gates.py` 校对与 `node_modules/dompurify` 的字节一致性。ESLint 启用 `no-undef`、`no-unused-vars`、`eqeqeq` 等严格规则。浏览器验收使用 [Compose 整机流程](v2.0.0-refactor.md)。
 
 ## 目录结构
 
@@ -23,14 +23,14 @@ npm run build
 | `prototype/ide-editor.js` / `ide-editor.css` | 零依赖双层语法高亮代码编辑器（覆盖全部 9 种评测语言）、同步滚动行号槽、光标行高亮与编辑快捷键 |
 | `prototype/data.js` | 纯领域枚举与格式化工具（8 档题目难度、6 档用户等级、7 档竞赛段位、判题耗时与状态映射、SVG 图标与安全 HTML 转义） |
 | `prototype/i18n.js` | 原生中/英双语词典（`zh-CN` / `en`）、动态句式翻译与 DOM 树双向切换 |
-| `prototype/markdown.js` | Markdown + LaTeX 数学渲染、有界 `O(1)` LRU 缓存与打包态 DOMPurify 净化 |
+| `prototype/markdown.js` | Markdown + LaTeX 数学渲染、有界 `O(1)` LRU 缓存与开发/生产一致的 DOMPurify 净化（`prototype/vendor/purify.es.mjs`） |
 | `prototype/first-login.js` | 首次登录临时密码强制改密原生 `<dialog>` 流程（支持双语、密码显隐与内联错误恢复） |
 | `prototype/diff.js` / `contest-replay.js` / `focus-trap.js` | 提交源码统一/并排 Diff、赛后动态榜单回放引擎与辅助焦点管理 |
 | `prototype/views-public.js` | 首页、公开题库、分栏做题 IDE、公开评测流、训练营、公开练习/比赛双榜、个人主页、公开选手名片与登录/注册视图渲染 |
 | `prototype/views-community.js` | 社区广场动态流、私信聊天、学习小组、消息通知与内容审核队列渲染 |
 | `prototype/views-manage.js` | 竞赛列表、赛场、建赛、班级作业与名册、布置作业、教师出题/导入/查重、判题运维（含 v2 服务拓扑与 Outbox 状态）与核对抽屉渲染 |
 | `prototype/api.js` | 同源 API 客户端、`probeBackend()` 探测、`ApiError` 错误映射（含可选服务 503 与配额 429）、幂等提交与 `pollSubmission` 状态轮询 |
-| `prototype/problem-import.js` | 浏览器端多格式题目解析引擎（`.zip`、批量 `.in`/`.out`/`.ans`、FPS `.xml`、CodeNexus `.json`、Markdown、16 MiB 校验与 10000 基点 Subtask 配平） |
+| `prototype/problem-import.js` | 浏览器端多格式题目解析引擎（`.zip`、批量 `.in`/`.out`/`.ans`、FPS `.xml`、CodeNexus `.json`、Markdown、单点 16 MiB / 单题 128 MiB 校验与 10000 基点 Subtask 配平） |
 | `prototype/app.js` | 状态管理、真实接口同步、可选服务降级感知与 SSE 连接退避、IDE 生命周期、命令面板与事件委托 |
 
 ## 启动方式

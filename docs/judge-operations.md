@@ -49,9 +49,9 @@ python3 scripts/verify_core.py --only judge_corrections
 
 ## 题包大小
 
-教师发布、可信导入和 UOJ 激活支持每个版本 1–256 组隐藏用例。每组的输入与预期输出分别最多 1 MiB，全包合计最多 16 MiB。字节按 UTF-8 编码计算，数据禁止 NUL 字节。数据库初始化会为已发布版本生成逐用例记录，worker 按下标从提交的有效评测版本读取单组数据。
+教师发布、可信导入和 UOJ 激活支持每个版本 1–256 组隐藏用例。每组的输入与预期输出分别最多 16 MiB，全包合计最多 128 MiB（覆盖 NOI/CSP 规模测试数据）。字节按 UTF-8 编码计算，数据禁止 NUL 字节。数据库初始化会为已发布版本生成逐用例记录，worker 按下标从提交的有效评测版本读取单组数据。
 
-Python 与 C++ 的普通文本判题允许选手 stdout 达到 1 MiB，超过时返回 OLE。stderr、公开样例执行和 Special Judge 的选手 stdout 上限为 64 KiB，交互评测每个方向最多传输 64 KiB。Special Judge 和交互器接收的私有输入与预期输出遵循题包上限。
+普通文本判题允许选手 stdout 达到 16 MiB（与 `MAX_CASE_BYTES` 一致），超过时返回 OLE；文件 I/O 自动挂载 64 MiB `/tmp` 并放宽 `fsize` 至 32 MiB。stderr、公开样例执行和 Special Judge 的选手 stdout 上限为 64 KiB，交互评测每个方向最多传输 64 KiB。Special Judge 和交互器接收的私有输入与预期输出遵循题包上限。
 
 ## 子任务计分
 
@@ -71,7 +71,7 @@ python3 scripts/verify_core.py --only subtask_runtime
 
 每组记录满分 `possible_basis_points` 和本组所得分 `earned_basis_points`。系统故障或编译中止时，未完成组的所得分为 `null`。用例索引和组索引均从 0 开始。每个用例有 `judged` 或 `skipped` 状态。跳过用例的判定、耗时和峰值内存均为 `null`。记录中只有判定、分数和计量值，没有隐藏输入、参考答案、选手输出或评测程序日志。
 
-`elapsed_ms` 是 worker 观测的墙钟耗时。普通和 Special Judge 从选手容器启动计至选手容器返回，包含 Docker 启动开销。交互判题从双方就绪后开始，包含交互器参与对话的耗时。编译、独立 checker 和排队的时间不计入这些数值。指标未取得时返回 `null`。
+`elapsed_ms` 是 worker 观测的墙钟耗时。普通和 Special Judge 从选手容器启动计至选手容器返回，包含 Docker 启动开销。在 Linux cgroups v2 宿主机上，默认 Docker 路径与原生 `nsjail` 均额外记录选手 CPU 增量 `cpu_time_us`、进程墙钟 `learner_wall_ms` 与峰值内存 `peak_memory_bytes`，并按 CPU 增量判 TLE（`3× + 500ms` 墙钟兜底）。交互判题从双方就绪后开始，包含交互器参与对话的耗时。编译、独立 checker 和排队的时间不计入这些数值。指标未取得时返回 `null`。
 
 `learner_wall_ms` 是选手进程的墙钟时间，从监督进程 fork 前到观察到子进程退出或超时，包含等待与轮询误差，排除容器启动时间。Python、PyPy 和使用 Python 监督进程的 C++ 普通及 SPJ 用例可提供此指标。历史记录可缺少该字段，跳过、交互、仅提交答案及缺少监督进程计量的路径返回 `null`。默认 Docker 判决使用墙钟时限。原生节点的 `cpu_time_us` 记录完整 cgroup 调用的 CPU 消耗，含准备和监督开销。具体判决口径见[原生节点说明](native-judge.md)。
 
