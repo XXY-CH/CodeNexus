@@ -1924,7 +1924,7 @@ function renderProblemImportTab(state) {
       <div class="dropzone" id="import-dropzone" role="region" aria-label="题包文件拖放区">
         <div class="dropzone__inner">
           <strong class="dropzone__title">拖入题包或批量测试文件</strong>
-          <p class="dropzone__hint">支持 Hydro / UOJ (.zip)、FPS (.xml)、CodeNexus (.json)、Markdown (.md) 或 .in / .out / .ans，单题上限 16 MiB。</p>
+          <p class="dropzone__hint">支持 Hydro / UOJ (.zip)、FPS (.xml)、CodeNexus (.json)、Markdown (.md) 或 .in / .out / .ans，单题上限 128 MiB（单点上限 16 MiB）。</p>
           <div class="dropzone__actions">
             <input id="import-file-input" class="visually-hidden" type="file" multiple accept=".zip,.xml,.json,.md,.in,.out,.ans,.txt">
             <label class="btn btn--primary" for="import-file-input">选择文件</label>
@@ -2001,7 +2001,7 @@ function renderProblemImportTab(state) {
                     <td>
                       <div style="display: flex; flex-direction: column; gap: 2px;">
                         <span><strong>${escapeHtml(it.title || it.problem_id)}</strong> <code class="inline-code-pill">${escapeHtml(it.sourceFormat || "import")}</code></span>
-                        ${it.oversize ? `<span class="import-warn import-warn--error">超过 16 MiB 上限</span>` : ""}
+                        ${it.oversize ? `<span class="import-warn import-warn--error">超过 128 MiB 上限</span>` : ""}
                         ${orphanText ? `<span class="import-warn">${escapeHtml(orphanText)}</span>` : ""}
                         ${warnText ? `<span class="import-warn">${escapeHtml(warnText)}</span>` : ""}
                         ${q.status === "error" && q.statusMsg ? `<span class="import-warn import-warn--error">${escapeHtml(q.statusMsg)}</span>` : ""}

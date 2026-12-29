@@ -134,8 +134,8 @@ pub use tracks::{
 pub use virtual_contests::{VirtualContestError, VirtualContestSession};
 
 pub const MAX_TEST_CASES: usize = 256;
-pub const MAX_CASE_BYTES: usize = 1024 * 1024;
-pub const MAX_PACKAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CASE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
 
 fn validate_judge_cases(cases: &[TestCase]) -> Result<()> {
     if cases.len() > MAX_TEST_CASES {
@@ -145,14 +145,14 @@ fn validate_judge_cases(cases: &[TestCase]) -> Result<()> {
     for data in cases.iter().flat_map(|case| [&case.input, &case.expected]) {
         if data.len() > MAX_CASE_BYTES || data.contains('\0') {
             return Err(
-                "test input and expected output must each fit in 1 MiB without NUL bytes".into(),
+                "test input and expected output must each fit in 16 MiB without NUL bytes".into(),
             );
         }
         total_bytes += data.len();
     }
     if total_bytes > MAX_PACKAGE_BYTES {
         return Err(
-            "test input and expected output together must fit in 16 MiB per revision".into(),
+            "test input and expected output together must fit in 128 MiB per revision".into(),
         );
     }
     Ok(())

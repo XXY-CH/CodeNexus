@@ -53,7 +53,10 @@ def main():
             if "=" in line and not line.lstrip().startswith("#")
         }
         additions = []
-        for name in ("DB_ADMIN", "COMMUNITY", "LEARNING", "TEACHING", "EVENTS"):
+        for name in (
+            "DB_ADMIN", "WEB", "WORKER", "STATUS", "SAMPLES",
+            "COMMUNITY", "LEARNING", "TEACHING", "EVENTS",
+        ):
             key = ("CODENEXUS_DB_ADMIN_PASSWORD" if name == "DB_ADMIN"
                    else f"CODENEXUS_{name}_DB_PASSWORD")
             if key in existing:
@@ -86,7 +89,10 @@ def main():
         if name.endswith("_TOKEN") and not 32 <= len(value) <= 256:
             parser.error(f"Use 32 to 256 characters for {key}")
         values[key] = value
-    for name in ("DB_ADMIN", "COMMUNITY", "LEARNING", "TEACHING", "EVENTS"):
+    for name in (
+        "DB_ADMIN", "WEB", "WORKER", "STATUS", "SAMPLES",
+        "COMMUNITY", "LEARNING", "TEACHING", "EVENTS",
+    ):
         key = ("CODENEXUS_DB_ADMIN_PASSWORD" if name == "DB_ADMIN"
                else f"CODENEXUS_{name}_DB_PASSWORD")
         value = os.getenv(key, secrets.token_urlsafe(32))

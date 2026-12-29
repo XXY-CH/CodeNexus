@@ -92,7 +92,19 @@ def check_frontend_compat_and_markdown() -> None:
     )
     if res.returncode != 0 or "FRONTEND_UNIT_TESTS_OK" not in res.stdout:
         raise AssertionError(f"Frontend unit tests failed:\n{res.stdout}\n{res.stderr}")
-    print("[PASS] Safari 15.4 regex gate & frontend unit tests (markdown, i18n, api cacheEpoch/timeout)")
+
+    vendor_purify = ROOT / "prototype" / "vendor" / "purify.es.mjs"
+    assert vendor_purify.is_file(), "Missing vendored DOMPurify at prototype/vendor/purify.es.mjs"
+    nm_purify = ROOT / "node_modules" / "dompurify" / "dist" / "purify.es.mjs"
+    if nm_purify.is_file():
+        assert vendor_purify.read_bytes() == nm_purify.read_bytes(), (
+            "prototype/vendor/purify.es.mjs drifted from node_modules/dompurify/dist/purify.es.mjs"
+        )
+    md_text = (ROOT / "prototype" / "markdown.js").read_text(encoding="utf-8")
+    assert "import.meta.env?.PROD" not in md_text, (
+        "markdown.js must load DOMPurify in both dev and prod builds"
+    )
+    print("[PASS] Safari 15.4 regex gate, DOMPurify dev/prod parity & frontend unit tests")
 
 
 def check_python_syntax() -> None:

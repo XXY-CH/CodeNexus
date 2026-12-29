@@ -101,7 +101,7 @@ impl CompileBudget {
 
 const CONTAINER_LABEL_MANAGED: &str = "codenexus.managed=judge";
 const CONTAINER_NAME_PREFIX: &str = "codenexus-judge-";
-const RUN_FSIZE_LIMIT: &str = "--ulimit=fsize=16777216:16777216";
+const RUN_FSIZE_LIMIT: &str = "--ulimit=fsize=33554432:33554432";
 const COMPILE_FSIZE_LIMIT: &str = "--ulimit=fsize=33554432:33554432";
 
 static CONTAINERS_SPAWNED: AtomicU64 = AtomicU64::new(0);
@@ -443,9 +443,10 @@ fn take_peak(stderr: &mut Vec<u8>) -> Option<u64> {
 fn batch_exit(code: Option<i32>, stderr: &mut Vec<u8>) -> (Option<i32>, CaseMetrics) {
     let mut metrics = CaseMetrics::default();
     if let Some(status) = batch_supervisor_status(code) {
-        if let Some((wall, peak)) = take_batch_metrics(stderr) {
+        if let Some((wall, peak, cpu)) = take_batch_metrics(stderr) {
             metrics.learner_wall_ms = Some(wall);
             metrics.peak_memory_bytes = (peak > 0).then_some(peak);
+            metrics.cpu_time_us = cpu.filter(|&v| v > 0);
         }
         return (Some(status), metrics);
     }
@@ -463,15 +464,38 @@ fn batch_supervisor_status(code: Option<i32>) -> Option<i32> {
     }
 }
 
-fn take_batch_metrics(stderr: &mut Vec<u8>) -> Option<(u32, u64)> {
+fn take_batch_metrics(stderr: &mut Vec<u8>) -> Option<(u32, u64, Option<u64>)> {
     let tail = stderr.strip_suffix(b"\n")?;
     let start = tail.iter().rposition(|b| *b == b'\n')?;
-    let record = tail[start + 1..].strip_prefix(b"CODENEXUS_BATCH_V1=")?;
+    let line = &tail[start + 1..];
+    if let Some(record) = line.strip_prefix(b"CODENEXUS_BATCH_V2=") {
+        let mut parts = std::str::from_utf8(record).ok()?.split(',');
+        let wall = parts.next()?;
+        let peak = parts.next()?;
+        let cpu = parts.next()?;
+        if parts.next().is_some()
+            || !wall
+                .bytes()
+                .chain(peak.bytes())
+                .chain(cpu.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let values = (
+            wall.parse().ok()?,
+            peak.parse().ok()?,
+            Some(cpu.parse().ok()?),
+        );
+        stderr.truncate(start);
+        return Some(values);
+    }
+    let record = line.strip_prefix(b"CODENEXUS_BATCH_V1=")?;
     let (wall, peak) = std::str::from_utf8(record).ok()?.split_once(',')?;
     if !wall.bytes().chain(peak.bytes()).all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let values = (wall.parse().ok()?, peak.parse().ok()?);
+    let values = (wall.parse().ok()?, peak.parse().ok()?, None);
     stderr.truncate(start);
     Some(values)
 }
@@ -483,7 +507,6 @@ import ctypes
 import os
 import selectors
 import signal
-import subprocess
 import sys
 import time
 
@@ -500,11 +523,35 @@ def read_exact(size):
 if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
     os._exit(125)
 signal.signal(signal.SIGINT, signal.SIG_DFL)
-seconds = int(sys.argv[1]) / 1000
 native = len(sys.argv) > 2 and sys.argv[2] == 'native'
+interactive = len(sys.argv) > 2 and sys.argv[2] == 'interactive'
+cpp = len(sys.argv) > 3 and sys.argv[3] == 'cpp'
+native_elf = native and len(sys.argv) > 5 and sys.argv[5] == 'elf'
+
+cpu_fd = None
+cpu_limit_us = None
 if native:
+    seconds = int(sys.argv[1]) / 1000
     cpu_limit_us = int(sys.argv[3]) * 1000
     cpu_fd = int(sys.argv[4])
+else:
+    base_ms = int(sys.argv[1])
+    if not interactive:
+        try:
+            fd = os.open("/sys/fs/cgroup/cpu.stat", os.O_RDONLY)
+            val = None
+            for line in os.pread(fd, 4096, 0).splitlines():
+                if line.startswith(b'usage_usec ') and line[11:].isdigit():
+                    val = int(line[11:])
+                    break
+            if val is not None:
+                cpu_fd = fd
+                cpu_limit_us = base_ms * 1000
+            else:
+                os.close(fd)
+        except OSError:
+            pass
+    seconds = (base_ms * 3 + 500) / 1000 if cpu_fd is not None else base_ms / 1000
 
 def group_cpu_us():
     # An open cgroup v2 seq_file must be reread from offset zero each time.
@@ -521,13 +568,6 @@ def group_cpu_us():
 deadline = time.monotonic() + seconds
 signal.signal(signal.SIGALRM, lambda *_: os._exit(124))
 signal.setitimer(signal.ITIMER_REAL, seconds)
-cpp = len(sys.argv) > 3 and sys.argv[3] == 'cpp'
-native_stage = sys.argv[5] if native and len(sys.argv) > 5 else ''
-native_elf = native_stage == 'elf'
-native_java = native_stage == 'java'
-native_node = native_stage == 'node'
-native_pypy = native_stage == 'pypy'
-native_exec = native_elf or native_java or native_node or native_pypy
 if native_elf:
     executable = os.memfd_create('submission', os.MFD_CLOEXEC)
     remaining = int.from_bytes(read_exact(4), 'big')
@@ -536,21 +576,6 @@ if native_elf:
         if os.write(executable, chunk) != len(chunk):
             os._exit(125)
         remaining -= len(chunk)
-elif native_java:
-    payload = read_exact(int.from_bytes(read_exact(4), 'big'))
-    with open('/tmp/submission.jar', 'xb') as out: out.write(payload)
-elif native_node or native_pypy:
-    source = read_exact(int.from_bytes(read_exact(4), 'big'))
-    runtime_file = '/tmp/submission.js' if native_node else '/tmp/submission.py'
-    with open(runtime_file, 'xb') as out: out.write(source)
-    if native_pypy:
-        try: compile(source.decode('utf-8'), 'submission.py', 'exec')
-        except SyntaxError as error:
-            print(f'submission.py:{error.lineno}:{error.offset}: SyntaxError: {error.msg}', file=sys.stderr)
-            os._exit(43)
-    if native_node:
-        checked = subprocess.run(['/usr/bin/node', '--check', runtime_file], stdout=subprocess.DEVNULL)
-        if checked.returncode: os._exit(43)
 elif not cpp:
     source = read_exact(int.from_bytes(read_exact(4), "big"))
     try:
@@ -558,7 +583,6 @@ elif not cpp:
     except SyntaxError as error:
         print(f"submission.py:{error.lineno}:{error.offset}: SyntaxError: {error.msg}", file=sys.stderr)
         os._exit(43)
-interactive = len(sys.argv) > 2 and sys.argv[2] == 'interactive'
 if interactive:
     os.write(1, b'R')
     if read_exact(1) != b'G': os._exit(125)
@@ -579,14 +603,14 @@ signal.setitimer(signal.ITIMER_REAL, 0)
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 
 stderr_read, stderr_write = os.pipe()
-if native_exec:
+if native_elf:
     exec_read, exec_write = os.pipe()
-if native:
+if cpu_fd is not None:
     cpu_start_us = group_cpu_us()
 started_ns = time.monotonic_ns()
 child = os.fork()
 if child == 0:
-    if native:
+    if cpu_fd is not None:
         os.close(cpu_fd)
     os.close(stderr_read)
     os.dup2(stderr_write, 2)
@@ -596,18 +620,10 @@ if child == 0:
         os.dup2(devnull, 0)
         os.dup2(devnull, 1)
         os.close(devnull)
-    if native_exec:
+    if native_elf:
         os.close(exec_read)
         try:
-            if native_elf:
-                os.execve(executable, ['/tmp/submission'], {})
-            if native_java:
-                heap_mib = max(32, int(sys.argv[6]) - 48)
-                os.execve('/usr/bin/java', ['/usr/bin/java', '-Xms16m', f'-Xmx{heap_mib}m', '-XX:+UseSerialGC', '-XX:ActiveProcessorCount=1', '-cp', '/tmp/submission.jar', 'Main'], {})
-            if native_node:
-                heap_mib = max(32, int(sys.argv[6]) - 32)
-                os.execve('/usr/bin/node', ['/usr/bin/node', f'--max-old-space-size={heap_mib}', '/tmp/submission.js'], {})
-            os.execve('/usr/bin/pypy3', ['/usr/bin/pypy3', '-B', '-u', '/tmp/submission.py'], {})
+            os.execve(executable, ['/tmp/submission'], {})
         except BaseException:
             os.write(exec_write, b'!')
             os._exit(125)
@@ -623,9 +639,8 @@ if child == 0:
         os._exit(1)
     os._exit(0)
 
-if native_exec:
-    if native_elf:
-        os.close(executable)
+if native_elf:
+    os.close(executable)
     os.close(exec_write)
     if os.read(exec_read, 1):
         os._exit(125)
@@ -664,6 +679,22 @@ def forward_stderr(timeout=0.0):
         stderr_open = False
 
 def finish(status, stopped_ns):
+    if status == 124 and not native:
+        try:
+            os.kill(child, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.waitpid(child, 0)
+        except OSError:
+            pass
+    if not native and status != 44:
+        try:
+            with open("/sys/fs/cgroup/memory.events", encoding="ascii") as events:
+                if any(line.startswith("oom_kill ") and int(line.split()[1]) > 0 for line in events):
+                    status = 44
+        except OSError:
+            pass
     if status == 0 and is_file_io:
         out_path = f"/tmp/{io_name}.out"
         if os.path.isfile(out_path):
@@ -685,7 +716,11 @@ def finish(status, stopped_ns):
     # supervisor's stderr. Mark its presence in the supervisor's exit code.
     if not interactive:
         wall_ms = (stopped_ns - started_ns) // 1_000_000
-        trailer = f"\nCODENEXUS_BATCH_V1={wall_ms},{value}\n".encode("ascii")
+        if cpu_fd is not None and not native:
+            used_us = max(1, group_cpu_us() - cpu_start_us)
+            trailer = f"\nCODENEXUS_BATCH_V2={wall_ms},{value},{used_us}\n".encode("ascii")
+        else:
+            trailer = f"\nCODENEXUS_BATCH_V1={wall_ms},{value}\n".encode("ascii")
         if stderr_bytes + len(trailer) <= 65536:
             if write_all(2, trailer) == len(trailer):
                 os._exit(status + 60)
@@ -703,7 +738,7 @@ while True:
         break
     forward_stderr(0.0)
     pid, status = os.waitpid(child, os.WNOHANG)
-    if native:
+    if cpu_fd is not None:
         # Charge the last interval even when the child exited between polls.
         used_us = group_cpu_us() - cpu_start_us
         if used_us < 0:
@@ -795,11 +830,16 @@ fn python_command(
     let mem_arg = format!("--memory={}m", limits.memory_mib);
     let swap_arg = format!("--memory-swap={}m", limits.memory_mib);
     let io_env = io_env_flag(if interactive { None } else { io_filename })?;
+    let tmpfs = if io_env.is_some() {
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m"
+    } else {
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m"
+    };
     let mut flags: Vec<&str> = vec![
         &mem_arg,
         &swap_arg,
         RUN_FSIZE_LIMIT,
-        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
+        tmpfs,
         "--entrypoint=/usr/local/bin/python3",
     ];
     if let Some(ref env) = io_env {
@@ -831,18 +871,6 @@ fn run_pypy(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
-    if image == toolchains::NSJAIL_PYPY {
-        if io_filename.is_some() {
-            return Err("native PyPy3 requires standard I/O".into());
-        }
-        return native::run_language(
-            crate::ide::Language::PyPy3,
-            source,
-            input,
-            limits,
-            stdout_limit,
-        );
-    }
     let (mut run, name, mut stdin) =
         pypy_command(image, source, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -864,11 +892,16 @@ fn pypy_command(
     let mem_arg = format!("--memory={}m", limits.memory_mib.max(64));
     let swap_arg = format!("--memory-swap={}m", limits.memory_mib.max(64));
     let io_env = io_env_flag(if interactive { None } else { io_filename })?;
+    let tmpfs = if io_env.is_some() {
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m"
+    } else {
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m"
+    };
     let mut flags: Vec<&str> = vec![
         &mem_arg,
         &swap_arg,
         RUN_FSIZE_LIMIT,
-        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
+        tmpfs,
         "--entrypoint=/bin/sh",
     ];
     if let Some(ref env) = io_env {
@@ -890,40 +923,118 @@ fn pypy_command(
     Ok((run, name, stdin))
 }
 
+const NODE_SUPERVISOR: &str = r#"
+const fs = require('fs');
+const { spawn } = require('child_process');
+const timeMs = Number(process.argv[1]);
+const heapMib = process.argv[2];
+const ioName = process.env.CODENEXUS_IO_FILENAME || '';
+const isFileIo = Boolean(ioName);
+let cpuFd = null;
+const buf = Buffer.alloc(4096);
+function readCpuUs() {
+  const n = fs.readSync(cpuFd, buf, 0, buf.length, 0);
+  const text = buf.toString('ascii', 0, n);
+  for (const line of text.split('\n')) {
+    if (line.startsWith('usage_usec ')) {
+      const val = Number(line.slice(11));
+      if (Number.isFinite(val)) return val;
+    }
+  }
+  return null;
+}
+try {
+  cpuFd = fs.openSync('/sys/fs/cgroup/cpu.stat', 'r');
+  if (readCpuUs() === null) { fs.closeSync(cpuFd); cpuFd = null; }
+} catch { cpuFd = null; }
+const cpuLimitUs = cpuFd !== null ? timeMs * 1000 : null;
+const wallLimitMs = cpuFd !== null ? timeMs * 3 + 500 : timeMs;
+const cpuStartUs = cpuFd !== null ? readCpuUs() : 0;
+const startedNs = process.hrtime.bigint();
+const child = spawn(process.execPath, [`--max-old-space-size=${heapMib}`, '/tmp/submission.js'], {
+  stdio: [isFileIo ? 'ignore' : 'inherit', isFileIo ? 'ignore' : 'inherit', 'pipe'],
+});
+let stderrBytes = 0;
+const maxErr = 65536 - 128;
+child.stderr.on('data', (chunk) => {
+  if (stderrBytes >= maxErr) return;
+  const slice = chunk.subarray(0, maxErr - stderrBytes);
+  fs.writeSync(2, slice);
+  stderrBytes += slice.length;
+});
+let timedOut = false;
+const timer = setInterval(() => {
+  const elapsedMs = Number((process.hrtime.bigint() - startedNs) / 1000000n);
+  if (elapsedMs >= wallLimitMs) {
+    timedOut = true;
+    try { child.kill('SIGKILL'); } catch {}
+    return;
+  }
+  if (cpuFd !== null) {
+    const cur = readCpuUs();
+    if (cur !== null && cur - cpuStartUs >= cpuLimitUs) {
+      timedOut = true;
+      try { child.kill('SIGKILL'); } catch {}
+    }
+  }
+}, 5);
+child.on('close', (code) => {
+  clearInterval(timer);
+  const wallMs = Number((process.hrtime.bigint() - startedNs) / 1000000n);
+  let outStatus = timedOut ? 124 : (code === 0 ? 0 : 42);
+  try {
+    const ev = fs.readFileSync('/sys/fs/cgroup/memory.events', 'ascii');
+    if (/^oom_kill [1-9][0-9]*$/m.test(ev)) outStatus = 44;
+  } catch {}
+  if (outStatus === 0 && isFileIo) {
+    try {
+      const out = fs.readFileSync(`/tmp/${ioName}.out`);
+      fs.writeSync(1, out);
+    } catch {}
+  }
+  let peak = 0;
+  try {
+    const p = Number(fs.readFileSync('/sys/fs/cgroup/memory.peak', 'ascii').trim());
+    if (Number.isFinite(p) && p > 0) peak = Math.floor(p);
+  } catch {}
+  const cpuUsed = cpuFd !== null ? Math.max(1, Math.floor((readCpuUs() ?? cpuStartUs) - cpuStartUs)) : 0;
+  const trailer = cpuFd !== null
+    ? `\nCODENEXUS_BATCH_V2=${wallMs},${peak},${cpuUsed}\n`
+    : `\nCODENEXUS_BATCH_V1=${wallMs},${peak}\n`;
+  fs.writeSync(2, trailer);
+  process.exit(outStatus + 60);
+});
+"#;
+
 const NODE_RUN: &str = r#"
 dd of=/tmp/submission.js bs="$1" count=1 iflag=fullblock 2>/dev/null || exit 125
 test "$(wc -c < /tmp/submission.js)" -eq "$1" || exit 125
 if [ "$3" = interactive ]; then
     printf R && read -r -t 10 -n 1 marker && [ "$marker" = G ] || exit 125
-fi
-if [ -n "$CODENEXUS_IO_FILENAME" ] && [ "$3" != interactive ]; then
-    cat > "/tmp/${CODENEXUS_IO_FILENAME}.in" || exit 125
-    timeout -s KILL "$2" node --max-old-space-size="$4" /tmp/submission.js < /dev/null > /dev/null
-    status=$?
-else
     timeout -s KILL "$2" node --max-old-space-size="$4" /tmp/submission.js
     status=$?
+    if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
+        out_status=44
+    else
+        case "$status" in
+            0) out_status=0 ;;
+            124|137) out_status=124 ;;
+            *) out_status=42 ;;
+        esac
+    fi
+    if test -r /sys/fs/cgroup/memory.peak; then
+        peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)
+        case "$peak" in
+            ''|*[!0-9]*) ;;
+            *) printf '\nCODENEXUS_PEAK_BYTES=%s\n' "$peak" >&2; exit $((out_status + 90)) ;;
+        esac
+    fi
+    exit "$out_status"
 fi
-if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
-    out_status=44
-else
-    case "$status" in
-        0) out_status=0 ;;
-        124|137) out_status=124 ;;
-        *) out_status=42 ;;
-    esac
+if [ -n "$CODENEXUS_IO_FILENAME" ]; then
+    cat > "/tmp/${CODENEXUS_IO_FILENAME}.in" || exit 125
 fi
-if [ "$out_status" -eq 0 ] && [ -n "$CODENEXUS_IO_FILENAME" ] && [ "$3" != interactive ] && test -r "/tmp/${CODENEXUS_IO_FILENAME}.out"; then
-    cat "/tmp/${CODENEXUS_IO_FILENAME}.out"
-fi
-if test -r /sys/fs/cgroup/memory.peak; then
-    peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)
-    case "$peak" in
-        ''|*[!0-9]*) ;;
-        *) printf '\nCODENEXUS_PEAK_BYTES=%s\n' "$peak" >&2; exit $((out_status + 90)) ;;
-    esac
-fi
-exit "$out_status"
+exec node -e "$6" "$5" "$4"
 "#;
 
 fn run_nodejs(
@@ -934,18 +1045,6 @@ fn run_nodejs(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
-    if image == toolchains::NSJAIL_NODE {
-        if io_filename.is_some() {
-            return Err("native Node.js requires standard I/O".into());
-        }
-        return native::run_language(
-            crate::ide::Language::NodeJs,
-            source,
-            input,
-            limits,
-            stdout_limit,
-        );
-    }
     let (mut run, name, mut stdin) =
         nodejs_command(image, source, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -966,13 +1065,18 @@ fn nodejs_command(
     let mem_arg = format!("--memory={container_mib}m");
     let swap_arg = format!("--memory-swap={container_mib}m");
     let io_env = io_env_flag(if interactive { None } else { io_filename })?;
+    let tmpfs = if io_env.is_some() {
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m"
+    } else {
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m"
+    };
     let mut flags: Vec<&str> = vec![
         &mem_arg,
         &swap_arg,
         "--pids-limit=64",
         "--ulimit=nofile=128:128",
         RUN_FSIZE_LIMIT,
-        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
+        tmpfs,
         "--entrypoint=/bin/sh",
     ];
     if let Some(ref env) = io_env {
@@ -990,6 +1094,8 @@ fn nodejs_command(
         &format!("{}.{:03}s", limits.time_ms / 1000, limits.time_ms % 1000),
         if interactive { "interactive" } else { "batch" },
         &heap_mib.to_string(),
+        &limits.time_ms.to_string(),
+        NODE_SUPERVISOR,
     ]);
     let mut stdin = Vec::with_capacity(source.len() + extra_stdin_bytes);
     stdin.extend_from_slice(source.as_bytes());
@@ -1024,13 +1130,8 @@ fn run_learner(
     limits: ExecutionLimits,
     stdout_limit: usize,
 ) -> Result<CaseOutput> {
-    match run_container(
-        run,
-        name,
-        stdin,
-        stdout_limit,
-        DOCKER_TIMEOUT + limits.duration(),
-    )? {
+    let wall_budget = Duration::from_millis(u64::from(limits.time_ms()) * 3 + 500);
+    match run_container(run, name, stdin, stdout_limit, DOCKER_TIMEOUT + wall_budget)? {
         CommandResult::Exited(status, stdout, mut stderr) => {
             let (code, metrics) = batch_exit(status.code(), &mut stderr);
             let failure = match code {
@@ -1042,7 +1143,7 @@ fn run_learner(
                 _ => return Err(io::Error::other("Docker could not run the submission").into()),
             };
             Ok(CaseOutput {
-                cpu_time_us: None,
+                cpu_time_us: metrics.cpu_time_us,
                 failure,
                 stdout,
                 learner_wall_ms: metrics.learner_wall_ms,
@@ -1135,9 +1236,101 @@ if test -x /usr/bin/python3; then
 fi
 if [ "$3" = interactive ]; then
     printf R && read -r -t 10 -n 1 marker && [ "$marker" = G ] || exit 125
+    timeout -s KILL "$2" /bin/sh -c '/tmp/submission || exit 42'
+    status=$?
+    if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
+        out_status=44
+    else
+        case "$status" in
+            0|42|124) out_status="$status" ;;
+            137) out_status=124 ;;
+            *) exit 125 ;;
+        esac
+    fi
+    exit "$out_status"
 fi
-if [ -n "$CODENEXUS_IO_FILENAME" ] && [ "$3" != interactive ]; then
+if [ -n "$CODENEXUS_IO_FILENAME" ]; then
     cat > "/tmp/${CODENEXUS_IO_FILENAME}.in" || exit 125
+fi
+read_cpu_us() {
+    _cpu=""
+    if test -r /sys/fs/cgroup/cpu.stat; then
+        while IFS=' ' read -r _k _v; do
+            if [ "$_k" = "usage_usec" ]; then _cpu="$_v"; break; fi
+        done < /sys/fs/cgroup/cpu.stat
+    fi
+}
+now_ms() {
+    read -r _up _ < /proc/uptime
+    _s="${_up%.*}"
+    _f="${_up#*.}"
+    _f="${_f#0}"
+    _now=$(( _s * 1000 + ${_f:-0} * 10 ))
+}
+read_cpu_us
+if [ -n "$_cpu" ]; then
+    cpu_start="$_cpu"
+    cpu_limit=$(( $5 * 1000 ))
+    wall_limit=$(( $5 * 3 + 500 ))
+    now_ms
+    t_start="$_now"
+    if [ -n "$CODENEXUS_IO_FILENAME" ]; then
+        /tmp/submission < /dev/null > /dev/null &
+        pid=$!
+    else
+        exec 3<&0
+        /tmp/submission <&3 3<&- &
+        pid=$!
+        exec 3<&-
+    fi
+    timed_out=0
+    while kill -0 "$pid" 2>/dev/null; do
+        now_ms
+        if [ $(( _now - t_start )) -ge "$wall_limit" ]; then
+            timed_out=1
+            kill -KILL "$pid" 2>/dev/null
+            break
+        fi
+        read_cpu_us
+        if [ -n "$_cpu" ] && [ $(( _cpu - cpu_start )) -ge "$cpu_limit" ]; then
+            timed_out=1
+            kill -KILL "$pid" 2>/dev/null
+            break
+        fi
+        sleep 0.005
+    done
+    wait "$pid"
+    status=$?
+    now_ms
+    wall_ms=$(( _now - t_start ))
+    [ "$wall_ms" -lt 0 ] && wall_ms=0
+    read_cpu_us
+    cpu_used=$(( _cpu - cpu_start ))
+    [ "$cpu_used" -le 0 ] && cpu_used=1
+    if [ "$timed_out" -eq 0 ] && [ "$cpu_used" -ge "$cpu_limit" ]; then
+        timed_out=1
+    fi
+    if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
+        out_status=44
+    elif [ "$timed_out" -eq 1 ]; then
+        out_status=124
+    elif [ "$status" -eq 0 ]; then
+        out_status=0
+    else
+        out_status=42
+    fi
+    if [ "$out_status" -eq 0 ] && [ -n "$CODENEXUS_IO_FILENAME" ] && test -r "/tmp/${CODENEXUS_IO_FILENAME}.out"; then
+        cat "/tmp/${CODENEXUS_IO_FILENAME}.out"
+    fi
+    peak=0
+    if test -r /sys/fs/cgroup/memory.peak; then
+        _p=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)
+        case "$_p" in ''|*[!0-9]*) ;; *) peak="$_p" ;; esac
+    fi
+    printf '\nCODENEXUS_BATCH_V2=%s,%s,%s\n' "$wall_ms" "$peak" "$cpu_used" >&2
+    exit $((out_status + 60))
+fi
+if [ -n "$CODENEXUS_IO_FILENAME" ]; then
     timeout -s KILL "$2" /bin/sh -c '/tmp/submission || exit 42' < /dev/null > /dev/null
     status=$?
 else
@@ -1153,7 +1346,7 @@ else
         *) exit 125 ;;
     esac
 fi
-if [ "$out_status" -eq 0 ] && [ -n "$CODENEXUS_IO_FILENAME" ] && [ "$3" != interactive ] && test -r "/tmp/${CODENEXUS_IO_FILENAME}.out"; then
+if [ "$out_status" -eq 0 ] && [ -n "$CODENEXUS_IO_FILENAME" ] && test -r "/tmp/${CODENEXUS_IO_FILENAME}.out"; then
     cat "/tmp/${CODENEXUS_IO_FILENAME}.out"
 fi
 if test -r /sys/fs/cgroup/memory.peak; then
@@ -1171,9 +1364,101 @@ dd of=/tmp/submission.jar bs="$1" count=1 iflag=fullblock 2>/dev/null || exit 12
 test "$(wc -c < /tmp/submission.jar)" -eq "$1" || exit 125
 if [ "$3" = interactive ]; then
     printf R && read -r -t 10 -n 1 marker && [ "$marker" = G ] || exit 125
+    timeout -s KILL "$2" java -Xms16m -Xmx"$4"m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -XX:CICompilerCount=2 -cp /tmp/submission.jar Main
+    status=$?
+    if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
+        out_status=44
+    else
+        case "$status" in
+            0) out_status=0 ;;
+            124|137) out_status=124 ;;
+            *) out_status=42 ;;
+        esac
+    fi
+    exit "$out_status"
 fi
-if [ -n "$CODENEXUS_IO_FILENAME" ] && [ "$3" != interactive ]; then
+if [ -n "$CODENEXUS_IO_FILENAME" ]; then
     cat > "/tmp/${CODENEXUS_IO_FILENAME}.in" || exit 125
+fi
+read_cpu_us() {
+    _cpu=""
+    if test -r /sys/fs/cgroup/cpu.stat; then
+        while IFS=' ' read -r _k _v; do
+            if [ "$_k" = "usage_usec" ]; then _cpu="$_v"; break; fi
+        done < /sys/fs/cgroup/cpu.stat
+    fi
+}
+now_ms() {
+    read -r _up _ < /proc/uptime
+    _s="${_up%.*}"
+    _f="${_up#*.}"
+    _f="${_f#0}"
+    _now=$(( _s * 1000 + ${_f:-0} * 10 ))
+}
+read_cpu_us
+if [ -n "$_cpu" ]; then
+    cpu_start="$_cpu"
+    cpu_limit=$(( $5 * 1000 ))
+    wall_limit=$(( $5 * 3 + 500 ))
+    now_ms
+    t_start="$_now"
+    if [ -n "$CODENEXUS_IO_FILENAME" ]; then
+        java -Xms16m -Xmx"$4"m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -XX:CICompilerCount=2 -cp /tmp/submission.jar Main < /dev/null > /dev/null &
+        pid=$!
+    else
+        exec 3<&0
+        java -Xms16m -Xmx"$4"m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -XX:CICompilerCount=2 -cp /tmp/submission.jar Main <&3 3<&- &
+        pid=$!
+        exec 3<&-
+    fi
+    timed_out=0
+    while kill -0 "$pid" 2>/dev/null; do
+        now_ms
+        if [ $(( _now - t_start )) -ge "$wall_limit" ]; then
+            timed_out=1
+            kill -KILL "$pid" 2>/dev/null
+            break
+        fi
+        read_cpu_us
+        if [ -n "$_cpu" ] && [ $(( _cpu - cpu_start )) -ge "$cpu_limit" ]; then
+            timed_out=1
+            kill -KILL "$pid" 2>/dev/null
+            break
+        fi
+        sleep 0.005
+    done
+    wait "$pid"
+    status=$?
+    now_ms
+    wall_ms=$(( _now - t_start ))
+    [ "$wall_ms" -lt 0 ] && wall_ms=0
+    read_cpu_us
+    cpu_used=$(( _cpu - cpu_start ))
+    [ "$cpu_used" -le 0 ] && cpu_used=1
+    if [ "$timed_out" -eq 0 ] && [ "$cpu_used" -ge "$cpu_limit" ]; then
+        timed_out=1
+    fi
+    if test -r /sys/fs/cgroup/memory.events && grep -Eq '^oom_kill [1-9][0-9]*$' /sys/fs/cgroup/memory.events; then
+        out_status=44
+    elif [ "$timed_out" -eq 1 ]; then
+        out_status=124
+    elif [ "$status" -eq 0 ]; then
+        out_status=0
+    else
+        out_status=42
+    fi
+    if [ "$out_status" -eq 0 ] && [ -n "$CODENEXUS_IO_FILENAME" ] && test -r "/tmp/${CODENEXUS_IO_FILENAME}.out"; then
+        cat "/tmp/${CODENEXUS_IO_FILENAME}.out"
+    fi
+    peak=0
+    if test -r /sys/fs/cgroup/memory.peak; then
+        _p=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)
+        case "$_p" in ''|*[!0-9]*) ;; *) peak="$_p" ;; esac
+    fi
+    printf '\nCODENEXUS_BATCH_V2=%s,%s,%s\n' "$wall_ms" "$peak" "$cpu_used" >&2
+    exit $((out_status + 60))
+fi
+if [ -n "$CODENEXUS_IO_FILENAME" ]; then
     timeout -s KILL "$2" java -Xms16m -Xmx"$4"m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -XX:CICompilerCount=2 -cp /tmp/submission.jar Main < /dev/null > /dev/null
     status=$?
 else
@@ -1189,7 +1474,7 @@ else
         *) out_status=42 ;;
     esac
 fi
-if [ "$out_status" -eq 0 ] && [ -n "$CODENEXUS_IO_FILENAME" ] && [ "$3" != interactive ] && test -r "/tmp/${CODENEXUS_IO_FILENAME}.out"; then
+if [ "$out_status" -eq 0 ] && [ -n "$CODENEXUS_IO_FILENAME" ] && test -r "/tmp/${CODENEXUS_IO_FILENAME}.out"; then
     cat "/tmp/${CODENEXUS_IO_FILENAME}.out"
 fi
 if test -r /sys/fs/cgroup/memory.peak; then
@@ -1443,11 +1728,16 @@ fn cpp_command(
     let mem_arg = format!("--memory={}m", limits.memory_mib);
     let swap_arg = format!("--memory-swap={}m", limits.memory_mib);
     let io_env = io_env_flag(if interactive { None } else { io_filename })?;
+    let tmpfs = if io_env.is_some() {
+        "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=64m"
+    } else {
+        "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=16m"
+    };
     let mut flags: Vec<&str> = vec![
         &mem_arg,
         &swap_arg,
         RUN_FSIZE_LIMIT,
-        "--tmpfs=/tmp:rw,exec,nosuid,nodev,size=16m",
+        tmpfs,
         "--entrypoint=/bin/bash",
     ];
     if let Some(ref env) = io_env {
@@ -1497,26 +1787,6 @@ pub(super) fn compile_for_language_output(
     source: &str,
 ) -> Result<std::result::Result<CompiledProgram, (RunResult, Vec<u8>)>> {
     use crate::ide::Language;
-    if image == toolchains::NSJAIL_JAVA {
-        return Ok(
-            native::compile_java(source)?.map(|bytes| CompiledProgram::Java(JavaProgram(bytes)))
-        );
-    }
-    if image == toolchains::NSJAIL_RUST || image == toolchains::NSJAIL_GO {
-        let language = if image == toolchains::NSJAIL_GO {
-            Language::Go
-        } else {
-            Language::Rust
-        };
-        let result = native::compile_elf(language, source)?;
-        return Ok(result.map(|bytes| {
-            if language == Language::Go {
-                CompiledProgram::Go(GoProgram(bytes))
-            } else {
-                CompiledProgram::Rust(RustProgram(bytes))
-            }
-        }));
-    }
     match language {
         Language::Python3 | Language::NodeJs | Language::PyPy3 => {
             Err("interpreted language does not use ahead-of-time compilation".into())
@@ -1656,11 +1926,15 @@ fn elf_command(
     // cause false pre-main OOM kills on low memory_mib limits.
     let artifact_mib = binary.len().div_ceil(1024 * 1024) as u32;
     let container_mib = limits.memory_mib.saturating_add(artifact_mib);
-    let tmpfs_mib = artifact_mib.saturating_add(16).max(32);
+    let io_env = io_env_flag(if interactive { None } else { io_filename })?;
+    let tmpfs_mib = if io_env.is_some() {
+        artifact_mib.saturating_add(64)
+    } else {
+        artifact_mib.saturating_add(16).max(32)
+    };
     let mem_arg = format!("--memory={container_mib}m");
     let swap_arg = format!("--memory-swap={container_mib}m");
     let tmpfs_arg = format!("--tmpfs=/tmp:rw,exec,nosuid,nodev,size={tmpfs_mib}m");
-    let io_env = io_env_flag(if interactive { None } else { io_filename })?;
     let mut flags: Vec<&str> = vec![
         &mem_arg,
         &swap_arg,
@@ -1704,13 +1978,18 @@ fn java_command(
     let mem_arg = format!("--memory={container_mib}m");
     let swap_arg = format!("--memory-swap={container_mib}m");
     let io_env = io_env_flag(if interactive { None } else { io_filename })?;
+    let tmpfs = if io_env.is_some() {
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m"
+    } else {
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m"
+    };
     let mut flags: Vec<&str> = vec![
         &mem_arg,
         &swap_arg,
         "--pids-limit=64",
         "--ulimit=nofile=256:256",
         RUN_FSIZE_LIMIT,
-        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
+        tmpfs,
         "--entrypoint=/bin/sh",
     ];
     if let Some(ref env) = io_env {
@@ -1728,6 +2007,7 @@ fn java_command(
         &format!("{}.{:03}s", limits.time_ms / 1000, limits.time_ms % 1000),
         if interactive { "interactive" } else { "batch" },
         &heap_mib.to_string(),
+        &limits.time_ms.to_string(),
     ]);
     let mut stdin = Vec::with_capacity(jar.len() + extra_stdin_bytes);
     stdin.extend_from_slice(jar);
@@ -1742,17 +2022,6 @@ fn run_elf(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
-    if Toolchains::is_native_image(image) {
-        if io_filename.is_some() {
-            return Err("native ELF execution requires standard I/O".into());
-        }
-        let language = if image == toolchains::NSJAIL_GO {
-            crate::ide::Language::Go
-        } else {
-            crate::ide::Language::Rust
-        };
-        return native::run_elf(language, binary, input, limits, stdout_limit);
-    }
     let (mut run, name, mut stdin) =
         elf_command(image, binary, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -1767,12 +2036,6 @@ fn run_java(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
-    if image == toolchains::NSJAIL_JAVA {
-        if io_filename.is_some() {
-            return Err("native Java requires standard I/O".into());
-        }
-        return native::run_java(jar, input, limits, stdout_limit);
-    }
     let (mut run, name, mut stdin) =
         java_command(image, jar, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -2106,6 +2369,14 @@ mod tests {
             assert_eq!(code, Some(status));
             assert_eq!(measured.learner_wall_ms, Some(17));
             assert_eq!(measured.peak_memory_bytes, Some(321));
+            assert_eq!(measured.cpu_time_us, None);
+            assert_eq!(stderr, fake);
+            stderr.extend_from_slice(b"\nCODENEXUS_BATCH_V2=23,654,14800\n");
+            let (code, v2) = batch_exit(Some(status + 60), &mut stderr);
+            assert_eq!(code, Some(status));
+            assert_eq!(v2.learner_wall_ms, Some(23));
+            assert_eq!(v2.peak_memory_bytes, Some(654));
+            assert_eq!(v2.cpu_time_us, Some(14800));
             assert_eq!(stderr, fake);
         }
         for bad in ["1,2", "-1,2\n", "4294967296,2\n", "1,2,3\n", "1,\n"] {
@@ -2114,10 +2385,137 @@ mod tests {
             assert_eq!(metrics.learner_wall_ms, None);
             assert_eq!(metrics.peak_memory_bytes, None);
         }
+        for bad_v2 in ["1,2\n", "1,2,-3\n", "1,2,3,4\n", "1,2,\n"] {
+            let mut stderr = format!("\nCODENEXUS_BATCH_V2={bad_v2}").into_bytes();
+            let (_, metrics) = batch_exit(Some(60), &mut stderr);
+            assert_eq!(metrics.learner_wall_ms, None);
+            assert_eq!(metrics.peak_memory_bytes, None);
+            assert_eq!(metrics.cpu_time_us, None);
+        }
         let mut stderr = b"\nCODENEXUS_BATCH_V1=0,0\n".to_vec();
         let (_, metrics) = batch_exit(Some(60), &mut stderr);
         assert_eq!(metrics.learner_wall_ms, Some(0));
         assert_eq!(metrics.peak_memory_bytes, None);
+        assert_eq!(metrics.cpu_time_us, None);
+        let mut stderr = b"\nCODENEXUS_BATCH_V2=0,0,0\n".to_vec();
+        let (_, metrics) = batch_exit(Some(60), &mut stderr);
+        assert_eq!(metrics.learner_wall_ms, Some(0));
+        assert_eq!(metrics.peak_memory_bytes, None);
+        assert_eq!(metrics.cpu_time_us, None);
+    }
+
+    #[test]
+    #[ignore = "requires Docker and the Python Alpine image on Linux cgroups v2"]
+    fn docker_dual_limits_and_cpu_accounting() {
+        let image = std::env::var("CODENEXUS_PYTHON_IMAGE")
+            .unwrap_or_else(|_| "public.ecr.aws/docker/library/python:3.12-alpine".into());
+        let limits = ExecutionLimits::new(250, 128).unwrap();
+        let case = TestCase {
+            input: String::new(),
+            expected: "7\n".into(),
+        };
+        let mut metrics = CaseMetrics::default();
+        // 600ms sleep stays well below 250ms CPU budget and 1250ms wall safeguard.
+        let verdict = judge_case_measured(
+            &image,
+            LearnerProgram::Python("import time; time.sleep(0.6); print(7)"),
+            &case,
+            limits,
+            None,
+            &mut metrics,
+        )
+        .unwrap();
+        assert_eq!(verdict, RunResult::Accepted);
+        assert!(metrics.learner_wall_ms.is_some_and(|w| w >= 590));
+        assert!(metrics.cpu_time_us.is_some_and(|c| c > 0 && c < 250_000));
+
+        // 600ms CPU burn hits the 250ms CPU limit well before the 1250ms wall safeguard.
+        let mut cpu_metrics = CaseMetrics::default();
+        let verdict = judge_case_measured(
+            &image,
+            LearnerProgram::Python(
+                "import time\nend = time.process_time() + 0.6\nwhile time.process_time() < end: pass\nprint(7)",
+            ),
+            &case,
+            limits,
+            None,
+            &mut cpu_metrics,
+        )
+        .unwrap();
+        assert_eq!(verdict, RunResult::TimeLimitExceeded);
+        assert!(cpu_metrics.cpu_time_us.is_some_and(|c| c >= 250_000));
+        assert!(cpu_metrics.learner_wall_ms.is_some_and(|w| w < 1200));
+
+        // 3s sleep triggers the 1250ms wall safeguard while CPU stays tiny.
+        let mut wall_metrics = CaseMetrics::default();
+        let verdict = judge_case_measured(
+            &image,
+            LearnerProgram::Python("import time; time.sleep(3.0); print(7)"),
+            &case,
+            limits,
+            None,
+            &mut wall_metrics,
+        )
+        .unwrap();
+        assert_eq!(verdict, RunResult::TimeLimitExceeded);
+        assert!(wall_metrics.cpu_time_us.is_some_and(|c| c < 250_000));
+        assert!(wall_metrics
+            .learner_wall_ms
+            .is_some_and(|w| (1200..2000).contains(&w)));
+    }
+
+    #[test]
+    #[ignore = "requires Docker and the Python Alpine image on Linux cgroups v2"]
+    fn docker_calibration() {
+        let image = std::env::var("CODENEXUS_PYTHON_IMAGE")
+            .unwrap_or_else(|_| "public.ecr.aws/docker/library/python:3.12-alpine".into());
+        let limits = ExecutionLimits::new(250, 128).unwrap();
+        let source = "import time\nend = time.process_time_ns() + int(input()) * 1_000_000\nwhile time.process_time_ns() < end:\n    pass\nprint('ok')\n";
+        let n = 20usize;
+        for (label, target_ms, expected) in [
+            ("0.8x", 200, RunResult::Accepted),
+            ("1.2x", 300, RunResult::TimeLimitExceeded),
+        ] {
+            let mut ok = 0usize;
+            let mut tle = 0usize;
+            let mut cpus = Vec::with_capacity(n);
+            let mut walls = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut metrics = CaseMetrics::default();
+                let case = TestCase {
+                    input: format!("{target_ms}\n"),
+                    expected: "ok\n".into(),
+                };
+                let verdict = judge_case_measured(
+                    &image,
+                    LearnerProgram::Python(source),
+                    &case,
+                    limits,
+                    None,
+                    &mut metrics,
+                )
+                .unwrap();
+                match verdict {
+                    RunResult::Accepted => ok += 1,
+                    RunResult::TimeLimitExceeded => tle += 1,
+                    other => panic!("unexpected Docker calibration verdict: {other:?}"),
+                }
+                cpus.push(metrics.cpu_time_us.expect("cpu_time_us required"));
+                walls.push(metrics.learner_wall_ms.expect("learner_wall_ms required"));
+            }
+            cpus.sort_unstable();
+            walls.sort_unstable();
+            let p95 = (n * 95).div_ceil(100).saturating_sub(1);
+            eprintln!(
+                "docker_calibration {label} ({target_ms}ms / 250ms): ok={ok}/{n} tle={tle}/{n} cpu_p95={}us wall_p95={}ms",
+                cpus[p95], walls[p95]
+            );
+            if expected == RunResult::Accepted {
+                assert_eq!(ok, n, "0.8x reference solution must have 0 false TLE");
+            } else {
+                assert_eq!(tle, n, "1.2x over-limit solution must have 0 false AC");
+            }
+        }
     }
 
     #[test]

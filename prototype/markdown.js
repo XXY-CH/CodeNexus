@@ -4,9 +4,11 @@
 //   re-parsing statements/discussions across polling ticks, countdowns, and tab switches.
 // - Strict HTML escaping before formatting; zero eval, zero external CDN, Chrome 109+ safe.
 
-// Vite resolves the local dependency for packaged builds. The raw development
-// modules and Node formatter tests still run directly from the checkout.
-const purifier = import.meta.env?.PROD ? (await import("dompurify")).default : null;
+// Load the same local DOMPurify ESM module in both raw/dev and Vite-bundled builds.
+// In Node unit tests (no DOM), DOMPurify.isSupported is false so the strict HTML-escaping
+// renderer runs directly without a DOM shim; in all browsers DOMPurify always sanitizes.
+import DOMPurify from "./vendor/purify.es.mjs";
+const purifier = DOMPurify?.isSupported ? DOMPurify : null;
 const markdownPolicy = {
   ALLOWED_TAGS: [
     "a", "blockquote", "br", "code", "del", "div", "em", "h1", "h2", "h3", "h4", "h5", "h6",

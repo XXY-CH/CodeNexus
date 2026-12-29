@@ -359,10 +359,13 @@ async fn run(
     }
     let receipt = new_receipt().map_err(backend_error)?;
     let prepare_service = service.clone();
-    // Native GCC compilation and execution have independent outer deadlines
-    // of up to 33 s and 33.5 s. Leave time for cleanup and persistence.
-    let budget = if service.toolchains.is_native() && !input.language.core().is_interpreted() {
+    // Compiled runs need independent compile + dual-limit wall budgets; Docker
+    // interpreted runs add container startup to the 30.5s wall ceiling. Native
+    // Python keeps the strict 35s request deadline verified by verify_native.py.
+    let budget = if !input.language.core().is_interpreted() {
         Duration::from_secs(75)
+    } else if !service.toolchains.is_native() {
+        Duration::from_secs(45)
     } else {
         REQUEST_TIMEOUT
     };

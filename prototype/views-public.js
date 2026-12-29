@@ -517,7 +517,6 @@ export function renderHomeView(state, ctx) {
   const knownTags = ctx.getKnownTags().slice(0, 14);
   const dueWrongCount = state.live.wrongBook?.due_count || 0;
   const unreadNotifs = state.live.notifications?.unread_count || 0;
-  const myGroupsCount = (state.live.studyGroups || []).length;
   const followingCount = (state.live.followingUsers || []).length;
   const myRankIdx = learners.findIndex((e) => e.handle === viewer.handle || e.name === state.live.rankingDisplayName);
   const myRank = myRankIdx >= 0 ? `#${learners[myRankIdx].rank}` : "—";

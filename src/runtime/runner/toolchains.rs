@@ -6,11 +6,6 @@ use std::env;
 // reference is deliberately invalid as a Docker image, including on legacy paths.
 pub(super) const NSJAIL_PYTHON: &str = "<nsjail:python3>";
 pub(super) const NSJAIL_GCC: &str = "<nsjail:gcc>";
-pub(super) const NSJAIL_JAVA: &str = "<nsjail:java>";
-pub(super) const NSJAIL_RUST: &str = "<nsjail:rust>";
-pub(super) const NSJAIL_GO: &str = "<nsjail:go>";
-pub(super) const NSJAIL_NODE: &str = "<nsjail:nodejs>";
-pub(super) const NSJAIL_PYPY: &str = "<nsjail:pypy3>";
 
 #[derive(Default)]
 pub struct Toolchains {
@@ -49,11 +44,11 @@ impl Toolchains {
                     cpp: gcc.clone(),
                     c11: gcc,
                     python: Some(NSJAIL_PYTHON.into()),
-                    java: native::language_enabled(Language::Java).then(|| NSJAIL_JAVA.into()),
-                    rust: native::language_enabled(Language::Rust).then(|| NSJAIL_RUST.into()),
-                    go: native::language_enabled(Language::Go).then(|| NSJAIL_GO.into()),
-                    nodejs: native::language_enabled(Language::NodeJs).then(|| NSJAIL_NODE.into()),
-                    pypy3: native::language_enabled(Language::PyPy3).then(|| NSJAIL_PYPY.into()),
+                    java: None,
+                    rust: None,
+                    go: None,
+                    nodejs: None,
+                    pypy3: None,
                 });
             }
             Ok("docker") | Err(env::VarError::NotPresent) => {}
@@ -92,18 +87,5 @@ impl Toolchains {
             Language::NodeJs => self.nodejs.as_deref(),
             Language::PyPy3 => self.pypy3.as_deref(),
         }
-    }
-
-    pub(super) fn is_native_image(image: &str) -> bool {
-        matches!(
-            image,
-            NSJAIL_PYTHON
-                | NSJAIL_GCC
-                | NSJAIL_JAVA
-                | NSJAIL_RUST
-                | NSJAIL_GO
-                | NSJAIL_NODE
-                | NSJAIL_PYPY
-        )
     }
 }

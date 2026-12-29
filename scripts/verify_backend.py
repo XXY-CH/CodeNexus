@@ -40,6 +40,7 @@ MIGRATION_HISTORY = (
     "5|ai_quota",
     "6|learning_judgments",
     "7|service_database_roles",
+    "8|core_runtime_roles",
 )
 SERVICE_SUITES = (
     ("Community service", "verify_community.py"),
@@ -91,16 +92,19 @@ def verify_migrations():
             FROM public.codenexus_v2_schema_migrations ORDER BY version;
         """).splitlines()
         assert repeated == history, repeated
-    print("[PASS] migrations 1..7 apply in order and reapply idempotently", flush=True)
+    print("[PASS] migrations 1..8 apply in order and reapply idempotently", flush=True)
 
 
 def verify_service_database_roles():
-    role_names = ("codenexus_community", "codenexus_learning", "codenexus_teaching", "codenexus_events")
+    role_names = (
+        "codenexus_web", "codenexus_worker", "codenexus_status", "codenexus_samples",
+        "codenexus_community", "codenexus_learning", "codenexus_teaching", "codenexus_events",
+    )
     with practice_fixture() as (_, database_url, _address, sql):
         role_passwords = {role: secrets.token_urlsafe(32) for role in role_names}
         statements = ["CREATE ROLE codenexus NOLOGIN"]
         statements.extend(
-            f"CREATE ROLE {role} WITH LOGIN PASSWORD '{password}'"
+            f"CREATE ROLE {role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{password}'"
             for role, password in role_passwords.items()
         )
         roles = ", ".join(role_names)
@@ -109,8 +113,9 @@ def verify_service_database_roles():
             f"GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO {roles}",
             f"ALTER DEFAULT PRIVILEGES FOR ROLE codenexus IN SCHEMA public GRANT ALL ON TABLES TO {roles}",
             f"ALTER DEFAULT PRIVILEGES FOR ROLE codenexus IN SCHEMA public GRANT ALL ON SEQUENCES TO {roles}",
+            "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
         ))
-        statements.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version = 7")
+        statements.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8)")
         sql(";\n".join(statements) + ";")
         subprocess.run(
             [ROOT / "target/release/codenexus-init"],
@@ -125,6 +130,18 @@ def verify_service_database_roles():
         database_name = parsed.path.lstrip("/")
         test_env = os.environ | {
             "CODENEXUS_TEST_DATABASE_ADMIN_URL": database_url,
+            "CODENEXUS_WEB_DATABASE_URL": (
+                f"postgresql://codenexus_web:{quote(role_passwords['codenexus_web'], safe='')}@{host}:{port}/{database_name}"
+            ),
+            "CODENEXUS_WORKER_DATABASE_URL": (
+                f"postgresql://codenexus_worker:{quote(role_passwords['codenexus_worker'], safe='')}@{host}:{port}/{database_name}"
+            ),
+            "CODENEXUS_STATUS_DATABASE_URL": (
+                f"postgresql://codenexus_status:{quote(role_passwords['codenexus_status'], safe='')}@{host}:{port}/{database_name}"
+            ),
+            "CODENEXUS_SAMPLES_DATABASE_URL": (
+                f"postgresql://codenexus_samples:{quote(role_passwords['codenexus_samples'], safe='')}@{host}:{port}/{database_name}"
+            ),
             "CODENEXUS_COMMUNITY_DATABASE_URL": (
                 f"postgresql://codenexus_community:{quote(role_passwords['codenexus_community'], safe='')}@{host}:{port}/{database_name}"
             ),
@@ -216,15 +233,19 @@ def isolated_compose():
             compose + ["up", "-d", "--wait", "--wait-timeout", "90", "postgres"],
             env=env, timeout=180)
         roles = (
+            ("codenexus_web", "CODENEXUS_WEB_DB_PASSWORD"),
+            ("codenexus_worker", "CODENEXUS_WORKER_DB_PASSWORD"),
+            ("codenexus_status", "CODENEXUS_STATUS_DB_PASSWORD"),
+            ("codenexus_samples", "CODENEXUS_SAMPLES_DB_PASSWORD"),
             ("codenexus_community", "CODENEXUS_COMMUNITY_DB_PASSWORD"),
             ("codenexus_learning", "CODENEXUS_LEARNING_DB_PASSWORD"),
             ("codenexus_teaching", "CODENEXUS_TEACHING_DB_PASSWORD"),
             ("codenexus_events", "CODENEXUS_EVENTS_DB_PASSWORD"),
         )
         role_sql = "\n".join(
-            f"CREATE ROLE {role} WITH LOGIN PASSWORD '{env[password_key]}';"
+            f"CREATE ROLE {role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{env[password_key]}';"
             for role, password_key in roles
-        )
+        ) + "\nREVOKE CREATE ON SCHEMA public FROM PUBLIC;\n"
         run_input(
             "create isolated runtime database roles",
             compose + ["exec", "-T", "postgres", "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", "codenexus", "-d", "codenexus"],

@@ -356,6 +356,7 @@ assert.equal(
 );
 assert.equal(tr("扫描不完整，另有 1 人未扫描。"), "Scan incomplete: 1 additional student(s) not scanned.");
 assert.equal(tr("已达报告上限，仅展示相似度最高的 50 对。"), "Report cap reached: showing top 50 most similar pair(s).");
+assert.equal(tr("超过 128 MiB 上限"), "Exceeds 128 MiB limit");
 setLocale("zh-CN");
 
 console.log("FRONTEND_UNIT_TESTS_OK");

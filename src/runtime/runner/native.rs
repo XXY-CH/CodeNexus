@@ -1,23 +1,9 @@
 //! Linux nsjail stdio execution. The operator provisions trusted rootfs images
 //! for the selected languages. The cgroup parent must delegate cpu, memory and
 //! pids. Run the probe before accepting work and propagate errors to the worker.
-use super::{CaseOutput, CompileOutcome, CppProgram, ExecutionLimits, Result, RunResult};
+use super::{CaseOutput, CompileOutcome, CppProgram, ExecutionLimits, Result};
 use crate::ide::Language;
 const GCC_ROOT: &str = "CODENEXUS_NATIVE_GCC_ROOTFS";
-const JAVA_ROOT: &str = "CODENEXUS_NATIVE_JAVA_ROOTFS";
-const RUST_ROOT: &str = "CODENEXUS_NATIVE_RUST_ROOTFS";
-const GO_ROOT: &str = "CODENEXUS_NATIVE_GO_ROOTFS";
-const NODE_ROOT: &str = "CODENEXUS_NATIVE_NODE_ROOTFS";
-const PYPY_ROOT: &str = "CODENEXUS_NATIVE_PYPY_ROOTFS";
-
-type NativeArtifact = Vec<u8>;
-type NativeCompileOutcome = std::result::Result<NativeArtifact, (RunResult, Vec<u8>)>;
-type NativeCompileResult = Result<NativeCompileOutcome>;
-
-pub(super) fn language_enabled(language: Language) -> bool {
-    let _ = language;
-    false
-}
 
 pub(super) fn gcc_enabled() -> bool {
     std::env::var_os(GCC_ROOT).is_some_and(|path| !path.is_empty())
@@ -29,25 +15,6 @@ pub(super) fn compile(language: Language, source: &str) -> Result<CompileOutcome
         return unix::compile(language, source);
     }
     Err("native GCC requires Linux".into())
-}
-
-pub(super) fn compile_elf(language: Language, source: &str) -> NativeCompileResult {
-    unix::compile_elf(language, source)
-}
-
-pub(super) fn run_elf(
-    language: Language,
-    binary: &[u8],
-    input: &str,
-    limits: ExecutionLimits,
-    stdout_limit: usize,
-) -> Result<CaseOutput> {
-    let root = match language {
-        Language::Rust => RUST_ROOT,
-        Language::Go => GO_ROOT,
-        _ => return Err("unsupported native ELF language".into()),
-    };
-    unix::execute_in(binary, input, limits, stdout_limit, unix::Stage::Elf, root)
 }
 
 pub(super) fn run_gcc(
@@ -65,41 +32,6 @@ pub(super) fn run_gcc(
         return unix::execute(&program.0, input, limits, stdout_limit, unix::Stage::Elf);
     }
     Err("native GCC requires Linux".into())
-}
-
-pub(super) fn run_language(
-    language: Language,
-    source: &str,
-    input: &str,
-    limits: ExecutionLimits,
-    stdout_limit: usize,
-) -> Result<CaseOutput> {
-    let (stage, root) = match language {
-        Language::NodeJs => (unix::Stage::Node, NODE_ROOT),
-        Language::PyPy3 => (unix::Stage::PyPy, PYPY_ROOT),
-        _ => return Err(format!("unsupported native interpreter {language:?}").into()),
-    };
-    unix::execute_in(source.as_bytes(), input, limits, stdout_limit, stage, root)
-}
-
-pub(super) fn run_java(
-    jar: &[u8],
-    input: &str,
-    limits: ExecutionLimits,
-    stdout_limit: usize,
-) -> Result<CaseOutput> {
-    unix::execute_in(
-        jar,
-        input,
-        limits,
-        stdout_limit,
-        unix::Stage::Java,
-        JAVA_ROOT,
-    )
-}
-
-pub(super) fn compile_java(source: &str) -> NativeCompileResult {
-    unix::compile_java(source)
 }
 
 pub fn validate_config() -> Result<()> {
@@ -121,72 +53,35 @@ except PermissionError:
     }
     if gcc_enabled() {
         for (language, source) in [
-            (Language::C11, "#include <stdio.h>\nint main(void){puts(\"ok\");}"),
-            (Language::Cpp, "#include <iostream>\nint main(){std::cout << \"ok\\n\";}"),
-            (Language::Cpp20, "#include <iostream>\nint main(){static_assert(__cplusplus >= 202002L);std::cout << \"ok\\n\";}"),
+            (
+                Language::C11,
+                "#include <stdio.h>\nint main(void){puts(\"ok\");}",
+            ),
+            (
+                Language::Cpp,
+                "#include <iostream>\nint main(){std::cout << \"ok\\n\";}",
+            ),
+            (
+                Language::Cpp20,
+                "#include <iostream>\nint main(){static_assert(__cplusplus >= 202002L);std::cout << \"ok\\n\";}",
+            ),
         ] {
-            let program = compile(language, source)?.map_err(|(_, stderr)| format!("native {language:?} probe compile failed: {}", String::from_utf8_lossy(&stderr)))?;
+            let program = compile(language, source)?.map_err(|(_, stderr)| {
+                format!(
+                    "native {language:?} probe compile failed: {}",
+                    String::from_utf8_lossy(&stderr)
+                )
+            })?;
             let output = run_gcc(&program, "", ExecutionLimits::default(), 32, None)?;
-            if output.failure.is_some() || output.stdout != b"ok\n" || output.learner_wall_ms.is_none() {
-                return Err(format!("native {language:?} execution probe failed").into());
-            }
-        }
-    }
-    for (language, env, source) in [
-        (
-            Language::Java,
-            JAVA_ROOT,
-            r#"public class Main { public static void main(String[] a) { System.out.println("ok"); } }"#,
-        ),
-        (Language::Rust, RUST_ROOT, "fn main(){println!(\"ok\");}"),
-        (
-            Language::Go,
-            GO_ROOT,
-            "package main\nimport \"fmt\"\nfunc main(){fmt.Println(\"ok\")}",
-        ),
-        (Language::NodeJs, NODE_ROOT, "console.log('ok')"),
-        (Language::PyPy3, PYPY_ROOT, "print('ok')"),
-    ] {
-        if language_enabled(language) {
-            let output = probe_language(language, env, source)?;
             if output.failure.is_some()
                 || output.stdout != b"ok\n"
                 || output.learner_wall_ms.is_none()
             {
-                return Err(format!("native {language:?} sandbox probe failed").into());
+                return Err(format!("native {language:?} execution probe failed").into());
             }
         }
     }
     Ok(())
-}
-
-fn probe_language(language: Language, root_key: &str, source: &str) -> Result<CaseOutput> {
-    if matches!(language, Language::Rust | Language::Go) {
-        let binary = compile_elf(language, source)?.map_err(|(_, stderr)| {
-            format!(
-                "native {language:?} probe compile failed: {}",
-                String::from_utf8_lossy(&stderr)
-            )
-        })?;
-        return run_elf(language, &binary, "", ExecutionLimits::default(), 32);
-    }
-    if language == Language::Java {
-        let jar = compile_java(source)?.map_err(|(_, stderr)| {
-            format!(
-                "native Java probe compile failed: {}",
-                String::from_utf8_lossy(&stderr)
-            )
-        })?;
-        return run_java(&jar, "", ExecutionLimits::default(), 32);
-    }
-    unix::execute_in(
-        source.as_bytes(),
-        "",
-        ExecutionLimits::default(),
-        32,
-        unix::Stage::for_language(language),
-        root_key,
-    )
 }
 
 pub(super) fn run_python(
@@ -252,36 +147,13 @@ mod unix {
     pub(super) enum Stage {
         Python,
         Compile,
-        RustCompile,
-        GoCompile,
-        JavaCompile,
         Elf,
-        Java,
-        Node,
-        PyPy,
-    }
-
-    impl Stage {
-        pub(super) fn for_language(language: Language) -> Self {
-            match language {
-                Language::Java => Self::Java,
-                Language::Rust | Language::Go => Self::Elf,
-                Language::NodeJs => Self::Node,
-                Language::PyPy3 => Self::PyPy,
-                _ => Self::Python,
-            }
-        }
     }
 
     fn command(wall_ms: u32, stage: Stage) -> Result<Command> {
         let key = match stage {
             Stage::Python => "CODENEXUS_NATIVE_ROOTFS",
             Stage::Compile | Stage::Elf => GCC_ROOT,
-            Stage::RustCompile => RUST_ROOT,
-            Stage::GoCompile => GO_ROOT,
-            Stage::Java | Stage::JavaCompile => JAVA_ROOT,
-            Stage::Node => NODE_ROOT,
-            Stage::PyPy => PYPY_ROOT,
         };
         command_for_root(wall_ms, stage, key)
     }
@@ -291,11 +163,6 @@ mod unix {
         let marker = match stage {
             Stage::Python => ".codenexus-python3",
             Stage::Compile | Stage::Elf => ".codenexus-gcc",
-            Stage::RustCompile => ".codenexus-rust",
-            Stage::GoCompile => ".codenexus-go",
-            Stage::Java | Stage::JavaCompile => ".codenexus-java",
-            Stage::Node => ".codenexus-nodejs",
-            Stage::PyPy => ".codenexus-pypy3",
         };
         let root = configured_path(key)?;
         trusted(&binary)?;
@@ -309,51 +176,15 @@ mod unix {
             }
             Ok(())
         };
-        if matches!(
-            stage,
-            Stage::Compile
-                | Stage::RustCompile
-                | Stage::GoCompile
-                | Stage::JavaCompile
-                | Stage::Java
-                | Stage::Elf
-                | Stage::Node
-                | Stage::PyPy
-        ) {
-            check_tool("usr/bin/python3")?;
-        }
-        if stage == Stage::Node {
-            check_tool("usr/bin/node")?;
-        }
-        if stage == Stage::PyPy {
-            check_tool("usr/bin/pypy3")?;
-        }
-        if matches!(stage, Stage::Java | Stage::JavaCompile) {
-            check_tool("usr/bin/java")?;
-        }
-        let compiling = matches!(
-            stage,
-            Stage::Compile | Stage::RustCompile | Stage::GoCompile | Stage::JavaCompile
-        );
-        if stage == Stage::Compile {
+        check_tool("usr/bin/python3")?;
+        let compiling = stage == Stage::Compile;
+        if compiling {
             check_tool("usr/bin/gcc")?;
             check_tool("usr/bin/g++")?;
-        }
-        if compiling {
             trusted(&root.join("dev/null"))?;
             if !root.join("dev/null").is_file() {
                 return Err("expected /dev/null mount point".into());
             }
-        }
-        if stage == Stage::JavaCompile {
-            check_tool("usr/bin/javac")?;
-            check_tool("usr/bin/jar")?;
-        }
-        if stage == Stage::RustCompile {
-            check_tool("usr/bin/rustc")?;
-        }
-        if stage == Stage::GoCompile {
-            check_tool("usr/local/go/bin/go")?;
         }
         let host = fs::metadata("/")?;
         let jail = root.metadata()?;
@@ -417,13 +248,16 @@ mod unix {
         let extra = match stage {
             Stage::Python => "",
             Stage::Elf => "memfd_create, execveat, clone { clone_flags == 0x3d0f00 },",
-            Stage::Java | Stage::Node | Stage::PyPy => "memfd_create, execveat, clone { clone_flags == 0x3d0f00 },",
-            Stage::Compile | Stage::RustCompile | Stage::GoCompile | Stage::JavaCompile if cfg!(target_arch = "x86_64") => "vfork, unlink, rename, chmod, fchmod, fchmodat, renameat, clone { clone_flags == 0x4111 || clone_flags == 0x3d0f00 },",
-            Stage::Compile | Stage::RustCompile | Stage::GoCompile | Stage::JavaCompile => "fchmod, fchmodat, renameat, clone { clone_flags == 0x4111 || clone_flags == 0x3d0f00 },",
+            Stage::Compile if cfg!(target_arch = "x86_64") => {
+                "vfork, unlink, rename, chmod, fchmod, fchmodat, renameat, clone { clone_flags == 0x4111 || clone_flags == 0x3d0f00 },"
+            }
+            Stage::Compile => {
+                "fchmod, fchmodat, renameat, clone { clone_flags == 0x4111 || clone_flags == 0x3d0f00 },"
+            }
         };
         // glibc fork uses clone with CHILD_SETTID, CHILD_CLEARTID and SIGCHLD.
         let legacy = if cfg!(target_arch = "x86_64") {
-            "arch_prctl, access, readlink, open, newstat, newlstat, dup2, pipe, poll, epoll_wait, fork, select, getrlimit, time,"
+            "arch_prctl, access, readlink, open, newstat, newlstat, dup2, pipe, poll, epoll_wait, fork, select, getrlimit, time, alarm, mkdir, rmdir, getdents,"
         } else {
             ""
         };
@@ -585,85 +419,6 @@ with open('submission', 'rb') as artifact:
         sys.stdout.buffer.write(chunk)
 "#;
 
-    const JAVA_DRIVER: &str = r#"
-import os, signal, subprocess, sys
-signal.signal(signal.SIGALRM, lambda *_: os._exit(124))
-signal.alarm(int(sys.argv[1]))
-os.mkdir('build')
-with open('Main.java', 'xb') as out: out.write(sys.stdin.buffer.read())
-def run(args):
-    p = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=2)
-    return p.returncode
-status = run(['/usr/bin/javac', '-J-Xmx256m', '-J-XX:+UseSerialGC', '-encoding', 'UTF-8', '-d', 'build', 'Main.java'])
-if status: os._exit(43 if status not in (124, 125, 126, 127) else 125)
-status = run(['/usr/bin/jar', '--create', '--file', 'submission.jar', '--main-class', 'Main', '-C', 'build', '.'])
-if status: os._exit(125)
-with open('submission.jar', 'rb') as artifact:
-    while chunk := artifact.read(65536): sys.stdout.buffer.write(chunk)
-"#;
-
-    const RUST_DRIVER: &str = r#"
-import os,signal,subprocess,sys
-signal.signal(signal.SIGALRM,lambda *_:os._exit(124)); signal.alarm(int(sys.argv[1]))
-open('main.rs','xb').write(sys.stdin.buffer.read())
-p=subprocess.run(['/usr/bin/rustc','-O','-C','debuginfo=0','--edition','2021','main.rs','-o','submission'],stdout=subprocess.DEVNULL,stderr=2)
-if p.returncode: os._exit(43)
-with open('submission','rb') as f: sys.stdout.buffer.write(f.read())
-"#;
-
-    const GO_DRIVER: &str = r#"
-import os,signal,subprocess,sys
-signal.signal(signal.SIGALRM,lambda *_:os._exit(124)); signal.alarm(int(sys.argv[1]))
-os.mkdir('src'); open('src/main.go','xb').write(sys.stdin.buffer.read())
-open('src/go.mod','w').write('module submission'+chr(10)+'go 1.19'+chr(10))
-env=os.environ|{'HOME':'/tmp','GOCACHE':'/tmp/gocache','GOPATH':'/tmp/gopath','GOMAXPROCS':'1','CGO_ENABLED':'0'}
-p=subprocess.run(['/usr/local/go/bin/go','build','-p','1','-o','submission','.'],cwd='src',env=env,stdout=subprocess.DEVNULL,stderr=2)
-if p.returncode: os._exit(43)
-with open('src/submission','rb') as f: sys.stdout.buffer.write(f.read())
-"#;
-
-    pub(super) fn compile_java(source: &str) -> NativeCompileResult {
-        let timeout = super::super::CompileBudget::configured().compiler;
-        let mut cmd = command_for_root(timeout.as_millis() as u32, Stage::JavaCompile, JAVA_ROOT)?;
-        cmd.args([
-            "--",
-            "/usr/bin/python3",
-            "-I",
-            "-B",
-            "-u",
-            "-c",
-            JAVA_DRIVER,
-        ])
-        .arg(timeout.as_secs().to_string());
-        let group = Group::create(768)?;
-        group.attach(&mut cmd)?;
-        let result = run_command(
-            &mut cmd,
-            Some(source.as_bytes().to_vec()),
-            super::super::COMPILED_ARTIFACT_LIMIT,
-            timeout + Duration::from_secs(3),
-        );
-        drop(cmd);
-        let result = result?;
-        let (_, _, oom) = group.finish()?;
-        let failure = match result {
-            _ if oom => Some(b"Compiler memory limit exceeded".to_vec()),
-            CommandResult::Overflow => Some(b"Compiler output limit exceeded".to_vec()),
-            CommandResult::Timeout => {
-                return Err("native Java compiler infrastructure deadline exceeded".into())
-            }
-            CommandResult::Exited(status, artifact, stderr) => match status.code() {
-                Some(0) if artifact.starts_with(b"PK\x03\x04") => return Ok(Ok(artifact)),
-                Some(43) if !stderr.is_empty() => Some(stderr),
-                Some(124) => Some(super::super::compilation_timeout(
-                    "Java", timeout, "compiler", stderr,
-                )),
-                _ => return Err(format!("native Java compiler failed ({status})").into()),
-            },
-        };
-        Ok(Err((RunResult::CompilationError, failure.unwrap())))
-    }
-
     pub(super) fn compile(language: Language, source: &str) -> Result<CompileOutcome> {
         use super::super::{CompileBudget, CPP_ARTIFACT_LIMIT};
         let (standard, label) = match language {
@@ -704,51 +459,6 @@ with open('src/submission','rb') as f: sys.stdout.buffer.write(f.read())
         Ok(Err((RunResult::CompilationError, message)))
     }
 
-    pub(super) fn compile_elf(language: Language, source: &str) -> NativeCompileResult {
-        let (stage, label, driver) = match language {
-            Language::Rust => (Stage::RustCompile, "Rust", RUST_DRIVER),
-            Language::Go => (Stage::GoCompile, "Go", GO_DRIVER),
-            _ => return Err("unsupported native ELF compiler".into()),
-        };
-        let timeout = super::super::CompileBudget::configured().compiler;
-        let mut cmd = command(timeout.as_millis() as u32, stage)?;
-        cmd.args(["--", "/usr/bin/python3", "-I", "-B", "-u", "-c", driver])
-            .arg(timeout.as_secs().to_string());
-        let group = Group::create(1024)?;
-        group.attach(&mut cmd)?;
-        let result = run_command(
-            &mut cmd,
-            Some(source.as_bytes().to_vec()),
-            super::super::COMPILED_ARTIFACT_LIMIT,
-            timeout + Duration::from_secs(3),
-        );
-        drop(cmd);
-        let result = result?;
-        let (_, _, oom) = group.finish()?;
-        match result {
-            _ if oom => Ok(Err((
-                RunResult::CompilationError,
-                b"Compiler memory limit exceeded".to_vec(),
-            ))),
-            CommandResult::Overflow => Ok(Err((
-                RunResult::CompilationError,
-                b"Compiler output limit exceeded".to_vec(),
-            ))),
-            CommandResult::Timeout => {
-                Err(format!("native {label} compiler infrastructure deadline exceeded").into())
-            }
-            CommandResult::Exited(status, artifact, stderr) => match status.code() {
-                Some(0) if artifact.starts_with(b"ELF") => Ok(Ok(artifact)),
-                Some(43) if !stderr.is_empty() => Ok(Err((RunResult::CompilationError, stderr))),
-                Some(124) => Ok(Err((
-                    RunResult::CompilationError,
-                    super::super::compilation_timeout(label, timeout, "compiler", stderr),
-                ))),
-                _ => Err(format!("native {label} compiler failed ({status})").into()),
-            },
-        }
-    }
-
     pub(super) fn execute(
         source: &[u8],
         input: &str,
@@ -758,10 +468,7 @@ with open('src/submission','rb') as f: sys.stdout.buffer.write(f.read())
     ) -> Result<CaseOutput> {
         let root = match stage {
             Stage::Python => "CODENEXUS_NATIVE_ROOTFS",
-            Stage::Java | Stage::JavaCompile => JAVA_ROOT,
-            Stage::Node => NODE_ROOT,
-            Stage::PyPy => PYPY_ROOT,
-            _ => GCC_ROOT,
+            Stage::Compile | Stage::Elf => GCC_ROOT,
         };
         execute_in(source, input, limits, stdout_limit, stage, root)
     }
@@ -797,23 +504,9 @@ with open('src/submission','rb') as f: sys.stdout.buffer.write(f.read())
         .arg("native")
         .arg(limits.time_ms().to_string())
         .arg(fd);
-        match stage {
-            Stage::Elf => {
-                cmd.arg("elf");
-            }
-            Stage::Java => {
-                cmd.arg("java");
-            }
-            Stage::JavaCompile => unreachable!(),
-            Stage::Node => {
-                cmd.arg("node");
-            }
-            Stage::PyPy => {
-                cmd.arg("pypy");
-            }
-            _ => {}
+        if stage == Stage::Elf {
+            cmd.arg("elf");
         }
-        cmd.arg(limits.memory_mib().to_string());
         let result = run_command(
             &mut cmd,
             Some(stdin),

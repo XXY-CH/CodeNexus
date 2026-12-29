@@ -29,8 +29,8 @@ use tokio::{sync::Semaphore, time::timeout};
 
 use super::{browser, WebState};
 
-// Allow worst-case JSON escaping of the 16 MiB test package, samples and statement.
-const MAX_DRAFT_JSON: usize = 112 * 1024 * 1024;
+// Allow JSON escaping of large test packages, samples, and statements (NOI/CSP scale).
+const MAX_DRAFT_JSON: usize = 192 * 1024 * 1024;
 static DRAFT_UPLOADS: Semaphore = Semaphore::const_new(2);
 type HttpResult<T> = std::result::Result<T, StatusCode>;
 
@@ -58,7 +58,7 @@ pub(super) fn router() -> Router<WebState> {
             "/v2/teacher/problems/{id}/testdata.zip",
             get(download_testdata_zip)
                 .post(upload_testdata_zip)
-                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+                .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .route(
             "/v2/teacher/problems/{id}/publish",
@@ -439,7 +439,7 @@ async fn upload_testdata_zip(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let bytes = timeout(
         Duration::from_secs(60),
-        to_bytes(request.into_body(), 32 * 1024 * 1024),
+        to_bytes(request.into_body(), 128 * 1024 * 1024),
     )
     .await
     .map_err(|_| StatusCode::REQUEST_TIMEOUT)?

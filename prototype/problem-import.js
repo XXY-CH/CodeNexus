@@ -1,16 +1,16 @@
 // CodeNexus V2 Zero-Dependency Multi-Format Problem Importer (Chrome 109+ Compatible)
 // Supports: Hydro / UOJ / NOI .zip, FreeProblemSet (FPS) .xml, CodeNexus .json, Markdown, and loose .in/.out/.ans
 
-export const MAX_DRAFT_PACKAGE_BYTES = 16 * 1024 * 1024;
+export const MAX_DRAFT_PACKAGE_BYTES = 128 * 1024 * 1024;
 export const MAX_HIDDEN_CASES = 256;
 export const MAX_REFERENCE_SOLUTIONS = 4;
-export const MAX_ZIP_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_ZIP_FILE_BYTES = 128 * 1024 * 1024;
 export const MAX_ZIP_ENTRIES = 1024;
 export const MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024;
-export const MAX_ZIP_TOTAL_BYTES = 48 * 1024 * 1024;
+export const MAX_ZIP_TOTAL_BYTES = 160 * 1024 * 1024;
 export const MAX_ZIP_COMPRESSION_RATIO = 100;
 const MAX_ZIP_RATIO_CHECK_THRESHOLD = 1024 * 1024;
-export const MAX_IMPORT_TEXT_BYTES = 32 * 1024 * 1024;
+export const MAX_IMPORT_TEXT_BYTES = 128 * 1024 * 1024;
 export const MAX_IMPORT_ITEMS = 200;
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -424,7 +424,7 @@ function finalizeImportItem(raw) {
   item.oversize = item.sizeBytes > MAX_DRAFT_PACKAGE_BYTES;
   if (item.oversize) {
     const mib = (item.sizeBytes / (1024 * 1024)).toFixed(2);
-    item.warnings.push(`题目包体积 ${mib} MiB 超过 16 MiB 限制，请精简测试数据后再提交`);
+    item.warnings.push(`题目包体积 ${mib} MiB 超过 128 MiB 限制，请精简测试数据后再提交`);
   }
   return item;
 }
@@ -495,14 +495,14 @@ async function inflateRawBytes(compressed, { maxBytes = MAX_ZIP_ENTRY_BYTES, com
       if (err && /安全限制|压缩炸弹/.test(String(err.message || ""))) {
         throw err;
       }
-      if (typeof process === "undefined" || !process.versions?.node) {
+      if (!globalThis.process?.versions?.node) {
         throw err;
       }
     }
   }
 
   // Node unit-test fallback
-  if (typeof process !== "undefined" && process.versions?.node) {
+  if (globalThis.process?.versions?.node) {
     const zlib = await import("node:zlib");
     let buf;
     try {

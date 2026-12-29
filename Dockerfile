@@ -9,10 +9,10 @@ RUN npm ci --no-audit --no-fund
 COPY prototype ./prototype
 RUN npm run build
 
-FROM rust:bookworm AS builder
+FROM rust:1.90.0-bookworm AS builder
 WORKDIR /build
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 RUN mkdir src && touch src/lib.rs && cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" && rm src/lib.rs
 COPY docs/core-overview.md ./docs/core-overview.md

@@ -9,7 +9,7 @@ use super::store::{MAX_CASE_BYTES, MAX_PACKAGE_BYTES, MAX_TEST_CASES};
 use super::{Result, Subtask, TestCase};
 
 const MAX_ZIP_ENTRIES: usize = MAX_TEST_CASES * 2 + 2; // subtasks.json and config.json
-const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ENTRY_BYTES: usize = MAX_CASE_BYTES;
 
 #[derive(Debug, Serialize)]
 pub struct ParsedTestdataZip {
@@ -98,10 +98,10 @@ fn write_zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 fn add_entry_size(total: usize, size: usize) -> Result<usize> {
     if size > MAX_ENTRY_BYTES {
-        return Err("ZIP entry exceeds maximum single-file size (4 MiB)".into());
+        return Err("ZIP entry exceeds maximum single-file size (16 MiB)".into());
     }
     if total > MAX_PACKAGE_BYTES - size {
-        return Err("ZIP total uncompressed size exceeds 16 MiB including metadata".into());
+        return Err("ZIP total uncompressed size exceeds 128 MiB including metadata".into());
     }
     Ok(total + size)
 }
@@ -118,7 +118,7 @@ fn validate_case_count(count: usize) -> Result<()> {
 
 fn validate_case_file(path: &str, text: &str) -> Result<()> {
     if text.len() > MAX_CASE_BYTES || text.contains('\0') {
-        return Err(format!("test file '{path}' must fit in 1 MiB without NUL bytes").into());
+        return Err(format!("test file '{path}' must fit in 16 MiB without NUL bytes").into());
     }
     Ok(())
 }
@@ -676,6 +676,21 @@ mod tests {
         let text = "é".repeat(MAX_CASE_BYTES / 2 + 1);
         validate_case_file("1.in", &text[..MAX_CASE_BYTES]).unwrap();
         assert!(validate_case_file("1.ans", &text).is_err());
+    }
+
+    #[test]
+    fn noi_sized_testcase_above_one_mib_roundtrips() {
+        let big_in = "1234567890\n".repeat(200_000); // ~2.2 MiB
+        assert!(big_in.len() > 2 * 1024 * 1024);
+        let cases = vec![TestCase {
+            input: big_in.clone(),
+            expected: "42\n".into(),
+        }];
+        let zip = build_testdata_zip(&cases, &[], None).unwrap();
+        let parsed = parse_testdata_zip(&zip).unwrap();
+        assert_eq!(parsed.cases.len(), 1);
+        assert_eq!(parsed.cases[0].input.len(), big_in.len());
+        assert_eq!(parsed.cases[0].expected, "42\n");
     }
 
     #[test]

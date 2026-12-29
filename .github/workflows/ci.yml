@@ -53,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.90.0
         with:
           components: rustfmt, clippy
 
@@ -79,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.90.0
 
       - uses: Swatinem/rust-cache@v2
 
@@ -100,14 +100,14 @@ jobs:
         run: python3 scripts/verify_backend.py --full
 
   native-backend-acceptance:
-    name: Native Backend Acceptance (required check)
+    name: Native Backend Acceptance (Linux x86_64 nsjail)
     needs: [static-gates, rust-quality]
-    runs-on: [self-hosted, linux, native-ready]
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.90.0
 
       - uses: Swatinem/rust-cache@v2
 
@@ -115,17 +115,96 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build release services
-        run: cargo build --workspace --release --bins --locked
-
-      - name: Pull disposable PostgreSQL and Python runtime images
+      - name: Build release services for native acceptance
         run: |
-          docker pull public.ecr.aws/docker/library/postgres:16-alpine
-          docker tag public.ecr.aws/docker/library/postgres:16-alpine postgres:16-alpine
-          docker pull public.ecr.aws/docker/library/python:3.12-alpine
+          cargo build --locked --release \
+            --bin codenexus-init \
+            --bin codenexus-worker \
+            --bin codenexus-samples
 
-      - name: Run backend and required native nsjail acceptance
-        run: python3 scripts/verify_backend.py --quick --require-native
+      - name: Cache native nsjail and bookworm Python/GCC rootfs
+        id: native-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/cn-native-cache/cn-native.tar.gz
+          key: native-rootfs-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup_native_node.sh') }}
+
+      - name: Provision native nsjail and bookworm rootfs
+        run: |
+          mkdir -p /tmp/cn-native-cache
+          if [ "${{ steps.native-cache.outputs.cache-hit }}" != "true" ]; then
+            bash scripts/setup_native_node.sh --output-tar /tmp/cn-native-cache/cn-native.tar.gz
+          fi
+          sudo mkdir -p /opt/cn-native
+          sudo tar -xzf /tmp/cn-native-cache/cn-native.tar.gz -C /opt/cn-native --no-same-owner
+          sudo chown -R 0:0 /opt/cn-native
+          sudo chmod -R go-w /opt/cn-native
+          sudo chmod 0755 /opt/cn-native /opt/cn-native/root /opt/cn-native/root/tmp
+
+      - name: Start disposable PostgreSQL and run native nsjail acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -qy --no-install-recommends postgresql-client
+          fi
+          PGPASS="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+          PGPORT=15432
+          docker run -d --rm --name cn-native-ci-pg \
+            -e POSTGRES_USER=codenexus \
+            -e POSTGRES_PASSWORD="$PGPASS" \
+            -e POSTGRES_DB=postgres \
+            -p "127.0.0.1:${PGPORT}:5432" \
+            public.ecr.aws/docker/library/postgres:16-alpine
+          trap 'docker rm -f cn-native-ci-pg >/dev/null 2>&1 || true; sudo rm -rf /opt/cn-native' EXIT
+
+          for _ in $(seq 1 60); do
+            if PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PGPORT" -U codenexus -d postgres -tAc "SELECT 1" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PGPORT" -U codenexus -d postgres -tAc "SELECT 1" >/dev/null
+
+          # Ubuntu 24.04 restricts unprivileged userns by default; allow nsjail userns on this CI VM.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+
+          sudo systemd-run --quiet --pipe --wait --collect -p Delegate=yes \
+            --working-directory="$PWD" \
+            -E "PATH=$PATH" \
+            -E "PGUSER=codenexus" \
+            -E "PGPASSWORD=$PGPASS" \
+            -E "PGPORT=$PGPORT" \
+            -E "CODENEXUS_JUDGE_BACKEND=nsjail" \
+            -E "CODENEXUS_NSJAIL=/opt/cn-native/nsjail" \
+            -E "CODENEXUS_NATIVE_ROOTFS=/opt/cn-native/root" \
+            -E "CODENEXUS_NATIVE_GCC_ROOTFS=/opt/cn-native/root" \
+            /bin/bash -se <<'CHECK'
+          set -euo pipefail
+          export CODENEXUS_CGROUP_ROOT="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+          mkdir -p "$CODENEXUS_CGROUP_ROOT/worker"
+          echo $$ > "$CODENEXUS_CGROUP_ROOT/worker/cgroup.procs"
+          echo '+cpu +memory +pids' > "$CODENEXUS_CGROUP_ROOT/cgroup.subtree_control"
+
+          ./target/release/codenexus-worker --check-sandbox
+          for key in CODENEXUS_NSJAIL CODENEXUS_NATIVE_ROOTFS CODENEXUS_CGROUP_ROOT; do
+            if env -u "$key" ./target/release/codenexus-worker --check-sandbox; then
+              echo "Expected missing $key to fail sandbox check" >&2
+              exit 1
+            fi
+          done
+          if CODENEXUS_NATIVE_ROOTFS=/ ./target/release/codenexus-worker --check-sandbox; then
+            echo "Expected rootfs=/ to fail sandbox check" >&2
+            exit 1
+          fi
+
+          python3 scripts/verify_native.py --bin-dir "$PWD/target/release"
+
+          if compgen -G "$CODENEXUS_CGROUP_ROOT/cnx-*" >/dev/null; then
+            echo "Residual native cgroups found!" >&2
+            exit 1
+          fi
+          CHECK
 
   e2e-docker:
     name: E2E HTTP & 5-Language Docker Suites
@@ -142,7 +221,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.90.0
 
       - uses: Swatinem/rust-cache@v2
 
