@@ -30,15 +30,19 @@ BEGIN
                     'codenexus_v2_practice_evidence', 'codenexus_v2_practice_ranking_names',
                     'codenexus_v2_problem_discussions', 'codenexus_v2_submissions',
                     'codenexus_v2_tasks', 'codenexus_v2_visible_catalog',
-                    'codenexus_v2_announcements', 'codenexus_v2_direct_messages',
-                    'codenexus_v2_notifications', 'codenexus_v2_school_admins',
-                    'codenexus_v2_school_rosters', 'codenexus_v2_site_operators',
-                    'codenexus_v2_study_group_lists', 'codenexus_v2_study_group_members',
-                    'codenexus_v2_study_groups', 'codenexus_v2_user_follows'
+                    'codenexus_v2_announcements', 'codenexus_v2_content_reports',
+                    'codenexus_v2_direct_messages', 'codenexus_v2_notifications',
+                    'codenexus_v2_school_admins', 'codenexus_v2_school_rosters',
+                    'codenexus_v2_site_operators', 'codenexus_v2_study_group_lists',
+                    'codenexus_v2_study_group_members', 'codenexus_v2_study_groups',
+                    'codenexus_v2_user_follows'
                 ],
                 ARRAY[
                     'codenexus_v2_problem_discussions', 'codenexus_v2_announcements',
-                    'codenexus_v2_study_group_members', 'codenexus_v2_user_follows'
+                    'codenexus_v2_content_reports', 'codenexus_v2_direct_messages',
+                    'codenexus_v2_notifications', 'codenexus_v2_study_groups',
+                    'codenexus_v2_study_group_lists', 'codenexus_v2_study_group_members',
+                    'codenexus_v2_user_follows'
                 ]
             ),
             (
@@ -86,14 +90,16 @@ BEGIN
                     'codenexus_v2_contests', 'codenexus_v2_contest_problems',
                     'codenexus_v2_contest_registrations', 'codenexus_v2_problem_versions',
                     'codenexus_v2_judge_details', 'codenexus_v2_tasks',
-                    'codenexus_v2_cpp_tasks', 'codenexus_v2_site_operators'
+                    'codenexus_v2_cpp_tasks', 'codenexus_v2_site_operators',
+                    'codenexus_v2_notifications'
                 ],
                 ARRAY[
                     'codenexus_v2_assignments', 'codenexus_v2_assignment_extensions',
                     'codenexus_v2_assignment_revisions', 'codenexus_v2_code_annotations',
                     'codenexus_v2_grade_appeals', 'codenexus_v2_homework',
                     'codenexus_v2_school_admins', 'codenexus_v2_school_rosters',
-                    'codenexus_v2_submissions', 'codenexus_v2_class_tiers'
+                    'codenexus_v2_submissions', 'codenexus_v2_class_tiers',
+                    'codenexus_v2_notifications'
                 ]
             ),
             (

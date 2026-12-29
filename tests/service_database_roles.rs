@@ -31,7 +31,11 @@ fn service_roles_have_runtime_access_and_fail_independently() {
                         has_table_privilege(current_user, 'public.codenexus_v2_class_tiers', 'SELECT'),
                         has_table_privilege(current_user, 'public.codenexus_v2_problem_discussions', 'INSERT'),
                         has_table_privilege(current_user, 'public.codenexus_v2_outbox', 'UPDATE'),
-                        has_table_privilege(current_user, 'public.codenexus_v2_site_settings', 'SELECT')",
+                        has_table_privilege(current_user, 'public.codenexus_v2_site_settings', 'SELECT'),
+                        has_table_privilege(current_user, 'public.codenexus_v2_content_reports', 'SELECT'),
+                        has_table_privilege(current_user, 'public.codenexus_v2_content_reports', 'INSERT'),
+                        has_table_privilege(current_user, 'public.codenexus_v2_direct_messages', 'INSERT'),
+                        has_table_privilege(current_user, 'public.codenexus_v2_notifications', 'INSERT')",
                 &[],
             )
             .unwrap();
@@ -43,6 +47,13 @@ fn service_roles_have_runtime_access_and_fail_independently() {
         assert_eq!(privileges.get::<_, bool>(5), role == "codenexus_community");
         assert_eq!(privileges.get::<_, bool>(6), role == "codenexus_events");
         assert!(!privileges.get::<_, bool>(7));
+        assert_eq!(privileges.get::<_, bool>(8), role == "codenexus_community");
+        assert_eq!(privileges.get::<_, bool>(9), role == "codenexus_community");
+        assert_eq!(privileges.get::<_, bool>(10), role == "codenexus_community");
+        assert_eq!(
+            privileges.get::<_, bool>(11),
+            role == "codenexus_community" || role == "codenexus_teaching"
+        );
         assert!(service
             .batch_execute("CREATE TABLE public.codenexus_role_ddl_probe (id integer)")
             .is_err());

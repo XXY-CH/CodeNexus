@@ -870,7 +870,7 @@ dialog.cmd-dialog::backdrop {
 .ide-font-stepper__val {
   padding: 0 4px;
   font-size: 0.7rem;
-  color: var(--color-graphite-muted);
+  color: var(--color-graphite-ink);
   min-width: 32px;
   text-align: center;
 }
@@ -3491,6 +3491,8 @@ button.home-stat-chip:hover { background: var(--color-paper); border-color: var(
   font-size: var(--text-xs);
   color: var(--color-muted);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   margin-bottom: 4px;
 }
 .stat-cell__value {
@@ -5523,6 +5525,9 @@ body.is-resizing-y * {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
   gap: var(--space-md);
   align-items: start;
+}
+.ops-forms-grid__full {
+  grid-column: 1 / -1;
 }
 .ops-col-stack {
   display: flex;

@@ -1935,6 +1935,9 @@ const ZH_TO_EN = new Map([
 
   // v2.0.0 first-login, IDE drafts/templates, plagiarism truncation, degraded services & Ops topology
   ["首次登录，请修改密码", "First Sign-In: Change Password"],
+  ["新密码", "New Password"],
+  ["下一道未通过公开题", "Next unsolved public problem"],
+  ["工作台状态栏", "Workspace status bar"],
   ["当前账号使用临时初始密码，请设置与临时密码不同的新密码（8 至 1024 字节）。", "This account uses a temporary password. Set a different new password (8 to 1024 bytes)."],
   ["请设置与临时密码不同的新密码，长度为 8 至 1024 字节。", "Set a new password different from the temporary password (8 to 1024 bytes)."],
   ["显示密码", "Show"],
@@ -1956,7 +1959,15 @@ const ZH_TO_EN = new Map([
   ["草稿加载失败，点击重试", "Draft load failed — retry"],
   ["上传本地草稿", "Upload Local Draft"],
   ["已扫描范围内未检出达到当前阈值的相似代码对。", "No similar code pairs exceeded the threshold within the scanned scope."],
-  ["编译与其他语言 排队 / 运行", "Compiled / Other Queued / Running"],
+  ["其他语言 排队 / 运行", "Other Queued / Running"],
+  ["编译与其他语言 排队 / 运行", "Other Queued / Running"],
+  ["教师", "Instructor"],
+  ["（关闭后隐藏注册入口并拦截注册接口，仅由教师/管理员导入建号）", " (hides registration & blocks sign-up API; teacher/admin import only)"],
+  ["（关闭后访客仅看到极简 Logo 与登录页，所有业务接口需登录）", " (guests see sign-in portal only; all APIs require login)"],
+  ["聚合导出 API 密钥调用、重判、版本校正、成绩申诉与内容审核记录。", "Exports API key calls, rejudges, corrections, grade appeals, and moderation logs."],
+  ["初始密码：", "Initial Password:"],
+  ["· 教师 · 初始密码：", "· Instructor · Initial Password:"],
+  ["· 学生 · 初始密码：", "· Student · Initial Password:"],
   ["服务拓扑与事件投影", "Service Topology & Event Projection"],
   ["v2 服务拓扑与事件投影", "v2 Service Topology & Event Projection"],
   ["社区服务", "Community"],
@@ -2197,6 +2208,7 @@ const DYNAMIC_PATTERNS = [
   [/^启用语言 \((\d+)\)$/, (_, n) => `Enabled Languages (${n})`],
   [/^新建 (\d+) · 跳过已存在 (\d+) · 无效 (\d+)（初始密码仅本次展示，首次登录须修改，请及时导出下发）$/, (_, c, s, inv) => `Created ${c} · Skipped ${s} · Invalid ${inv} (initial passwords shown once, must change on first sign-in; export now)`],
   [/^为 (\S+) 输入 8 位以上临时密码（下次登录须修改）…$/, (_, id) => `Enter temporary password (8+ chars, must change on next sign-in) for ${id}…`],
+  [/^已创建账号 (\S+)\s*[（(](教师|学生)[）)]，请及时导出或复制初始密码下发。$/, (_, id, r) => `Created account ${id} (${r === "教师" ? "Instructor" : "Student"}). Export or copy initial password now.`],
 ];
 
 const CJK_RE = /[\u4e00-\u9fff]/;

@@ -4172,7 +4172,7 @@ export function renderOpsView(state, ctx) {
           <span class="stat-cell__value">${qs.queued_python ?? 0} / ${qs.running_python ?? 0}</span>
         </div>
         <div class="stat-cell">
-          <span class="stat-cell__label">编译与其他语言 排队 / 运行</span>
+          <span class="stat-cell__label">其他语言 排队 / 运行</span>
           <span class="stat-cell__value">${qs.queued_cpp ?? 0} / ${qs.running_cpp ?? 0}</span>
         </div>
         <div class="stat-cell">
@@ -4535,7 +4535,7 @@ export function renderOpsView(state, ctx) {
         </div>
       </section>
 
-      <section class="form-section" aria-label="账号与权限管理">
+      <section class="form-section ops-forms-grid__full" aria-label="账号与权限管理">
         <div class="tray__head">
           <h2 class="tray__title">账号与权限管理</h2>
           <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
@@ -4554,8 +4554,7 @@ export function renderOpsView(state, ctx) {
               <div style="font-size: var(--text-xs);">
                 <strong>最新建号凭据：</strong>
                 <code class="cell-code">${escapeHtml(ops.lastCreatedCredential.id)}</code>
-                · ${ops.lastCreatedCredential.role === "teacher" ? "教师" : "学生"}
-                · 初始密码：<code class="cell-code">${escapeHtml(ops.lastCreatedCredential.initial_password)}</code>
+                · <span>${ops.lastCreatedCredential.role === "teacher" ? "教师" : "学生"}</span> · <span>初始密码：</span> <code class="cell-code">${escapeHtml(ops.lastCreatedCredential.initial_password)}</code>
                 <span class="page-head__sub">（首次登录须修改）</span>
               </div>
               <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">

@@ -338,6 +338,17 @@ assert.equal(
 assert.equal(tr("首次登录，请修改密码"), "First Sign-In: Change Password");
 assert.equal(tr("云端保存失败，点击重试"), "Cloud save failed — retry");
 assert.equal(tr("启用语言 (9)"), "Enabled Languages (9)");
+assert.equal(tr("其他语言 排队 / 运行"), "Other Queued / Running");
+assert.equal(tr("新密码"), "New Password");
+assert.equal(tr("下一道未通过公开题"), "Next unsolved public problem");
+assert.equal(tr("工作台状态栏"), "Workspace status bar");
+assert.equal(tr("教师"), "Instructor");
+assert.equal(tr("· 学生 · 初始密码："), "· Student · Initial Password:");
+assert.equal(tr("初始密码："), "Initial Password:");
+assert.equal(
+  tr("已创建账号 ui_stu2（学生），请及时导出或复制初始密码下发。"),
+  "Created account ui_stu2 (Student). Export or copy initial password now."
+);
 assert.equal(tr("v2 服务拓扑与事件投影"), "v2 Service Topology & Event Projection");
 assert.equal(
   tr("：已扫描 60 / 61 人，同语言比对 1770 对，检出 66 对相似记录。"),
