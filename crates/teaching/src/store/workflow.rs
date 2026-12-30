@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 use codenexus_core::{
     identity::{Principal, Role},
     runtime::{
-        store::{enqueue_notification_tx, lock_account_writes_tx, MyClass},
+        store::{lock_account_writes_tx, MyClass},
         Result,
     },
 };
 
-use super::TeachingStore;
+use super::{enqueue_teaching_notification_tx, TeachingStore};
 
 pub const VALID_TIERS: [&str; 3] = ["foundation", "standard", "advanced"];
 const MAX_ANNOTATION_BODY_CHARS: usize = 4000;
@@ -285,7 +285,7 @@ impl TeachingStore {
             .query_opt(
                 "SELECT 1
                  FROM public.codenexus_v2_assignments a
-                 JOIN public.codenexus_v2_submissions s
+                 JOIN public.codenexus_v2_teaching_proj_submissions s
                    ON s.class_id = a.class_id
                   AND s.assignment_id = a.assignment_id
                   AND s.id = $3
@@ -343,7 +343,7 @@ impl TeachingStore {
         let owner_row = tx.query_opt(
             "SELECT s.learner_id
              FROM public.codenexus_v2_assignments a
-             JOIN public.codenexus_v2_submissions s
+             JOIN public.codenexus_v2_teaching_proj_submissions s
                ON s.class_id = a.class_id
               AND s.assignment_id = a.assignment_id
               AND s.id = $3
@@ -379,7 +379,7 @@ impl TeachingStore {
             ],
         )?;
         let notif_title = format!("教师在第 {line_number} 行添加了代码批注");
-        enqueue_notification_tx(
+        enqueue_teaching_notification_tx(
             &mut tx,
             &learner_id,
             "code_annotation",
@@ -466,7 +466,7 @@ impl TeachingStore {
                        reviewed_by, reviewed_at",
             &[&class_id, &assignment_id, &learner_id, &note, &teacher.id()],
         )?;
-        enqueue_notification_tx(
+        enqueue_teaching_notification_tx(
             &mut tx,
             learner_id,
             "revision_request",
@@ -515,7 +515,7 @@ impl TeachingStore {
                  FROM public.codenexus_v2_assignment_revisions r2
                  CROSS JOIN LATERAL (
                      SELECT s.id, s.received_at
-                     FROM public.codenexus_v2_submissions s
+                     FROM public.codenexus_v2_teaching_proj_submissions s
                      WHERE s.class_id = r2.class_id
                        AND s.assignment_id = r2.assignment_id
                        AND s.learner_id = r2.learner_id
@@ -562,7 +562,7 @@ impl TeachingStore {
         } else {
             "作业订正被退回，请重新订正"
         };
-        enqueue_notification_tx(
+        enqueue_teaching_notification_tx(
             &mut tx,
             learner_id,
             "revision_review",
@@ -629,7 +629,7 @@ impl TeachingStore {
                 &teacher.id(),
             ],
         )?;
-        enqueue_notification_tx(
+        enqueue_teaching_notification_tx(
             &mut tx,
             learner_id,
             "extension_granted",
@@ -726,7 +726,7 @@ impl TeachingStore {
                              opened_at_ts = clock_timestamp()",
                         &[&class_id, &assignment_id, &lid, &note, &teacher.id()],
                     )?;
-                    enqueue_notification_tx(
+                    enqueue_teaching_notification_tx(
                         &mut tx,
                         lid,
                         "revision_request",
@@ -758,7 +758,7 @@ impl TeachingStore {
                             &teacher.id(),
                         ],
                     )?;
-                    enqueue_notification_tx(
+                    enqueue_teaching_notification_tx(
                         &mut tx,
                         lid,
                         "extension_granted",
@@ -879,7 +879,7 @@ impl TeachingStore {
         if let Some(sub_id) = submission_id {
             let owned = tx
                 .query_opt(
-                    "SELECT 1 FROM public.codenexus_v2_submissions
+                    "SELECT 1 FROM public.codenexus_v2_teaching_proj_submissions
                      WHERE id = $1 AND class_id = $2 AND assignment_id = $3 AND learner_id = $4",
                     &[&sub_id, &class_id, &assignment_id, &learner.id()],
                 )?
@@ -992,7 +992,7 @@ impl TeachingStore {
         } else {
             "成绩申诉已复核驳回"
         };
-        enqueue_notification_tx(
+        enqueue_teaching_notification_tx(
             &mut tx,
             &appeal.learner_id,
             "appeal_resolved",
@@ -1168,7 +1168,7 @@ impl TeachingStore {
                      FROM public.codenexus_v2_assignment_revisions r2
                      CROSS JOIN LATERAL (
                          SELECT s.id, s.received_at
-                         FROM public.codenexus_v2_submissions s
+                         FROM public.codenexus_v2_teaching_proj_submissions s
                          WHERE s.class_id = r2.class_id
                            AND s.assignment_id = r2.assignment_id
                            AND s.learner_id = r2.learner_id
@@ -1197,7 +1197,7 @@ impl TeachingStore {
                      FROM public.codenexus_v2_assignment_revisions r2
                      CROSS JOIN LATERAL (
                          SELECT s.id, s.received_at
-                         FROM public.codenexus_v2_submissions s
+                         FROM public.codenexus_v2_teaching_proj_submissions s
                          WHERE s.class_id = r2.class_id
                            AND s.assignment_id = r2.assignment_id
                            AND s.learner_id = r2.learner_id

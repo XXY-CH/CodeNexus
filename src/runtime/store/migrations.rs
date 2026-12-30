@@ -54,10 +54,60 @@ const MIGRATIONS: &[(&str, &[&str])] = &[
         "strict_table_ownership",
         &[include_str!("strict_table_ownership.sql")],
     ),
+    (
+        "logical_domain_isolation",
+        &[include_str!("logical_domain_isolation.sql")],
+    ),
 ];
+
+const SINGLE_DB_DOMAIN_SCHEMAS: &[&str] = &[
+    include_str!("../../../crates/community/src/migrations.sql"),
+    include_str!("../../../crates/learning/src/migrations.sql"),
+    include_str!("../../../crates/teaching/src/migrations.sql"),
+    include_str!("single_db_projection_backfill.sql"),
+];
+
+const NON_CORE_TABLES_FOR_CORE_ONLY: &str = "
+    DROP VIEW IF EXISTS public.codenexus_v2_learning_results CASCADE;
+    DROP TABLE IF EXISTS
+        public.codenexus_v2_announcements,
+        public.codenexus_v2_content_reports,
+        public.codenexus_v2_direct_messages,
+        public.codenexus_v2_notifications,
+        public.codenexus_v2_problem_discussions,
+        public.codenexus_v2_study_group_lists,
+        public.codenexus_v2_study_group_members,
+        public.codenexus_v2_study_groups,
+        public.codenexus_v2_user_follows,
+        public.codenexus_v2_saved_problems,
+        public.codenexus_v2_personal_lists,
+        public.codenexus_v2_track_stages,
+        public.codenexus_v2_training_tracks,
+        public.codenexus_v2_wrong_book,
+        public.codenexus_v2_learning_judgments,
+        public.codenexus_v2_code_annotations,
+        public.codenexus_v2_assignment_revisions,
+        public.codenexus_v2_assignment_extensions,
+        public.codenexus_v2_grade_appeals,
+        public.codenexus_v2_assignments,
+        public.codenexus_v2_homework,
+        public.codenexus_v2_school_rosters,
+        public.codenexus_v2_class_tiers
+    CASCADE;
+";
 
 // Store::init holds the transaction-scoped advisory lock through commit.
 pub(super) fn apply(tx: &mut postgres::Transaction<'_>) -> super::Result<()> {
+    apply_with_mode(tx, false)
+}
+
+/// Apply Core-only migrations for a dedicated `codenexus_core` logical database
+/// (zero Community, Learning, or Teaching owned base tables exist in this DB).
+pub(super) fn apply_core_only(tx: &mut postgres::Transaction<'_>) -> super::Result<()> {
+    apply_with_mode(tx, true)
+}
+
+fn apply_with_mode(tx: &mut postgres::Transaction<'_>, core_only: bool) -> super::Result<()> {
     let history_table: bool = tx
         .query_one(
             "SELECT to_regclass('public.codenexus_v2_schema_migrations') IS NOT NULL",
@@ -110,6 +160,7 @@ pub(super) fn apply(tx: &mut postgres::Transaction<'_>) -> super::Result<()> {
         }
     }
 
+    let applied_new = history.len() < MIGRATIONS.len();
     for (index, &(name, scripts)) in MIGRATIONS.iter().enumerate().skip(history.len()) {
         for script in scripts {
             tx.batch_execute(script)?;
@@ -119,6 +170,37 @@ pub(super) fn apply(tx: &mut postgres::Transaction<'_>) -> super::Result<()> {
             "INSERT INTO public.codenexus_v2_schema_migrations (version, name) VALUES ($1, $2)",
             &[&version, &name],
         )?;
+    }
+    if core_only {
+        let has_non_core: bool = tx
+            .query_one(
+                "SELECT to_regclass('public.codenexus_v2_notifications') IS NOT NULL",
+                &[],
+            )?
+            .get(0);
+        if applied_new || has_non_core {
+            tx.batch_execute(NON_CORE_TABLES_FOR_CORE_ONLY)?;
+        }
+    } else {
+        let is_colocated_single_db: bool = tx
+            .query_one(
+                "SELECT to_regclass('public.codenexus_v2_notifications') IS NOT NULL",
+                &[],
+            )?
+            .get(0);
+        if is_colocated_single_db
+            && (applied_new
+                || tx
+                    .query_one(
+                        "SELECT to_regclass('public.codenexus_v2_community_proj_accounts') IS NULL",
+                        &[],
+                    )?
+                    .get::<_, bool>(0))
+        {
+            for script in SINGLE_DB_DOMAIN_SCHEMAS {
+                tx.batch_execute(script)?;
+            }
+        }
     }
     Ok(())
 }

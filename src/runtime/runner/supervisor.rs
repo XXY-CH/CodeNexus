@@ -343,14 +343,14 @@ finish(124, time.monotonic_ns())
 "#;
 
 pub(super) const NODE_SUPERVISOR: &str = r#"
-pub(super) const fs = require('fs');
-pub(super) const { spawn } = require('child_process');
-pub(super) const timeMs = Number(process.argv[1]);
-pub(super) const heapMib = process.argv[2];
-pub(super) const ioName = process.env.CODENEXUS_IO_FILENAME || '';
-pub(super) const isFileIo = Boolean(ioName);
+const fs = require('fs');
+const { spawn } = require('child_process');
+const timeMs = Number(process.argv[1]);
+const heapMib = process.argv[2];
+const ioName = process.env.CODENEXUS_IO_FILENAME || '';
+const isFileIo = Boolean(ioName);
 let cpuFd = null;
-pub(super) const buf = Buffer.alloc(4096);
+const buf = Buffer.alloc(4096);
 function readCpuUs() {
   const n = fs.readSync(cpuFd, buf, 0, buf.length, 0);
   const text = buf.toString('ascii', 0, n);
@@ -366,15 +366,15 @@ try {
   cpuFd = fs.openSync('/sys/fs/cgroup/cpu.stat', 'r');
   if (readCpuUs() === null) { fs.closeSync(cpuFd); cpuFd = null; }
 } catch { cpuFd = null; }
-pub(super) const cpuLimitUs = cpuFd !== null ? timeMs * 1000 : null;
-pub(super) const wallLimitMs = cpuFd !== null ? timeMs * 3 + 500 : timeMs;
-pub(super) const cpuStartUs = cpuFd !== null ? readCpuUs() : 0;
-pub(super) const startedNs = process.hrtime.bigint();
-pub(super) const child = spawn(process.execPath, [`--max-old-space-size=${heapMib}`, '/tmp/submission.js'], {
+const cpuLimitUs = cpuFd !== null ? timeMs * 1000 : null;
+const wallLimitMs = cpuFd !== null ? timeMs * 3 + 500 : timeMs;
+const cpuStartUs = cpuFd !== null ? readCpuUs() : 0;
+const startedNs = process.hrtime.bigint();
+const child = spawn(process.execPath, [`--max-old-space-size=${heapMib}`, '/tmp/submission.js'], {
   stdio: [isFileIo ? 'ignore' : 'inherit', isFileIo ? 'ignore' : 'inherit', 'pipe'],
 });
 let stderrBytes = 0;
-pub(super) const maxErr = 65536 - 128;
+const maxErr = 65536 - 128;
 child.stderr.on('data', (chunk) => {
   if (stderrBytes >= maxErr) return;
   const slice = chunk.subarray(0, maxErr - stderrBytes);
@@ -382,7 +382,7 @@ child.stderr.on('data', (chunk) => {
   stderrBytes += slice.length;
 });
 let timedOut = false;
-pub(super) const timer = setInterval(() => {
+const timer = setInterval(() => {
   const elapsedMs = Number((process.hrtime.bigint() - startedNs) / 1000000n);
   if (elapsedMs >= wallLimitMs) {
     timedOut = true;

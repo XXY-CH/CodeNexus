@@ -13,9 +13,10 @@ x-database-init: &database-init
   CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
 
 x-database-web: &database-web
-  CODENEXUS_DATABASE_URL: postgres://codenexus_web:${CODENEXUS_WEB_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+  CODENEXUS_DATABASE_URL: ${CODENEXUS_WEB_DATABASE_URL:-postgres://codenexus_web:${CODENEXUS_WEB_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable}
   CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
   CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
+  CODENEXUS_REDIS_URL: ${CODENEXUS_REDIS_URL:-redis://:${CODENEXUS_REDIS_PASSWORD:?Run scripts/prepare_compose.py}@redis:6379/0}
 
 x-judge-images: &judge-images
   CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
@@ -45,14 +46,54 @@ services:
       timeout: 3s
       retries: 20
 
+  redis:
+    image: ${CODENEXUS_REDIS_IMAGE:-redis:7-alpine}
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${CODENEXUS_REDIS_PASSWORD:?Run scripts/prepare_compose.py}
+    environment:
+      REDISCLI_AUTH: ${CODENEXUS_REDIS_PASSWORD:?Run scripts/prepare_compose.py}
+    volumes:
+      - codenexus_redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   init:
     <<: *app
     build: .
     depends_on:
       database-roles:
         condition: service_completed_successfully
-    environment: *database-init
-    command: ["codenexus-init", "--enable-cpp", "--enable-c11", "--enable-cpp20", "--enable-go", "--enable-java", "--enable-rust", "--enable-nodejs", "--enable-pypy3"]
+    environment:
+      <<: *database-init
+      CODENEXUS_CORE_ONLY_DB: ${CODENEXUS_CORE_ONLY_DB:-0}
+      CODENEXUS_MIGRATE_DOMAIN_DBS: ${CODENEXUS_MIGRATE_DOMAIN_DBS:-1}
+      CODENEXUS_COMMUNITY_MIGRATE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus_community?sslmode=disable
+      CODENEXUS_LEARNING_MIGRATE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus_learning?sslmode=disable
+      CODENEXUS_TEACHING_MIGRATE_URL: postgres://codenexus:${CODENEXUS_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus_teaching?sslmode=disable
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        if [ "$$CODENEXUS_CORE_ONLY_DB" = "1" ]; then
+          codenexus-init --core-only --enable-cpp --enable-c11 --enable-cpp20 --enable-go --enable-java --enable-rust --enable-nodejs --enable-pypy3
+          CODENEXUS_COMMUNITY_DATABASE_URL="$$CODENEXUS_COMMUNITY_MIGRATE_URL" codenexus-community --migrate
+          CODENEXUS_LEARNING_DATABASE_URL="$$CODENEXUS_LEARNING_MIGRATE_URL" codenexus-learning --migrate
+          CODENEXUS_TEACHING_DATABASE_URL="$$CODENEXUS_TEACHING_MIGRATE_URL" codenexus-teaching --migrate
+        else
+          codenexus-init --enable-cpp --enable-c11 --enable-cpp20 --enable-go --enable-java --enable-rust --enable-nodejs --enable-pypy3
+          if [ "$$CODENEXUS_MIGRATE_DOMAIN_DBS" = "1" ]; then
+            CODENEXUS_COMMUNITY_DATABASE_URL="$$CODENEXUS_COMMUNITY_MIGRATE_URL" codenexus-community --migrate
+            CODENEXUS_LEARNING_DATABASE_URL="$$CODENEXUS_LEARNING_MIGRATE_URL" codenexus-learning --migrate
+            CODENEXUS_TEACHING_DATABASE_URL="$$CODENEXUS_TEACHING_MIGRATE_URL" codenexus-teaching --migrate
+          fi
+        fi
     restart: "no"
 
   # codenexus is used only for init/migrations. All long-running services (web, status,
@@ -122,6 +163,18 @@ services:
           echo "CODENEXUS_DB_ROLES_ACTION must be apply or rollback" >&2
           exit 2
         fi
+        ensure_domain_db() {
+          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d postgres -v ON_ERROR_STOP=1 -v db_name="$$1" <<'SQL'
+        SELECT format('CREATE DATABASE %I OWNER codenexus', :'db_name')
+        WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = :'db_name')
+        \gexec
+        SQL
+          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d "$$1" -v ON_ERROR_STOP=1 -v role_name="$$2" <<'SQL'
+        SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), :'role_name')
+        \gexec
+        REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+        SQL
+        }
         ensure_role codenexus_core "$$CORE_PASSWORD"
         ensure_role codenexus_web "$$WEB_PASSWORD"
         ensure_role codenexus_worker "$$WORKER_PASSWORD"
@@ -131,6 +184,9 @@ services:
         ensure_role codenexus_learning "$$LEARNING_PASSWORD"
         ensure_role codenexus_teaching "$$TEACHING_PASSWORD"
         ensure_role codenexus_events "$$EVENTS_PASSWORD"
+        ensure_domain_db codenexus_community codenexus_community
+        ensure_domain_db codenexus_learning codenexus_learning
+        ensure_domain_db codenexus_teaching codenexus_teaching
         PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /service_role_grants.sql
         PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /core_runtime_roles.sql
         PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /strict_table_ownership.sql
@@ -199,7 +255,7 @@ services:
 
   community:
     <<: *app
-    profiles: ["community"]
+    profiles: ["community", "cluster"]
     network_mode: "service:web"
     depends_on:
       init:
@@ -207,7 +263,9 @@ services:
     environment:
       CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
       CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
-      CODENEXUS_COMMUNITY_DATABASE_URL: postgres://codenexus_community:${CODENEXUS_COMMUNITY_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_COMMUNITY_DATABASE_URL: postgres://codenexus_community:${CODENEXUS_COMMUNITY_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/${CODENEXUS_COMMUNITY_DB_NAME:-codenexus_community}?sslmode=disable
+      CODENEXUS_REDIS_URL: ${CODENEXUS_REDIS_URL:-redis://:${CODENEXUS_REDIS_PASSWORD:?Run scripts/prepare_compose.py}@redis:6379/0}
+      CODENEXUS_CORE_AUTH_URL: http://127.0.0.1:8080
       CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
       CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
       CODENEXUS_COMMUNITY_TOKEN: ${CODENEXUS_COMMUNITY_TOKEN:-}
@@ -220,7 +278,7 @@ services:
 
   learning:
     <<: *app
-    profiles: ["learning"]
+    profiles: ["learning", "cluster"]
     network_mode: "service:web"
     depends_on:
       init:
@@ -228,7 +286,9 @@ services:
     environment:
       CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
       CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
-      CODENEXUS_LEARNING_DATABASE_URL: postgres://codenexus_learning:${CODENEXUS_LEARNING_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_LEARNING_DATABASE_URL: postgres://codenexus_learning:${CODENEXUS_LEARNING_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/${CODENEXUS_LEARNING_DB_NAME:-codenexus_learning}?sslmode=disable
+      CODENEXUS_REDIS_URL: ${CODENEXUS_REDIS_URL:-redis://:${CODENEXUS_REDIS_PASSWORD:?Run scripts/prepare_compose.py}@redis:6379/0}
+      CODENEXUS_CORE_AUTH_URL: http://127.0.0.1:8080
       CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
       CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
       CODENEXUS_LEARNING_TOKEN: ${CODENEXUS_LEARNING_TOKEN:-}
@@ -241,7 +301,7 @@ services:
 
   teaching:
     <<: *app
-    profiles: ["teaching"]
+    profiles: ["teaching", "cluster"]
     network_mode: "service:web"
     depends_on:
       init:
@@ -249,7 +309,9 @@ services:
     environment:
       CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
       CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
-      CODENEXUS_TEACHING_DATABASE_URL: postgres://codenexus_teaching:${CODENEXUS_TEACHING_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_TEACHING_DATABASE_URL: postgres://codenexus_teaching:${CODENEXUS_TEACHING_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/${CODENEXUS_TEACHING_DB_NAME:-codenexus_teaching}?sslmode=disable
+      CODENEXUS_REDIS_URL: ${CODENEXUS_REDIS_URL:-redis://:${CODENEXUS_REDIS_PASSWORD:?Run scripts/prepare_compose.py}@redis:6379/0}
+      CODENEXUS_CORE_AUTH_URL: http://127.0.0.1:8080
       CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
       CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
       CODENEXUS_TEACHING_TOKEN: ${CODENEXUS_TEACHING_TOKEN:-}
@@ -262,16 +324,17 @@ services:
 
   events:
     <<: *app
-    profiles: ["learning"]
+    profiles: ["learning", "cluster"]
     environment:
       CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
       CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
       CODENEXUS_EVENTS_DATABASE_URL: postgres://codenexus_events:${CODENEXUS_EVENTS_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
+      CODENEXUS_REDIS_URL: ${CODENEXUS_REDIS_URL:-redis://:${CODENEXUS_REDIS_PASSWORD:?Run scripts/prepare_compose.py}@redis:6379/0}
     command: ["codenexus-events"]
 
   analysis:
     <<: *app
-    profiles: ["analysis"]
+    profiles: ["analysis", "cluster"]
     network_mode: "service:web"
     environment:
       CODENEXUS_ANALYSIS_TOKEN: ${CODENEXUS_ANALYSIS_TOKEN:-}
@@ -311,3 +374,4 @@ services:
 
 volumes:
   codenexus_pgdata:
+  codenexus_redisdata:

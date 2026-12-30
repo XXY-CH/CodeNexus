@@ -85,7 +85,7 @@ impl LearningStore {
         let wb_rows = self.client.query(
             "SELECT wb.problem_id, COALESCE(c.tags, ARRAY[]::text[])
              FROM public.codenexus_v2_wrong_book wb
-             LEFT JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = wb.problem_id
+             LEFT JOIN public.codenexus_v2_learning_proj_visible_catalog c ON c.problem_id = wb.problem_id
              WHERE wb.account_id = $1 AND wb.mastered_at IS NULL AND wb.dismissed_at IS NULL
                AND (wb.fail_count > 0 OR wb.user_managed)",
             &[&actor.id()],
@@ -105,21 +105,21 @@ impl LearningStore {
         let rows = self.client.query(
             "WITH my_solved AS (
                  SELECT DISTINCT s.problem_id
-                 FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
+                 FROM public.codenexus_v2_learning_proj_submissions s
+                 JOIN public.codenexus_v2_learning_proj_results t ON t.submission_id = s.id
                  WHERE s.learner_id = $1 AND s.class_id IS NULL AND s.contest_id IS NULL
                    AND t.result = '\"accepted\"'::jsonb
                  UNION
                  SELECT DISTINCT problem_id
-                 FROM public.codenexus_v2_legacy_receipts
+                 FROM public.codenexus_v2_learning_proj_legacy_receipts
                  WHERE owner = $1 AND confirmed_public_ac
              ),
              global_stats AS (
                  SELECT s.problem_id,
                         count(*)::bigint AS total_subs,
                         count(*) FILTER (WHERE t.result = '\"accepted\"'::jsonb)::bigint AS ac_subs
-                 FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
+                 FROM public.codenexus_v2_learning_proj_submissions s
+                 JOIN public.codenexus_v2_learning_proj_results t ON t.submission_id = s.id
                  WHERE s.class_id IS NULL AND s.contest_id IS NULL
                    AND t.result IS NOT NULL AND t.result <> '\"system_error\"'::jsonb
                  GROUP BY s.problem_id
@@ -127,7 +127,7 @@ impl LearningStore {
              SELECT c.problem_id, c.title, c.difficulty, c.tags,
                     (ms.problem_id IS NOT NULL) AS solved,
                     COALESCE(gs.total_subs, 0), COALESCE(gs.ac_subs, 0)
-             FROM public.codenexus_v2_visible_catalog c
+             FROM public.codenexus_v2_learning_proj_visible_catalog c
              LEFT JOIN my_solved ms ON ms.problem_id = c.problem_id
              LEFT JOIN global_stats gs ON gs.problem_id = c.problem_id
              ORDER BY c.problem_id COLLATE \"C\" ASC",

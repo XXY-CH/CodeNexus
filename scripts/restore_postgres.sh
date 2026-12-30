@@ -1,21 +1,62 @@
 #!/usr/bin/env bash
 # CodeNexus PostgreSQL Verified Restore Script
 # Usage:
+#   # Single-database / explicit CODENEXUS_DATABASE_URL mode:
 #   CODENEXUS_DATABASE_URL="postgres://..." ./scripts/restore_postgres.sh <dump_file> [--dry-run | --yes]
+#
+#   # Independent logical-domain restore (touches ONLY the targeted domain DB):
+#   CODENEXUS_TEACHING_DATABASE_URL="postgres://.../codenexus_teaching" \
+#   ./scripts/restore_postgres.sh --domain teaching <dump_file> [--dry-run | --yes]
+#
 # Notes:
 #   - Verifies accompanying <dump_file>.sha256 checksum if present.
 #   - --dry-run inspects and verifies the dump via pg_restore --list without modifying the DB.
-#   - --yes performs an atomic clean restore into CODENEXUS_DATABASE_URL.
+#   - --yes performs an atomic clean restore into the target database URI.
 
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
-  echo "Usage: CODENEXUS_DATABASE_URL=... $0 <dump_file> [--dry-run | --yes]" >&2
+DOMAIN=""
+DUMP_FILE=""
+MODE="--dry-run"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --domain)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --domain requires one of: core, community, learning, teaching" >&2
+        exit 1
+      fi
+      DOMAIN="$2"
+      shift 2
+      ;;
+    --dry-run|--yes)
+      MODE="$1"
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,15p' "$0"
+      exit 0
+      ;;
+    --*)
+      echo "ERROR: Unrecognized flag '$1'. Pass --domain <name>, --dry-run, or --yes." >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "$DUMP_FILE" ]]; then
+        DUMP_FILE="$1"
+      else
+        echo "ERROR: Unexpected positional argument: $1" >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$DUMP_FILE" ]]; then
+  echo "Usage: $0 [--domain core|community|learning|teaching] <dump_file> [--dry-run | --yes]" >&2
   exit 1
 fi
-
-DUMP_FILE="$1"
-MODE="${2:---dry-run}"
 
 if [[ ! -f "$DUMP_FILE" ]]; then
   echo "ERROR: Dump file not found: $DUMP_FILE" >&2
@@ -44,21 +85,35 @@ TOC_COUNT="$(pg_restore --list "$DUMP_FILE" | grep -v '^;' | wc -l | tr -d ' ')"
 echo "[restore] Archive verified (${TOC_COUNT} objects in pg_restore TOC)."
 
 if [[ "$MODE" == "--dry-run" ]]; then
-  echo "[restore] Dry-run complete. Re-run with --yes to restore into CODENEXUS_DATABASE_URL."
+  echo "[restore] Dry-run complete. Re-run with --yes to restore into target database."
   exit 0
 fi
 
-if [[ "$MODE" != "--yes" ]]; then
-  echo "ERROR: Unrecognized flag '${MODE}'. Pass --dry-run or --yes." >&2
+TARGET_URL=""
+TARGET_VAR="CODENEXUS_DATABASE_URL"
+if [[ -z "$DOMAIN" || "$DOMAIN" == "core" ]]; then
+  TARGET_URL="${CODENEXUS_DATABASE_URL:-}"
+  TARGET_VAR="CODENEXUS_DATABASE_URL"
+elif [[ "$DOMAIN" == "community" ]]; then
+  TARGET_URL="${CODENEXUS_COMMUNITY_DATABASE_URL:-}"
+  TARGET_VAR="CODENEXUS_COMMUNITY_DATABASE_URL"
+elif [[ "$DOMAIN" == "learning" ]]; then
+  TARGET_URL="${CODENEXUS_LEARNING_DATABASE_URL:-}"
+  TARGET_VAR="CODENEXUS_LEARNING_DATABASE_URL"
+elif [[ "$DOMAIN" == "teaching" ]]; then
+  TARGET_URL="${CODENEXUS_TEACHING_DATABASE_URL:-}"
+  TARGET_VAR="CODENEXUS_TEACHING_DATABASE_URL"
+else
+  echo "ERROR: Unsupported domain '${DOMAIN}'. Must be core, community, learning, or teaching." >&2
   exit 1
 fi
 
-if [[ -z "${CODENEXUS_DATABASE_URL:-}" ]]; then
-  echo "ERROR: CODENEXUS_DATABASE_URL is required for --yes restore." >&2
+if [[ -z "$TARGET_URL" ]]; then
+  echo "ERROR: ${TARGET_VAR} is required for --yes restore." >&2
   exit 1
 fi
 
-echo "[restore] Restoring ${DUMP_FILE} into target database (single transaction, clean objects)..."
+echo "[restore] Restoring ${DUMP_FILE} into ${DOMAIN:-default} database (single transaction, clean objects)..."
 pg_restore \
   --clean \
   --if-exists \
@@ -66,7 +121,7 @@ pg_restore \
   --no-privileges \
   --single-transaction \
   --exit-on-error \
-  --dbname="$CODENEXUS_DATABASE_URL" \
+  --dbname="$TARGET_URL" \
   "$DUMP_FILE"
 
-echo "[restore] Restore succeeded cleanly."
+echo "[restore] Restore succeeded cleanly (${DOMAIN:-default})."

@@ -52,7 +52,7 @@ impl CommunityStore {
         let canonical: Option<String> = self
             .client
             .query_opt(
-                "SELECT problem_id FROM public.codenexus_v2_visible_catalog
+                "SELECT problem_id FROM public.codenexus_v2_community_proj_visible_catalog
                  WHERE problem_id = $1 OR lower(problem_id) = lower($1)
                  ORDER BY (problem_id = $1) DESC LIMIT 1",
                 &[&problem_id],
@@ -66,7 +66,7 @@ impl CommunityStore {
                     COALESCE(NULLIF(rn.display_name, ''), d.author_id) AS author_name,
                     d.author_role, d.kind, d.title, d.body, d.created_at
              FROM public.codenexus_v2_problem_discussions d
-             LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = d.author_id
+             LEFT JOIN public.codenexus_v2_community_proj_ranking_names rn ON rn.account_id = d.author_id
              WHERE d.problem_id = $1 AND d.hidden_at IS NULL
              ORDER BY (d.kind = 'editorial') DESC, d.id DESC
              LIMIT $2",
@@ -113,7 +113,7 @@ impl CommunityStore {
         let canonical: Option<String> = self
             .client
             .query_opt(
-                "SELECT problem_id FROM public.codenexus_v2_visible_catalog
+                "SELECT problem_id FROM public.codenexus_v2_community_proj_visible_catalog
                  WHERE problem_id = $1 OR lower(problem_id) = lower($1)
                  ORDER BY (problem_id = $1) DESC LIMIT 1",
                 &[&problem_id],
@@ -127,11 +127,10 @@ impl CommunityStore {
                 .client
                 .query_one(
                     "SELECT EXISTS (
-                         SELECT 1 FROM public.codenexus_v2_submissions s
-                         JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                         SELECT 1 FROM public.codenexus_v2_community_proj_submissions s
                          WHERE s.learner_id = $1 AND s.problem_id = $2
                            AND s.contest_id IS NULL AND s.class_id IS NULL
-                           AND t.result = '\"accepted\"'::jsonb
+                           AND s.result = '\"accepted\"'::jsonb
                      )",
                     &[&principal.id(), &canonical],
                 )?
@@ -166,7 +165,7 @@ impl CommunityStore {
         let author_name: String = self
             .client
             .query_opt(
-                "SELECT NULLIF(display_name, '') FROM public.codenexus_v2_practice_ranking_names WHERE account_id = $1",
+                "SELECT NULLIF(display_name, '') FROM public.codenexus_v2_community_proj_ranking_names WHERE account_id = $1",
                 &[&principal.id()],
             )?
             .and_then(|r| r.get::<_, Option<String>>(0))

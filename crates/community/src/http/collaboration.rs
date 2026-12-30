@@ -11,10 +11,7 @@ use axum::{
 use codenexus_core::{
     identity::Principal,
     runtime::{
-        service::{
-            authenticated_token, no_store, parse_json_body, valid_escapes, valid_id, ErrorCode,
-            MAX_ID_BYTES,
-        },
+        service::{no_store, parse_json_body, valid_escapes, valid_id, ErrorCode, MAX_ID_BYTES},
         Result,
     },
 };
@@ -342,24 +339,20 @@ async fn serve(
             return Err(StatusCode::BAD_REQUEST);
         }
         let target_id = take("id", 256)?;
-        let token = authenticated_token(request.headers(), &state.origin, request.method())
-            .ok()
-            .map(str::to_owned);
-        if let Some(tok) = token {
-            return state
-                .pool
-                .dispatch_authenticated(&tok, move |store, actor| {
-                    Ok(found(store.follow_status(Some(actor), &target_id)?))
-                })
-                .await;
-        }
+        let viewer = state
+            .pool
+            .resolve_optional_principal(request.headers())
+            .await?;
         return state
             .pool
-            .dispatch(move |store| Ok(found(store.follow_status(None, &target_id)?)))
+            .dispatch(move |store| Ok(found(store.follow_status(viewer.as_ref(), &target_id)?)))
             .await;
     }
 
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
 
     use Resource::*;
     let action = match resource {
@@ -569,7 +562,7 @@ async fn serve(
 
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| action.run(store, actor))
+        .dispatch_with_principal(actor, move |store, actor| action.run(store, actor))
         .await
 }
 

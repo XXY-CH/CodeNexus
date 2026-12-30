@@ -14,10 +14,10 @@ CREATE INDEX IF NOT EXISTS codenexus_v2_notification_outbox_recipient_idx
 -- Microsecond-precision timestamps for single-writer revision reconciliation:
 -- Core inserts submissions (recording `created_at_ts`), while Teaching is the
 -- sole writer to `codenexus_v2_assignment_revisions` (recording `opened_at_ts`).
-ALTER TABLE public.codenexus_v2_submissions
+ALTER TABLE IF EXISTS public.codenexus_v2_submissions
     ADD COLUMN IF NOT EXISTS created_at_ts timestamptz NOT NULL DEFAULT clock_timestamp();
 
-ALTER TABLE public.codenexus_v2_assignment_revisions
+ALTER TABLE IF EXISTS public.codenexus_v2_assignment_revisions
     ADD COLUMN IF NOT EXISTS opened_at_ts timestamptz NOT NULL DEFAULT clock_timestamp();
 
 DO $$

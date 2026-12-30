@@ -1,6 +1,16 @@
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
-use codenexus_core::runtime::{shutdown_signal, store::Store, Result};
+use codenexus_contracts::{consumer_groups, streams};
+use codenexus_core::runtime::{
+    shutdown_signal,
+    store::{connect_postgres, Store},
+    sync::{core_sync_step, redis_url_from_env},
+    Result,
+};
+use codenexus_messaging::{redact_redis_url, StreamBus};
 
 const USAGE: &str =
     "usage: codenexus-events [--backfill] [--once | --drain | --status | --prune] [--batch-size 1..65535] [--retention-days 1..36500]";
@@ -60,6 +70,7 @@ async fn main() -> Result<()> {
     }
     let url = std::env::var("CODENEXUS_EVENTS_DATABASE_URL")
         .or_else(|_| std::env::var("CODENEXUS_DATABASE_URL"))?;
+    let redis_url = redis_url_from_env()?;
     let (stop, shutdown) = mpsc::channel();
     let mut worker = tokio::task::spawn_blocking(move || {
         let mut store = Store::connect(&url)?;
@@ -69,8 +80,34 @@ async fn main() -> Result<()> {
                 .and_then(|timestamp| timestamp.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|age| age.as_secs())
                 .map_or_else(|| "none".to_owned(), |seconds| seconds.to_string());
-            println!("pending={pending} oldest_pending_age_seconds={} latest_published_at_unix_seconds={latest_published}",
-                oldest_age.map(|age| age.as_secs()).map_or_else(|| "none".to_owned(), |age| age.to_string()));
+            let base = format!(
+                "pending={pending} oldest_pending_age_seconds={} latest_published_at_unix_seconds={latest_published}",
+                oldest_age
+                    .map(|age| age.as_secs())
+                    .map_or_else(|| "none".to_owned(), |age| age.to_string())
+            );
+            if let Some(redis_url) = redis_url.as_deref() {
+                let mut bus = StreamBus::open_lazy(redis_url)?;
+                let mut summary = Vec::new();
+                for (stream, group) in [
+                    (streams::JUDGE, Some(consumer_groups::LEARNING)),
+                    (streams::NOTIFICATIONS, Some(consumer_groups::COMMUNITY)),
+                    (streams::CORE, Some(consumer_groups::LEARNING)),
+                    (streams::TEACHING, Some(consumer_groups::CORE)),
+                    (streams::COMMUNITY, Some(consumer_groups::CORE)),
+                ] {
+                    match bus.stream_stats(stream, group) {
+                        Ok(st) => summary.push(format!(
+                            "{}:len={},pending={}",
+                            st.stream, st.length, st.pending
+                        )),
+                        Err(_) => summary.push(format!("{stream}:unavailable")),
+                    }
+                }
+                println!("{base} redis_streams={}", summary.join(";"));
+            } else {
+                println!("{base}");
+            }
             return Ok(());
         }
         if prune {
@@ -97,6 +134,52 @@ async fn main() -> Result<()> {
             if mode == Mode::Poll {
                 return Ok(());
             }
+        }
+        if let Some(redis_url) = redis_url {
+            drop(store);
+            let mut client = connect_postgres(&url)?;
+            let mut bus = StreamBus::open_lazy(&redis_url)?;
+            let consumer = format!("events-{}", std::process::id());
+            let mut published = 0u64;
+            let mut last_reclaim = Instant::now();
+            let mut backoff_ms = 50u64;
+            while shutdown.try_recv().is_err() {
+                let reclaim =
+                    mode != Mode::Poll || last_reclaim.elapsed() >= Duration::from_secs(5);
+                if reclaim {
+                    last_reclaim = Instant::now();
+                }
+                match core_sync_step(&mut client, &mut bus, &consumer, batch_size, reclaim) {
+                    Ok(count) => {
+                        backoff_ms = 50;
+                        published += count;
+                        if mode == Mode::Once || (mode == Mode::Drain && count == 0) {
+                            break;
+                        }
+                        if count == 0 && shutdown.recv_timeout(Duration::from_millis(40)).is_ok() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if mode != Mode::Poll {
+                            return Err(redact_redis_url(&err.to_string()).into());
+                        }
+                        tracing::debug!(
+                            error = %redact_redis_url(&err.to_string()),
+                            "events relay waiting for redis/postgres recovery"
+                        );
+                        if shutdown
+                            .recv_timeout(Duration::from_millis(backoff_ms))
+                            .is_ok()
+                        {
+                            break;
+                        }
+                        backoff_ms = (backoff_ms * 2).min(1500);
+                    }
+                }
+            }
+            println!("published={published}");
+            return Ok(());
         }
         let mut published = 0;
         while shutdown.try_recv().is_err() {

@@ -11,7 +11,7 @@ use axum::{
 use codenexus_core::{
     identity::Principal,
     runtime::{
-        service::{authenticated_token, no_store, parse_json_body, valid_escapes, valid_id},
+        service::{no_store, parse_json_body, valid_escapes, valid_id},
         Result,
     },
 };
@@ -174,7 +174,10 @@ async fn serve(
     params: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let viewer = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     let method = match request.method() {
         &Method::HEAD => Method::GET,
         method => method.clone(),
@@ -251,7 +254,7 @@ async fn serve(
 
     state
         .pool
-        .dispatch_authenticated(&token, move |store, viewer| action.run(store, viewer))
+        .dispatch_with_principal(viewer, move |store, viewer| action.run(store, viewer))
         .await
 }
 

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 codenexus-contracts = { path = "../contracts" }
 codenexus-core = { path = "../.." }
+codenexus-messaging = { path = "../messaging" }
 axum.workspace = true
 bytes.workspace = true
 http-body.workspace = true

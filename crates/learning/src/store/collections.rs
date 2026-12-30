@@ -15,7 +15,7 @@ const MY_PROBLEM_LISTS_SQL: &str = "SELECT list_key,title FROM public.codenexus_
  ORDER BY list_key COLLATE \"C\" LIMIT $3";
 
 const SAVED_PROBLEMS_SQL: &str = "SELECT p.problem_id,p.revision,p.title,p.difficulty,p.tags
- FROM public.codenexus_v2_saved_problems i JOIN public.codenexus_v2_visible_catalog p USING (problem_id)
+ FROM public.codenexus_v2_saved_problems i JOIN public.codenexus_v2_learning_proj_visible_catalog p USING (problem_id)
  WHERE i.owner=$1 AND i.list_key=$2 AND ($3::text IS NULL OR i.problem_id COLLATE \"C\">$3)
  ORDER BY i.problem_id COLLATE \"C\" LIMIT $4";
 
@@ -138,7 +138,7 @@ impl LearningStore {
         let row = tx.query_one(
             "WITH eligible AS (
                 SELECT l.owner,l.list_key,p.problem_id FROM public.codenexus_v2_personal_lists l
-                JOIN public.codenexus_v2_visible_catalog p ON p.problem_id=$3
+                JOIN public.codenexus_v2_learning_proj_visible_catalog p ON p.problem_id=$3
                 WHERE l.owner=$1 AND l.list_key=$2 FOR KEY SHARE OF l
             ), saved AS (
                 INSERT INTO public.codenexus_v2_saved_problems(owner,list_key,problem_id)

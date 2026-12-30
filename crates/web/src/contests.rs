@@ -302,6 +302,40 @@ async fn serve(
             Action::Contest(contest, action)
         }
     };
+    if let Action::Contest(ref contest_id, ContestAction::Scoreboard) = action {
+        if state.cache.is_enabled() {
+            let cid = contest_id.clone();
+            let cache_key = state
+                .browser
+                .dispatch_authenticated(&token, move |store, actor| {
+                    store.contest_scoreboard_cache_key(actor, &cid)
+                })
+                .await?;
+            let Some(redis_key) = cache_key else {
+                return Ok(StatusCode::NOT_FOUND.into_response());
+            };
+            if let Some(cached) = state.cache.get_json::<serde_json::Value>(&redis_key).await {
+                return Ok(Json(cached).into_response());
+            }
+            let cid = contest_id.clone();
+            let board = state
+                .browser
+                .dispatch_authenticated(&token, move |store, actor| {
+                    store.contest_scoreboard(actor, &cid)
+                })
+                .await?;
+            let Some(board) = board else {
+                return Ok(StatusCode::NOT_FOUND.into_response());
+            };
+            let value =
+                serde_json::to_value(&board).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            state
+                .cache
+                .set_json(&redis_key, &value, Duration::from_secs(3))
+                .await;
+            return Ok(Json(value).into_response());
+        }
+    }
     state
         .browser
         .dispatch_authenticated(&token, move |store, actor| action.run(store, actor))

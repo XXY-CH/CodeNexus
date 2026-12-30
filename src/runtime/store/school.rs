@@ -48,18 +48,42 @@ pub fn my_classes_for_client(
     principal: &Principal,
     academic_year: Option<u32>,
 ) -> Result<Vec<MyClass>> {
+    my_classes_from_table(
+        client,
+        "public.codenexus_v2_core_proj_school_rosters",
+        principal,
+        academic_year,
+    )
+}
+
+pub fn my_classes_from_table(
+    client: &mut impl GenericClient,
+    roster_table: &str,
+    principal: &Principal,
+    academic_year: Option<u32>,
+) -> Result<Vec<MyClass>> {
+    debug_assert!(
+        roster_table.starts_with("public.codenexus_v2_")
+            && roster_table.ends_with("school_rosters")
+            && roster_table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+    );
     let member_column = match principal.role() {
         crate::identity::Role::Student => 1_i32,
         crate::identity::Role::Teacher => 2_i32,
     };
-    let rows = client.query(
+    let query = format!(
         "SELECT school_id, academic_year, grade, c.members->>0, c.members->2
-         FROM public.codenexus_v2_school_rosters r
+         FROM {roster_table} r
          CROSS JOIN LATERAL jsonb_array_elements(r.classes) WITH ORDINALITY c(members, pos)
          WHERE ($2::bigint IS NULL OR academic_year = $2)
            AND classes @> jsonb_build_array(jsonb_build_array(jsonb_build_array($1::text)))
            AND (c.members->$3::integer) ? $1
-         ORDER BY academic_year DESC, school_id COLLATE \"C\", grade, c.pos",
+         ORDER BY academic_year DESC, school_id COLLATE \"C\", grade, c.pos"
+    );
+    let rows = client.query(
+        &query,
         &[
             &principal.id(),
             &academic_year.map(i64::from),

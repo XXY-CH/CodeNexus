@@ -11,7 +11,7 @@ use codenexus_core::{
     },
     runtime::{
         store::{
-            my_classes_for_client, AssignmentDefinition, AssignmentDetail, AssignmentPublishError,
+            my_classes_from_table, AssignmentDefinition, AssignmentDetail, AssignmentPublishError,
             MyClass, SchoolRosterError,
         },
         Result,
@@ -32,7 +32,12 @@ impl TeachingStore {
         principal: &Principal,
         academic_year: Option<u32>,
     ) -> Result<Vec<MyClass>> {
-        my_classes_for_client(&mut self.client, principal, academic_year)
+        my_classes_from_table(
+            &mut self.client,
+            "public.codenexus_v2_school_rosters",
+            principal,
+            academic_year,
+        )
     }
 
     pub fn publish_roster_assignment(
@@ -315,8 +320,8 @@ fn lock_school_shared(tx: &mut Transaction<'_>, school_id: &str) -> Result<()> {
 
 fn load_grants(client: &mut impl GenericClient, school_id: &str) -> Result<SchoolAdministrators> {
     let ids = client.query(
-        "SELECT grants.teacher_id FROM public.codenexus_v2_school_admins AS grants
-         JOIN public.codenexus_v2_accounts AS account ON account.id = grants.teacher_id
+        "SELECT grants.teacher_id FROM public.codenexus_v2_teaching_proj_school_admins AS grants
+         JOIN public.codenexus_v2_teaching_proj_accounts AS account ON account.id = grants.teacher_id
          WHERE grants.school_id = $1 AND account.role = 'teacher' AND account.enabled",
         &[&school_id],
     )?;
@@ -332,7 +337,7 @@ fn verify_accounts(
 ) -> Result<()> {
     let ids: Vec<_> = students.union(teachers).map(String::as_str).collect();
     let rows = tx.query(
-        "SELECT id, role FROM public.codenexus_v2_accounts
+        "SELECT id, role FROM public.codenexus_v2_teaching_proj_accounts
          WHERE id = ANY($1) AND enabled ORDER BY id FOR SHARE",
         &[&ids],
     )?;

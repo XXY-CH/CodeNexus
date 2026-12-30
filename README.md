@@ -92,12 +92,12 @@ Multi-problem homework grading with CSV export, academic roster transitions, liv
 | Sample Runner | `codenexus-samples` | Isolated Docker executor for public sample runs (stdio + File I/O) and custom `stdin` self-tests (`/v2/sample-runs`) with shared container pool & reaper |
 | Optional analysis | `codenexus-analysis` | Student code comparison and reference solution similarity |
 | Optional AI | `codenexus-ai` | Model requests, provider credentials and inference concurrency |
-| Optional community | `codenexus-community` (`crates/community`) | Standalone service and sole DB writer for discussions, messages, notifications (+ `notification_outbox` drain), user SSE, follows, groups, announcements and moderation |
-| Optional learning | `codenexus-learning` (`crates/learning`) | Standalone service and sole DB writer for wrong book, mastery, favorites, lists, training tracks, recommendations and growth portfolios |
-| Optional teaching | `codenexus-teaching` (`crates/teaching`) | Standalone service and sole DB writer for academic rosters, classroom workflows, homework authoring, reports and CSV exports |
-| Events consumer | `codenexus-events` | Transactional judge outbox consumer maintaining Learning judgment projections (`--status`, `--backfill`, `--prune`) |
-| Schema Initializer | `codenexus-init` | Transactional PostgreSQL 16 schema initialization (migrations 1–9 incl. single-writer role grants), 9-language toggles, cold-start account provisioning, role grants, and site policy |
-| Domain Core | `src/` (`codenexus-core`) + `crates/{contracts,judging}` | Core OJ kernel (zero dependency on Community/Learning/Teaching), single-writer 74-table ownership registry, judge state machine, Subtask DAGs, pure-Rust `.zip` codec, Elo ratings, and UOJ migration |
+| Optional community | `codenexus-community` (`crates/community`) | Standalone service with independent DB (`codenexus_community`, `--migrate`) and sole writer for 9 community tables; consumes Redis Streams notifications & projections |
+| Optional learning | `codenexus-learning` (`crates/learning`) | Standalone service with independent DB (`codenexus_learning`, `--migrate`) and sole writer for 5 learning tables; consumes Redis Streams judge & core projections |
+| Optional teaching | `codenexus-teaching` (`crates/teaching`) | Standalone service with independent DB (`codenexus_teaching`, `--migrate`) and sole writer for 8 teaching tables; publishes rosters, assignments & notifications via Redis Streams |
+| Events & MQ Relay | `codenexus-events` + `crates/messaging` | Transactional outbox relay & consumer across Redis 7 Streams (`codenexus:events:{judge,notifications,core,teaching,community}`) + fail-open multi-gateway Redis cache (`--status`, `--backfill`, `--prune`) |
+| Schema Initializer | `codenexus-init` | Transactional PostgreSQL 16 schema initialization (migrations 1–10 incl. `--core-only` 4-DB isolation & single-writer role grants), 9-language toggles, cold-start account provisioning, and site policy |
+| Domain Core | `src/` (`codenexus-core`) + `crates/{contracts,judging}` | Core OJ kernel (zero cross-DB SQL, zero dependency on Community/Learning/Teaching), 129-table ownership registry, judge state machine, Subtask DAGs, pure-Rust `.zip` codec, Elo ratings, and UOJ migration |
 | MCP Server | `mcp/codenexus-mcp/` | Official stdio Model Context Protocol bridge authenticating with scoped `cn_ak_...` API keys |
 
 ---
@@ -188,6 +188,8 @@ python3 scripts/verify_phase_b.py
 python3 scripts/verify_phase_c.py
 python3 scripts/verify_phase_d.py
 python3 scripts/verify_phase_e.py
+python3 scripts/verify_contest_survival.py
+python3 scripts/verify_cluster_mq.py
 python3 scripts/verify_core.py
 ```
 

@@ -6,10 +6,23 @@ CodeNexus stores all accounts, rosters, problems, testdata, media assets, submis
 
 ```bash
 chmod +x scripts/backup_postgres.sh scripts/restore_postgres.sh
+
+# Single-database mode (default / legacy compatible)
 CODENEXUS_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus" \
 CODENEXUS_BACKUP_DIR="/var/backups/codenexus" \
 CODENEXUS_BACKUP_RETENTION_DAYS=14 \
   ./scripts/backup_postgres.sh
+
+# 4-database logical cluster mode (core, community, learning, teaching + MANIFEST)
+CODENEXUS_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_core" \
+CODENEXUS_COMMUNITY_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_community" \
+CODENEXUS_LEARNING_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_learning" \
+CODENEXUS_TEACHING_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_teaching" \
+  ./scripts/backup_postgres.sh --all-domains /var/backups/codenexus
+
+# Independent single-domain backup (without touching the other 3 logical DBs)
+CODENEXUS_TEACHING_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_teaching" \
+  ./scripts/backup_postgres.sh --domain teaching /var/backups/codenexus
 ```
 
 What it guarantees:
@@ -64,9 +77,14 @@ Save a plist in `~/Library/LaunchAgents/org.codenexus.pgbackup.plist` targeting 
    ```bash
    ./scripts/restore_postgres.sh /var/backups/codenexus/codenexus-20261228T031500Z.dump --dry-run
    ```
-2. **Full transactional restore (stop `codenexus-web` / `codenexus-worker` first):**
+2. **Full transactional restore (stop affected services first):**
    ```bash
+   # Single-DB / Core restore
    CODENEXUS_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus" \
      ./scripts/restore_postgres.sh /var/backups/codenexus/codenexus-20261228T031500Z.dump --yes
+
+   # Independent single-domain restore (touches ONLY codenexus_teaching)
+   CODENEXUS_TEACHING_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_teaching" \
+     ./scripts/restore_postgres.sh --domain teaching /var/backups/codenexus/codenexus-teaching-20261230T165842Z.dump --yes
    ```
-3. Run `codenexus-init` after restore to verify schema readiness, then restart services.
+3. Run `codenexus-init` (or `codenexus-init --core-only` + `codenexus-{community,learning,teaching} --migrate`) after restore to verify schema readiness, then restart services.

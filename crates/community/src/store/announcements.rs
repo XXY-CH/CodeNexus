@@ -3,9 +3,7 @@ use std::collections::BTreeSet;
 use codenexus_core::{
     identity::{Principal, Role},
     runtime::{
-        store::{
-            is_site_operator_for_client, my_classes_for_client, OperationError, SiteAnnouncement,
-        },
+        store::{my_classes_from_table, OperationError, SiteAnnouncement},
         Result,
     },
 };
@@ -25,6 +23,25 @@ fn decode_site_announcement(row: &postgres::Row) -> SiteAnnouncement {
         created_by: row.get(5),
         created_at: row.get(6),
     }
+}
+
+fn is_site_operator_for_client(
+    client: &mut impl postgres::GenericClient,
+    actor: &Principal,
+) -> Result<bool> {
+    if actor.role() != Role::Teacher {
+        return Ok(false);
+    }
+    Ok(client
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM public.codenexus_v2_community_proj_site_operators op
+                 JOIN public.codenexus_v2_community_proj_accounts a ON a.id = op.teacher_id
+                 WHERE op.teacher_id = $1 AND a.role = 'teacher' AND a.enabled
+             )",
+            &[&actor.id()],
+        )?
+        .get(0))
 }
 
 fn require_site_operator(tx: &mut postgres::Transaction<'_>, actor: &Principal) -> Result<()> {
@@ -104,7 +121,12 @@ impl CommunityStore {
         actor: &Principal,
         include_site: bool,
     ) -> Result<Vec<ScopedAnnouncement>> {
-        let my_classes = my_classes_for_client(&mut self.client, actor, None)?;
+        let my_classes = my_classes_from_table(
+            &mut self.client,
+            "public.codenexus_v2_community_proj_school_rosters",
+            actor,
+            None,
+        )?;
         let mut class_ids: BTreeSet<String> = BTreeSet::new();
         let mut grade_ids: BTreeSet<String> = BTreeSet::new();
         for c in &my_classes {
@@ -114,8 +136,8 @@ impl CommunityStore {
         if actor.role() == Role::Teacher {
             let admin_grades = self.client.query(
                 "SELECT r.school_id, r.academic_year, r.grade
-                 FROM public.codenexus_v2_school_rosters r
-                 JOIN public.codenexus_v2_school_admins a ON a.school_id = r.school_id
+                 FROM public.codenexus_v2_community_proj_school_rosters r
+                 JOIN public.codenexus_v2_community_proj_school_admins a ON a.school_id = r.school_id
                  WHERE a.teacher_id = $1",
                 &[&actor.id()],
             )?;
@@ -191,12 +213,17 @@ impl CommunityStore {
                 String::new()
             }
             "class" => {
-                let my_classes = my_classes_for_client(&mut self.client, actor, None)?;
+                let my_classes = my_classes_from_table(
+                    &mut self.client,
+                    "public.codenexus_v2_community_proj_school_rosters",
+                    actor,
+                    None,
+                )?;
                 let Some(cls) = my_classes.into_iter().find(|c| c.class_id == scope_id) else {
                     return Err(CollaborationError::Forbidden.into());
                 };
                 let roster_row = self.client.query_opt(
-                    "SELECT classes FROM public.codenexus_v2_school_rosters
+                    "SELECT classes FROM public.codenexus_v2_community_proj_school_rosters
                      WHERE school_id = $1 AND academic_year = $2 AND grade = $3",
                     &[
                         &cls.school_id,
@@ -234,7 +261,7 @@ impl CommunityStore {
                 let is_admin = self
                     .client
                     .query_opt(
-                        "SELECT 1 FROM public.codenexus_v2_school_admins
+                        "SELECT 1 FROM public.codenexus_v2_community_proj_school_admins
                          WHERE school_id = $1 AND teacher_id = $2",
                         &[&school_id, &actor.id()],
                     )?
@@ -243,7 +270,7 @@ impl CommunityStore {
                     return Err(CollaborationError::Forbidden.into());
                 }
                 let roster_row = self.client.query_opt(
-                    "SELECT classes FROM public.codenexus_v2_school_rosters
+                    "SELECT classes FROM public.codenexus_v2_community_proj_school_rosters
                      WHERE school_id = $1 AND academic_year = $2 AND grade = $3",
                     &[&school_id, &year, &grade],
                 )?;
@@ -328,14 +355,19 @@ impl CommunityStore {
         let allowed = if is_op {
             true
         } else if scope_kind == "class" {
-            my_classes_for_client(&mut self.client, actor, None)?
-                .iter()
-                .any(|c| c.class_id == scope_id)
+            my_classes_from_table(
+                &mut self.client,
+                "public.codenexus_v2_community_proj_school_rosters",
+                actor,
+                None,
+            )?
+            .iter()
+            .any(|c| c.class_id == scope_id)
         } else if scope_kind == "grade" {
             if let Some((school_id, _, _)) = parse_grade_scope(&scope_id) {
                 self.client
                     .query_opt(
-                        "SELECT 1 FROM public.codenexus_v2_school_admins
+                        "SELECT 1 FROM public.codenexus_v2_community_proj_school_admins
                          WHERE school_id = $1 AND teacher_id = $2",
                         &[&school_id, &actor.id()],
                     )?

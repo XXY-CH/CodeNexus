@@ -21,7 +21,7 @@ impl CommunityStore {
         let exists = self
             .client
             .query_opt(
-                "SELECT 1 FROM public.codenexus_v2_accounts WHERE id = $1 AND enabled = true",
+                "SELECT 1 FROM public.codenexus_v2_community_proj_accounts WHERE id = $1 AND enabled = true",
                 &[&target],
             )?
             .is_some();
@@ -70,7 +70,7 @@ impl CommunityStore {
         let mut tx = self.client.transaction()?;
         let exists = tx
             .query_opt(
-                "SELECT 1 FROM public.codenexus_v2_accounts WHERE id = $1 AND enabled = true",
+                "SELECT 1 FROM public.codenexus_v2_community_proj_accounts WHERE id = $1 AND enabled = true",
                 &[&target],
             )?
             .is_some();
@@ -124,8 +124,8 @@ impl CommunityStore {
                     COALESCE(NULLIF(rn.display_name, ''), f.followee_id) AS display_name,
                     a.role, f.created_at
              FROM public.codenexus_v2_user_follows f
-             JOIN public.codenexus_v2_accounts a ON a.id = f.followee_id AND a.enabled = true
-             LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = f.followee_id
+             JOIN public.codenexus_v2_community_proj_accounts a ON a.id = f.followee_id AND a.enabled = true
+             LEFT JOIN public.codenexus_v2_community_proj_ranking_names rn ON rn.account_id = f.followee_id
              WHERE f.follower_id = $1
              ORDER BY f.created_at DESC, f.followee_id ASC
              LIMIT 200",
@@ -160,14 +160,13 @@ impl CommunityStore {
                         s.language AS detail,
                         ('#view=ide&problem=' || s.problem_id) AS link_hash,
                         s.received_at AS created_at
-                 FROM public.codenexus_v2_submissions s
+                 FROM public.codenexus_v2_community_proj_submissions s
                  JOIN followed f ON f.followee_id = s.learner_id
-                 JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
-                 JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = s.problem_id
-                 LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = s.learner_id
+                 JOIN public.codenexus_v2_community_proj_visible_catalog c ON c.problem_id = s.problem_id
+                 LEFT JOIN public.codenexus_v2_community_proj_ranking_names rn ON rn.account_id = s.learner_id
                  WHERE s.class_id IS NULL
                    AND s.contest_id IS NULL
-                   AND t.result = '\"accepted\"'::jsonb
+                   AND s.result = '\"accepted\"'::jsonb
                  ORDER BY created_at DESC, actor_id ASC LIMIT $2)
 
                  UNION ALL
@@ -181,8 +180,8 @@ impl CommunityStore {
                         d.created_at AS created_at
                  FROM public.codenexus_v2_problem_discussions d
                  JOIN followed f ON f.followee_id = d.author_id
-                 JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = d.problem_id
-                 LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = d.author_id
+                 JOIN public.codenexus_v2_community_proj_visible_catalog c ON c.problem_id = d.problem_id
+                 LEFT JOIN public.codenexus_v2_community_proj_ranking_names rn ON rn.account_id = d.author_id
                  WHERE d.hidden_at IS NULL
                  ORDER BY created_at DESC, actor_id ASC LIMIT $2)
 
@@ -195,10 +194,10 @@ impl CommunityStore {
                         ('Rating ' || h.rating_before::text || ' → ' || h.rating_after::text) AS detail,
                         ('#view=contest-room&contest=' || h.contest_id) AS link_hash,
                         h.settled_at AS created_at
-                 FROM public.codenexus_v2_contest_rating_history h
+                 FROM public.codenexus_v2_community_proj_contest_rating_history h
                  JOIN followed f ON f.followee_id = h.account_id
-                 LEFT JOIN public.codenexus_v2_contests ct ON ct.contest_id = h.contest_id
-                 LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = h.account_id
+                 LEFT JOIN public.codenexus_v2_community_proj_contests ct ON ct.contest_id = h.contest_id
+                 LEFT JOIN public.codenexus_v2_community_proj_ranking_names rn ON rn.account_id = h.account_id
                  ORDER BY created_at DESC, actor_id ASC LIMIT $2)
              )
              SELECT kind, actor_id, actor_name, title, detail, link_hash, created_at

@@ -9,26 +9,26 @@ use crate::judging::SubmissionContext;
 
 const MY_ASSIGNMENTS_STUDENT_SQL: &str =
     "SELECT class_id, assignment_id, problem_id, revision, deadline, target_tiers
- FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY(students)
+ FROM public.codenexus_v2_core_proj_assignments WHERE class_id = $1 AND $2 = ANY(students)
    AND homework_id IS NULL
    AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
  ORDER BY assignment_id COLLATE \"C\" LIMIT $4";
 
 const MY_ASSIGNMENTS_TEACHER_SQL: &str =
     "SELECT class_id, assignment_id, problem_id, revision, deadline, target_tiers
- FROM public.codenexus_v2_assignments WHERE class_id = $1 AND $2 = ANY(teachers)
+ FROM public.codenexus_v2_core_proj_assignments WHERE class_id = $1 AND $2 = ANY(teachers)
    AND homework_id IS NULL
    AND ($3::text IS NULL OR assignment_id COLLATE \"C\" > $3)
  ORDER BY assignment_id COLLATE \"C\" LIMIT $4";
 
 const ASSIGNMENT_DETAIL_STUDENT_SQL: &str =
     "SELECT class_id, assignment_id, problem_id, revision, deadline, target_tiers
- FROM public.codenexus_v2_assignments WHERE class_id = $1 AND assignment_id = $2
+ FROM public.codenexus_v2_core_proj_assignments WHERE class_id = $1 AND assignment_id = $2
    AND $3 = ANY(students)";
 
 const ASSIGNMENT_DETAIL_TEACHER_SQL: &str =
     "SELECT class_id, assignment_id, problem_id, revision, deadline, target_tiers
- FROM public.codenexus_v2_assignments WHERE class_id = $1 AND assignment_id = $2
+ FROM public.codenexus_v2_core_proj_assignments WHERE class_id = $1 AND assignment_id = $2
    AND $3 = ANY(teachers)";
 
 const ASSIGNMENT_SUBMISSION_HISTORY_SQL: &str =
@@ -39,7 +39,7 @@ const ASSIGNMENT_SUBMISSION_HISTORY_SQL: &str =
              WHEN s.lease_until > statement_timestamp() THEN 'running'
              ELSE 'queued' END,
         s.result, s.partial_score
- FROM public.codenexus_v2_assignments a
+ FROM public.codenexus_v2_core_proj_assignments a
  LEFT JOIN LATERAL (
      SELECT sub.id, sub.received_at, sub.problem_id, sub.revision, sub.language,
             t.result, t.lease_until, t.partial_score
@@ -188,7 +188,7 @@ impl Store {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
         let authorized = transaction.query_opt(
-            "SELECT 1 FROM public.codenexus_v2_assignments
+            "SELECT 1 FROM public.codenexus_v2_core_proj_assignments
              WHERE class_id = $1 AND assignment_id = $2 AND problem_id = $3
                AND revision = $4 AND $5 = ANY(students) AND homework_id IS NULL",
             &[
@@ -308,8 +308,8 @@ impl Store {
             "WITH target AS (
                  SELECT a.class_id, a.assignment_id,
                         GREATEST(a.deadline, COALESCE(ext.extended_deadline, a.deadline)) AS effective_deadline
-                 FROM public.codenexus_v2_assignments a
-                 LEFT JOIN public.codenexus_v2_assignment_extensions ext
+                 FROM public.codenexus_v2_core_proj_assignments a
+                 LEFT JOIN public.codenexus_v2_core_proj_assignment_extensions ext
                    ON ext.class_id = a.class_id AND ext.assignment_id = a.assignment_id AND ext.learner_id = $3
                  WHERE a.class_id = $1 AND a.assignment_id = $2 AND $3 = ANY(a.students)
              ), attempts AS (
@@ -343,7 +343,7 @@ impl Store {
                  ORDER BY on_time, score_basis_points DESC, received_at, id COLLATE \"C\"
              ), appeal_override AS (
                  SELECT override_score_bp
-                 FROM public.codenexus_v2_grade_appeals
+                 FROM public.codenexus_v2_core_proj_grade_appeals
                  WHERE class_id = $1 AND assignment_id = $2 AND learner_id = $3
                    AND status = 'approved' AND override_score_bp IS NOT NULL
                  ORDER BY resolved_at DESC NULLS LAST, id DESC
@@ -446,7 +446,7 @@ impl Store {
         }
         let row = self.client.query_opt(
             "SELECT s.id, s.learner_id, s.received_at, s.language, s.source
-            FROM public.codenexus_v2_assignments a
+            FROM public.codenexus_v2_core_proj_assignments a
             JOIN public.codenexus_v2_submissions s USING (class_id, assignment_id)
             WHERE a.class_id = $1 AND a.assignment_id = $2 AND s.id = $3
               AND $4 = ANY(a.teachers) AND s.learner_id = ANY(a.students)",
@@ -496,7 +496,7 @@ pub fn assignment_grades_batch(
                ON submission.class_id = $1
               AND submission.assignment_id = ta.assignment_id
               AND submission.learner_id = ANY($5::text[])
-             LEFT JOIN public.codenexus_v2_assignment_extensions ext
+             LEFT JOIN public.codenexus_v2_core_proj_assignment_extensions ext
                ON ext.class_id = $1 AND ext.assignment_id = ta.assignment_id
               AND ext.learner_id = submission.learner_id
              JOIN LATERAL (
@@ -521,7 +521,7 @@ pub fn assignment_grades_batch(
          ), appeal_overrides AS (
              SELECT DISTINCT ON (assignment_id, learner_id)
                     assignment_id, learner_id, override_score_bp
-             FROM public.codenexus_v2_grade_appeals
+             FROM public.codenexus_v2_core_proj_grade_appeals
              WHERE class_id = $1 AND assignment_id = ANY($2) AND learner_id = ANY($5)
                AND status = 'approved' AND override_score_bp IS NOT NULL
              ORDER BY assignment_id, learner_id, resolved_at DESC NULLS LAST, id DESC
@@ -593,7 +593,7 @@ fn grade(row: &postgres::Row, column: usize) -> Result<Option<AssignmentGrade>> 
 const ASSIGNMENT_AGGREGATE_SQL: &str = "
 SELECT a.problem_id, COALESCE(p.tags, ARRAY[]::text[]) AS tags,
        cardinality(a.students) AS enrolled, activity.*
-FROM public.codenexus_v2_assignments a
+FROM public.codenexus_v2_core_proj_assignments a
 LEFT JOIN public.codenexus_v2_scoped_statements p USING (problem_id, revision)
 CROSS JOIN LATERAL (
     SELECT count(DISTINCT s.learner_id) AS submitted,

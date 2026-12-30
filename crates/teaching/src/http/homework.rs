@@ -11,9 +11,7 @@ use axum::{
 use codenexus_core::{
     identity::{Principal, Role},
     runtime::{
-        service::{
-            authenticated_token, no_store, parse_json_body, valid_escapes, valid_id, MAX_ID_BYTES,
-        },
+        service::{no_store, parse_json_body, valid_escapes, valid_id, MAX_ID_BYTES},
         store::{AssignmentPublishError, HomeworkDefinition, LearnerAssignmentReport},
         Result,
     },
@@ -86,7 +84,10 @@ async fn serve(
     params: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     if request.uri().query().is_some() || !valid_escapes(request.uri().path()) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -116,7 +117,7 @@ async fn serve(
     };
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| action.run(store, actor, &class))
+        .dispatch_with_principal(actor, move |store, actor| action.run(store, actor, &class))
         .await
 }
 

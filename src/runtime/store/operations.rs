@@ -519,7 +519,7 @@ impl Store {
                         (class_id || '/' || assignment_id || '/' || learner_id) AS target,
                         ('status=' || status || COALESCE(' override_bp=' || override_score_bp::text, '')) AS summary,
                         COALESCE(NULLIF(teacher_reply, ''), reason) AS detail
-                 FROM public.codenexus_v2_grade_appeals
+                 FROM public.codenexus_v2_core_proj_grade_appeals
                  UNION ALL
                  SELECT COALESCE(resolved_at, created_at) AS ts,
                         'moderation'::text AS category,
@@ -527,7 +527,7 @@ impl Store {
                         (target_kind || '#' || target_id::text) AS target,
                         ('status=' || status) AS summary,
                         COALESCE(NULLIF(action_taken, ''), reason) AS detail
-                 FROM public.codenexus_v2_content_reports
+                 FROM public.codenexus_v2_core_proj_content_reports
                  UNION ALL
                  SELECT created_at AS ts,
                         'announcement'::text AS category,
@@ -535,7 +535,7 @@ impl Store {
                         (scope_kind || ':' || COALESCE(NULLIF(scope_id, ''), 'site')) AS target,
                         (severity || ' active=' || active::text) AS summary,
                         title AS detail
-                 FROM public.codenexus_v2_announcements
+                 FROM public.codenexus_v2_core_proj_announcements
              )
              SELECT ts, category, actor_id, target, summary, detail
              FROM events

@@ -30,7 +30,7 @@ impl Store {
     pub fn list_active_announcements(&mut self) -> Result<Vec<SiteAnnouncement>> {
         let rows = self.client.query(
             "SELECT id, title, body, severity, active, created_by, created_at
-             FROM public.codenexus_v2_announcements
+             FROM public.codenexus_v2_core_proj_announcements
              WHERE active = true AND scope_kind = 'site'
              ORDER BY created_at DESC, id DESC
              LIMIT 10",

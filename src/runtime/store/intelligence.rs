@@ -781,7 +781,7 @@ impl Store {
                     v.time_limit_ms, v.memory_limit_mib,
                     (SELECT r.reference_solutions FROM public.codenexus_v2_problem_references r
                      WHERE r.problem_id = a.problem_id AND r.revision = a.revision) AS refs
-             FROM public.codenexus_v2_assignments a
+             FROM public.codenexus_v2_core_proj_assignments a
              JOIN public.codenexus_v2_problem_versions v
                ON v.problem_id = a.problem_id AND v.revision = a.revision
              LEFT JOIN public.codenexus_v2_scoped_statements st
@@ -801,7 +801,7 @@ impl Store {
                 all_students
             } else {
                 let rows = self.client.query(
-                    "SELECT learner_id, tier FROM public.codenexus_v2_class_tiers WHERE class_id = $1",
+                    "SELECT learner_id, tier FROM public.codenexus_v2_core_proj_class_tiers WHERE class_id = $1",
                     &[&class_id],
                 )?;
                 let mut tier_map: BTreeMap<String, String> = BTreeMap::new();

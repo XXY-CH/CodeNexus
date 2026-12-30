@@ -131,8 +131,8 @@ impl LearningStore {
         let Some(arow) = self.client.query_opt(
             "SELECT a.id, a.role, COALESCE(NULLIF(btrim(n.display_name), ''), a.id) AS display_name,
                     floor(extract(epoch FROM statement_timestamp()))::bigint AS now_ts
-             FROM public.codenexus_v2_accounts a
-             LEFT JOIN public.codenexus_v2_practice_ranking_names n ON n.account_id = a.id
+             FROM public.codenexus_v2_learning_proj_accounts a
+             LEFT JOIN public.codenexus_v2_learning_proj_ranking_names n ON n.account_id = a.id
              WHERE a.id = $1 AND a.enabled",
             &[&target_user_id],
         )?
@@ -149,7 +149,7 @@ impl LearningStore {
                 .client
                 .query_one(
                     "SELECT EXISTS (
-                         SELECT 1 FROM public.codenexus_v2_assignments
+                         SELECT 1 FROM public.codenexus_v2_learning_proj_assignments
                          WHERE $1 = ANY(teachers) AND $2 = ANY(students)
                      )",
                     &[&viewer.id(), &target_user_id],
@@ -163,7 +163,7 @@ impl LearningStore {
                     .query_one(
                         "SELECT EXISTS (
                              SELECT 1
-                             FROM public.codenexus_v2_school_rosters r
+                             FROM public.codenexus_v2_learning_proj_school_rosters r
                              CROSS JOIN LATERAL jsonb_array_elements(r.classes) c(members)
                              WHERE r.classes @> jsonb_build_array(jsonb_build_array(jsonb_build_array($1::text)))
                                AND (c.members->2) ? $1
@@ -179,9 +179,9 @@ impl LearningStore {
         let sub_rows = self.client.query(
             "SELECT s.problem_id, s.language, s.received_at, t.result,
                     COALESCE(c.difficulty, 'unrated') AS difficulty
-             FROM public.codenexus_v2_submissions s
-             JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
-             INNER JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = s.problem_id
+             FROM public.codenexus_v2_learning_proj_submissions s
+             JOIN public.codenexus_v2_learning_proj_results t ON t.submission_id = s.id
+             INNER JOIN public.codenexus_v2_learning_proj_visible_catalog c ON c.problem_id = s.problem_id
              WHERE s.learner_id = $1
                AND s.class_id IS NULL AND s.contest_id IS NULL
                AND t.result IS NOT NULL AND t.result <> '\"system_error\"'::jsonb
@@ -241,8 +241,8 @@ impl LearningStore {
 
         let legacy_rows = self.client.query(
             "SELECT DISTINCT r.problem_id, COALESCE(c.difficulty, 'unrated')
-             FROM public.codenexus_v2_legacy_receipts r
-             INNER JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = r.problem_id
+             FROM public.codenexus_v2_learning_proj_legacy_receipts r
+             INNER JOIN public.codenexus_v2_learning_proj_visible_catalog c ON c.problem_id = r.problem_id
              WHERE r.owner = $1 AND r.confirmed_public_ac",
             &[&target_user_id],
         )?;
@@ -280,7 +280,7 @@ impl LearningStore {
         // Read settled contest ratings (Core owns rating settlement writes).
         let rating_row = self.client.query_opt(
             "SELECT rating, max_rating, contests_rated
-             FROM public.codenexus_v2_contest_ratings WHERE account_id = $1",
+             FROM public.codenexus_v2_learning_proj_contest_ratings WHERE account_id = $1",
             &[&target_user_id],
         )?;
         let (contest_rating, contest_max_rating, contests_rated, tier) =
@@ -293,7 +293,7 @@ impl LearningStore {
 
         let elo_hist = self.client.query(
             "SELECT rating_after, settled_at
-             FROM public.codenexus_v2_contest_rating_history
+             FROM public.codenexus_v2_learning_proj_contest_rating_history
              WHERE account_id = $1
              ORDER BY settled_at ASC",
             &[&target_user_id],
@@ -331,16 +331,15 @@ impl LearningStore {
                 "SELECT a.class_id, a.assignment_id,
                         GREATEST(a.deadline, COALESCE(ext.extended_deadline, a.deadline)) AS eff_deadline,
                         (SELECT min(s.received_at)
-                         FROM public.codenexus_v2_submissions s
+                         FROM public.codenexus_v2_learning_proj_submissions s
                          WHERE s.class_id = a.class_id AND s.assignment_id = a.assignment_id
                            AND s.learner_id = $1) AS first_sub_at,
-                        (SELECT max(t.score_basis_points)::integer
-                         FROM public.codenexus_v2_submissions s
-                         JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+                        (SELECT max(s.score_basis_points)::integer
+                         FROM public.codenexus_v2_learning_proj_submissions s
                          WHERE s.class_id = a.class_id AND s.assignment_id = a.assignment_id
-                           AND s.learner_id = $1 AND t.score_basis_points IS NOT NULL) AS best_bp
-                 FROM public.codenexus_v2_assignments a
-                 LEFT JOIN public.codenexus_v2_assignment_extensions ext
+                           AND s.learner_id = $1 AND s.score_basis_points IS NOT NULL) AS best_bp
+                 FROM public.codenexus_v2_learning_proj_assignments a
+                 LEFT JOIN public.codenexus_v2_learning_proj_assignment_extensions ext
                    ON ext.class_id = a.class_id AND ext.assignment_id = a.assignment_id AND ext.learner_id = $1
                  WHERE $1 = ANY(a.students)
                    AND ($2::text IS NULL OR $2 = ANY(a.teachers))",
@@ -375,8 +374,8 @@ impl LearningStore {
             let rev_row = self.client.query_one(
                 "SELECT count(*)::bigint,
                         count(*) FILTER (WHERE r.status = 'approved')::bigint
-                 FROM public.codenexus_v2_assignment_revisions r
-                 JOIN public.codenexus_v2_assignments a
+                 FROM public.codenexus_v2_learning_proj_assignment_revisions r
+                 JOIN public.codenexus_v2_learning_proj_assignments a
                    ON a.class_id = r.class_id AND a.assignment_id = r.assignment_id
                  WHERE r.learner_id = $1
                    AND ($2::text IS NULL OR $2 = ANY(a.teachers))",
@@ -389,9 +388,9 @@ impl LearningStore {
                 .client
                 .query_one(
                     "SELECT count(*)::bigint
-                     FROM public.codenexus_v2_code_annotations an
-                     JOIN public.codenexus_v2_submissions s ON s.id = an.submission_id
-                     JOIN public.codenexus_v2_assignments a
+                     FROM public.codenexus_v2_learning_proj_code_annotations an
+                     JOIN public.codenexus_v2_learning_proj_submissions s ON s.id = an.submission_id
+                     JOIN public.codenexus_v2_learning_proj_assignments a
                        ON a.class_id = s.class_id AND a.assignment_id = s.assignment_id
                      WHERE s.learner_id = $1
                        AND ($2::text IS NULL OR $2 = ANY(a.teachers))",

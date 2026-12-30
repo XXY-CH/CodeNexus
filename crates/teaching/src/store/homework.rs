@@ -9,16 +9,17 @@ use codenexus_core::{
     identity::{Principal, Role},
     runtime::{
         store::{
-            assignment_grades_batch,
-            catalog::{authorize_problem_bindings, ProblemBindingUnavailable},
-            AssignmentPublishError as Error, AssignmentReport, Homework, HomeworkDefinition,
-            HomeworkQuestion, MyClass,
+            catalog::ProblemBindingUnavailable, AssignmentPublishError as Error, AssignmentReport,
+            Homework, HomeworkDefinition, HomeworkQuestion, MyClass,
         },
         Result,
     },
 };
 
-use super::{filter_students_by_tiers, normalize_target_tiers, TeachingStore};
+use super::{
+    authorize_teaching_problem_bindings, filter_students_by_tiers, normalize_target_tiers,
+    reporting::teaching_assignment_grades_batch, TeachingStore,
+};
 
 const READ_HOMEWORK: &str = "
     SELECT h.homework_id, h.definition, h.students,
@@ -185,7 +186,7 @@ impl TeachingStore {
                 .iter()
                 .map(|problem| (problem.problem_id.as_str(), problem.revision.as_str()))
                 .collect();
-            if let Err(error) = authorize_problem_bindings(&mut tx, actor, &bindings) {
+            if let Err(error) = authorize_teaching_problem_bindings(&mut tx, actor, &bindings) {
                 if error.is::<ProblemBindingUnavailable>() {
                     return Err(Error::ProblemNotFound.into());
                 }
@@ -290,7 +291,7 @@ impl TeachingStore {
             .iter()
             .map(|q| (q.assignment_id.as_str(), homework.definition.deadline))
             .collect();
-        let batched = assignment_grades_batch(&mut tx, class_id, &targets, &students)?;
+        let batched = teaching_assignment_grades_batch(&mut tx, class_id, &targets, &students)?;
         let mut reports = Vec::with_capacity(homework.questions.len());
         for ((question, problem), learners) in homework
             .questions

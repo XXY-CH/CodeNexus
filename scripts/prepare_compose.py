@@ -91,6 +91,11 @@ def main():
             if not re.fullmatch(r"[A-Za-z0-9._~-]+", value):
                 parser.error(f"Use URL-safe characters for {key}")
             additions.append(f"{key}={value}")
+        if "CODENEXUS_REDIS_PASSWORD" not in existing:
+            value = os.getenv("CODENEXUS_REDIS_PASSWORD", secrets.token_urlsafe(32))
+            if not re.fullmatch(r"[A-Za-z0-9._~-]+", value):
+                parser.error("Use URL-safe characters for CODENEXUS_REDIS_PASSWORD")
+            additions.append(f"CODENEXUS_REDIS_PASSWORD={value}")
         if additions:
             separator = "" if not content or content.endswith("\n") else "\n"
             updated = content + separator + "\n".join(additions) + "\n"
@@ -125,6 +130,10 @@ def main():
         if not re.fullmatch(r"[A-Za-z0-9._~-]+", value):
             parser.error(f"Use URL-safe characters for {key}")
         values[key] = value
+    redis_pw = os.getenv("CODENEXUS_REDIS_PASSWORD", secrets.token_urlsafe(32))
+    if not re.fullmatch(r"[A-Za-z0-9._~-]+", redis_pw):
+        parser.error("Use URL-safe characters for CODENEXUS_REDIS_PASSWORD")
+    values["CODENEXUS_REDIS_PASSWORD"] = redis_pw
     for name, default in IMAGES.items():
         key = f"CODENEXUS_{name}_IMAGE"
         values[key] = image_id(os.getenv(key, default))

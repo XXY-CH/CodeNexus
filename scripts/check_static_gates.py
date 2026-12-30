@@ -323,10 +323,10 @@ def _parse_cargo_section_deps(path: Path, section: str) -> set[str]:
     return deps
 
 
-def _parse_table_ownership() -> tuple[dict[str, str], dict[str, tuple[set[str], str]]]:
+def _parse_table_ownership() -> tuple[dict[str, str], dict[str, tuple[set[str], set[str]]]]:
     text = (ROOT / "crates" / "contracts" / "src" / "ownership.rs").read_text(encoding="utf-8")
     owned: dict[str, str] = {}
-    outboxes: dict[str, tuple[set[str], str]] = {}
+    outboxes: dict[str, tuple[set[str], set[str]]] = {}
     owned_re = re.compile(
         r'"(codenexus_v2_[a-z0-9_]+)"\s*,\s*TableKind::Owned\(TableOwner::([A-Za-z]+)\)',
         re.MULTILINE,
@@ -338,15 +338,15 @@ def _parse_table_ownership() -> tuple[dict[str, str], dict[str, tuple[set[str], 
 
     outbox_re = re.compile(
         r'"(codenexus_v2_[a-z0-9_]+)"\s*,\s*TableKind::OutboxQueue\s*\{'
-        r'\s*producers:\s*&\[([^\]]+)\]\s*,\s*consumer:\s*TableOwner::([A-Za-z]+)\s*,?\s*\}',
+        r'\s*producers:\s*&\[([^\]]+)\]\s*,\s*consumers:\s*&\[([^\]]+)\]\s*,?\s*\}',
         re.MULTILINE | re.DOTALL,
     )
     for m in outbox_re.finditer(text):
         table = m.group(1)
         producers = {p.lower() for p in re.findall(r"TableOwner::([A-Za-z]+)", m.group(2))}
-        consumer = m.group(3).lower()
+        consumers = {c.lower() for c in re.findall(r"TableOwner::([A-Za-z]+)", m.group(3))}
         assert table not in owned and table not in outboxes, f"Duplicate ownership entry: {table}"
-        outboxes[table] = (producers, consumer)
+        outboxes[table] = (producers, consumers)
 
     return owned, outboxes
 
@@ -370,7 +370,7 @@ def check_workspace_dag_and_table_ownership() -> None:
         bad = sorted(deps & forbidden)
         assert not bad, f"codenexus-{crate} [dependencies] must stay decoupled from siblings/web: {bad}"
 
-    # 2. Enforce 100% parity between CREATE TABLE statements in src/ and TABLE_OWNERSHIP.
+    # 2. Enforce 100% parity between CREATE TABLE statements in src/+crates/ and TABLE_OWNERSHIP.
     owned, outboxes = _parse_table_ownership()
     manifest_tables = set(owned) | set(outboxes)
     schema_tables: set[str] = set()
@@ -378,31 +378,32 @@ def check_workspace_dag_and_table_ownership() -> None:
         r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?(codenexus_v2_[a-z0-9_]+)",
         re.IGNORECASE,
     )
-    for sql_path in sorted((ROOT / "src").rglob("*.sql")):
-        text = sql_path.read_text(encoding="utf-8")
-        for m in create_re.finditer(text):
+    for root in (ROOT / "src", ROOT / "crates"):
+        for sql_path in sorted(root.rglob("*.sql")):
+            text = sql_path.read_text(encoding="utf-8")
+            for m in create_re.finditer(text):
+                schema_tables.add(m.group(1))
+    for mig_rs in (
+        ROOT / "src" / "runtime" / "store" / "migrations.rs",
+        ROOT / "crates" / "community" / "src" / "migrations.rs",
+        ROOT / "crates" / "learning" / "src" / "migrations.rs",
+        ROOT / "crates" / "teaching" / "src" / "migrations.rs",
+    ):
+        for m in create_re.finditer(_strip_cfg_test(mig_rs.read_text(encoding="utf-8"))):
             schema_tables.add(m.group(1))
-    migrations_rs = _strip_cfg_test(
-        (ROOT / "src" / "runtime" / "store" / "migrations.rs").read_text(encoding="utf-8")
-    )
-    for m in create_re.finditer(migrations_rs):
-        schema_tables.add(m.group(1))
     missing_from_manifest = sorted(schema_tables - manifest_tables)
     stale_in_manifest = sorted(manifest_tables - schema_tables)
     assert not missing_from_manifest and not stale_in_manifest, (
         f"TABLE_OWNERSHIP mismatch vs SQL schema: missing={missing_from_manifest}, stale={stale_in_manifest}"
     )
 
-    # 3. Enforce single-writer SQL DML rules across every Rust domain source file.
+    # 3. Enforce single-writer SQL DML rules AND zero cross-domain SQL reads across all 4 logical DBs.
     dml_re = re.compile(
         r"\b(INSERT\s+INTO|UPDATE(?:\s+ONLY)?|DELETE\s+FROM(?:\s+ONLY)?|TRUNCATE(?:\s+TABLE)?)"
         r"\s+(?:public\.)?(codenexus_v2_[a-z0-9_]+)",
         re.IGNORECASE,
     )
-    # Map each source directory/file to the owning domain(s) whose code lives there.
-    # `src/runtime/store/samples.rs` hosts the `codenexus-samples` worker store;
-    # `src/runtime/store/outbox.rs` hosts `enqueue_notification_tx` (Core producer) and
-    # `codenexus-events` consumer methods (`deliver_judge_events`, `prune_judge_events`).
+    ref_re = re.compile(r"\b(?:public\.)?(codenexus_v2_[a-z0-9_]+)\b")
     domain_files: list[tuple[Path, set[str]]] = []
     for path in sorted((ROOT / "src" / "runtime" / "store").rglob("*.rs")):
         rel = path.relative_to(ROOT).as_posix()
@@ -416,15 +417,31 @@ def check_workspace_dag_and_table_ownership() -> None:
             domain_files.append((path, {"core"}))
     for crate in ("community", "learning", "teaching"):
         for path in sorted((ROOT / "crates" / crate / "src").rglob("*.rs")):
-            domain_files.append((path, {crate}))
+            # In 4-DB cluster mode, Learning's Redis Streams consumer (`crates/learning/src/sync.rs`)
+            # projects `codenexus.judge.v1` events into its local `codenexus_v2_learning_judgments`.
+            domains = {crate, "events"} if (crate == "learning" and path.name == "sync.rs") else {crate}
+            domain_files.append((path, domains))
     for path in sorted((ROOT / "crates" / "web" / "src").rglob("*.rs")):
         domain_files.append((path, {"core"}))
 
+    # Map each domain to its logical database boundary for strict read isolation.
+    def _table_db(table: str) -> str | None:
+        if table in owned:
+            owner = owned[table]
+            if owner in ("core", "samples"):
+                return "core"
+            if owner == "events":
+                return "learning" if table == "codenexus_v2_learning_judgments" else "core"
+            return owner
+        if table in outboxes:
+            return "core"
+        return None
+
     violations: list[str] = []
+    read_violations: list[str] = []
     dml_checked = 0
     for path, domains in domain_files:
         text = _strip_cfg_test(path.read_text(encoding="utf-8"))
-        # Strip line comments to avoid matching SQL discussed in doc comments.
         cleaned = "\n".join(
             line for line in text.splitlines() if not line.lstrip().startswith("//")
         )
@@ -439,26 +456,65 @@ def check_workspace_dag_and_table_ownership() -> None:
                         f"{path.relative_to(ROOT)}: {op_raw} {table} (owned by {owner}, writer domain={sorted(domains)})"
                     )
             elif table in outboxes:
-                producers, consumer = outboxes[table]
+                producers, consumers = outboxes[table]
                 if op_raw == "INSERT":
-                    if not (domains & (producers | {consumer})):
+                    if not (domains & (producers | consumers)):
                         violations.append(
                             f"{path.relative_to(ROOT)}: INSERT {table} (allowed producers={sorted(producers)}, writer={sorted(domains)})"
                         )
                 else:
-                    if consumer not in domains:
+                    if not (domains & consumers):
                         violations.append(
-                            f"{path.relative_to(ROOT)}: {op_raw} {table} (consumer={consumer}, writer={sorted(domains)})"
+                            f"{path.relative_to(ROOT)}: {op_raw} {table} (consumers={sorted(consumers)}, writer={sorted(domains)})"
                         )
             else:
                 violations.append(
                     f"{path.relative_to(ROOT)}: {op_raw} unregistered table {table}"
                 )
 
+        # Enforce ZERO cross-database SQL reads across all 4 logical DBs.
+        if path.name in ("migrations.rs", "sync.rs", "outbox.rs"):
+            continue
+        file_dbs = {
+            ("core" if d in ("core", "samples", "events") else d) for d in domains
+        }
+        for m in ref_re.finditer(cleaned):
+            table = m.group(1)
+            target_db = _table_db(table)
+            if target_db is None or target_db in file_dbs:
+                continue
+            # Single-DB fallback guard in community mod.rs (checked via to_regclass before query).
+            if (
+                path.as_posix().endswith("crates/community/src/store/mod.rs")
+                and table == "codenexus_v2_notification_outbox"
+            ):
+                continue
+            read_violations.append(
+                f"{path.relative_to(ROOT)}: reads/references {table} (db={target_db}, file_db={sorted(file_dbs)})"
+            )
+
     assert not violations, "Cross-domain SQL write violation(s):\n  " + "\n  ".join(violations)
+    assert not read_violations, "Cross-database SQL read violation(s):\n  " + "\n  ".join(
+        sorted(set(read_violations))
+    )
+
+    # 4. Guard embedded Node.js supervisor script against accidental Rust syntax corruption.
+    sup_src = (ROOT / "src" / "runtime" / "runner" / "supervisor.rs").read_text(encoding="utf-8")
+    node_m = re.search(r'pub\(super\)\s+const\s+NODE_SUPERVISOR:\s*&str\s*=\s*r#"(.*?)"#;', sup_src, re.S)
+    assert node_m, "NODE_SUPERVISOR constant not found in supervisor.rs"
+    assert "pub(" not in node_m.group(1), "NODE_SUPERVISOR contains stray Rust visibility keyword"
+    node_check = subprocess.run(
+        ["node", "--check", "-"],
+        input=node_m.group(1),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert node_check.returncode == 0, f"NODE_SUPERVISOR invalid JS:\n{node_check.stderr}"
+
     print(
-        f"[PASS] Workspace DAG & single-writer SQL gate "
-        f"({len(manifest_tables)} tables, {dml_checked} DML statements across {len(domain_files)} files)"
+        f"[PASS] Workspace DAG, single-writer & zero-cross-DB SQL gate "
+        f"({len(manifest_tables)} tables, {dml_checked} DML statements across {len(domain_files)} files, 0 cross-DB reads)"
     )
 
 

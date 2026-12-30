@@ -31,7 +31,8 @@ use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 use url::{Host, Url};
 
 use super::{shutdown_signal, Result};
-use crate::identity::{ct_eq, Principal};
+use crate::identity::{ct_eq, Principal, Role};
+use codenexus_contracts::{TrustedPrincipalHeader, PRINCIPAL_HEADER};
 
 pub const MAX_ID_BYTES: usize = 4096;
 
@@ -243,6 +244,33 @@ pub fn optional_token(request: &Request) -> Option<String> {
         return Some(auth.to_owned());
     }
     session_token(request.headers()).map(str::to_owned)
+}
+
+pub fn encode_principal_header(principal: &Principal) -> Option<HeaderValue> {
+    let role = match principal.role() {
+        Role::Student => "student",
+        Role::Teacher => "teacher",
+    };
+    let encoded = TrustedPrincipalHeader {
+        id: principal.id().to_owned(),
+        role: role.to_owned(),
+    }
+    .encode()?;
+    HeaderValue::from_str(&encoded).ok()
+}
+
+pub fn principal_from_headers(headers: &HeaderMap) -> Option<Principal> {
+    let mut values = headers.get_all(PRINCIPAL_HEADER).iter();
+    let raw = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let parsed = TrustedPrincipalHeader::decode(raw)?;
+    match parsed.role.as_str() {
+        "student" => Some(Principal::from_active_session(parsed.id, Role::Student)),
+        "teacher" => Some(Principal::from_active_session(parsed.id, Role::Teacher)),
+        _ => None,
+    }
 }
 
 pub fn set_session_cookie(response: &mut Response, token: Option<&str>) {
@@ -507,11 +535,87 @@ impl SessionCache {
     }
 }
 
+#[derive(Clone)]
+pub struct CoreAuthIntrospector {
+    client: reqwest::Client,
+    url: String,
+    token_header: &'static str,
+    service_token: String,
+}
+
+impl CoreAuthIntrospector {
+    pub fn from_env(token_header: &'static str, service_token: &str) -> Result<Option<Self>> {
+        let Some(raw) = optional_setting("CODENEXUS_CORE_AUTH_URL")? else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let parsed = Url::parse(trimmed)?;
+        let loopback = match parsed.host() {
+            Some(Host::Domain(host)) => host == "localhost",
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if parsed.scheme() != "http" || !loopback {
+            return Err("CODENEXUS_CORE_AUTH_URL must be a loopback http:// URL".into());
+        }
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        Ok(Some(Self {
+            client,
+            url: format!("{trimmed}/internal/v2/auth/introspect"),
+            token_header,
+            service_token: service_token.to_owned(),
+        }))
+    }
+
+    pub async fn introspect(
+        &self,
+        bearer_token: &str,
+    ) -> std::result::Result<Option<Principal>, StatusCode> {
+        let resp = self
+            .client
+            .post(&self.url)
+            .header(self.token_header, &self.service_token)
+            .json(&json!({ "token": bearer_token }))
+            .send()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let parsed: TrustedPrincipalHeader = resp
+            .json()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        match parsed.role.as_str() {
+            "student" => Ok(Some(Principal::from_active_session(
+                parsed.id,
+                Role::Student,
+            ))),
+            "teacher" => Ok(Some(Principal::from_active_session(
+                parsed.id,
+                Role::Teacher,
+            ))),
+            _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+}
+
 type PoolJob<S> = Box<dyn FnOnce(&mut Option<S>, &str) + Send>;
 
 pub struct ServicePool<S: SessionStore> {
     jobs: mpsc::SyncSender<PoolJob<S>>,
     session_cache: Option<Arc<SessionCache>>,
+    introspector: Option<Arc<CoreAuthIntrospector>>,
 }
 
 impl<S: SessionStore> Clone for ServicePool<S> {
@@ -519,6 +623,7 @@ impl<S: SessionStore> Clone for ServicePool<S> {
         Self {
             jobs: self.jobs.clone(),
             session_cache: self.session_cache.clone(),
+            introspector: self.introspector.clone(),
         }
     }
 }
@@ -554,7 +659,13 @@ impl<S: SessionStore> ServicePool<S> {
         Ok(Self {
             jobs,
             session_cache,
+            introspector: None,
         })
+    }
+
+    pub fn with_introspector(mut self, introspector: Option<CoreAuthIntrospector>) -> Self {
+        self.introspector = introspector.map(Arc::new);
+        self
     }
 
     /// Creates a lightweight pool with zero worker threads or database
@@ -565,6 +676,7 @@ impl<S: SessionStore> ServicePool<S> {
         Self {
             jobs,
             session_cache: None,
+            introspector: None,
         }
     }
 
@@ -615,6 +727,99 @@ impl<S: SessionStore> ServicePool<S> {
         if let Some(cache) = &self.session_cache {
             cache.clear_all();
         }
+    }
+
+    pub async fn dispatch_with_principal<T: Send + 'static>(
+        &self,
+        principal: Principal,
+        action: impl FnOnce(&mut S, &Principal) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<T, StatusCode> {
+        self.dispatch(move |store| action(store, &principal)).await
+    }
+
+    /// Resolve an authenticated `Principal` from:
+    /// 1. Gateway-verified `x-codenexus-principal` header (zero cross-DB SQL).
+    /// 2. Core `/internal/v2/auth/introspect` when `CODENEXUS_CORE_AUTH_URL` is configured.
+    /// 3. Legacy single-DB session lookup when neither is present.
+    pub async fn resolve_request_principal(
+        &self,
+        headers: &HeaderMap,
+        trusted_origin: &HeaderValue,
+        method: &Method,
+    ) -> std::result::Result<Principal, StatusCode> {
+        if let Some(principal) = principal_from_headers(headers) {
+            return Ok(principal);
+        }
+        let token = authenticated_token(headers, trusted_origin, method)?.to_owned();
+        if let Some(introspector) = &self.introspector {
+            return introspector
+                .introspect(&token)
+                .await?
+                .ok_or(StatusCode::UNAUTHORIZED);
+        }
+        let cache = self.session_cache.clone();
+        self.dispatch(move |store| {
+            if let Some(principal) = cache.as_ref().and_then(|cache| cache.get(&token)) {
+                if store.session_still_active(&token, principal.id())? {
+                    return Ok(Some(principal));
+                }
+            }
+            let principal = store.session_principal(&token)?;
+            match principal {
+                Some(principal) => {
+                    if let Some(cache) = &cache {
+                        cache.insert(&token, &principal);
+                    }
+                    Ok(Some(principal))
+                }
+                None => {
+                    if let Some(cache) = &cache {
+                        cache.invalidate(&token);
+                    }
+                    Ok(None)
+                }
+            }
+        })
+        .await?
+        .ok_or(StatusCode::UNAUTHORIZED)
+    }
+
+    pub async fn dispatch_request_authenticated<T: Send + 'static>(
+        &self,
+        headers: &HeaderMap,
+        trusted_origin: &HeaderValue,
+        method: &Method,
+        action: impl FnOnce(&mut S, &Principal) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<T, StatusCode> {
+        let principal = self
+            .resolve_request_principal(headers, trusted_origin, method)
+            .await?;
+        self.dispatch_with_principal(principal, action).await
+    }
+
+    /// Resolve an optional `Principal` for endpoints that allow anonymous reads.
+    pub async fn resolve_optional_principal(
+        &self,
+        headers: &HeaderMap,
+    ) -> std::result::Result<Option<Principal>, StatusCode> {
+        if let Some(principal) = principal_from_headers(headers) {
+            return Ok(Some(principal));
+        }
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .or_else(|| session_token(headers).map(str::to_owned));
+        let Some(token) = token else {
+            return Ok(None);
+        };
+        if let Some(introspector) = &self.introspector {
+            return introspector.introspect(&token).await;
+        }
+        self.dispatch(move |store| store.session_principal(&token))
+            .await
     }
 
     pub async fn dispatch_authenticated<T: Send + 'static>(
@@ -729,7 +934,8 @@ where
         64,
         4096,
     )?;
-    let pool = ServicePool::<S>::new(config.service_name, &db_url, workers, queue, Duration::ZERO)?;
+    let pool = ServicePool::<S>::new(config.service_name, &db_url, workers, queue, Duration::ZERO)?
+        .with_introspector(CoreAuthIntrospector::from_env(config.token_header, &token)?);
     let router = build_router(pool, origin)
         .layer(middleware::from_fn(format_response))
         .layer(middleware::from_fn_with_state(auth, authorize_internal))

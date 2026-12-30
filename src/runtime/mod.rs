@@ -5,6 +5,7 @@ pub mod runner;
 pub mod service;
 pub mod store;
 mod subtasks;
+pub mod sync;
 pub mod testdata_zip;
 pub use subtasks::Subtask;
 

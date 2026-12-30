@@ -21,10 +21,10 @@ const SUBMIT_ASSIGNMENT_SQL: &str = "WITH eligible AS (
                ),
                false
            ) AS revision_open
-    FROM public.codenexus_v2_assignments a
-    LEFT JOIN public.codenexus_v2_assignment_extensions ext
+    FROM public.codenexus_v2_core_proj_assignments a
+    LEFT JOIN public.codenexus_v2_core_proj_assignment_extensions ext
       ON ext.class_id = a.class_id AND ext.assignment_id = a.assignment_id AND ext.learner_id = $3
-    LEFT JOIN public.codenexus_v2_assignment_revisions rev
+    LEFT JOIN public.codenexus_v2_core_proj_assignment_revisions rev
       ON rev.class_id = a.class_id AND rev.assignment_id = a.assignment_id AND rev.learner_id = $3
     WHERE a.class_id = $1 AND a.assignment_id = $2 AND $3 = ANY(a.students)
  ), inserted AS (
@@ -101,7 +101,7 @@ impl Store {
         // An existing receipt takes precedence over the current language setting.
         let existing = self.client.query_opt(
             "SELECT s.id, s.language = $5 AND s.source = $6
-             FROM public.codenexus_v2_assignments a
+             FROM public.codenexus_v2_core_proj_assignments a
              LEFT JOIN public.codenexus_v2_submissions s
                 ON s.class_id = a.class_id AND s.assignment_id = a.assignment_id
                AND s.learner_id = $3 AND s.assignment_request_key = $4

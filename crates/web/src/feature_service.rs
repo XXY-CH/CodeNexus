@@ -18,7 +18,11 @@ use codenexus_community::{
     http::{router as community_router, CommunityState},
     store::CommunityStore,
 };
-use codenexus_core::runtime::{service::ServicePool, Result};
+use codenexus_contracts::PRINCIPAL_HEADER;
+use codenexus_core::runtime::{
+    service::{encode_principal_header, ServicePool},
+    Result,
+};
 use codenexus_learning::{
     http::{router as learning_router, LearningState},
     store::LearningStore,
@@ -159,17 +163,24 @@ impl Feature {
         // Gateway admission, site policy and API-key checks run before this layer.
         // A failed remote write is never replayed against the embedded handler.
         let router = match mode {
-            "local" => router,
+            "local" => router.route_layer(middleware::from_fn_with_state(
+                web.clone(),
+                attach_gateway_principal,
+            )),
             "off" => router.route_layer(middleware::from_fn(unavailable)),
             "remote" => {
                 let (addr, token) = self.endpoint()?;
-                let proxy = FeatureProxy::new(self, addr, token, web.origin.clone());
+                let proxy =
+                    FeatureProxy::new(self, addr, token, web.origin.clone(), web.browser.clone());
                 router.route_layer(middleware::from_fn_with_state(proxy, forward))
             }
             _ => unreachable!("validated feature mode"),
         };
         if matches!(self, Self::Community) {
-            Ok(router.route_layer(middleware::from_fn(invalidate_announcements_on_write)))
+            Ok(router.route_layer(middleware::from_fn_with_state(
+                web.clone(),
+                invalidate_announcements_on_write,
+            )))
         } else {
             Ok(router)
         }
@@ -184,13 +195,36 @@ impl Feature {
     }
 }
 
-async fn invalidate_announcements_on_write(request: Request, next: Next) -> Response {
+async fn attach_gateway_principal(
+    State(state): State<WebState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    request.headers_mut().remove(PRINCIPAL_HEADER);
+    if let Ok(token) =
+        super::browser::authenticated_token(request.headers(), &state.origin, request.method())
+    {
+        let token = token.to_owned();
+        if let Ok(Some(principal)) = state.browser.resolve_principal(&token).await {
+            if let Some(encoded) = encode_principal_header(&principal) {
+                request.headers_mut().insert(PRINCIPAL_HEADER, encoded);
+            }
+        }
+    }
+    next.run(request).await
+}
+
+async fn invalidate_announcements_on_write(
+    State(state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Response {
     let should_invalidate = matches!(*request.method(), Method::POST | Method::DELETE)
         && (request.uri().path().starts_with("/v2/ops/announcements")
             || request.uri().path().starts_with("/v2/scoped-announcements"));
     let response = next.run(request).await;
     if should_invalidate && response.status().is_success() {
-        community::invalidate_announcements_cache();
+        community::invalidate_announcements_cache(&state.cache).await;
     }
     response
 }

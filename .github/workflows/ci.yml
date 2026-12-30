@@ -107,6 +107,7 @@ jobs:
             return 1
           }
           pull_mirror postgres:16-alpine
+          pull_mirror redis:7-alpine
           pull_mirror python:3.12-alpine
 
       - name: Run isolated backend acceptance gate
@@ -236,6 +237,7 @@ jobs:
     timeout-minutes: 35
     env:
       CODENEXUS_POSTGRES_IMAGE: postgres:16-alpine
+      CODENEXUS_REDIS_IMAGE: redis:7-alpine
       CODENEXUS_PYTHON_IMAGE: python:3.12-alpine
       CODENEXUS_CPP_TAG: gcc:14
       CODENEXUS_GO_IMAGE: golang:alpine
@@ -273,6 +275,7 @@ jobs:
           }
           for img in \
             "$CODENEXUS_POSTGRES_IMAGE" \
+            "$CODENEXUS_REDIS_IMAGE" \
             "$CODENEXUS_PYTHON_IMAGE" \
             "$CODENEXUS_CPP_TAG" \
             "$CODENEXUS_GO_IMAGE" \
@@ -332,6 +335,9 @@ jobs:
       - name: Verify A3 formal contest outage survival under strict core DB role
         run: python3 scripts/verify_contest_survival.py
 
+      - name: Verify B1a/B2b/B3 4-DB cluster, Redis Streams MQ, shared cache & outage recovery
+        run: python3 scripts/verify_cluster_mq.py
+
       - name: Run verify_phase_d (Phase D Advanced Contests D1-D5)
         run: python3 scripts/verify_phase_d.py
 
@@ -355,14 +361,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for src in \
-            mirror.gcr.io/library/postgres:16-alpine \
-            postgres:16-alpine \
-            public.ecr.aws/docker/library/postgres:16-alpine; do
-            if docker pull "$src"; then
-              docker tag "$src" postgres:16-alpine
-              break
-            fi
+          for img in postgres:16-alpine redis:7-alpine; do
+            for src in \
+              "mirror.gcr.io/library/$img" \
+              "$img" \
+              "public.ecr.aws/docker/library/$img"; do
+              if docker pull "$src"; then
+                docker tag "$src" "$img"
+                break
+              fi
+            done
           done
           python3 scripts/prepare_compose.py
           docker compose build init

@@ -43,7 +43,7 @@ impl Store {
                 let authorized = self
                     .client
                     .query_opt(
-                        "SELECT 1 FROM public.codenexus_v2_assignments
+                        "SELECT 1 FROM public.codenexus_v2_core_proj_assignments
                          WHERE class_id = $1 AND assignment_id = $2 AND $3 = ANY(teachers)",
                         &[class_id, assignment_id, &teacher.id()],
                     )?

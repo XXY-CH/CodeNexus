@@ -161,9 +161,9 @@ impl LearningStore {
                         max(s.received_at)::bigint AS last_failed_at,
                         count(*)::int AS fail_count,
                         (array_agg(trim(both '\"' from t.result::text) ORDER BY s.received_at DESC, s.id DESC))[1] AS last_verdict
-                 FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
-                 JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = s.problem_id
+                 FROM public.codenexus_v2_learning_proj_submissions s
+                 JOIN public.codenexus_v2_learning_proj_results t ON t.submission_id = s.id
+                 JOIN public.codenexus_v2_learning_proj_visible_catalog c ON c.problem_id = s.problem_id
                  WHERE s.learner_id = $1
                    AND s.class_id IS NULL
                    AND s.contest_id IS NULL
@@ -174,7 +174,7 @@ impl LearningStore {
                  UPDATE public.codenexus_v2_wrong_book wb
                  SET fail_count = 0, last_verdict = 'manual', updated_at = $2
                  WHERE wb.account_id = $1 AND wb.fail_count > 0
-                   AND EXISTS (SELECT FROM public.codenexus_v2_visible_catalog c
+                   AND EXISTS (SELECT FROM public.codenexus_v2_learning_proj_visible_catalog c
                                WHERE c.problem_id = wb.problem_id)
                    AND NOT EXISTS (SELECT FROM failed f WHERE f.problem_id = wb.problem_id)
              )
@@ -246,8 +246,8 @@ impl LearningStore {
                     wb.first_failed_at, wb.last_failed_at, wb.fail_count, wb.last_verdict,
                     wb.mastered_at, wb.next_review_at, wb.review_stage, wb.notes, wb.updated_at,
                     EXISTS (
-                        SELECT 1 FROM public.codenexus_v2_submissions s
-                        JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
+                        SELECT 1 FROM public.codenexus_v2_learning_proj_submissions s
+                        JOIN public.codenexus_v2_learning_proj_results t ON t.submission_id = s.id
                         WHERE s.learner_id = wb.account_id
                           AND s.problem_id = wb.problem_id
                           AND s.class_id IS NULL
@@ -256,7 +256,7 @@ impl LearningStore {
                           AND s.received_at >= wb.last_failed_at
                     ) AS solved_since_fail
              FROM public.codenexus_v2_wrong_book wb
-             JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = wb.problem_id
+             JOIN public.codenexus_v2_learning_proj_visible_catalog c ON c.problem_id = wb.problem_id
              WHERE wb.account_id = $1 AND wb.dismissed_at IS NULL
                AND (wb.fail_count > 0 OR wb.user_managed)
              ORDER BY (wb.mastered_at IS NOT NULL) ASC,
@@ -349,7 +349,7 @@ impl LearningStore {
         let mut tx = self.client.transaction()?;
 
         let cat_row = tx.query_opt(
-            "SELECT title, difficulty, tags FROM public.codenexus_v2_visible_catalog WHERE problem_id = $1",
+            "SELECT title, difficulty, tags FROM public.codenexus_v2_learning_proj_visible_catalog WHERE problem_id = $1",
             &[&problem_id],
         )?;
         let Some(cat) = cat_row else {
@@ -460,8 +460,8 @@ impl LearningStore {
         let solved_since_fail: bool = tx
             .query_one(
                 "SELECT EXISTS (
-                     SELECT 1 FROM public.codenexus_v2_submissions s
-                     JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
+                     SELECT 1 FROM public.codenexus_v2_learning_proj_submissions s
+                     JOIN public.codenexus_v2_learning_proj_results t ON t.submission_id = s.id
                      WHERE s.learner_id = $1 AND s.problem_id = $2
                        AND s.class_id IS NULL AND s.contest_id IS NULL
                        AND t.result = '\"accepted\"'::jsonb
@@ -530,8 +530,8 @@ impl LearningStore {
                         count(*)::bigint AS attempts,
                         count(*) FILTER (WHERE t.result = '\"accepted\"'::jsonb)::bigint AS accepted,
                         max(s.received_at)::bigint AS last_at
-                 FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
+                 FROM public.codenexus_v2_learning_proj_submissions s
+                 JOIN public.codenexus_v2_learning_proj_results t ON t.submission_id = s.id
                  WHERE s.learner_id = $1
                    AND s.class_id IS NULL
                    AND s.contest_id IS NULL
@@ -541,7 +541,7 @@ impl LearningStore {
              ),
              legacy AS (
                  SELECT DISTINCT problem_id
-                 FROM public.codenexus_v2_legacy_receipts
+                 FROM public.codenexus_v2_learning_proj_legacy_receipts
                  WHERE owner = $1 AND confirmed_public_ac
              )
              SELECT c.problem_id, c.difficulty, c.tags,
@@ -549,7 +549,7 @@ impl LearningStore {
                     COALESCE(st.accepted, 0),
                     (COALESCE(st.accepted, 0) > 0 OR lg.problem_id IS NOT NULL) AS solved,
                     st.last_at
-             FROM public.codenexus_v2_visible_catalog c
+             FROM public.codenexus_v2_learning_proj_visible_catalog c
              LEFT JOIN stats st ON st.problem_id = c.problem_id
              LEFT JOIN legacy lg ON lg.problem_id = c.problem_id",
             &[&account_id],

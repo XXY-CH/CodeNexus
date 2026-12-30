@@ -7,8 +7,7 @@ use axum::{
     Json, Router,
 };
 use codenexus_core::runtime::service::{
-    authenticated_token, no_store, parse_json_body, valid_escapes, valid_id, ErrorCode,
-    MAX_ID_BYTES,
+    no_store, parse_json_body, valid_escapes, valid_id, ErrorCode, MAX_ID_BYTES,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -102,7 +101,10 @@ async fn create_discussion(
     path: std::result::Result<Path<String>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     let uri = request.uri();
     if !valid_escapes(uri.path()) || uri.query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
@@ -114,7 +116,7 @@ async fn create_discussion(
     let input: CreateDiscussionInput = parse_json_body(&state, request).await?;
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| {
+        .dispatch_with_principal(actor, move |store, actor| {
             match store.create_discussion(
                 actor,
                 &problem_id,
@@ -137,7 +139,10 @@ async fn delete_discussion(
     path: std::result::Result<Path<(String, i64)>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     if !valid_escapes(request.uri().path()) || request.uri().query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -147,7 +152,7 @@ async fn delete_discussion(
     }
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| {
+        .dispatch_with_principal(actor, move |store, actor| {
             match store.delete_discussion(actor, &problem_id, post_id) {
                 Ok(()) => Ok(StatusCode::NO_CONTENT.into_response()),
                 Err(err) => match err.downcast_ref::<CommunityError>() {

@@ -119,12 +119,11 @@ fn load_viewer_solved_set(
     };
     let rows = client.query(
         "SELECT DISTINCT s.problem_id
-         FROM public.codenexus_v2_submissions s
-         JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+         FROM public.codenexus_v2_learning_proj_submissions s
          WHERE s.learner_id = $1
            AND s.class_id IS NULL
            AND s.contest_id IS NULL
-           AND t.result = '\"accepted\"'::jsonb",
+           AND s.result = '\"accepted\"'::jsonb",
         &[&v.id()],
     )?;
     Ok(rows.into_iter().map(|r| r.get(0)).collect())
@@ -229,7 +228,7 @@ impl LearningStore {
         if !all_pids.is_empty() {
             let meta_rows = self.client.query(
                 "SELECT problem_id, title, difficulty
-                 FROM public.codenexus_v2_visible_catalog
+                 FROM public.codenexus_v2_learning_proj_visible_catalog
                  WHERE problem_id = ANY($1)",
                 &[&all_pids],
             )?;
@@ -354,7 +353,7 @@ impl LearningStore {
         let mut tx = self.client.transaction()?;
         let is_site_op = tx
             .query_opt(
-                "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                "SELECT 1 FROM public.codenexus_v2_learning_proj_site_operators WHERE teacher_id = $1",
                 &[&teacher.id()],
             )?
             .is_some();
@@ -430,7 +429,7 @@ impl LearningStore {
         let is_site_op = self
             .client
             .query_opt(
-                "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+                "SELECT 1 FROM public.codenexus_v2_learning_proj_site_operators WHERE teacher_id = $1",
                 &[&teacher.id()],
             )?
             .is_some();

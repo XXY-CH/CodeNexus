@@ -54,7 +54,7 @@ impl Store {
             ),
             CorrectionContext::Assignment { class_id, assignment_id } => (
                 "assignment", class_id, assignment_id,
-                "SELECT 1 FROM public.codenexus_v2_assignments WHERE problem_id=$1 AND revision=$2 AND class_id=$3 AND assignment_id=$4",
+                "SELECT 1 FROM public.codenexus_v2_core_proj_assignments WHERE problem_id=$1 AND revision=$2 AND class_id=$3 AND assignment_id=$4",
                 "s.class_id=$3 AND s.assignment_id=$4",
             ),
             CorrectionContext::Contest { contest_id } => (

@@ -42,10 +42,10 @@ pub struct HomeworkQuestion {
 
 const READ_HOMEWORK: &str = "
     SELECT h.homework_id, h.definition, h.students,
-           ARRAY(SELECT a.assignment_id FROM public.codenexus_v2_assignments a
+           ARRAY(SELECT a.assignment_id FROM public.codenexus_v2_core_proj_assignments a
                  WHERE a.class_id = h.class_id AND a.homework_id = h.homework_id
                  ORDER BY a.homework_position)
-    FROM public.codenexus_v2_homework h
+    FROM public.codenexus_v2_core_proj_homework h
     WHERE h.class_id = $1 AND ($3::text IS NULL OR h.homework_id = $3)
       AND CASE WHEN $4::boolean THEN
            (h.students IS NULL AND h.creator_id = $2) OR $2 = ANY(h.teachers)

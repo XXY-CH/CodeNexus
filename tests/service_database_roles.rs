@@ -84,6 +84,14 @@ fn service_roles_have_runtime_access_and_fail_independently() {
     let declared_tables: BTreeSet<String> = TABLE_OWNERSHIP
         .iter()
         .map(|(name, _)| (*name).to_owned())
+        .filter(|name| {
+            !matches!(
+                name.as_str(),
+                "codenexus_v2_community_migrations"
+                    | "codenexus_v2_learning_migrations"
+                    | "codenexus_v2_teaching_migrations"
+            )
+        })
         .collect();
     assert_eq!(
         live_tables, declared_tables,
@@ -125,7 +133,7 @@ fn service_roles_have_runtime_access_and_fail_independently() {
             }
             TableKind::OutboxQueue {
                 producers,
-                consumer,
+                consumers,
             } => {
                 for &role in DOMAIN_ROLES {
                     let row = admin
@@ -141,7 +149,7 @@ fn service_roles_have_runtime_access_and_fail_independently() {
                         row.get::<_, bool>(1),
                         row.get::<_, bool>(2),
                     );
-                    let is_consumer = role == consumer.primary_role();
+                    let is_consumer = consumers.iter().any(|c| c.primary_role() == role);
                     let is_producer = producers.iter().any(|p| p.primary_role() == role);
                     if is_consumer {
                         assert!(
@@ -315,9 +323,12 @@ fn service_roles_have_runtime_access_and_fail_independently() {
         assert_eq!(privileges.get::<_, bool>(10), role == "codenexus_community");
         // Strictly Community alone writes codenexus_v2_notifications!
         assert_eq!(privileges.get::<_, bool>(11), role == "codenexus_community");
-        // Teaching appends to notification_outbox; Community drains it.
+        // Teaching appends to notification_outbox; Community & Events drain/relay it.
         assert_eq!(privileges.get::<_, bool>(12), role == "codenexus_teaching");
-        assert_eq!(privileges.get::<_, bool>(13), role == "codenexus_community");
+        assert_eq!(
+            privileges.get::<_, bool>(13),
+            role == "codenexus_community" || role == "codenexus_events"
+        );
     }
 
     // End-to-end notification_outbox handoff: Teaching inserts, Community drains into notifications.

@@ -33,11 +33,13 @@ tower-http = { version = "0.6", features = ["fs"] }
 url = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
 
 [dependencies]
 codenexus-analysis = { path = "crates/analysis" }
 codenexus-contracts = { path = "crates/contracts" }
 codenexus-judging = { path = "crates/judging" }
+codenexus-messaging = { path = "crates/messaging" }
 axum.workspace = true
 tokio.workspace = true
 hyper.workspace = true

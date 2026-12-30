@@ -18,11 +18,17 @@ use axum::{
     Router,
 };
 use codenexus_analysis::client::Backend as ScanBackend;
-use codenexus_core::runtime::{
-    admission::{Admission, IpAdmission},
-    Result,
+use codenexus_contracts::{TrustedPrincipalHeader, PRINCIPAL_HEADER};
+use codenexus_core::{
+    identity::{ct_eq, Role},
+    runtime::{
+        admission::{Admission, IpAdmission},
+        Result,
+    },
 };
+use codenexus_messaging::SharedCache;
 use percent_encoding::percent_decode_str;
+use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tower_http::services::ServeDir;
 use url::{Host, Url};
@@ -84,11 +90,13 @@ struct ServiceModes {
     analysis: &'static str,
     ai: &'static str,
     samples: &'static str,
+    redis: &'static str,
 }
 
 #[derive(Clone)]
 struct WebState {
     browser: BrowserService,
+    cache: SharedCache,
     analysis: analysis::Model,
     scans: Option<Arc<ScanBackend>>,
     ai: ai::AiProviderConfig,
@@ -429,6 +437,8 @@ async fn admit(
     mut request: Request,
     next: Next,
 ) -> Response {
+    // Strip any client-supplied internal principal header before routing.
+    request.headers_mut().remove(PRINCIPAL_HEADER);
     realtime::record_http_request();
     let path = request.uri().path();
     let api_path = path == "/healthz" || path == "/v2" || path.starts_with("/v2/");
@@ -715,6 +725,7 @@ async fn main() -> Result<()> {
         },
     };
     let ai_config = ai::AiProviderConfig::from_env();
+    let cache = SharedCache::from_env()?;
     let services = ServiceModes {
         community: Feature::Community.configured_mode()?,
         learning: Feature::Learning.configured_mode()?,
@@ -722,9 +733,11 @@ async fn main() -> Result<()> {
         analysis: analysis_mode,
         ai: ai_config.mode_label(),
         samples: if samples.is_some() { "remote" } else { "off" },
+        redis: if cache.is_enabled() { "enabled" } else { "off" },
     };
     let web_state = WebState {
         browser,
+        cache,
         analysis: analysis::Model::from_env(),
         scans,
         ai: ai_config,
@@ -737,10 +750,42 @@ async fn main() -> Result<()> {
             static_files: files,
         }),
     };
+    let introspect_tokens: Arc<Vec<(&'static str, [u8; 32])>> = Arc::new(
+        [
+            (
+                codenexus_community::SERVICE_CONFIG.token_header,
+                "CODENEXUS_COMMUNITY_TOKEN",
+            ),
+            (
+                codenexus_learning::SERVICE_CONFIG.token_header,
+                "CODENEXUS_LEARNING_TOKEN",
+            ),
+            (
+                codenexus_teaching::SERVICE_CONFIG.token_header,
+                "CODENEXUS_TEACHING_TOKEN",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(hdr, key)| {
+            optional_setting(key)
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_empty())
+                .map(|tok| (hdr, Sha256::digest(tok.as_bytes()).into()))
+        })
+        .collect(),
+    );
+    let internal_router = Router::new()
+        .route(
+            "/internal/v2/auth/introspect",
+            post(internal_auth_introspect),
+        )
+        .layer(axum::Extension(introspect_tokens));
     let purge_browser = web_state.browser.clone();
     let contest_scheduler_browser = web_state.browser.clone();
     let router = router
         .layer(middleware::from_fn(api_errors::format_response))
+        .merge(internal_router)
         .merge(Feature::Community.gateway_routes(&web_state, &db_url)?)
         .merge(Feature::Learning.gateway_routes(&web_state, &db_url)?)
         .merge(Feature::Teaching.gateway_routes(&web_state, &db_url)?)
@@ -807,6 +852,51 @@ async fn main() -> Result<()> {
     .with_graceful_shutdown(codenexus_core::runtime::shutdown_signal())
     .await?;
     Ok(())
+}
+
+type IntrospectTokens = Arc<Vec<(&'static str, [u8; 32])>>;
+
+async fn internal_auth_introspect(
+    State(state): State<WebState>,
+    axum::Extension(tokens): axum::Extension<IntrospectTokens>,
+    ConnectInfo(PeerAddr(peer)): ConnectInfo<PeerAddr>,
+    headers: HeaderMap,
+    axum::Json(payload): axum::Json<serde_json::Value>,
+) -> Response {
+    if !peer.ip().to_canonical().is_loopback() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let authorized = tokens.iter().any(|(hdr, expected)| {
+        let mut values = headers.get_all(*hdr).iter();
+        values
+            .next()
+            .filter(|_| values.next().is_none())
+            .is_some_and(|v| ct_eq(&Sha256::digest(v.as_bytes()), expected))
+    });
+    if !authorized {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(token) = payload.get("token").and_then(|v| v.as_str()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !browser::valid_token(token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state.browser.resolve_principal(token).await {
+        Ok(Some(principal)) => {
+            let role = match principal.role() {
+                Role::Student => "student",
+                Role::Teacher => "teacher",
+            };
+            axum::Json(TrustedPrincipalHeader {
+                id: principal.id().to_owned(),
+                role: role.to_owned(),
+            })
+            .into_response()
+        }
+        Ok(None) => StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => status.into_response(),
+    }
 }
 
 #[cfg(test)]

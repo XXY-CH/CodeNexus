@@ -359,6 +359,37 @@ impl BrowserService {
             .await
     }
 
+    pub(super) async fn resolve_principal(
+        &self,
+        token: &str,
+    ) -> std::result::Result<Option<Principal>, StatusCode> {
+        let cache = self.session_cache.clone();
+        let token = token.to_owned();
+        self.dispatch(move |store| {
+            if let Some(principal) = cache.as_ref().and_then(|cache| cache.get(&token)) {
+                if store.session_still_active(&token, principal.id())? {
+                    return Ok(Some(principal));
+                }
+            }
+            let principal = store.session_principal(&token)?;
+            match principal {
+                Some(principal) => {
+                    if let Some(cache) = &cache {
+                        cache.insert(&token, &principal);
+                    }
+                    Ok(Some(principal))
+                }
+                None => {
+                    if let Some(cache) = &cache {
+                        cache.invalidate(&token);
+                    }
+                    Ok(None)
+                }
+            }
+        })
+        .await
+    }
+
     pub(super) async fn dispatch_authenticated<T: Send + 'static>(
         &self,
         token: &str,

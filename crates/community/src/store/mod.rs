@@ -308,6 +308,17 @@ pub(crate) fn drain_notification_outbox_tx(
     client: &mut impl GenericClient,
     recipient_id: &str,
 ) -> Result<()> {
+    // In 4-DB cluster mode notifications arrive over Redis Streams (`codenexus:events:notifications`),
+    // so `codenexus_v2_notification_outbox` does not exist in `codenexus_community` DB.
+    let has_shared_outbox: bool = client
+        .query_one(
+            "SELECT to_regclass('public.codenexus_v2_notification_outbox') IS NOT NULL",
+            &[],
+        )?
+        .get(0);
+    if !has_shared_outbox {
+        return Ok(());
+    }
     client.execute(
         "WITH drained AS (
              DELETE FROM public.codenexus_v2_notification_outbox

@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
 };
 use codenexus_core::runtime::{
-    service::{authenticated_token, no_store, parse_json_body, ErrorCode},
+    service::{no_store, parse_json_body, ErrorCode},
     store::OperationError,
     Result,
 };
@@ -90,10 +90,13 @@ async fn list_announcements(
     State(state): State<CommunityState>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| {
+        .dispatch_with_principal(actor, move |store, actor| {
             let result = store
                 .list_all_announcements(actor)
                 .map(|items| Json(json!({ "announcements": items })).into_response());
@@ -106,11 +109,14 @@ async fn create_announcement(
     State(state): State<CommunityState>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     let input: CreateAnnouncementInput = parse_json_body(&state, request).await?;
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| {
+        .dispatch_with_principal(actor, move |store, actor| {
             let result = store
                 .create_announcement(actor, &input.title, &input.body, &input.severity)
                 .map(|ann| (StatusCode::CREATED, Json(ann)).into_response());
@@ -124,14 +130,17 @@ async fn deactivate_announcement(
     path: std::result::Result<Path<i64>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     let Path(id) = path.map_err(|_| StatusCode::BAD_REQUEST)?;
     if id <= 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| {
+        .dispatch_with_principal(actor, move |store, actor| {
             let result = store.deactivate_announcement(actor, id).map(|ok| {
                 if ok {
                     StatusCode::NO_CONTENT.into_response()

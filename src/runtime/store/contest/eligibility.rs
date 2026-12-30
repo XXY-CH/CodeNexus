@@ -56,7 +56,7 @@ impl<'a> ContestRosterAudience<'a> {
         let (school_id, year, grade, label) = self.filters();
         lock_school(tx, school_id)?;
 
-        let candidates = "FROM public.codenexus_v2_school_rosters r
+        let candidates = "FROM public.codenexus_v2_core_proj_school_rosters r
             CROSS JOIN LATERAL jsonb_array_elements(r.classes) c(members)
             WHERE r.school_id = $1 AND r.academic_year = $2
                 AND ($3::smallint IS NULL OR r.grade = $3)

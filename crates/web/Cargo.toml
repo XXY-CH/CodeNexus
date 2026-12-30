@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 codenexus-core = { path = "../.." }
 codenexus-contracts = { path = "../contracts" }
+codenexus-messaging = { path = "../messaging" }
 codenexus-analysis = { path = "../analysis" }
 codenexus-community = { path = "../community" }
 codenexus-learning = { path = "../learning" }

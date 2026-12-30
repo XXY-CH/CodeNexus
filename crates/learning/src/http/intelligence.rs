@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
 };
 use codenexus_core::runtime::{
-    service::{authenticated_token, no_store, valid_escapes, valid_id, ErrorCode, MAX_ID_BYTES},
+    service::{no_store, valid_escapes, valid_id, ErrorCode, MAX_ID_BYTES},
     store::IntelligenceError,
 };
 use serde::Deserialize;
@@ -48,7 +48,10 @@ async fn my_recommendations(
     State(state): State<LearningState>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     let uri = request.uri();
     if !valid_escapes(uri.path()) || uri.query().is_some_and(|q| !valid_escapes(q)) {
         return Err(StatusCode::BAD_REQUEST);
@@ -61,7 +64,7 @@ async fn my_recommendations(
     }
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| {
+        .dispatch_with_principal(actor, move |store, actor| {
             let res = store.recommend_next_problems(actor, limit)?;
             Ok(Json(res).into_response())
         })
@@ -73,7 +76,10 @@ async fn user_growth_portfolio(
     path: std::result::Result<Path<HashMap<String, String>>, PathRejection>,
     request: Request,
 ) -> std::result::Result<Response, StatusCode> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     let uri = request.uri();
     if !valid_escapes(uri.path()) || uri.query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
@@ -86,7 +92,7 @@ async fn user_growth_portfolio(
 
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| {
+        .dispatch_with_principal(actor, move |store, actor| {
             match store.user_growth_portfolio(actor, &user_id) {
                 Ok(portfolio) => Ok(Json(portfolio).into_response()),
                 Err(err) => {

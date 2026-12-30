@@ -15,6 +15,8 @@ use axum::{
     },
 };
 use bytes::Bytes;
+use codenexus_contracts::PRINCIPAL_HEADER;
+use codenexus_core::runtime::service::encode_principal_header;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
@@ -204,6 +206,7 @@ pub(super) struct FeatureProxy {
     token: HeaderValue,
     feature: super::feature_service::Feature,
     origin: HeaderValue,
+    browser: super::browser::BrowserService,
     requests: Pool,
     streams: Pool,
 }
@@ -214,6 +217,7 @@ impl FeatureProxy {
         upstream: SocketAddr,
         token: HeaderValue,
         origin: HeaderValue,
+        browser: super::browser::BrowserService,
     ) -> Self {
         Self {
             authority: upstream
@@ -223,6 +227,7 @@ impl FeatureProxy {
             feature,
             token,
             origin,
+            browser,
             requests: Pool::new(64),
             streams: Pool::new(512),
         }
@@ -259,14 +264,19 @@ impl FeatureProxy {
             .method(parts.method.clone())
             .uri(uri)
             .header(self.feature.token_header(), self.token.clone());
-        // Validate cookie Origin here. Forward only the selected credential, never
-        // unrelated cookies or user-supplied internal headers. Some reads are public.
+        // Validate cookie Origin and resolve authenticated Principal against Core DB
+        // here so downstream domain services never query Core's sessions/api_keys tables.
         match super::browser::authenticated_token(&parts.headers, &self.origin, &parts.method) {
             Ok(session) => {
                 let mut value = HeaderValue::from_str(&format!("Bearer {session}"))
                     .map_err(|_| StatusCode::UNAUTHORIZED)?;
                 value.set_sensitive(true);
                 outgoing = outgoing.header(header::AUTHORIZATION, value);
+                if let Ok(Some(principal)) = self.browser.resolve_principal(session).await {
+                    if let Some(encoded) = encode_principal_header(&principal) {
+                        outgoing = outgoing.header(PRINCIPAL_HEADER, encoded);
+                    }
+                }
             }
             Err(_) if matches!(parts.method, Method::GET | Method::HEAD) => {}
             Err(status) => return Err(status),

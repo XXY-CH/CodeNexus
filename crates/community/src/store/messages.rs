@@ -44,7 +44,7 @@ impl CommunityStore {
                     COALESCE(NULLIF(rn.display_name, ''), a.peer_id) AS display_name,
                     a.last_body, a.last_at, a.unread_cnt
              FROM agg a
-             LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = a.peer_id
+             LEFT JOIN public.codenexus_v2_community_proj_ranking_names rn ON rn.account_id = a.peer_id
              ORDER BY a.last_at DESC, a.peer_id ASC
              LIMIT 50",
             &[&me],
@@ -116,7 +116,7 @@ impl CommunityStore {
         let mut tx = self.client.transaction()?;
         let target_ok = tx
             .query_opt(
-                "SELECT 1 FROM public.codenexus_v2_accounts WHERE id = $1 AND enabled = true",
+                "SELECT 1 FROM public.codenexus_v2_community_proj_accounts WHERE id = $1 AND enabled = true",
                 &[&recipient],
             )?
             .is_some();

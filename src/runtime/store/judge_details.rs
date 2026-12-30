@@ -111,7 +111,7 @@ impl Store {
         let rows = self.client.query(
             "SELECT d.details FROM public.codenexus_v2_judge_details d
              JOIN public.codenexus_v2_submissions s ON s.id=d.submission_id
-             JOIN public.codenexus_v2_assignments a USING(class_id,assignment_id)
+             JOIN public.codenexus_v2_core_proj_assignments a USING(class_id,assignment_id)
              WHERE s.id=$1 AND a.class_id=$2 AND a.assignment_id=$3
                AND $4=ANY(a.teachers) AND s.learner_id=ANY(a.students)
              ORDER BY d.attempt DESC",

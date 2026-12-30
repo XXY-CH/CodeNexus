@@ -10,7 +10,7 @@ use codenexus_core::{
 };
 
 fn usage() -> &'static str {
-    "usage: codenexus-init \
+    "usage: codenexus-init [--core-only] \
      [--enable-cpp|--disable-cpp|--enable-c11|--disable-c11|--enable-cpp20|--disable-cpp20|--enable-java|--disable-java|--enable-rust|--disable-rust|--enable-go|--disable-go|--enable-nodejs|--disable-nodejs|--enable-pypy3|--disable-pypy3] \
      [--create-account <id>:<student|teacher>:<password>] \
      [--grant-site-operator <teacher_id>] [--revoke-site-operator <teacher_id>] \
@@ -27,6 +27,7 @@ fn main() -> Result<()> {
         )
         .init();
 
+    let mut core_only = false;
     let mut toggles: Vec<(Language, bool)> = Vec::new();
     let mut accounts: Vec<(String, Role, String)> = Vec::new();
     let mut site_ops: Vec<(String, bool)> = Vec::new();
@@ -37,6 +38,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--core-only" => core_only = true,
             "--enable-cpp" => toggles.push((Language::Cpp, true)),
             "--disable-cpp" => toggles.push((Language::Cpp, false)),
             "--enable-c11" => toggles.push((Language::C11, true)),
@@ -104,7 +106,11 @@ fn main() -> Result<()> {
         .map_err(|_| "CODENEXUS_DATABASE_URL environment variable is required")?;
     let mut store =
         Store::connect(&database_url).map_err(|err| redact_database_url(&err.to_string()))?;
-    store.init()?;
+    if core_only {
+        store.init_core_only()?;
+    } else {
+        store.init()?;
+    }
     for (lang, enabled) in toggles {
         store.set_language_enabled(lang, enabled)?;
     }

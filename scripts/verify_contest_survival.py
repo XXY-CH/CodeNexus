@@ -234,7 +234,7 @@ def main():
             for role, pw in role_passwords.items()
         )
         ddl.append("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-        ddl.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9)")
+        ddl.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9, 10)")
         sql(";\n".join(ddl) + ";")
         subprocess.run([ROOT / "target/release/codenexus-init"], cwd=ROOT, env=init_env, check=True, timeout=60)
 

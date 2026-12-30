@@ -5,14 +5,17 @@ use codenexus_core::{
     roster::{ClassLabel, RosterSnapshot},
     runtime::{
         store::{
-            catalog::{authorize_problem_binding, ProblemBindingUnavailable},
-            AssignmentDefinition, AssignmentPublishError, AssignmentReport,
+            catalog::ProblemBindingUnavailable, AssignmentDefinition, AssignmentPublishError,
+            AssignmentReport,
         },
         Result,
     },
 };
 
-use super::{filter_students_by_tiers, normalize_target_tiers, TeachingStore};
+use super::{
+    authorize_teaching_problem_bindings, filter_students_by_tiers, normalize_target_tiers,
+    TeachingStore,
+};
 
 impl TeachingStore {
     pub fn publish_assignment(
@@ -94,11 +97,10 @@ impl TeachingStore {
             result => result?,
         };
         if inserted == 1 {
-            if let Err(error) = authorize_problem_binding(
+            if let Err(error) = authorize_teaching_problem_bindings(
                 &mut transaction,
                 principal,
-                assignment.problem_id,
-                assignment.revision,
+                &[(assignment.problem_id, assignment.revision)],
             ) {
                 if error.is::<ProblemBindingUnavailable>() {
                     return Err(AssignmentPublishError::ProblemNotFound.into());

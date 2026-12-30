@@ -52,14 +52,16 @@ impl TableOwner {
 pub enum TableKind {
     /// Strict single-writer table owned by exactly one domain.
     Owned(TableOwner),
-    /// Append-only cross-domain handoff queue (producers INSERT; consumer drains).
+    /// Append-only cross-domain handoff queue (producers INSERT; consumers drain/relay).
     OutboxQueue {
         producers: &'static [TableOwner],
-        consumer: TableOwner,
+        consumers: &'static [TableOwner],
     },
 }
 
-/// Exhaustive ownership table for all 74 `public.codenexus_v2_*` base tables.
+/// Exhaustive ownership table for all 129 `public.codenexus_v2_*` base tables
+/// across the 4 logical domain databases (`codenexus_core`, `codenexus_community`,
+/// `codenexus_learning`, `codenexus_teaching`).
 pub const TABLE_OWNERSHIP: &[(&str, TableKind)] = &[
     // ── Core OJ Kernel (48 tables) ─────────────────────────────────────────
     ("codenexus_v2_accounts", TableKind::Owned(TableOwner::Core)),
@@ -326,24 +328,250 @@ pub const TABLE_OWNERSHIP: &[(&str, TableKind)] = &[
         "codenexus_v2_school_rosters",
         TableKind::Owned(TableOwner::Teaching),
     ),
-    // ── Events projection (1 table) ────────────────────────────────────────
+    // ── Events projection & Core local projections (11 tables) ─────────────
     (
         "codenexus_v2_learning_judgments",
         TableKind::Owned(TableOwner::Events),
     ),
-    // ── Cross-Domain Append-Only Outbox Queues (2 tables) ──────────────────
+    (
+        "codenexus_v2_core_consumed_events",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    (
+        "codenexus_v2_core_proj_announcements",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    (
+        "codenexus_v2_core_proj_assignment_extensions",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    (
+        "codenexus_v2_core_proj_assignment_revisions",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    (
+        "codenexus_v2_core_proj_assignments",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    (
+        "codenexus_v2_core_proj_class_tiers",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    (
+        "codenexus_v2_core_proj_content_reports",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    (
+        "codenexus_v2_core_proj_grade_appeals",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    (
+        "codenexus_v2_core_proj_homework",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    (
+        "codenexus_v2_core_proj_school_rosters",
+        TableKind::Owned(TableOwner::Events),
+    ),
+    // ── Community domain outbox, migrations & local projections (15 tables) ─
+    (
+        "codenexus_v2_community_migrations",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_outbox",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_consumed_events",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_accounts",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_contest_rating_history",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_contests",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_legacy_receipts",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_problem_authors",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_problem_statements",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_public_catalog",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_ranking_names",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_school_admins",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_school_rosters",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_site_operators",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    (
+        "codenexus_v2_community_proj_submissions",
+        TableKind::Owned(TableOwner::Community),
+    ),
+    // ── Learning domain migrations & local projections (17 tables) ──────────
+    (
+        "codenexus_v2_learning_migrations",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_consumed_events",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_accounts",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_assignment_extensions",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_assignment_revisions",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_assignments",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_code_annotations",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_contest_rating_history",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_contest_ratings",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_legacy_receipts",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_problem_authors",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_problem_statements",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_public_catalog",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_ranking_names",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_school_rosters",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_site_operators",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    (
+        "codenexus_v2_learning_proj_submissions",
+        TableKind::Owned(TableOwner::Learning),
+    ),
+    // ── Teaching domain outboxes, migrations & local projections (12 tables) ─
+    (
+        "codenexus_v2_teaching_migrations",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_outbox",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_notification_outbox",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_consumed_events",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_proj_accounts",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_proj_legacy_problem_grants",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_proj_problem_authors",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_proj_problem_statements",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_proj_problem_versions",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_proj_public_catalog",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_proj_school_admins",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    (
+        "codenexus_v2_teaching_proj_submissions",
+        TableKind::Owned(TableOwner::Teaching),
+    ),
+    // ── Cross-Domain Append-Only Outbox Queues (3 tables) ──────────────────
     (
         "codenexus_v2_outbox",
         TableKind::OutboxQueue {
             producers: &[TableOwner::Core, TableOwner::Events],
-            consumer: TableOwner::Events,
+            consumers: &[TableOwner::Events],
+        },
+    ),
+    (
+        "codenexus_v2_domain_outbox",
+        TableKind::OutboxQueue {
+            producers: &[TableOwner::Core],
+            consumers: &[TableOwner::Events],
         },
     ),
     (
         "codenexus_v2_notification_outbox",
         TableKind::OutboxQueue {
             producers: &[TableOwner::Core, TableOwner::Teaching],
-            consumer: TableOwner::Community,
+            consumers: &[TableOwner::Community, TableOwner::Events],
         },
     ),
 ];
@@ -359,9 +587,9 @@ pub fn can_write_table(owner: TableOwner, table: &str, is_insert_only: bool) -> 
         Some(TableKind::Owned(expected)) => expected == owner,
         Some(TableKind::OutboxQueue {
             producers,
-            consumer,
+            consumers,
         }) => {
-            if consumer == owner {
+            if consumers.contains(&owner) {
                 true
             } else {
                 is_insert_only && producers.contains(&owner)
@@ -385,11 +613,16 @@ mod tests {
                 "unexpected table prefix: {table}"
             );
             assert!(seen.insert(table), "duplicate ownership entry for {table}");
-            if let TableKind::OutboxQueue { producers, .. } = kind {
+            if let TableKind::OutboxQueue {
+                producers,
+                consumers,
+            } = kind
+            {
                 assert!(!producers.is_empty(), "{table} must declare producers");
+                assert!(!consumers.is_empty(), "{table} must declare consumers");
             }
         }
-        assert_eq!(TABLE_OWNERSHIP.len(), 74);
+        assert_eq!(TABLE_OWNERSHIP.len(), 129);
     }
 
     #[test]

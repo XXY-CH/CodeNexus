@@ -15,7 +15,7 @@ use codenexus_core::{
     identity::{Principal, Role},
     roster::{ClassLabel, ClassRoster, Grade, RosterError, RosterScope, RosterSnapshot},
     runtime::{
-        service::{authenticated_token, no_store, valid_escapes, ErrorCode},
+        service::{no_store, valid_escapes, ErrorCode},
         store::SchoolRosterError,
         Result,
     },
@@ -70,7 +70,10 @@ async fn serve(
     path: ScopePath,
     request: Request,
 ) -> HttpResult<Response> {
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     if request.uri().query().is_some() || !valid_escapes(request.uri().path()) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -88,7 +91,7 @@ async fn serve(
     };
     state
         .pool
-        .dispatch_authenticated(&token, move |store, actor| action.run(store, actor, &scope))
+        .dispatch_with_principal(actor, move |store, actor| action.run(store, actor, &scope))
         .await
 }
 

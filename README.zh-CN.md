@@ -92,12 +92,12 @@ CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root
 | 样例与自测服务 | `codenexus-samples` | 独立隔离容器执行器，承接 IDE 公开样例批量试跑（含文件 I/O）与自定义 `stdin` 自测（`/v2/sample-runs`），共用容器槽位池与回收器 |
 | 可选分析服务 | `codenexus-analysis` | 学生代码查重、参考解相似度比较 |
 | 可选 AI 服务 | `codenexus-ai` | 模型调用、服务端密钥和并发控制 |
-| 可选社区服务 | `codenexus-community`（`crates/community`） | 独立二进制与唯一写入方：讨论、私信、通知（含 `notification_outbox` 消费）、用户 SSE、关注动态、学习小组、公告管理与内容审核 |
-| 可选学习服务 | `codenexus-learning`（`crates/learning`） | 独立二进制与唯一写入方：错题本、掌握度、收藏、题单、训练营、薄弱项推荐与长期成长档案 |
-| 可选教学服务 | `codenexus-teaching`（`crates/teaching`） | 独立二进制与唯一写入方：校级名册、课堂工作流、作业编排、成绩报表与 CSV 导出 |
-| 事件消费器 | `codenexus-events` | 消费判题事务 outbox 并维护 Learning 成绩投影（支持 `--status`、`--backfill`、`--prune`） |
-| 数据库初始化 | `codenexus-init` | 事务化初始化与升级 PostgreSQL 16 schema（迁移 1–9，含单写入方角色授权），开关 9 种判题语言，冷启动建号、授权与站点策略 |
-| Rust 领域内核 | `src/`（`codenexus-core`）+ `crates/{contracts,judging}` | 核心 OJ 内核（零依赖 Community/Learning/Teaching）、74 表唯一写入方清单、判题状态机、Subtask DAG、纯 Rust `.zip` 编解码、Elo 评级与 UOJ 迁移 |
+| 可选社区服务 | `codenexus-community`（`crates/community`） | 独立二进制与独立逻辑库（`codenexus_community`，支持 `--migrate`），唯一写入 9 张社区表并消费 Redis Streams 通知与投影 |
+| 可选学习服务 | `codenexus-learning`（`crates/learning`） | 独立二进制与独立逻辑库（`codenexus_learning`，支持 `--migrate`），唯一写入 5 张学习表并消费 Redis Streams 判题与核心投影 |
+| 可选教学服务 | `codenexus-teaching`（`crates/teaching`） | 独立二进制与独立逻辑库（`codenexus_teaching`，支持 `--migrate`），唯一写入 8 张教学表并经 Redis Streams 发布名册、作业与通知 |
+| 事件中继与消息层 | `codenexus-events` + `crates/messaging` | 基于 Redis 7 Streams 的事务 Outbox 中继与消费组（5 条流）及多网关 fail-open 共享缓存（支持 `--status`、`--backfill`、`--prune`） |
+| 数据库初始化 | `codenexus-init` | 事务化初始化与升级 PostgreSQL 16 schema（迁移 1–10，含 `--core-only` 四库隔离与单写入方角色授权），开关 9 种判题语言，冷启动建号与站点策略 |
+| Rust 领域内核 | `src/`（`codenexus-core`）+ `crates/{contracts,judging}` | 核心 OJ 内核（零跨库 SQL、零依赖 Community/Learning/Teaching）、129 表唯一写入方清单、判题状态机、Subtask DAG、纯 Rust `.zip` 编解码、Elo 评级与 UOJ 迁移 |
 | 官方 MCP Server | `mcp/codenexus-mcp/` | 基于受限 API 密钥（`cn_ak_...`）的 stdio Model Context Protocol 接入服务 |
 
 ---
@@ -188,6 +188,8 @@ python3 scripts/verify_phase_b.py
 python3 scripts/verify_phase_c.py
 python3 scripts/verify_phase_d.py
 python3 scripts/verify_phase_e.py
+python3 scripts/verify_contest_survival.py
+python3 scripts/verify_cluster_mq.py
 python3 scripts/verify_core.py
 ```
 

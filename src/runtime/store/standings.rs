@@ -62,6 +62,38 @@ fn authorize(
 }
 
 impl Store {
+    /// Authorize scoreboard access and compute an authorization-bound cache key
+    /// incorporating `standings_revision`, active freeze cutoff, and OI visibility.
+    pub fn contest_scoreboard_cache_key(
+        &mut self,
+        principal: &Principal,
+        contest_id: &str,
+    ) -> Result<Option<String>> {
+        if contest_id.is_empty() || contest_id.contains('\0') {
+            return Ok(None);
+        }
+        let statement = match &self.standings.access {
+            Some(statement) => statement.clone(),
+            None => {
+                let statement = self.client.prepare(ACCESS_SQL)?;
+                self.standings.access = Some(statement.clone());
+                statement
+            }
+        };
+        let Some(version) = authorize(&mut self.client, &statement, principal, contest_id)? else {
+            return Ok(None);
+        };
+        let cutoff = version
+            .cutoff_us
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "live".to_owned());
+        Ok(Some(format!(
+            "codenexus:cache:scoreboard:{contest_id}:{}:{cutoff}:{}",
+            version.revision,
+            u8::from(version.oi_hidden),
+        )))
+    }
+
     pub fn contest_scoreboard(
         &mut self,
         principal: &Principal,

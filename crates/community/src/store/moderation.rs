@@ -27,7 +27,7 @@ impl CommunityStore {
         let post = tx.query_opt(
             "SELECT d.problem_id, d.author_id, d.title, d.body
              FROM public.codenexus_v2_problem_discussions d
-             JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = d.problem_id
+             JOIN public.codenexus_v2_community_proj_visible_catalog c ON c.problem_id = d.problem_id
              WHERE d.id = $1 AND d.hidden_at IS NULL",
             &[&target_id],
         )?;

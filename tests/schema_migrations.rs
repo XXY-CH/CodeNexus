@@ -69,7 +69,7 @@ fn upgrades_unversioned_database_once_and_rejects_incompatible_history() {
         start.wait();
         store.init().unwrap();
     });
-    assert_eq!(versions(&mut db), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(versions(&mut db), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     db.query("SELECT id FROM public.codenexus_v2_outbox LIMIT 0", &[])
         .unwrap();
     db.query(
@@ -77,16 +77,21 @@ fn upgrades_unversioned_database_once_and_rejects_incompatible_history() {
         &[],
     )
     .unwrap();
+    db.query(
+        "SELECT id FROM public.codenexus_v2_domain_outbox LIMIT 0",
+        &[],
+    )
+    .unwrap();
     let trigger = case_trigger(&mut db);
     db.batch_execute(
         "DROP VIEW public.codenexus_v2_learning_results;
-         DROP TABLE public.codenexus_v2_learning_judgments;
+         DROP TABLE public.codenexus_v2_learning_judgments CASCADE;
          DROP INDEX public.codenexus_v2_pending_judgment_by_submission;
          ALTER TABLE public.codenexus_v2_wrong_book DROP COLUMN user_managed;
          INSERT INTO public.codenexus_v2_wrong_book
              (account_id,problem_id,first_failed_at,last_failed_at,notes)
              VALUES ('student','sum',1,2,'keep');
-         DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (6, 7, 8, 9)",
+         DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (6, 7, 8, 9, 10)",
     )
     .unwrap();
     store.init().unwrap();
@@ -105,7 +110,7 @@ fn upgrades_unversioned_database_once_and_rejects_incompatible_history() {
     )
     .unwrap();
     store.init().unwrap();
-    assert_eq!(versions(&mut db), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(versions(&mut db), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert_eq!(case_trigger(&mut db), trigger);
     let upgraded = db
         .query_one(
@@ -117,18 +122,18 @@ fn upgrades_unversioned_database_once_and_rejects_incompatible_history() {
     assert!(!upgraded.get::<_, bool>(1));
 
     db.batch_execute(
-        "INSERT INTO public.codenexus_v2_schema_migrations (version, name) VALUES (10, 'future')",
+        "INSERT INTO public.codenexus_v2_schema_migrations (version, name) VALUES (11, 'future')",
     )
     .unwrap();
     let error = store.init().unwrap_err();
     assert!(error.to_string().contains("unsupported schema version"));
-    assert_eq!(versions(&mut db), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(versions(&mut db), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
-    db.batch_execute("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (1, 10)")
+    db.batch_execute("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (1, 11)")
         .unwrap();
     let error = store.init().unwrap_err();
     assert!(error.to_string().contains("schema migration gap"));
-    assert_eq!(versions(&mut db), [2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(versions(&mut db), [2, 3, 4, 5, 6, 7, 8, 9, 10]);
     db.batch_execute(
         "INSERT INTO public.codenexus_v2_schema_migrations (version, name) VALUES (1, 'baseline')",
     )

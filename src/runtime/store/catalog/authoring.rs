@@ -614,7 +614,7 @@ impl Store {
                             v.time_limit_ms, v.memory_limit_mib, v.io_mode, v.io_filename, v.answer_only
                      FROM public.codenexus_v2_scoped_statements s
                      JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
-                     JOIN public.codenexus_v2_assignments a USING(problem_id,revision)
+                     JOIN public.codenexus_v2_core_proj_assignments a USING(problem_id,revision)
                      WHERE s.problem_id=$1 AND a.class_id=$2 AND a.assignment_id=$3
                        AND (( $5 AND $4=ANY(a.teachers)) OR (NOT $5 AND $4=ANY(a.students)))",
                     &[&problem, class_id, assignment_id, &principal.id(), &teacher],
@@ -672,7 +672,7 @@ impl Store {
                             v.io_mode, v.io_filename, v.answer_only
                      FROM public.codenexus_v2_scoped_statements s
                      JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
-                     JOIN public.codenexus_v2_assignments a USING(problem_id,revision)
+                     JOIN public.codenexus_v2_core_proj_assignments a USING(problem_id,revision)
                      WHERE s.problem_id=$1 AND a.class_id=$2 AND a.assignment_id=$3
                        AND (( $5 AND $4=ANY(a.teachers)) OR (NOT $5 AND $4=ANY(a.students)))",
                     &[&problem, class_id, assignment_id, &principal.id(), &teacher],

@@ -12,6 +12,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use codenexus_messaging::SharedCache;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -26,6 +27,7 @@ const FEED_CACHE_MAX: usize = 64;
 const PROFILE_CACHE_TTL: Duration = Duration::from_secs(5);
 const PROFILE_CACHE_MAX: usize = 128;
 const ANN_CACHE_TTL: Duration = Duration::from_secs(5);
+const REDIS_ANN_CACHE_KEY: &str = "codenexus:cache:announcements";
 
 static RECENT_FEED_CACHE: LazyLock<RwLock<HashMap<String, (Instant, serde_json::Value)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -34,10 +36,11 @@ static USER_PROFILE_CACHE: LazyLock<RwLock<HashMap<String, (Instant, serde_json:
 static ANNOUNCEMENTS_CACHE: LazyLock<RwLock<Option<(Instant, serde_json::Value)>>> =
     LazyLock::new(|| RwLock::new(None));
 
-pub(super) fn invalidate_announcements_cache() {
+pub(super) async fn invalidate_announcements_cache(cache: &SharedCache) {
     if let Ok(mut guard) = ANNOUNCEMENTS_CACHE.write() {
         *guard = None;
     }
+    cache.delete(REDIS_ANN_CACHE_KEY).await;
 }
 
 #[derive(Deserialize)]
@@ -74,7 +77,12 @@ async fn recent_submissions(
         }
     }
     let cache_key = format!("{}:{}", query.problem_id.as_deref().unwrap_or(""), limit);
-    if let Ok(guard) = RECENT_FEED_CACHE.read() {
+    let redis_key = format!("codenexus:cache:recent:{cache_key}");
+    if state.cache.is_enabled() {
+        if let Some(payload) = state.cache.get_json::<serde_json::Value>(&redis_key).await {
+            return Ok(Json(payload).into_response());
+        }
+    } else if let Ok(guard) = RECENT_FEED_CACHE.read() {
         if let Some((at, payload)) = guard.get(&cache_key) {
             if at.elapsed() < FEED_CACHE_TTL {
                 return Ok(Json(payload.clone()).into_response());
@@ -90,7 +98,12 @@ async fn recent_submissions(
         })
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if let Ok(mut guard) = RECENT_FEED_CACHE.write() {
+    if state.cache.is_enabled() {
+        state
+            .cache
+            .set_json(&redis_key, &payload, FEED_CACHE_TTL)
+            .await;
+    } else if let Ok(mut guard) = RECENT_FEED_CACHE.write() {
         if guard.len() >= FEED_CACHE_MAX && !guard.contains_key(&cache_key) {
             let now = Instant::now();
             guard.retain(|_, (at, _)| now.duration_since(*at) < FEED_CACHE_TTL);
@@ -112,7 +125,15 @@ async fn recent_submissions(
 async fn active_announcements(
     State(state): State<WebState>,
 ) -> std::result::Result<Response, StatusCode> {
-    if let Ok(guard) = ANNOUNCEMENTS_CACHE.read() {
+    if state.cache.is_enabled() {
+        if let Some(payload) = state
+            .cache
+            .get_json::<serde_json::Value>(REDIS_ANN_CACHE_KEY)
+            .await
+        {
+            return Ok(Json(payload).into_response());
+        }
+    } else if let Ok(guard) = ANNOUNCEMENTS_CACHE.read() {
         if let Some((at, payload)) = guard.as_ref() {
             if at.elapsed() < ANN_CACHE_TTL {
                 return Ok(Json(payload.clone()).into_response());
@@ -127,7 +148,12 @@ async fn active_announcements(
         })
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if let Ok(mut guard) = ANNOUNCEMENTS_CACHE.write() {
+    if state.cache.is_enabled() {
+        state
+            .cache
+            .set_json(REDIS_ANN_CACHE_KEY, &payload, ANN_CACHE_TTL)
+            .await;
+    } else if let Ok(mut guard) = ANNOUNCEMENTS_CACHE.write() {
         *guard = Some((Instant::now(), payload.clone()));
     }
     Ok(Json(payload).into_response())
@@ -161,7 +187,12 @@ async fn public_user_profile(
         return Err(StatusCode::BAD_REQUEST);
     }
     let cache_key = user_id.to_owned();
-    if let Ok(guard) = USER_PROFILE_CACHE.read() {
+    let redis_key = format!("codenexus:cache:profile:{cache_key}");
+    if state.cache.is_enabled() {
+        if let Some(payload) = state.cache.get_json::<serde_json::Value>(&redis_key).await {
+            return Ok(Json(payload).into_response());
+        }
+    } else if let Ok(guard) = USER_PROFILE_CACHE.read() {
         if let Some((at, payload)) = guard.get(&cache_key) {
             if at.elapsed() < PROFILE_CACHE_TTL {
                 return Ok(Json(payload.clone()).into_response());
@@ -178,7 +209,12 @@ async fn public_user_profile(
         return Err(StatusCode::NOT_FOUND);
     };
     let payload = serde_json::to_value(profile).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Ok(mut guard) = USER_PROFILE_CACHE.write() {
+    if state.cache.is_enabled() {
+        state
+            .cache
+            .set_json(&redis_key, &payload, PROFILE_CACHE_TTL)
+            .await;
+    } else if let Ok(mut guard) = USER_PROFILE_CACHE.write() {
         if guard.len() >= PROFILE_CACHE_MAX && !guard.contains_key(&cache_key) {
             let now = Instant::now();
             guard.retain(|_, (at, _)| now.duration_since(*at) < PROFILE_CACHE_TTL);

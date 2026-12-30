@@ -90,7 +90,7 @@ pub use accounts::{
     MAX_BATCH_IMPORT_ACCOUNTS,
 };
 pub use outbox::{enqueue_notification_tx, generate_random_code};
-pub use school::{my_classes_for_client, MyClass, SchoolRosterError};
+pub use school::{my_classes_for_client, my_classes_from_table, MyClass, SchoolRosterError};
 mod homework;
 mod standings;
 mod teaching;
@@ -622,6 +622,18 @@ impl Store {
         // IF NOT EXISTS alone does not serialize concurrent DDL.
         transaction.query_one("SELECT pg_advisory_xact_lock(1129207346::bigint)", &[])?;
         migrations::apply(&mut transaction)?;
+        transaction.commit()?;
+        self.statements = std::array::from_fn(|_| None);
+        self.standings = standings::StandingsCache::default();
+        Ok(())
+    }
+
+    /// Initialize a dedicated `codenexus_core` logical database without creating
+    /// Community, Learning, or Teaching owned base tables.
+    pub fn init_core_only(&mut self) -> Result<()> {
+        let mut transaction = self.client.transaction()?;
+        transaction.query_one("SELECT pg_advisory_xact_lock(1129207346::bigint)", &[])?;
+        migrations::apply_core_only(&mut transaction)?;
         transaction.commit()?;
         self.statements = std::array::from_fn(|_| None);
         self.standings = standings::StandingsCache::default();

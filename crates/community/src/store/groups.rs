@@ -222,7 +222,7 @@ impl CommunityStore {
                     COALESCE(NULLIF(rn.display_name, ''), m.account_id) AS display_name,
                     m.role, m.joined_at
              FROM public.codenexus_v2_study_group_members m
-             LEFT JOIN public.codenexus_v2_practice_ranking_names rn ON rn.account_id = m.account_id
+             LEFT JOIN public.codenexus_v2_community_proj_ranking_names rn ON rn.account_id = m.account_id
              WHERE m.group_id = $1
              ORDER BY m.joined_at ASC, m.account_id ASC LIMIT 200",
             &[&group_id],
@@ -231,8 +231,8 @@ impl CommunityStore {
 
         let solve_rows = self.client.query(
             "SELECT DISTINCT e.owner, e.problem_id, c.difficulty
-             FROM public.codenexus_v2_practice_evidence e
-             JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = e.problem_id
+             FROM public.codenexus_v2_community_proj_practice_evidence e
+             JOIN public.codenexus_v2_community_proj_visible_catalog c ON c.problem_id = e.problem_id
              WHERE e.owner = ANY($1) AND e.solved",
             &[&member_ids],
         )?;
@@ -345,7 +345,7 @@ impl CommunityStore {
             return Err(CollaborationError::Conflict("group_list_limit_exceeded").into());
         }
         let valid_rows = tx.query(
-            "SELECT problem_id FROM public.codenexus_v2_visible_catalog
+            "SELECT problem_id FROM public.codenexus_v2_community_proj_visible_catalog
              WHERE problem_id = ANY($1)",
             &[&deduped],
         )?;

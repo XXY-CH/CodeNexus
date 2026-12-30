@@ -13,7 +13,6 @@ use axum::{
     Router,
 };
 use bytes::Bytes;
-use codenexus_core::runtime::service::authenticated_token;
 use http_body::{Body as HttpBody, Frame};
 use tokio::sync::{mpsc, Semaphore};
 
@@ -56,15 +55,19 @@ async fn user_events_stream(
     if request.uri().query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let token = authenticated_token(request.headers(), &state.origin, request.method())?.to_owned();
+    let actor = state
+        .pool
+        .resolve_request_principal(request.headers(), &state.origin, request.method())
+        .await?;
     let permit = SSE_SLOTS
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
-    let first_tok = token.clone();
     let initial = state
         .pool
-        .dispatch_authenticated(&first_tok, |store, actor| store.user_event_snapshot(actor))
+        .dispatch_with_principal(actor.clone(), |store, actor| {
+            store.user_event_snapshot(actor)
+        })
         .await?;
 
     let (tx, rx) = mpsc::channel::<Bytes>(8);
@@ -91,9 +94,10 @@ async fn user_events_stream(
             if tx.is_closed() {
                 return;
             }
-            let tok = token.clone();
             let current = match pool
-                .dispatch_authenticated(&tok, |store, actor| store.user_event_snapshot(actor))
+                .dispatch_with_principal(actor.clone(), |store, actor| {
+                    store.user_event_snapshot(actor)
+                })
                 .await
             {
                 Ok(snap) => snap,

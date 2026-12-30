@@ -311,7 +311,7 @@ impl Store {
             "INSERT INTO public.codenexus_v2_accounts (id, role, password_hash)
              SELECT $1,'student',$2
              WHERE NOT EXISTS (SELECT 1 FROM public.codenexus_v2_submissions WHERE learner_id=$1)
-               AND NOT EXISTS (SELECT 1 FROM public.codenexus_v2_assignments WHERE $1=ANY(students) OR $1=ANY(teachers))
+               AND NOT EXISTS (SELECT 1 FROM public.codenexus_v2_core_proj_assignments WHERE $1=ANY(students) OR $1=ANY(teachers))
                AND NOT EXISTS (SELECT 1 FROM public.codenexus_v2_contest_registrations WHERE learner_id=$1)
                AND NOT EXISTS (SELECT 1 FROM public.codenexus_v2_contests WHERE organizer_id=$1)
              ON CONFLICT (id) DO NOTHING", &[&id,&hash])?;
