@@ -6,7 +6,7 @@ set -euo pipefail
 
 OUTPUT_TAR=""
 INSTALL_DIR=""
-BASE_IMAGE="${CODENEXUS_NATIVE_BASE_IMAGE:-public.ecr.aws/docker/library/debian:bookworm-slim}"
+BASE_IMAGE="${CODENEXUS_NATIVE_BASE_IMAGE:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -28,6 +28,22 @@ done
 if [ -z "$OUTPUT_TAR" ] && [ -z "$INSTALL_DIR" ]; then
     echo "specify at least one of --output-tar or --install-dir" >&2
     exit 2
+fi
+
+if [ -z "$BASE_IMAGE" ]; then
+    for candidate in \
+        mirror.gcr.io/library/debian:bookworm-slim \
+        debian:bookworm-slim \
+        public.ecr.aws/docker/library/debian:bookworm-slim; do
+        if docker image inspect "$candidate" >/dev/null 2>&1 || docker pull "$candidate" >&2; then
+            BASE_IMAGE="$candidate"
+            break
+        fi
+    done
+    if [ -z "$BASE_IMAGE" ]; then
+        echo "failed to pull debian:bookworm-slim from any registry mirror" >&2
+        exit 1
+    fi
 fi
 
 build_tar() {

@@ -1,7 +1,7 @@
 # Multi-stage production Dockerfile for CodeNexus V2 Online Judge
 # Build the services and the optional analysis worker.
 
-FROM public.ecr.aws/docker/library/docker:29-cli AS cli
+FROM docker:29-cli AS cli
 FROM node:22-alpine AS frontend
 WORKDIR /web
 COPY package.json package-lock.json ./

@@ -91,10 +91,23 @@ jobs:
         run: cargo build --workspace --release --bins --locked
 
       - name: Pull isolated PostgreSQL and Python runtime images
+        shell: bash
         run: |
-          docker pull public.ecr.aws/docker/library/postgres:16-alpine
-          docker tag public.ecr.aws/docker/library/postgres:16-alpine postgres:16-alpine
-          docker pull public.ecr.aws/docker/library/python:3.12-alpine
+          set -euo pipefail
+          pull_mirror() {
+            local img="$1"
+            for src in "mirror.gcr.io/library/$img" "$img" "public.ecr.aws/docker/library/$img"; do
+              if docker pull "$src"; then
+                docker tag "$src" "$img"
+                docker tag "$src" "public.ecr.aws/docker/library/$img"
+                return 0
+              fi
+            done
+            echo "Failed to pull $img from any mirror" >&2
+            return 1
+          }
+          pull_mirror postgres:16-alpine
+          pull_mirror python:3.12-alpine
 
       - name: Run isolated backend acceptance gate
         run: python3 scripts/verify_backend.py --full
@@ -151,12 +164,21 @@ jobs:
           fi
           PGPASS="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
           PGPORT=15432
+          for src in \
+            mirror.gcr.io/library/postgres:16-alpine \
+            postgres:16-alpine \
+            public.ecr.aws/docker/library/postgres:16-alpine; do
+            if docker pull "$src"; then
+              docker tag "$src" postgres:16-alpine
+              break
+            fi
+          done
           docker run -d --rm --name cn-native-ci-pg \
             -e POSTGRES_USER=codenexus \
             -e POSTGRES_PASSWORD="$PGPASS" \
             -e POSTGRES_DB=postgres \
             -p "127.0.0.1:${PGPORT}:5432" \
-            public.ecr.aws/docker/library/postgres:16-alpine
+            postgres:16-alpine
           trap 'docker rm -f cn-native-ci-pg >/dev/null 2>&1 || true; sudo rm -rf /usr/local/lib/cn-native' EXIT
 
           for _ in $(seq 1 60); do
@@ -213,12 +235,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CODENEXUS_POSTGRES_IMAGE: public.ecr.aws/docker/library/postgres:16-alpine
-      CODENEXUS_PYTHON_IMAGE: public.ecr.aws/docker/library/python:3.12-alpine
-      CODENEXUS_CPP_TAG: public.ecr.aws/docker/library/gcc:14
-      CODENEXUS_GO_IMAGE: public.ecr.aws/docker/library/golang:alpine
-      CODENEXUS_JAVA_IMAGE: public.ecr.aws/docker/library/eclipse-temurin:21-jdk-alpine
-      CODENEXUS_RUST_IMAGE: public.ecr.aws/docker/library/rust:alpine
+      CODENEXUS_POSTGRES_IMAGE: postgres:16-alpine
+      CODENEXUS_PYTHON_IMAGE: python:3.12-alpine
+      CODENEXUS_CPP_TAG: gcc:14
+      CODENEXUS_GO_IMAGE: golang:alpine
+      CODENEXUS_JAVA_IMAGE: eclipse-temurin:21-jdk-alpine
+      CODENEXUS_RUST_IMAGE: rust:alpine
     steps:
       - uses: actions/checkout@v4
 
@@ -233,8 +255,22 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release --bins --locked
 
-      - name: Pull isolated runtime Docker images (ECR Public)
+      - name: Pull isolated runtime Docker images with mirror fallback
+        shell: bash
         run: |
+          set -euo pipefail
+          pull_mirror() {
+            local img="$1"
+            for src in "mirror.gcr.io/library/$img" "$img" "public.ecr.aws/docker/library/$img"; do
+              if docker pull "$src"; then
+                docker tag "$src" "$img"
+                docker tag "$src" "public.ecr.aws/docker/library/$img"
+                return 0
+              fi
+            done
+            echo "Failed to pull $img from any mirror" >&2
+            return 1
+          }
           for img in \
             "$CODENEXUS_POSTGRES_IMAGE" \
             "$CODENEXUS_PYTHON_IMAGE" \
@@ -242,9 +278,8 @@ jobs:
             "$CODENEXUS_GO_IMAGE" \
             "$CODENEXUS_JAVA_IMAGE" \
             "$CODENEXUS_RUST_IMAGE"; do
-            docker pull "$img"
+            pull_mirror "$img"
           done
-          docker tag "$CODENEXUS_POSTGRES_IMAGE" postgres:16-alpine
 
       - name: Verify migrations and transactional judge events
         run: |
@@ -317,7 +352,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Start an empty local stack
+        shell: bash
         run: |
+          set -euo pipefail
+          for src in \
+            mirror.gcr.io/library/postgres:16-alpine \
+            postgres:16-alpine \
+            public.ecr.aws/docker/library/postgres:16-alpine; do
+            if docker pull "$src"; then
+              docker tag "$src" postgres:16-alpine
+              break
+            fi
+          done
           python3 scripts/prepare_compose.py
           docker compose build init
           docker compose up -d --no-build --wait --wait-timeout 90

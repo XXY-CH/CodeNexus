@@ -11,26 +11,52 @@ import tempfile
 
 
 IMAGES = {
-    "PYTHON": "public.ecr.aws/docker/library/python:3.12-alpine",
+    "PYTHON": "python:3.12-alpine",
     "CPP": "gcc:14",
     "JAVA": "eclipse-temurin:21-jdk-alpine",
-    "GO": "public.ecr.aws/docker/library/golang:alpine",
-    "RUST": "public.ecr.aws/docker/library/rust:alpine",
+    "GO": "golang:alpine",
+    "RUST": "rust:alpine",
     "NODE": "node:22-alpine",
     "PYPY": "pypy:3.10-slim",
 }
 
 
+def image_candidates(ref):
+    short = ref.removeprefix("public.ecr.aws/docker/library/").removeprefix("mirror.gcr.io/library/")
+    if "/" not in short:
+        ordered = [
+            f"mirror.gcr.io/library/{short}",
+            short,
+            f"public.ecr.aws/docker/library/{short}",
+        ]
+        if ref not in ordered:
+            ordered.insert(0, ref)
+        return ordered
+    return [ref]
+
+
 def image_id(ref):
-    inspect = ["docker", "image", "inspect", "--format", "{{.Id}}", "--", ref]
-    result = subprocess.run(inspect, text=True, capture_output=True)
-    if result.returncode:
-        subprocess.run(["docker", "pull", "--", ref], check=True)
-        result = subprocess.run(inspect, text=True, stdout=subprocess.PIPE, check=True)
-    digest = result.stdout.strip()
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-        raise SystemExit("Docker returned an invalid image ID")
-    return digest
+    candidates = image_candidates(ref)
+    for candidate in candidates:
+        inspect = ["docker", "image", "inspect", "--format", "{{.Id}}", "--", candidate]
+        result = subprocess.run(inspect, text=True, capture_output=True)
+        if result.returncode == 0:
+            digest = result.stdout.strip()
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise SystemExit("Docker returned an invalid image ID")
+            return digest
+    last_error = 1
+    for candidate in candidates:
+        pull = subprocess.run(["docker", "pull", "--", candidate], text=True)
+        if pull.returncode == 0:
+            inspect = ["docker", "image", "inspect", "--format", "{{.Id}}", "--", candidate]
+            result = subprocess.run(inspect, text=True, stdout=subprocess.PIPE, check=True)
+            digest = result.stdout.strip()
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise SystemExit("Docker returned an invalid image ID")
+            return digest
+        last_error = pull.returncode
+    raise SystemExit(f"Failed to pull {ref} from any registry mirror (exit {last_error})")
 
 
 def main():
@@ -90,7 +116,7 @@ def main():
             parser.error(f"Use 32 to 256 characters for {key}")
         values[key] = value
     for name in (
-        "DB_ADMIN", "WEB", "WORKER", "STATUS", "SAMPLES",
+        "DB_ADMIN", "CORE", "WEB", "WORKER", "STATUS", "SAMPLES",
         "COMMUNITY", "LEARNING", "TEACHING", "EVENTS",
     ):
         key = ("CODENEXUS_DB_ADMIN_PASSWORD" if name == "DB_ADMIN"
