@@ -114,14 +114,33 @@ if [[ -z "$TARGET_URL" ]]; then
 fi
 
 echo "[restore] Restoring ${DUMP_FILE} into ${DOMAIN:-default} database (single transaction, clean objects)..."
-pg_restore \
-  --clean \
-  --if-exists \
-  --no-owner \
-  --no-privileges \
-  --single-transaction \
-  --exit-on-error \
-  --dbname="$TARGET_URL" \
-  "$DUMP_FILE"
+CLIENT_MAJOR="$(pg_restore --version | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/' || echo 0)"
+SERVER_VER_NUM=""
+if command -v psql >/dev/null 2>&1; then
+  SERVER_VER_NUM="$(psql --dbname="$TARGET_URL" -Atc "SHOW server_version_num" 2>/dev/null || true)"
+fi
+if [[ "$CLIENT_MAJOR" =~ ^[0-9]+$ ]] && [[ "$CLIENT_MAJOR" -ge 17 ]] \
+   && [[ "$SERVER_VER_NUM" =~ ^[0-9]+$ ]] && [[ "$SERVER_VER_NUM" -lt 170000 ]]; then
+  echo "[restore] Detected pg_restore ${CLIENT_MAJOR} -> PostgreSQL server_version_num=${SERVER_VER_NUM}; filtering PG17+ transaction_timeout GUC."
+  pg_restore \
+    --clean \
+    --if-exists \
+    --no-owner \
+    --no-privileges \
+    --file=- \
+    "$DUMP_FILE" \
+    | sed '/^SET transaction_timeout =/d' \
+    | psql --single-transaction -v ON_ERROR_STOP=1 --dbname="$TARGET_URL" >/dev/null
+else
+  pg_restore \
+    --clean \
+    --if-exists \
+    --no-owner \
+    --no-privileges \
+    --single-transaction \
+    --exit-on-error \
+    --dbname="$TARGET_URL" \
+    "$DUMP_FILE"
+fi
 
 echo "[restore] Restore succeeded cleanly (${DOMAIN:-default})."
