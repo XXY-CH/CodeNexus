@@ -1,4 +1,5 @@
-//! Wire types shared by the judge and its consumers.
+//! Wire types and single-writer table ownership contracts shared across services.
+pub mod ownership;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;

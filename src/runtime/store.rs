@@ -23,19 +23,8 @@ pub mod catalog;
 pub use catalog::{CatalogEntry, CatalogPage, ProblemDetail, PublicProblem};
 mod clarifications;
 pub use clarifications::{ClarificationError, ContestClarification};
-mod collections;
-pub use collections::{PersonalList, PersonalListsPage, ProblemShelf};
-mod collaboration;
-pub use collaboration::{
-    CollaborationError, ContentReportRecord, DirectMessage, DirectMessagesResponse, FollowStatus,
-    FollowedUserEntry, FollowingFeedItem, MessagePeerSummary, NotificationItem,
-    NotificationsResponse, ScopedAnnouncement, StudyGroupDetail, StudyGroupList, StudyGroupMember,
-    StudyGroupSummary, UserEventSnapshot,
-};
 mod community;
-pub use community::{
-    ActivityDay, CommunityError, DiscussionPost, PublicUserProfile, RecentPublicSubmission,
-};
+pub use community::{ActivityDay, PublicFeedError, PublicUserProfile, RecentPublicSubmission};
 mod contest;
 mod contest_advanced;
 pub use contest_advanced::{
@@ -50,17 +39,15 @@ pub use contest_ratings::{
 mod contest_submission;
 pub use contest_submission::ContestSubmissionReceipt;
 mod discovery;
-pub use discovery::{CatalogFilter, PracticeProgress};
+pub use discovery::{catalog_page_from_rows, CatalogFilter, PracticeProgress};
 mod enqueue_batch;
 mod history;
 mod intelligence;
 pub use intelligence::{
     compute_error_clusters, normalize_compiler_signature, render_deterministic_review_kit_markdown,
-    ClassroomGrowthSummary, ErrorCluster, ErrorClusterReport, ErrorClusterSnapshotSet,
-    ErrorClusterSummary, FailingStudentSnapshot, GrowthPortfolio, IntelligenceError,
-    LanguageUsageItem, MasteryPortfolioSummary, MonthlyGrowthPoint, PortfolioMetrics,
-    PortfolioProfile, ProblemRecommendation, ProblemVariantItem, ProblemVariantsResponse,
-    RecommendationsResponse, ReviewKitResponse, SourceProblemContext,
+    ErrorCluster, ErrorClusterReport, ErrorClusterSnapshotSet, ErrorClusterSummary,
+    FailingStudentSnapshot, IntelligenceError, ProblemVariantItem, ProblemVariantsResponse,
+    ReviewKitResponse, SourceProblemContext,
 };
 mod judge_details;
 pub use judge_details::{CaseState, JudgeAttemptDetails, JudgeCaseRecord, JudgeGroupRecord};
@@ -88,10 +75,7 @@ mod practice_rankings;
 mod problem_codes;
 pub use practice::PracticeReceipt;
 pub use practice_batch::{PracticeInput, MAX_PRACTICE_BATCH};
-pub use practice_experience::{
-    CloudCodeDraft, CodeTemplate, MasteryReport, PracticeExperienceError, TagMasteryItem,
-    WrongBookEntry, WrongBookSummary,
-};
+pub use practice_experience::{CloudCodeDraft, CodeTemplate, PracticeExperienceError};
 pub use practice_rankings::{PracticeRankingEntry, PracticeRankingPage, RankingPreferences};
 pub use problem_codes::{format_problem_code, ProblemPrefix, MAX_ALLOCATE_BATCH};
 mod sample;
@@ -100,15 +84,16 @@ mod submission_source;
 pub use submission_source::SubmissionSource;
 mod school;
 pub use accounts::{
+    is_site_operator_for_client, session_principal_for_client, session_still_active_for_client,
     BatchAccountError, BatchAccountInput, BatchImportReport, CreatedAccountCredential,
     ManagedAccount, PasswordChangeError, Registration, Session, SitePolicy, ViewerPrivileges,
     MAX_BATCH_IMPORT_ACCOUNTS,
 };
-pub use school::{MyClass, SchoolRosterError};
+pub use outbox::{enqueue_notification_tx, generate_random_code};
+pub use school::{my_classes_for_client, MyClass, SchoolRosterError};
 mod homework;
 mod standings;
 mod teaching;
-mod teaching_workflow;
 mod tracks;
 mod virtual_contests;
 pub use contest::{
@@ -118,19 +103,11 @@ pub use contest::{
 };
 pub use homework::{Homework, HomeworkDefinition, HomeworkProblem, HomeworkQuestion};
 pub use teaching::{
+    assignment_aggregate_for_client, assignment_grades_batch, decode_learner_report_at,
     AssignmentDefinition, AssignmentDetail, AssignmentGrade, AssignmentPage,
     AssignmentPublishError, AssignmentReport, AssignmentSubmissionSource, LearnerAssignmentReport,
 };
-pub use teaching_workflow::{
-    normalize_target_tiers, AssignmentExtensionRecord, AssignmentRevisionRecord,
-    AssignmentWorkflowSummary, BatchWorkflowAction, BatchWorkflowReport, CodeAnnotation,
-    GradeAppealRecord, LearnerTierEntry, TeachingWorkflowError,
-};
-pub use tracks::{
-    detect_image_content_type, MediaAssetMeta, TrackMediaError, TrackProblemItem, TrackStageDetail,
-    TrackStageInput, TrainingTrackDetail, TrainingTrackInput, TrainingTrackSummary,
-    MAX_MEDIA_BYTES,
-};
+pub use tracks::{detect_image_content_type, MediaAssetMeta, TrackMediaError, MAX_MEDIA_BYTES};
 pub use virtual_contests::{VirtualContestError, VirtualContestSession};
 
 pub const MAX_TEST_CASES: usize = 256;
@@ -188,8 +165,6 @@ pub(super) enum StmtKey {
     OwnJudgeDetails,
     SampleResult,
     CompilationDiagnostic,
-    MyProblemLists,
-    SavedProblems,
     Contests,
     ContestInfo,
     ContestProblems,
@@ -257,10 +232,11 @@ fn limits_from_row(row: &postgres::Row) -> Result<ExecutionLimits> {
     )
 }
 
-// Serialize per-account quota checks and replacements before reading dependent rows.
+// Serialize per-account quota checks and replacements without requiring UPDATE
+// row-lock privileges on codenexus_v2_accounts across least-privilege roles.
 fn lock_account_writes(tx: &mut postgres::Transaction<'_>, account_id: &str) -> Result<()> {
     tx.query_one(
-        "SELECT id FROM public.codenexus_v2_accounts WHERE id = $1 FOR NO KEY UPDATE",
+        "SELECT pg_advisory_xact_lock(hashtextextended('codenexus_account:' || $1, 0))",
         &[&account_id],
     )?;
     Ok(())
@@ -572,6 +548,44 @@ pub(super) fn connect_client(url: &str, default_connect_timeout: Duration) -> Re
     config
         .connect(NoTls)
         .map_err(|err| redact_database_url(&format!("database connection failed: {err}")).into())
+}
+
+pub fn connect_postgres(url: &str) -> Result<Client> {
+    let mut client = connect_client(url, Duration::from_secs(10))?;
+    client.batch_execute(
+        "SET statement_timeout = '60s';
+         SET idle_in_transaction_session_timeout = '60s';
+         SET lock_timeout = '30s';",
+    )?;
+    Ok(client)
+}
+
+pub fn connect_postgres_for_reads(url: &str) -> Result<Client> {
+    let mut client = connect_client(url, Duration::from_secs(5))?;
+    client.batch_execute(
+        "SET statement_timeout = '5s';
+         SET idle_in_transaction_session_timeout = '30s';
+         SET lock_timeout = '10s';",
+    )?;
+    Ok(client)
+}
+
+pub fn lock_account_writes_tx(tx: &mut postgres::Transaction<'_>, account_id: &str) -> Result<()> {
+    lock_account_writes(tx, account_id)
+}
+
+impl super::service::SessionStore for Store {
+    fn connect_for_reads(url: &str) -> Result<Self> {
+        Store::connect_for_reads(url)
+    }
+
+    fn session_principal(&mut self, token: &str) -> Result<Option<Principal>> {
+        Store::session_principal(self, token)
+    }
+
+    fn session_still_active(&mut self, token: &str, owner: &str) -> Result<bool> {
+        Store::session_still_active(self, token, owner)
+    }
 }
 
 impl Store {

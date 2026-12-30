@@ -15,6 +15,7 @@ use codenexus_core::runtime::store::{
     AssignmentDefinition, ContestDefinition, ContestProblem, Store,
 };
 use codenexus_core::runtime::{RunResult, TestCase};
+use codenexus_teaching::TeachingStore;
 use postgres::{Client, NoTls, Row};
 use serde_json::{json, Value};
 
@@ -219,7 +220,8 @@ fn mixed_runtime_postgres_worker() {
         .set_legacy_problem_grant(PROBLEM, REVISION, teacher.id(), true)
         .unwrap();
     let anchor = wall_us() / 1_000_000;
-    let class_id = store
+    let mut teaching = TeachingStore::connect(&url).unwrap();
+    let class_id = teaching
         .publish_assignment(
             &teacher,
             rosters.snapshot(&scope).unwrap(),

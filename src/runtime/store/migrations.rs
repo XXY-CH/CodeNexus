@@ -50,6 +50,10 @@ const MIGRATIONS: &[(&str, &[&str])] = &[
         "core_runtime_roles",
         &[include_str!("core_runtime_roles.sql")],
     ),
+    (
+        "strict_table_ownership",
+        &[include_str!("strict_table_ownership.sql")],
+    ),
 ];
 
 // Store::init holds the transaction-scoped advisory lock through commit.

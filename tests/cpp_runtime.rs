@@ -4,6 +4,7 @@ use codenexus_core::ide::{submit, AuthorizedProblem, JobReceipt, Language};
 use codenexus_core::identity::{hash_password, login, AccountRecord};
 use codenexus_core::judging::SubmissionContext;
 use codenexus_core::runtime::{store::Store, RunResult, TestCase};
+use codenexus_teaching::TeachingStore;
 
 const SUM: &str =
     "#include <iostream>\nint main() { int a,b; std::cin >> a >> b; std::cout << a+b << '\\n'; }";
@@ -227,7 +228,8 @@ fn cpp_runtime_postgres_docker() {
         "test password",
     )
     .unwrap();
-    let report = store
+    let mut teaching = TeachingStore::connect(&url).unwrap();
+    let report = teaching
         .assignment_report(&teacher, "class", "homework")
         .unwrap()
         .unwrap();

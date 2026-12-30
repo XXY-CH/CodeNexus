@@ -90,7 +90,7 @@ def main():
             "CODENEXUS_DATABASE_URL": database_url,
             "CODENEXUS_WEB_ORIGIN": "http://" + gateway_addr,
         }
-        service = subprocess.Popen([ROOT / "target/release/codenexus-web", "--community"], env=env)
+        service = subprocess.Popen([ROOT / "target/release/codenexus-community"], env=env)
         try:
             wait_server(service, [community_addr])
             remote = overrides | settings | {"CODENEXUS_COMMUNITY_MODE": "remote"}

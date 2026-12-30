@@ -7,17 +7,15 @@ use std::{
     time::Duration,
 };
 
-#[path = "shared/admission.rs"]
-mod admission;
 #[path = "status/login_admission.rs"]
 mod login_admission;
 #[path = "status/practice.rs"]
 mod practice;
-use admission::{Admission, IpAdmission};
 use bytes::Bytes;
 use codenexus_core::{
     identity::ct_eq,
     runtime::{
+        admission::{Admission, IpAdmission},
         poll::{PollConfig, PollDispatcher, PollOutcome},
         Result,
     },

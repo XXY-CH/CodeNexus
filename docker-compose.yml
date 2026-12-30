@@ -67,6 +67,7 @@ services:
       DB_PASSWORD: ${CODENEXUS_DB_PASSWORD:?Missing database password}
       ROLE_ACTION: ${CODENEXUS_DB_ROLES_ACTION:-apply}
       DB_ADMIN_PASSWORD: ${CODENEXUS_DB_ADMIN_PASSWORD:?Run scripts/prepare_compose.py}
+      CORE_PASSWORD: ${CODENEXUS_CORE_DB_PASSWORD:?Run scripts/prepare_compose.py}
       WEB_PASSWORD: ${CODENEXUS_WEB_DB_PASSWORD:?Run scripts/prepare_compose.py}
       WORKER_PASSWORD: ${CODENEXUS_WORKER_DB_PASSWORD:?Run scripts/prepare_compose.py}
       STATUS_PASSWORD: ${CODENEXUS_STATUS_DB_PASSWORD:?Run scripts/prepare_compose.py}
@@ -78,6 +79,7 @@ services:
     volumes:
       - ./src/runtime/store/service_role_grants.sql:/service_role_grants.sql:ro
       - ./src/runtime/store/core_runtime_roles.sql:/core_runtime_roles.sql:ro
+      - ./src/runtime/store/strict_table_ownership.sql:/strict_table_ownership.sql:ro
     entrypoint: ["sh", "-ec"]
     command:
       - |
@@ -113,13 +115,14 @@ services:
         }
         ensure_admin
         if [ "$$ROLE_ACTION" = rollback ]; then
-          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -c "ALTER ROLE codenexus_web LOGIN; ALTER ROLE codenexus_worker LOGIN; ALTER ROLE codenexus_status LOGIN; ALTER ROLE codenexus_samples LOGIN; ALTER ROLE codenexus_community LOGIN; ALTER ROLE codenexus_learning LOGIN; ALTER ROLE codenexus_teaching LOGIN; ALTER ROLE codenexus_events LOGIN; ALTER ROLE codenexus_admin NOLOGIN NOSUPERUSER"
+          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -c "ALTER ROLE codenexus_core LOGIN; ALTER ROLE codenexus_web LOGIN; ALTER ROLE codenexus_worker LOGIN; ALTER ROLE codenexus_status LOGIN; ALTER ROLE codenexus_samples LOGIN; ALTER ROLE codenexus_community LOGIN; ALTER ROLE codenexus_learning LOGIN; ALTER ROLE codenexus_teaching LOGIN; ALTER ROLE codenexus_events LOGIN; ALTER ROLE codenexus_admin NOLOGIN NOSUPERUSER"
           exit 0
         fi
         if [ "$$ROLE_ACTION" != apply ]; then
           echo "CODENEXUS_DB_ROLES_ACTION must be apply or rollback" >&2
           exit 2
         fi
+        ensure_role codenexus_core "$$CORE_PASSWORD"
         ensure_role codenexus_web "$$WEB_PASSWORD"
         ensure_role codenexus_worker "$$WORKER_PASSWORD"
         ensure_role codenexus_status "$$STATUS_PASSWORD"
@@ -130,6 +133,7 @@ services:
         ensure_role codenexus_events "$$EVENTS_PASSWORD"
         PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /service_role_grants.sql
         PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /core_runtime_roles.sql
+        PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /strict_table_ownership.sql
         PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC"
     restart: "no"
 
@@ -207,7 +211,7 @@ services:
       CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
       CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
       CODENEXUS_COMMUNITY_TOKEN: ${CODENEXUS_COMMUNITY_TOKEN:-}
-    command: ["codenexus-web", "--community"]
+    command: ["codenexus-community"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8086/healthz"]
       interval: 5s
@@ -228,7 +232,7 @@ services:
       CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
       CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
       CODENEXUS_LEARNING_TOKEN: ${CODENEXUS_LEARNING_TOKEN:-}
-    command: ["codenexus-web", "--learning"]
+    command: ["codenexus-learning"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8087/healthz"]
       interval: 5s
@@ -249,7 +253,7 @@ services:
       CODENEXUS_WEB_ORIGIN: ${CODENEXUS_WEB_ORIGIN:-http://127.0.0.1:${CODENEXUS_PORT:-8080}}
       CODENEXUS_ALLOW_INSECURE_COOKIE: ${CODENEXUS_ALLOW_INSECURE_COOKIE:-1}
       CODENEXUS_TEACHING_TOKEN: ${CODENEXUS_TEACHING_TOKEN:-}
-    command: ["codenexus-web", "--teaching"]
+    command: ["codenexus-teaching"]
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8088/healthz"]
       interval: 5s

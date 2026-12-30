@@ -54,7 +54,7 @@ def main():
         }
         additions = []
         for name in (
-            "DB_ADMIN", "WEB", "WORKER", "STATUS", "SAMPLES",
+            "DB_ADMIN", "CORE", "WEB", "WORKER", "STATUS", "SAMPLES",
             "COMMUNITY", "LEARNING", "TEACHING", "EVENTS",
         ):
             key = ("CODENEXUS_DB_ADMIN_PASSWORD" if name == "DB_ADMIN"

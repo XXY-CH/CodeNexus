@@ -6,6 +6,7 @@ use codenexus_core::{
         RunResult,
     },
 };
+use codenexus_learning::LearningStore;
 use postgres::{Client, NoTls};
 
 fn account(store: &mut Store, id: &str, role: Role) -> Principal {
@@ -28,6 +29,7 @@ fn learning_reconciles_rejudges_and_keeps_review_notes_while_events_lag() {
     let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
+    let mut learning = LearningStore::connect(&url).unwrap();
     let instructor = account(&mut store, "teacher", Role::Teacher);
     store.set_site_operator(instructor.id(), true).unwrap();
     let learner = account(&mut store, "learner", Role::Student);
@@ -48,12 +50,15 @@ fn learning_reconciles_rejudges_and_keeps_review_notes_while_events_lag() {
     let first = submit(&mut store, "first");
     finish(&mut store, &first, RunResult::WrongAnswer);
     assert_eq!(
-        store.list_wrong_book(&learner, None).unwrap().total_active,
+        learning
+            .list_wrong_book(&learner, None)
+            .unwrap()
+            .total_active,
         1
     );
     assert_eq!(store.deliver_judge_events(10).unwrap(), 1);
     assert_eq!(
-        store.list_wrong_book(&learner, None).unwrap().entries[0].fail_count,
+        learning.list_wrong_book(&learner, None).unwrap().entries[0].fail_count,
         1
     );
 
@@ -62,22 +67,34 @@ fn learning_reconciles_rejudges_and_keeps_review_notes_while_events_lag() {
         .rejudge_submission(&instructor, OperationScope::Site, &first, "fix")
         .unwrap();
     assert_eq!(
-        store.list_wrong_book(&learner, None).unwrap().total_active,
+        learning
+            .list_wrong_book(&learner, None)
+            .unwrap()
+            .total_active,
         0
     );
-    assert_eq!(store.knowledge_mastery(&learner).unwrap().attempted_tags, 0);
+    assert_eq!(
+        learning.knowledge_mastery(&learner).unwrap().attempted_tags,
+        0
+    );
     finish(&mut store, &first, RunResult::Accepted);
     assert_eq!(
-        store.knowledge_mastery(&learner).unwrap().solved_problems,
+        learning
+            .knowledge_mastery(&learner)
+            .unwrap()
+            .solved_problems,
         1
     );
     assert_eq!(store.deliver_judge_events(1).unwrap(), 1);
     assert_eq!(
-        store.knowledge_mastery(&learner).unwrap().solved_problems,
+        learning
+            .knowledge_mastery(&learner)
+            .unwrap()
+            .solved_problems,
         1
     );
     assert_eq!(store.deliver_judge_events(10).unwrap(), 1);
-    assert!(store
+    assert!(learning
         .list_wrong_book(&learner, None)
         .unwrap()
         .entries
@@ -85,7 +102,7 @@ fn learning_reconciles_rejudges_and_keeps_review_notes_while_events_lag() {
 
     let second = submit(&mut store, "second");
     finish(&mut store, &second, RunResult::TimeLimitExceeded);
-    store
+    learning
         .update_wrong_book_entry(&learner, "p", Some("keep this"), Some("review"))
         .unwrap();
     store
@@ -93,7 +110,7 @@ fn learning_reconciles_rejudges_and_keeps_review_notes_while_events_lag() {
         .unwrap();
     finish(&mut store, &second, RunResult::Accepted);
     assert_eq!(store.deliver_judge_events(10).unwrap(), 3);
-    let book = store.list_wrong_book(&learner, None).unwrap();
+    let book = learning.list_wrong_book(&learner, None).unwrap();
     assert_eq!(book.entries.len(), 1);
     let entry = &book.entries[0];
     assert_eq!(entry.notes, "keep this");
@@ -101,7 +118,7 @@ fn learning_reconciles_rejudges_and_keeps_review_notes_while_events_lag() {
     assert_eq!(entry.fail_count, 0);
     assert_eq!(entry.last_verdict, "manual");
     assert_eq!(
-        store.knowledge_mastery(&learner).unwrap().tags[0].pass_rate_bp,
+        learning.knowledge_mastery(&learner).unwrap().tags[0].pass_rate_bp,
         10000
     );
 }

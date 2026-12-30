@@ -6,9 +6,6 @@ use super::{Result, RunResult, StmtKey, Store};
 use crate::ide::FormalSubmission;
 use crate::identity::{Principal, Role};
 use crate::judging::SubmissionContext;
-use crate::roster::{ClassLabel, RosterSnapshot};
-
-mod reporting;
 
 const MY_ASSIGNMENTS_STUDENT_SQL: &str =
     "SELECT class_id, assignment_id, problem_id, revision, deadline, target_tiers
@@ -168,117 +165,6 @@ pub struct AssignmentGrade {
 }
 
 impl Store {
-    /// Publish for a class in the trusted, published roster snapshot.
-    pub fn publish_assignment(
-        &mut self,
-        principal: &Principal,
-        snapshot: &RosterSnapshot,
-        class: ClassLabel,
-        assignment: AssignmentDefinition<'_>,
-    ) -> Result<String> {
-        self.publish_assignment_with_tiers(principal, snapshot, class, assignment, None)
-    }
-
-    /// Publish for a class with optional A5 tiered-instruction target tiers.
-    pub fn publish_assignment_with_tiers(
-        &mut self,
-        principal: &Principal,
-        snapshot: &RosterSnapshot,
-        class: ClassLabel,
-        assignment: AssignmentDefinition<'_>,
-        target_tiers: Option<&[String]>,
-    ) -> Result<String> {
-        let members = snapshot.classes().get(&class);
-        let Some(members) = members.filter(|members| {
-            principal.role() == Role::Teacher && members.teachers.contains(principal.id())
-        }) else {
-            return Err(AssignmentPublishError::ClassNotFound.into());
-        };
-        let class_id = snapshot
-            .class_id(class)
-            .ok_or(AssignmentPublishError::ClassNotFound)?;
-        if assignment.assignment_id.trim().is_empty()
-            || assignment.assignment_id.contains('\0')
-            || assignment.problem_id.trim().is_empty()
-            || assignment.problem_id.contains('\0')
-            || assignment.revision.trim().is_empty()
-            || assignment.revision.contains('\0')
-        {
-            return Err(AssignmentPublishError::Invalid.into());
-        }
-        let normalized_tiers = super::teaching_workflow::normalize_target_tiers(target_tiers)
-            .map_err(|_| AssignmentPublishError::Invalid)?;
-
-        let teachers: Vec<&str> = members.teachers.iter().map(String::as_str).collect();
-        let mut transaction = self
-            .client
-            .build_transaction()
-            .isolation_level(IsolationLevel::ReadCommitted)
-            .start()?;
-        let all_students: Vec<String> = members.students.iter().cloned().collect();
-        let filtered_students = super::teaching_workflow::filter_students_by_tiers(
-            &mut transaction,
-            &class_id,
-            &all_students,
-            normalized_tiers.as_deref(),
-        )?;
-        let students: Vec<&str> = filtered_students.iter().map(String::as_str).collect();
-        let params: &[&(dyn postgres::types::ToSql + Sync)] = &[
-            &class_id,
-            &assignment.assignment_id,
-            &assignment.problem_id,
-            &assignment.revision,
-            &assignment.deadline,
-            &students,
-            &teachers,
-            &normalized_tiers,
-        ];
-        let inserted = transaction.execute(
-            "INSERT INTO public.codenexus_v2_assignments
-                 (class_id, assignment_id, problem_id, revision, deadline, students, teachers, target_tiers)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT (class_id, assignment_id) DO NOTHING",
-            params,
-        );
-        let inserted = match inserted {
-            Err(error)
-                if error.code() == Some(&postgres::error::SqlState::FOREIGN_KEY_VIOLATION) =>
-            {
-                return Err(AssignmentPublishError::ProblemNotFound.into());
-            }
-            result => result?,
-        };
-        if inserted == 1 {
-            if let Err(error) = super::catalog::authorize_problem_binding(
-                &mut transaction,
-                principal,
-                assignment.problem_id,
-                assignment.revision,
-            ) {
-                if error.is::<super::catalog::ProblemBindingUnavailable>() {
-                    return Err(AssignmentPublishError::ProblemNotFound.into());
-                }
-                return Err(error);
-            }
-        } else {
-            let identical: bool = transaction
-                .query_one(
-                    "SELECT problem_id = $3 AND revision = $4 AND deadline = $5
-                            AND students = $6 AND teachers = $7
-                            AND target_tiers IS NOT DISTINCT FROM $8 AND homework_id IS NULL
-                     FROM public.codenexus_v2_assignments
-                     WHERE class_id = $1 AND assignment_id = $2",
-                    params,
-                )?
-                .get(0);
-            if !identical {
-                return Err(AssignmentPublishError::Conflict.into());
-            }
-        }
-        transaction.commit()?;
-        Ok(class_id)
-    }
-
     pub fn enqueue_assignment(
         &mut self,
         principal: &Principal,
@@ -577,24 +463,9 @@ impl Store {
         })
         .transpose()
     }
-
-    /// Return the report to an assigned teacher from the published roster.
-    /// A missing or inaccessible assignment returns `None`.
-    pub fn assignment_report(
-        &mut self,
-        principal: &Principal,
-        class_id: &str,
-        assignment_id: &str,
-    ) -> Result<Option<AssignmentReport>> {
-        let mut report = None;
-        self.with_assignment_reports(principal, class_id, Some(assignment_id), |row| {
-            report = Some(row);
-        })?;
-        Ok(report)
-    }
 }
 
-pub(super) fn assignment_grades_batch(
+pub fn assignment_grades_batch(
     client: &mut impl postgres::GenericClient,
     class_id: &str,
     assignments: &[(&str, i64)],
@@ -688,7 +559,7 @@ pub(super) fn assignment_grades_batch(
     Ok(grouped)
 }
 
-pub(super) fn decode_learner_report_at(
+pub fn decode_learner_report_at(
     row: &postgres::Row,
     offset: usize,
 ) -> Result<LearnerAssignmentReport> {
@@ -717,4 +588,88 @@ fn grade(row: &postgres::Row, column: usize) -> Result<Option<AssignmentGrade>> 
         result,
         score_basis_points: u16::try_from(row.try_get::<_, i32>(column + 3)?)?,
     }))
+}
+
+const ASSIGNMENT_AGGREGATE_SQL: &str = "
+SELECT a.problem_id, COALESCE(p.tags, ARRAY[]::text[]) AS tags,
+       cardinality(a.students) AS enrolled, activity.*
+FROM public.codenexus_v2_assignments a
+LEFT JOIN public.codenexus_v2_scoped_statements p USING (problem_id, revision)
+CROSS JOIN LATERAL (
+    SELECT count(DISTINCT s.learner_id) AS submitted,
+           count(*) FILTER (WHERE t.result <> $5) AS graded_attempts,
+           count(DISTINCT s.learner_id) FILTER (WHERE t.result <> $5) AS graded_learners,
+           count(DISTINCT s.learner_id) FILTER (WHERE t.result = $4) AS passed_learners
+    FROM public.codenexus_v2_submissions s
+    LEFT JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
+    WHERE s.class_id = a.class_id AND s.assignment_id = a.assignment_id
+      AND s.learner_id = ANY(a.students)
+) activity
+WHERE a.class_id = $1 AND a.assignment_id = $2 AND $3 = ANY(a.teachers)
+";
+
+pub fn assignment_aggregate_for_client(
+    client: &mut postgres::Client,
+    principal: &Principal,
+    class_id: &str,
+    assignment_id: &str,
+) -> Result<Option<crate::classroom::ClassroomAggregate>> {
+    if principal.role() != Role::Teacher
+        || class_id.is_empty()
+        || class_id.contains('\0')
+        || assignment_id.is_empty()
+        || assignment_id.contains('\0')
+    {
+        return Ok(None);
+    }
+    let row = client.query_opt(
+        ASSIGNMENT_AGGREGATE_SQL,
+        &[
+            &class_id,
+            &assignment_id,
+            &principal.id(),
+            &serde_json::to_value(crate::runtime::RunResult::Accepted)?,
+            &serde_json::to_value(crate::runtime::RunResult::SystemError)?,
+        ],
+    )?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let enrolled: usize = row.get::<_, i32>("enrolled").try_into()?;
+    let count = |column: &str| usize::try_from(row.get::<_, i64>(column));
+    let submitted = count("submitted")?;
+    let learners = count("graded_learners")?;
+    let summary = crate::classroom::ClassroomAggregate::for_assignment(
+        crate::classroom::ClassroomProblem {
+            problem_id: row.get("problem_id"),
+            tags: row.get("tags"),
+        },
+        crate::classroom::Counts {
+            problem_count: 1,
+            attempt_count: count("graded_attempts")?,
+            learner_count: learners,
+            learner_problem_count: learners,
+            passed_learner_problem_count: count("passed_learners")?,
+        },
+        crate::classroom::EnrollmentCounts {
+            enrolled,
+            submitted,
+            unsubmitted: enrolled
+                .checked_sub(submitted)
+                .ok_or("invalid enrolled learner count")?,
+        },
+    )?;
+    Ok(Some(summary))
+}
+
+impl Store {
+    /// Read-only aggregate cohort stats for an assignment (used by teacher analysis/AI insights).
+    pub fn assignment_aggregate(
+        &mut self,
+        principal: &Principal,
+        class_id: &str,
+        assignment_id: &str,
+    ) -> Result<Option<crate::classroom::ClassroomAggregate>> {
+        assignment_aggregate_for_client(&mut self.client, principal, class_id, assignment_id)
+    }
 }

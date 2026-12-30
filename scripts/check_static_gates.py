@@ -308,6 +308,160 @@ def check_readme_links() -> None:
     print(f"[PASS] README local asset & doc links ({checked} links verified)")
 
 
+def _parse_cargo_section_deps(path: Path, section: str) -> set[str]:
+    in_section = False
+    deps: set[str] = set()
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_section = line == f"[{section}]"
+            continue
+        if in_section and "=" in line:
+            deps.add(line.split("=", 1)[0].strip())
+    return deps
+
+
+def _parse_table_ownership() -> tuple[dict[str, str], dict[str, tuple[set[str], str]]]:
+    text = (ROOT / "crates" / "contracts" / "src" / "ownership.rs").read_text(encoding="utf-8")
+    owned: dict[str, str] = {}
+    outboxes: dict[str, tuple[set[str], str]] = {}
+    owned_re = re.compile(
+        r'"(codenexus_v2_[a-z0-9_]+)"\s*,\s*TableKind::Owned\(TableOwner::([A-Za-z]+)\)',
+        re.MULTILINE,
+    )
+    for m in owned_re.finditer(text):
+        table, owner = m.group(1), m.group(2).lower()
+        assert table not in owned and table not in outboxes, f"Duplicate ownership entry: {table}"
+        owned[table] = owner
+
+    outbox_re = re.compile(
+        r'"(codenexus_v2_[a-z0-9_]+)"\s*,\s*TableKind::OutboxQueue\s*\{'
+        r'\s*producers:\s*&\[([^\]]+)\]\s*,\s*consumer:\s*TableOwner::([A-Za-z]+)\s*,?\s*\}',
+        re.MULTILINE | re.DOTALL,
+    )
+    for m in outbox_re.finditer(text):
+        table = m.group(1)
+        producers = {p.lower() for p in re.findall(r"TableOwner::([A-Za-z]+)", m.group(2))}
+        consumer = m.group(3).lower()
+        assert table not in owned and table not in outboxes, f"Duplicate ownership entry: {table}"
+        outboxes[table] = (producers, consumer)
+
+    return owned, outboxes
+
+
+def _strip_cfg_test(source: str) -> str:
+    idx = source.find("#[cfg(test)]")
+    return source if idx == -1 else source[:idx]
+
+
+def check_workspace_dag_and_table_ownership() -> None:
+    # 1. Enforce acyclic domain dependency DAG at the Cargo manifest level.
+    core_deps = _parse_cargo_section_deps(ROOT / "Cargo.toml", "dependencies")
+    forbidden_in_core = {"codenexus-community", "codenexus-learning", "codenexus-teaching", "codenexus-web"}
+    leaked = sorted(core_deps & forbidden_in_core)
+    assert not leaked, f"codenexus-core [dependencies] must not depend on downstream crates: {leaked}"
+
+    siblings = ("community", "learning", "teaching")
+    for crate in siblings:
+        deps = _parse_cargo_section_deps(ROOT / "crates" / crate / "Cargo.toml", "dependencies")
+        forbidden = {f"codenexus-{other}" for other in siblings if other != crate} | {"codenexus-web"}
+        bad = sorted(deps & forbidden)
+        assert not bad, f"codenexus-{crate} [dependencies] must stay decoupled from siblings/web: {bad}"
+
+    # 2. Enforce 100% parity between CREATE TABLE statements in src/ and TABLE_OWNERSHIP.
+    owned, outboxes = _parse_table_ownership()
+    manifest_tables = set(owned) | set(outboxes)
+    schema_tables: set[str] = set()
+    create_re = re.compile(
+        r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?(codenexus_v2_[a-z0-9_]+)",
+        re.IGNORECASE,
+    )
+    for sql_path in sorted((ROOT / "src").rglob("*.sql")):
+        text = sql_path.read_text(encoding="utf-8")
+        for m in create_re.finditer(text):
+            schema_tables.add(m.group(1))
+    migrations_rs = _strip_cfg_test(
+        (ROOT / "src" / "runtime" / "store" / "migrations.rs").read_text(encoding="utf-8")
+    )
+    for m in create_re.finditer(migrations_rs):
+        schema_tables.add(m.group(1))
+    missing_from_manifest = sorted(schema_tables - manifest_tables)
+    stale_in_manifest = sorted(manifest_tables - schema_tables)
+    assert not missing_from_manifest and not stale_in_manifest, (
+        f"TABLE_OWNERSHIP mismatch vs SQL schema: missing={missing_from_manifest}, stale={stale_in_manifest}"
+    )
+
+    # 3. Enforce single-writer SQL DML rules across every Rust domain source file.
+    dml_re = re.compile(
+        r"\b(INSERT\s+INTO|UPDATE(?:\s+ONLY)?|DELETE\s+FROM(?:\s+ONLY)?|TRUNCATE(?:\s+TABLE)?)"
+        r"\s+(?:public\.)?(codenexus_v2_[a-z0-9_]+)",
+        re.IGNORECASE,
+    )
+    # Map each source directory/file to the owning domain(s) whose code lives there.
+    # `src/runtime/store/samples.rs` hosts the `codenexus-samples` worker store;
+    # `src/runtime/store/outbox.rs` hosts `enqueue_notification_tx` (Core producer) and
+    # `codenexus-events` consumer methods (`deliver_judge_events`, `prune_judge_events`).
+    domain_files: list[tuple[Path, set[str]]] = []
+    for path in sorted((ROOT / "src" / "runtime" / "store").rglob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel == "src/runtime/store/sample.rs":
+            domain_files.append((path, {"samples"}))
+        elif rel == "src/runtime/store/outbox.rs":
+            domain_files.append((path, {"core", "events"}))
+        elif rel == "src/runtime/store/migrations.rs":
+            domain_files.append((path, {"core"}))
+        else:
+            domain_files.append((path, {"core"}))
+    for crate in ("community", "learning", "teaching"):
+        for path in sorted((ROOT / "crates" / crate / "src").rglob("*.rs")):
+            domain_files.append((path, {crate}))
+    for path in sorted((ROOT / "crates" / "web" / "src").rglob("*.rs")):
+        domain_files.append((path, {"core"}))
+
+    violations: list[str] = []
+    dml_checked = 0
+    for path, domains in domain_files:
+        text = _strip_cfg_test(path.read_text(encoding="utf-8"))
+        # Strip line comments to avoid matching SQL discussed in doc comments.
+        cleaned = "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("//")
+        )
+        for m in dml_re.finditer(cleaned):
+            op_raw = m.group(1).upper().split()[0]
+            table = m.group(2)
+            dml_checked += 1
+            if table in owned:
+                owner = owned[table]
+                if owner not in domains:
+                    violations.append(
+                        f"{path.relative_to(ROOT)}: {op_raw} {table} (owned by {owner}, writer domain={sorted(domains)})"
+                    )
+            elif table in outboxes:
+                producers, consumer = outboxes[table]
+                if op_raw == "INSERT":
+                    if not (domains & (producers | {consumer})):
+                        violations.append(
+                            f"{path.relative_to(ROOT)}: INSERT {table} (allowed producers={sorted(producers)}, writer={sorted(domains)})"
+                        )
+                else:
+                    if consumer not in domains:
+                        violations.append(
+                            f"{path.relative_to(ROOT)}: {op_raw} {table} (consumer={consumer}, writer={sorted(domains)})"
+                        )
+            else:
+                violations.append(
+                    f"{path.relative_to(ROOT)}: {op_raw} unregistered table {table}"
+                )
+
+    assert not violations, "Cross-domain SQL write violation(s):\n  " + "\n  ".join(violations)
+    print(
+        f"[PASS] Workspace DAG & single-writer SQL gate "
+        f"({len(manifest_tables)} tables, {dml_checked} DML statements across {len(domain_files)} files)"
+    )
+
+
 def main() -> None:
     check_js_syntax()
     check_frontend_compat_and_markdown()
@@ -315,6 +469,7 @@ def main() -> None:
     check_openapi()
     check_mcp_server()
     check_readme_links()
+    check_workspace_dag_and_table_ownership()
     print("ALL STATIC GATES PASSED")
 
 

@@ -217,6 +217,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "codenexus-community"
+version = "2.0.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "codenexus-contracts",
+ "codenexus-core",
+ "http-body",
+ "postgres",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "codenexus-contracts"
 version = "2.0.0"
 dependencies = [
@@ -232,8 +250,11 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "codenexus-analysis",
+ "codenexus-community",
  "codenexus-contracts",
  "codenexus-judging",
+ "codenexus-learning",
+ "codenexus-teaching",
  "http-body",
  "http-body-util",
  "hyper",
@@ -256,6 +277,71 @@ dependencies = [
 [[package]]
 name = "codenexus-judging"
 version = "2.0.0"
+
+[[package]]
+name = "codenexus-learning"
+version = "2.0.0"
+dependencies = [
+ "axum",
+ "codenexus-contracts",
+ "codenexus-core",
+ "percent-encoding",
+ "postgres",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "codenexus-teaching"
+version = "2.0.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "codenexus-contracts",
+ "codenexus-core",
+ "postgres",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "codenexus-web"
+version = "2.0.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "codenexus-analysis",
+ "codenexus-community",
+ "codenexus-contracts",
+ "codenexus-core",
+ "codenexus-learning",
+ "codenexus-teaching",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "postgres",
+ "rand_core 0.6.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
 
 [[package]]
 name = "const-oid"

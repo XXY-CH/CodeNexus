@@ -4,20 +4,28 @@ use rand_core::{OsRng, RngCore};
 use super::{language_id, practice, Principal, Result, StmtKey, Store};
 use crate::{ide::Language, identity::Role};
 
-const SUBMIT_ASSIGNMENT_SQL: &str = "WITH locked_revision AS (
-    SELECT status FROM public.codenexus_v2_assignment_revisions
-    WHERE class_id = $1 AND assignment_id = $2 AND learner_id = $3
-    FOR UPDATE
- ), eligible AS (
+const SUBMIT_ASSIGNMENT_SQL: &str = "WITH eligible AS (
     SELECT a.class_id, a.assignment_id, a.problem_id, a.revision,
            floor(extract(epoch FROM statement_timestamp()))::bigint AS received_at,
            a.allow_late,
            GREATEST(a.deadline, COALESCE(ext.extended_deadline, a.deadline)) AS effective_deadline,
-           COALESCE(rev.status IN ('required', 'rejected'), false) AS revision_open
+           COALESCE(
+               rev.status IN ('required', 'rejected')
+               AND NOT EXISTS (
+                   SELECT 1 FROM public.codenexus_v2_submissions prev
+                   WHERE prev.class_id = a.class_id
+                     AND prev.assignment_id = a.assignment_id
+                     AND prev.learner_id = $3
+                     AND prev.created_at_ts > rev.opened_at_ts
+                     AND prev.id IS DISTINCT FROM rev.revision_submission_id
+               ),
+               false
+           ) AS revision_open
     FROM public.codenexus_v2_assignments a
     LEFT JOIN public.codenexus_v2_assignment_extensions ext
       ON ext.class_id = a.class_id AND ext.assignment_id = a.assignment_id AND ext.learner_id = $3
-    LEFT JOIN locked_revision rev ON true
+    LEFT JOIN public.codenexus_v2_assignment_revisions rev
+      ON rev.class_id = a.class_id AND rev.assignment_id = a.assignment_id AND rev.learner_id = $3
     WHERE a.class_id = $1 AND a.assignment_id = $2 AND $3 = ANY(a.students)
  ), inserted AS (
     INSERT INTO public.codenexus_v2_submissions
@@ -30,13 +38,6 @@ const SUBMIT_ASSIGNMENT_SQL: &str = "WITH locked_revision AS (
     ON CONFLICT (class_id, assignment_id, learner_id, assignment_request_key)
         WHERE assignment_request_key IS NOT NULL DO NOTHING
     RETURNING id, language, received_at
- ), submitted_revision AS (
-     UPDATE public.codenexus_v2_assignment_revisions r
-     SET status = 'submitted', revision_submission_id = i.id, submitted_at = i.received_at,
-         reviewed_at = NULL, reviewed_by = NULL
-     FROM inserted i, eligible e
-     WHERE r.class_id = $1 AND r.assignment_id = $2 AND r.learner_id = $3
-       AND e.revision_open AND r.status IN ('required', 'rejected')
  ), python_tasks AS (
      INSERT INTO public.codenexus_v2_tasks (submission_id)
      SELECT id FROM inserted WHERE language = 'python3'

@@ -9,6 +9,7 @@ use codenexus_core::{
         RunResult,
     },
 };
+use codenexus_teaching::TeachingStore;
 use postgres::{Client, NoTls};
 use std::time::{Duration, Instant};
 
@@ -221,8 +222,9 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
     assert!(store
         .rejudge_submission(&admin, school, "class", " ")
         .is_err());
-    let report = |store: &mut Store| {
-        store
+    let mut teaching = TeachingStore::connect(&url).unwrap();
+    let report = |teaching: &mut TeachingStore| {
+        teaching
             .assignment_report(&admin, class, "a")
             .unwrap()
             .unwrap()
@@ -230,7 +232,7 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
             .remove(0)
     };
     assert_eq!(
-        report(&mut store).on_time.unwrap().score_basis_points,
+        report(&mut teaching).on_time.unwrap().score_basis_points,
         10000
     );
     db.batch_execute(
@@ -241,7 +243,7 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
         .rejudge_submission(&admin, school, "class", "r1")
         .is_err());
     assert_eq!(
-        report(&mut store).on_time.unwrap().score_basis_points,
+        report(&mut teaching).on_time.unwrap().score_basis_points,
         10000
     );
     db.batch_execute("ALTER TABLE public.codenexus_v2_outbox DROP CONSTRAINT reject_event")
@@ -252,7 +254,7 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
             .unwrap(),
         RejudgeOutcome::Requeued
     );
-    assert!(report(&mut store).has_pending);
+    assert!(report(&mut teaching).has_pending);
     let old = store.claim_for(Language::Cpp, 60).unwrap().unwrap();
     assert_eq!(
         store
@@ -282,8 +284,8 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
         .finish_system_error(&current, JudgeFault::ExecutionInfrastructure)
         .unwrap());
     assert!(!store.finish(&old, RunResult::Accepted).unwrap());
-    assert!(report(&mut store).has_system_error);
-    assert!(report(&mut store).on_time.is_none());
+    assert!(report(&mut teaching).has_system_error);
+    assert!(report(&mut teaching).on_time.is_none());
     drop(store);
     let mut store = Store::connect(&url).unwrap();
     let before = store
@@ -331,7 +333,7 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
     let judged: serde_json::Value = events[1].get(1);
     assert_eq!(judged["verdict"], "wrong_answer");
     assert_eq!(judged["score_basis_points"], 0);
-    assert_eq!(report(&mut store).on_time.unwrap().score_basis_points, 0);
+    assert_eq!(report(&mut teaching).on_time.unwrap().score_basis_points, 0);
     assert_eq!(
         store
             .operational_submission(&admin, school, "class")

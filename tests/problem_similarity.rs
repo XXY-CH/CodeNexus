@@ -77,7 +77,30 @@ fn teacher_similarity_http_preserves_version_privacy() {
         .local_addr()
         .unwrap();
     let base = format!("http://{addr}");
-    let mut web = Web(Command::new(env!("CARGO_BIN_EXE_codenexus-web"))
+    let web_bin = std::env::var_os("CODENEXUS_WEB_BIN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let exe = std::env::current_exe().expect("test executable path");
+            let profile_dir = exe
+                .parent()
+                .and_then(|deps| deps.parent())
+                .expect("target profile directory");
+            let candidate =
+                profile_dir.join(format!("codenexus-web{}", std::env::consts::EXE_SUFFIX));
+            if !candidate.is_file() {
+                let mut build = Command::new("cargo");
+                build.args(["build", "--bin", "codenexus-web"]);
+                if profile_dir
+                    .file_name()
+                    .is_some_and(|name| name == "release")
+                {
+                    build.arg("--release");
+                }
+                assert!(build.status().expect("build codenexus-web").success());
+            }
+            candidate
+        });
+    let mut web = Web(Command::new(web_bin)
         .env("CODENEXUS_WEB_BIND", addr.to_string())
         .env("CODENEXUS_WEB_ORIGIN", &base)
         .env("CODENEXUS_DATABASE_URL", &url)

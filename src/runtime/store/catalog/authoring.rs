@@ -89,7 +89,7 @@ fn is_owner(tx: &mut Transaction<'_>, principal: &Principal, problem: &str) -> R
 
 /// A new binding requires a public revision, ownership, or a trusted legacy grant.
 #[derive(Debug)]
-pub(crate) struct ProblemBindingUnavailable;
+pub struct ProblemBindingUnavailable;
 
 impl std::fmt::Display for ProblemBindingUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,7 +99,7 @@ impl std::fmt::Display for ProblemBindingUnavailable {
 
 impl std::error::Error for ProblemBindingUnavailable {}
 
-pub(crate) fn authorize_problem_binding(
+pub fn authorize_problem_binding(
     tx: &mut Transaction<'_>,
     principal: &Principal,
     problem: &str,
@@ -109,7 +109,7 @@ pub(crate) fn authorize_problem_binding(
 }
 
 /// Authorize a batch of `(problem_id, revision)` bindings in a single SQL query.
-pub(crate) fn authorize_problem_bindings(
+pub fn authorize_problem_bindings(
     tx: &mut Transaction<'_>,
     principal: &Principal,
     bindings: &[(&str, &str)],

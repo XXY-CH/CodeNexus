@@ -4,6 +4,7 @@ use codenexus_core::judging::SubmissionContext;
 use codenexus_core::roster::{ClassLabel, ClassRoster, Grade, RosterScope};
 use codenexus_core::runtime::store::{AssignmentDefinition, Store};
 use codenexus_core::runtime::{RunResult, TestCase};
+use codenexus_teaching::TeachingStore;
 use postgres::{Client, NoTls};
 
 struct CapturedInput(std::cell::RefCell<Option<serde_json::Value>>);
@@ -32,13 +33,13 @@ fn class(label: ClassLabel, students: &[&str], teacher: &str) -> ClassRoster {
 }
 
 fn publish(
-    store: &mut Store,
+    teaching: &mut TeachingStore,
     teacher: &Principal,
     scope: &RosterScope,
     label: ClassLabel,
     id: &str,
 ) -> String {
-    store
+    teaching
         .publish_roster_assignment(
             teacher,
             scope,
@@ -59,6 +60,7 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
     let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
+    let mut teaching = TeachingStore::connect(&url).unwrap();
     let mut db = Client::connect(&url, NoTls).unwrap();
     let hash = hash_password("sample classroom pass").unwrap();
     let mut account = |id, role| {
@@ -108,14 +110,14 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
             .set_school_admins(&scope.school_id, &[admin.id().into()])
             .unwrap();
     }
-    store
+    teaching
         .initialize_roster(
             &admin,
             &first,
             vec![class(numeric, &[learner.id(), absent.id()], original.id())],
         )
         .unwrap();
-    store
+    teaching
         .initialize_roster(
             &admin,
             &other,
@@ -143,10 +145,10 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
             samples: &[],
         })
         .unwrap();
-    let old_class = publish(&mut store, &original, &first, numeric, "work");
-    publish(&mut store, &original, &first, numeric, "extra");
-    let foreign_class = publish(&mut store, &foreign, &other, numeric, "work");
-    store
+    let old_class = publish(&mut teaching, &original, &first, numeric, "work");
+    publish(&mut teaching, &original, &first, numeric, "extra");
+    let foreign_class = publish(&mut teaching, &foreign, &other, numeric, "work");
+    teaching
         .regroup_roster(
             &admin,
             &first,
@@ -156,7 +158,7 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
             ],
         )
         .unwrap();
-    let new_class = publish(&mut store, &elective, &next, label_a, "work");
+    let new_class = publish(&mut teaching, &elective, &next, label_a, "work");
 
     let classes = store.my_classes(&learner, None).unwrap();
     assert_eq!(
@@ -239,7 +241,7 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
         .unwrap();
     assert_eq!(grade.on_time.as_ref().unwrap().score_basis_points, 0);
     assert_eq!(grade.late.as_ref().unwrap().score_basis_points, 10_000);
-    let class_report = store
+    let class_report = teaching
         .assignment_report(&original, &old_class, "work")
         .unwrap()
         .unwrap();
@@ -250,7 +252,7 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
         .unwrap();
     assert!(!absent_grade.has_submission);
     assert!(class_report.learners.contains(&absent_grade));
-    assert!(store
+    assert!(teaching
         .assignment_report(&learner, &old_class, "work")
         .unwrap()
         .is_none());
@@ -316,14 +318,14 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
             .unwrap()
             .is_none());
     }
-    let export = store
+    let export = teaching
         .export_assignment_grades_csv(&original, &old_class, Some("work"))
         .unwrap()
         .unwrap();
     assert_eq!(export.lines().count(), 3);
     assert!(export.contains("\"learner\",true,false,false,0,10000\r\n"));
     assert!(export.contains("\"'=absent,\"\"csv\"\"\",false,false,false,,\r\n"));
-    let all = store
+    let all = teaching
         .export_assignment_grades_csv(&original, &old_class, None)
         .unwrap()
         .unwrap();
@@ -331,17 +333,17 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
     assert!(all.contains("\"extra\""));
     let provider = CapturedInput(Default::default());
     for denied in [&learner, &elective, &admin, &foreign] {
-        assert!(store
+        assert!(teaching
             .export_assignment_grades_csv(denied, &old_class, None)
             .unwrap()
             .is_none());
-        assert!(store
+        assert!(teaching
             .assignment_analysis(denied, &old_class, "work", Some(&provider))
             .unwrap()
             .is_none());
     }
     assert!(provider.0.borrow().is_none());
-    let extra = store
+    let extra = teaching
         .assignment_analysis(&original, &old_class, "extra", None)
         .unwrap()
         .unwrap();
@@ -370,7 +372,7 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
             assert!(store.finish(&claim, RunResult::SystemError).unwrap());
         }
     }
-    let analysis = store
+    let analysis = teaching
         .assignment_analysis(&original, &old_class, "work", Some(&provider))
         .unwrap()
         .unwrap();

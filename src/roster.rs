@@ -279,7 +279,7 @@ impl SchoolRosters {
 
     /// Publish the first known snapshot for a cohort. Adjacent published
     /// snapshots require that cohort to use its grade transition.
-    pub(crate) fn initialize(
+    pub fn initialize(
         &mut self,
         scope: RosterScope,
         classes: Vec<ClassRoster>,
@@ -300,7 +300,7 @@ impl SchoolRosters {
     }
 
     /// Publish next year's G11 roster using a complete assignment of G10 students.
-    pub(crate) fn regroup(
+    pub fn regroup(
         &mut self,
         source: &RosterScope,
         classes: Vec<ClassRoster>,
@@ -319,7 +319,7 @@ impl SchoolRosters {
 
     /// Publish next year's G12 roster with unchanged student classes and a
     /// fresh teacher list for each class. An unstaffed class has an empty set.
-    pub(crate) fn promote(
+    pub fn promote(
         &mut self,
         source: &RosterScope,
         teachers: BTreeMap<ClassLabel, BTreeSet<String>>,

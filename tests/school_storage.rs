@@ -5,6 +5,7 @@ use std::thread;
 use codenexus_core::identity::{login, AccountRecord};
 use codenexus_core::roster::{ClassLabel, ClassRoster, Grade, RosterScope};
 use codenexus_core::runtime::store::Store;
+use codenexus_teaching::TeachingStore;
 use postgres::{Client, NoTls};
 
 #[test]
@@ -14,6 +15,7 @@ fn school_grants_and_rosters_survive_reconnection_and_concurrent_publication() {
         std::env::var("CODENEXUS_TEST_DATABASE_URL").expect("set CODENEXUS_TEST_DATABASE_URL");
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
+    let mut teaching = TeachingStore::connect(&url).unwrap();
 
     let hash = codenexus_core::identity::hash_password("fixture password").unwrap();
     let mut db = Client::connect(&url, NoTls).unwrap();
@@ -80,25 +82,27 @@ fn school_grants_and_rosters_survive_reconnection_and_concurrent_publication() {
         students: vec!["student-a".into()],
         teachers: vec![teacher.into()],
     };
-    assert!(store.initialize_roster(&student, &first, vec![]).is_err());
-    assert!(store
+    assert!(teaching
+        .initialize_roster(&student, &first, vec![])
+        .is_err());
+    assert!(teaching
         .initialize_roster(&admin, &other_school, vec![])
         .is_err());
-    assert!(store
+    assert!(teaching
         .initialize_roster(
             &admin,
             &first,
             vec![class(ClassLabel::Numeric(1), "student-a")]
         )
         .is_err());
-    assert!(store
+    assert!(teaching
         .initialize_roster(
             &admin,
             &first,
             vec![class(ClassLabel::Numeric(1), "unknown")]
         )
         .is_err());
-    assert!(store.roster_snapshot(&admin, &first).unwrap().is_none());
+    assert!(teaching.roster_snapshot(&admin, &first).unwrap().is_none());
 
     let start = Arc::new(Barrier::new(2));
     let results = thread::scope(|threads| {
@@ -106,7 +110,7 @@ fn school_grants_and_rosters_survive_reconnection_and_concurrent_publication() {
             let start = Arc::clone(&start);
             let (url, admin, first) = (&url, &admin, &first);
             threads.spawn(move || {
-                let mut writer = Store::connect(url).unwrap();
+                let mut writer = TeachingStore::connect(url).unwrap();
                 start.wait();
                 writer.initialize_roster(
                     admin,
@@ -123,6 +127,7 @@ fn school_grants_and_rosters_survive_reconnection_and_concurrent_publication() {
     let initial = results.into_iter().find_map(Result::ok).unwrap();
     let first_label = initial.student_class("student-a").unwrap();
     let mut publisher = Store::connect(&url).unwrap();
+    let mut teaching_pub = TeachingStore::connect(&url).unwrap();
     publisher
         .publish(
             "published-problem",
@@ -143,32 +148,32 @@ fn school_grants_and_rosters_survive_reconnection_and_concurrent_publication() {
     publisher
         .set_legacy_problem_grant("published-problem", "v1", teacher.id(), true)
         .unwrap();
-    assert!(publisher
+    assert!(teaching_pub
         .publish_roster_assignment(&other_admin, &first, first_label, assignment())
         .is_err());
-    let published = publisher
+    let published = teaching_pub
         .publish_roster_assignment(&teacher, &first, first_label, assignment())
         .unwrap();
-    let report = publisher
+    let report = teaching_pub
         .assignment_report(&teacher, &published, "week1")
         .unwrap()
         .unwrap();
     assert_eq!(report.learners[0].learner_id, student.id());
     assert_eq!(
-        store
+        teaching
             .initialize_roster(&admin, &first, vec![class(first_label, "teacher-a")])
             .unwrap(),
         initial
     );
-    assert!(store.regroup_roster(&admin, &first, vec![]).is_err());
-    assert!(store
+    assert!(teaching.regroup_roster(&admin, &first, vec![]).is_err());
+    assert!(teaching
         .initialize_roster(
             &admin,
             &second,
             vec![class(ClassLabel::Elective(4), "admin-a")]
         )
         .is_err());
-    let regrouped = store
+    let regrouped = teaching
         .regroup_roster(
             &admin,
             &first,
@@ -176,31 +181,33 @@ fn school_grants_and_rosters_survive_reconnection_and_concurrent_publication() {
         )
         .unwrap();
     let teachers = BTreeMap::from([(ClassLabel::Elective(4), BTreeSet::new())]);
-    let promoted = store
+    let promoted = teaching
         .promote_roster(&admin, &second, teachers.clone())
         .unwrap();
 
     drop(store);
+    drop(teaching);
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
+    let mut teaching = TeachingStore::connect(&url).unwrap();
     assert_eq!(
-        store.roster_snapshot(&admin, &first).unwrap(),
+        teaching.roster_snapshot(&admin, &first).unwrap(),
         Some(initial)
     );
     assert_eq!(
-        store.roster_snapshot(&admin, &second).unwrap(),
+        teaching.roster_snapshot(&admin, &second).unwrap(),
         Some(regrouped)
     );
     assert_eq!(
-        store.roster_snapshot(&admin, &third).unwrap(),
+        teaching.roster_snapshot(&admin, &third).unwrap(),
         Some(promoted.clone())
     );
     assert_eq!(
-        store.promote_roster(&admin, &second, teachers).unwrap(),
+        teaching.promote_roster(&admin, &second, teachers).unwrap(),
         promoted
     );
-    assert!(store.roster_snapshot(&other_admin, &first).is_err());
-    assert!(store
+    assert!(teaching.roster_snapshot(&other_admin, &first).is_err());
+    assert!(teaching
         .roster_snapshot(&other_admin, &other_school)
         .unwrap()
         .is_none());
@@ -210,7 +217,7 @@ fn school_grants_and_rosters_survive_reconnection_and_concurrent_publication() {
         &[],
     )
     .unwrap();
-    assert!(store
+    assert!(teaching
         .roster_snapshot(&admin, &first)
         .unwrap()
         .unwrap()
@@ -218,8 +225,8 @@ fn school_grants_and_rosters_survive_reconnection_and_concurrent_publication() {
         .next()
         .is_some());
     store.set_school_admins("school-a", &[]).unwrap();
-    assert!(store.roster_snapshot(&admin, &first).is_err());
-    assert!(store.initialize_roster(&admin, &first, vec![]).is_err());
+    assert!(teaching.roster_snapshot(&admin, &first).is_err());
+    assert!(teaching.initialize_roster(&admin, &first, vec![]).is_err());
     assert!(store
         .school_admins("school-b")
         .unwrap()

@@ -1,8 +1,57 @@
 use codenexus_contracts::{SubmissionJudgedV1, SubmissionJudgmentRevokedV1};
-use postgres::Transaction;
+use postgres::{GenericClient, Transaction};
+use rand_core::{OsRng, RngCore};
 use std::time::Duration;
 
 use super::{score, Claim, Result, RunResult, Store};
+
+const RANDOM_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// Cryptographically random human-readable code used for study groups and contest teams.
+pub fn generate_random_code(prefix: &str, len: usize) -> Result<String> {
+    let mut bytes = vec![0u8; len];
+    OsRng.try_fill_bytes(&mut bytes)?;
+    let mut out = String::with_capacity(prefix.len() + len);
+    out.push_str(prefix);
+    for b in bytes {
+        let idx = (b as usize) % RANDOM_CODE_ALPHABET.len();
+        out.push(RANDOM_CODE_ALPHABET[idx] as char);
+    }
+    Ok(out)
+}
+
+/// Append-only cross-domain notification handoff.
+///
+/// Core, Worker, and Teaching NEVER write directly to `codenexus_v2_notifications`.
+/// They append to `codenexus_v2_notification_outbox` inside their own transaction;
+/// Community is the sole writer to `codenexus_v2_notifications` and drains the queue.
+pub fn enqueue_notification_tx(
+    client: &mut impl GenericClient,
+    recipient_id: &str,
+    kind: &str,
+    title: &str,
+    body: &str,
+    link_hash: &str,
+) -> Result<()> {
+    if recipient_id.trim().is_empty() || title.trim().is_empty() {
+        return Ok(());
+    }
+    let truncated_title: String = title.trim().chars().take(160).collect();
+    let truncated_body: String = body.trim().chars().take(500).collect();
+    client.execute(
+        "INSERT INTO public.codenexus_v2_notification_outbox
+             (recipient_id, kind, title, body, link_hash)
+         VALUES ($1, $2, $3, $4, $5)",
+        &[
+            &recipient_id,
+            &kind,
+            &truncated_title,
+            &truncated_body,
+            &link_hash,
+        ],
+    )?;
+    Ok(())
+}
 
 impl Store {
     /// Snapshot of delivery progress for the two supported judge event types.

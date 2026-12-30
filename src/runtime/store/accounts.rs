@@ -416,52 +416,12 @@ impl Store {
     }
 
     pub fn session_principal(&mut self, token: &str) -> Result<Option<Principal>> {
-        if token.starts_with(API_KEY_PREFIX) {
-            return self.authenticate_api_key(token);
-        }
-        let Some((primary, legacy)) = digest_pair(token) else {
-            return Ok(None);
-        };
-        let primary_slice: &[u8] = &primary;
-        let row = match legacy {
-            Some(legacy_hash) => {
-                let legacy_slice: &[u8] = &legacy_hash;
-                self.client.query_opt(
-                    "SELECT id, role FROM public.codenexus_v2_sessions s JOIN public.codenexus_v2_accounts a ON a.id=s.account_id WHERE s.token_digest IN ($1, $2) AND a.enabled AND s.expires_at>statement_timestamp() LIMIT 1",
-                    &[&primary_slice, &legacy_slice],
-                )?
-            }
-            None => self.client.query_opt(
-                "SELECT id, role FROM public.codenexus_v2_sessions s JOIN public.codenexus_v2_accounts a ON a.id=s.account_id WHERE s.token_digest=$1 AND a.enabled AND s.expires_at>statement_timestamp()",
-                &[&primary_slice],
-            )?,
-        };
-        row.map(|row| {
-            let role = match row.get::<_, &str>(1) {
-                "student" => Role::Student,
-                "teacher" | "admin" => Role::Teacher,
-                _ => return Err(LoginError.into()),
-            };
-            Ok(Principal::from_active_session(row.get(0), role))
-        })
-        .transpose()
+        session_principal_for_client(&mut self.client, token)
     }
 
     /// Recheck revocation on browser cache hits, including resets by another process.
     pub fn session_still_active(&mut self, token: &str, owner: &str) -> Result<bool> {
-        let Some((primary, legacy)) = digest_pair(token) else {
-            return Ok(false);
-        };
-        let alternate = legacy.as_ref().map(|digest| digest.as_slice());
-        Ok(self
-            .client
-            .query_opt(
-                "SELECT 1 FROM public.codenexus_v2_sessions
-             WHERE token_digest IN ($1, $2) AND account_id=$3 AND expires_at>statement_timestamp()
-             LIMIT 1",
-                &[&primary.as_slice(), &alternate, &owner],
-            )?
-            .is_some())
+        session_still_active_for_client(&mut self.client, token, owner)
     }
 
     pub fn close_session(&mut self, token: &str) -> Result<()> {
@@ -1147,6 +1107,75 @@ impl Store {
             &[],
         )?)
     }
+}
+
+pub fn session_principal_for_client(
+    client: &mut postgres::Client,
+    token: &str,
+) -> Result<Option<Principal>> {
+    if token.starts_with(API_KEY_PREFIX) {
+        return super::api_keys::authenticate_api_key_client(client, token);
+    }
+    let Some((primary, legacy)) = digest_pair(token) else {
+        return Ok(None);
+    };
+    let primary_slice: &[u8] = &primary;
+    let row = match legacy {
+        Some(legacy_hash) => {
+            let legacy_slice: &[u8] = &legacy_hash;
+            client.query_opt(
+                "SELECT id, role FROM public.codenexus_v2_sessions s JOIN public.codenexus_v2_accounts a ON a.id=s.account_id WHERE s.token_digest IN ($1, $2) AND a.enabled AND s.expires_at>statement_timestamp() LIMIT 1",
+                &[&primary_slice, &legacy_slice],
+            )?
+        }
+        None => client.query_opt(
+            "SELECT id, role FROM public.codenexus_v2_sessions s JOIN public.codenexus_v2_accounts a ON a.id=s.account_id WHERE s.token_digest=$1 AND a.enabled AND s.expires_at>statement_timestamp()",
+            &[&primary_slice],
+        )?,
+    };
+    row.map(|row| {
+        let role = match row.get::<_, &str>(1) {
+            "student" => Role::Student,
+            "teacher" | "admin" => Role::Teacher,
+            _ => return Err(LoginError.into()),
+        };
+        Ok(Principal::from_active_session(row.get(0), role))
+    })
+    .transpose()
+}
+
+pub fn session_still_active_for_client(
+    client: &mut postgres::Client,
+    token: &str,
+    owner: &str,
+) -> Result<bool> {
+    let Some((primary, legacy)) = digest_pair(token) else {
+        return Ok(false);
+    };
+    let alternate = legacy.as_ref().map(|digest| digest.as_slice());
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM public.codenexus_v2_sessions
+         WHERE token_digest IN ($1, $2) AND account_id=$3 AND expires_at>statement_timestamp()
+         LIMIT 1",
+            &[&primary.as_slice(), &alternate, &owner],
+        )?
+        .is_some())
+}
+
+pub fn is_site_operator_for_client(
+    client: &mut impl postgres::GenericClient,
+    actor: &Principal,
+) -> Result<bool> {
+    if actor.role() != Role::Teacher {
+        return Ok(false);
+    }
+    Ok(client
+        .query_opt(
+            "SELECT 1 FROM public.codenexus_v2_site_operators WHERE teacher_id = $1",
+            &[&actor.id()],
+        )?
+        .is_some())
 }
 
 #[cfg(test)]

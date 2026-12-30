@@ -50,7 +50,7 @@ def verify_release(revision, schemas):
         for binary, args in [("codenexus-init", []), ("codenexus-init", []), ("codenexus-worker", ["--once"])]:
             subprocess.run([ROOT / "target/release" / binary, *args], env=env, check=True)
         versions = sql("SELECT version FROM public.codenexus_v2_schema_migrations ORDER BY version")
-        assert versions.splitlines() == ["1", "2", "3", "4", "5", "6", "7", "8"], versions
+        assert versions.splitlines() == ["1", "2", "3", "4", "5", "6", "7", "8", "9"], versions
         assert sql("SELECT count(*) FROM public.codenexus_v2_learning_judgments") == "0"
         assert sql("SELECT submission_id FROM public.codenexus_v2_outbox") == "pending"
         for _ in range(2):

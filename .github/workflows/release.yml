@@ -79,19 +79,22 @@ jobs:
           cargo build --workspace --release --locked --target ${{ matrix.target }} \
             --bin codenexus-ai \
             --bin codenexus-analysis \
+            --bin codenexus-community \
             --bin codenexus-events \
             --bin codenexus-init \
+            --bin codenexus-learning \
+            --bin codenexus-samples \
             --bin codenexus-status \
+            --bin codenexus-teaching \
             --bin codenexus-web \
-            --bin codenexus-worker \
-            --bin codenexus-samples
+            --bin codenexus-worker
 
       - name: Package release archive
         shell: bash
         run: |
           PKG="codenexus-${VERSION}-${{ matrix.asset_suffix }}"
           mkdir -p "dist/${PKG}/bin"
-          for bin in codenexus-init codenexus-status codenexus-web codenexus-worker codenexus-samples codenexus-analysis codenexus-ai codenexus-events; do
+          for bin in codenexus-init codenexus-status codenexus-web codenexus-worker codenexus-samples codenexus-community codenexus-learning codenexus-teaching codenexus-analysis codenexus-ai codenexus-events; do
             cp "target/${{ matrix.target }}/release/${bin}" "dist/${PKG}/bin/"
           done
           cp -R dist/web "dist/${PKG}/prototype"

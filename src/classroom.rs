@@ -177,7 +177,7 @@ pub fn aggregate<'a>(
 /// Each persisted assignment currently selects one problem revision. Every
 /// distinct tag therefore has the same counts as the assignment itself.
 impl ClassroomAggregate {
-    pub(crate) fn for_assignment(
+    pub fn for_assignment(
         problem: ClassroomProblem,
         counts: Counts,
         enrollment: EnrollmentCounts,

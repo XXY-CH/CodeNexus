@@ -135,11 +135,12 @@ jobs:
           if [ "${{ steps.native-cache.outputs.cache-hit }}" != "true" ]; then
             bash scripts/setup_native_node.sh --output-tar /tmp/cn-native-cache/cn-native.tar.gz
           fi
-          sudo mkdir -p /opt/cn-native
-          sudo tar -xzf /tmp/cn-native-cache/cn-native.tar.gz -C /opt/cn-native --no-same-owner
-          sudo chown -R 0:0 /opt/cn-native
-          sudo chmod -R go-w /opt/cn-native
-          sudo chmod 0755 /opt/cn-native /opt/cn-native/root /opt/cn-native/root/tmp
+          sudo mkdir -p /usr/local/lib/cn-native
+          sudo tar -xzf /tmp/cn-native-cache/cn-native.tar.gz -C /usr/local/lib/cn-native --no-same-owner
+          sudo chown -R 0:0 /usr/local/lib/cn-native
+          sudo chmod -R go-w /usr/local/lib/cn-native
+          sudo chmod 0755 /usr/local/lib/cn-native /usr/local/lib/cn-native/root /usr/local/lib/cn-native/root/tmp
+          stat -c '%u:%g %a %n' / /usr /usr/local /usr/local/lib /usr/local/lib/cn-native /usr/local/lib/cn-native/nsjail /usr/local/lib/cn-native/root
 
       - name: Start disposable PostgreSQL and run native nsjail acceptance
         shell: bash
@@ -156,7 +157,7 @@ jobs:
             -e POSTGRES_DB=postgres \
             -p "127.0.0.1:${PGPORT}:5432" \
             public.ecr.aws/docker/library/postgres:16-alpine
-          trap 'docker rm -f cn-native-ci-pg >/dev/null 2>&1 || true; sudo rm -rf /opt/cn-native' EXIT
+          trap 'docker rm -f cn-native-ci-pg >/dev/null 2>&1 || true; sudo rm -rf /usr/local/lib/cn-native' EXIT
 
           for _ in $(seq 1 60); do
             if PGPASSWORD="$PGPASS" psql -h 127.0.0.1 -p "$PGPORT" -U codenexus -d postgres -tAc "SELECT 1" >/dev/null 2>&1; then
@@ -176,9 +177,9 @@ jobs:
             -E "PGPASSWORD=$PGPASS" \
             -E "PGPORT=$PGPORT" \
             -E "CODENEXUS_JUDGE_BACKEND=nsjail" \
-            -E "CODENEXUS_NSJAIL=/opt/cn-native/nsjail" \
-            -E "CODENEXUS_NATIVE_ROOTFS=/opt/cn-native/root" \
-            -E "CODENEXUS_NATIVE_GCC_ROOTFS=/opt/cn-native/root" \
+            -E "CODENEXUS_NSJAIL=/usr/local/lib/cn-native/nsjail" \
+            -E "CODENEXUS_NATIVE_ROOTFS=/usr/local/lib/cn-native/root" \
+            -E "CODENEXUS_NATIVE_GCC_ROOTFS=/usr/local/lib/cn-native/root" \
             /bin/bash -se <<'CHECK'
           set -euo pipefail
           export CODENEXUS_CGROUP_ROOT="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
@@ -292,6 +293,9 @@ jobs:
         run: |
           python3 scripts/verify_learning.py
           python3 scripts/verify_teaching.py
+
+      - name: Verify A3 formal contest outage survival under strict core DB role
+        run: python3 scripts/verify_contest_survival.py
 
       - name: Run verify_phase_d (Phase D Advanced Contests D1-D5)
         run: python3 scripts/verify_phase_d.py

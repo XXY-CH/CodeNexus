@@ -1,26 +1,16 @@
-//! Phase E (E1–E5): Differentiating Intelligent Teaching & Growth
-//! - E2: Deterministic Error Clustering (first failing case/subtask, verdict, normalized CE signature,
-//!   and Tree-sitter AST / token-shingle structural clusters with anonymized snippets).
-//! - E1: Automatic Review-Kit Lesson Material (structured Markdown deck built deterministically from
-//!   E2 clusters, class pass rates, reference solution & catalog drills, with optional AI polish).
-//! - E3: Knowledge-Gap Next Problem Recommendations (combining B5 mastery, B1 wrong book, and
-//!   calibrated catalog pass rates).
-//! - E4: Same-Topic Variant Training (deterministic tag/difficulty variant matching + optional AI draft).
-//! - E5: Long-Term Student Growth Portfolio (monthly trend, Elo, mastery, First-Try AC rate, languages,
-//!   and privacy-scoped classroom metrics).
+//! Core Intelligent Teaching & Variant Matching (E1, E2, E4).
+//! Learning recommendations (E3) and growth portfolios (E5) live exclusively in `codenexus-learning`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use serde_json::Value;
 
 use super::catalog::problem_similarity::SavedReference;
 use super::judge_details::{CaseState, JudgeAttemptDetails};
-use super::practice_experience::TagMasteryItem;
 use super::{Result, Store};
-use crate::contest_rating::contest_tier;
 use crate::identity::{Principal, Role};
-use crate::progression::{user_level, Difficulty};
+use crate::progression::Difficulty;
 use crate::similarity::{compare_problems, Language as SimLanguage, ReferenceSolution};
 use codenexus_analysis::plagiarism::compare_token_shingles;
 
@@ -142,30 +132,6 @@ pub struct ReviewKitResponse {
     pub markdown: String,
 }
 
-// ── E3: Knowledge-Gap Recommendations ───────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct ProblemRecommendation {
-    pub problem_id: String,
-    pub title: String,
-    pub difficulty: String,
-    pub tags: Vec<String>,
-    pub pass_rate_bp: u16,
-    pub target_tag: String,
-    pub target_tag_score: u8,
-    pub in_wrong_book: bool,
-    pub priority_score: u16,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RecommendationsResponse {
-    pub comfort_difficulty: String,
-    pub stretch_difficulty: String,
-    pub weak_tags: Vec<String>,
-    pub recommendations: Vec<ProblemRecommendation>,
-}
-
 // ── E4: Same-Topic Variant Training ─────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -199,89 +165,6 @@ pub struct SourceProblemContext {
     pub tags: Vec<String>,
 }
 
-// ── E5: Student Growth Portfolio ────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PortfolioProfile {
-    pub account_id: String,
-    pub display_name: String,
-    pub role: String,
-    pub level_name: String,
-    pub practice_score: u64,
-    pub public_solved: usize,
-    pub contest_rating: Option<i32>,
-    pub contest_max_rating: Option<i32>,
-    pub contests_rated: i32,
-    pub contest_tier_id: Option<&'static str>,
-    pub contest_tier: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PortfolioMetrics {
-    pub total_public_submissions: usize,
-    pub accepted_public_submissions: usize,
-    pub first_try_ac_rate_bp: u16,
-    pub first_try_solved_count: usize,
-    pub solved_with_attempts_count: usize,
-    pub active_days_180: usize,
-    pub wrong_book_active: usize,
-    pub wrong_book_mastered: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct LanguageUsageItem {
-    pub language: String,
-    pub submissions: usize,
-    pub accepted: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MonthlyGrowthPoint {
-    pub month: String,
-    pub public_submissions: usize,
-    pub newly_solved: usize,
-    pub points_earned: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub contest_rating_end: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub assignments_completed: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ClassroomGrowthSummary {
-    pub total_assignments: usize,
-    pub submitted_assignments: usize,
-    pub on_time_assignments: usize,
-    pub on_time_rate_bp: u16,
-    pub avg_score_bp: u16,
-    pub revisions_requested: usize,
-    pub revisions_approved: usize,
-    pub revision_closure_rate_bp: u16,
-    pub annotations_received: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MasteryPortfolioSummary {
-    pub overall_score: u8,
-    pub attempted_tags: usize,
-    pub mastered_tags: usize,
-    pub strongest_tags: Vec<TagMasteryItem>,
-    pub focus_tags: Vec<TagMasteryItem>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct GrowthPortfolio {
-    pub visibility: String,
-    pub generated_at: i64,
-    pub profile: PortfolioProfile,
-    pub metrics: PortfolioMetrics,
-    pub languages: Vec<LanguageUsageItem>,
-    pub monthly_trend: Vec<MonthlyGrowthPoint>,
-    pub mastery: MasteryPortfolioSummary,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub classroom: Option<ClassroomGrowthSummary>,
-}
-
 // ── Deterministic Helpers ───────────────────────────────────────────────────
 
 fn difficulty_rank(diff: &str) -> i8 {
@@ -297,18 +180,6 @@ fn difficulty_rank(diff: &str) -> i8 {
     }
 }
 
-fn difficulty_from_rank(rank: i8) -> &'static str {
-    match rank.clamp(0, 6) {
-        0 => "introductory",
-        1 => "basic",
-        2 => "intermediate",
-        3 => "advanced",
-        4 => "challenge",
-        5 => "elite",
-        _ => "extreme",
-    }
-}
-
 fn parse_difficulty(diff: &str) -> Difficulty {
     match diff {
         "introductory" => Difficulty::Introductory,
@@ -320,10 +191,6 @@ fn parse_difficulty(diff: &str) -> Difficulty {
         "extreme" => Difficulty::Extreme,
         _ => Difficulty::Unrated,
     }
-}
-
-fn difficulty_points(diff: &str) -> u64 {
-    parse_difficulty(diff).practice_points()
 }
 
 /// Normalize compiler diagnostics into a deterministic, anonymized signature by stripping
@@ -871,21 +738,6 @@ pub fn render_deterministic_review_kit_markdown(
     md
 }
 
-fn epoch_to_year_month(epoch_secs: i64) -> String {
-    // Civil date conversion (Howard Hinnant's algorithm, pure integer arithmetic, zero deps).
-    let days = epoch_secs.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}")
-}
-
 fn first_failing_case_from_details(val: Option<Value>) -> (Option<usize>, Option<usize>) {
     let Some(v) = val else {
         return (None, None);
@@ -945,15 +797,25 @@ impl Store {
         let all_students: Vec<String> = arow.get(2);
         let target_tiers: Option<Vec<String>> = arow.get(3);
         let enrolled_students = if let Some(ref tiers) = target_tiers {
-            let mut tx = self.client.transaction()?;
-            let filtered = super::teaching_workflow::filter_students_by_tiers(
-                &mut tx,
-                class_id,
-                &all_students,
-                Some(tiers.as_slice()),
-            )?;
-            tx.commit()?;
-            filtered
+            if tiers.is_empty() {
+                all_students
+            } else {
+                let rows = self.client.query(
+                    "SELECT learner_id, tier FROM public.codenexus_v2_class_tiers WHERE class_id = $1",
+                    &[&class_id],
+                )?;
+                let mut tier_map: BTreeMap<String, String> = BTreeMap::new();
+                for row in rows {
+                    tier_map.insert(row.get(0), row.get(1));
+                }
+                all_students
+                    .into_iter()
+                    .filter(|sid| {
+                        let tier = tier_map.get(sid).map(String::as_str).unwrap_or("standard");
+                        tiers.iter().any(|t| t == tier)
+                    })
+                    .collect()
+            }
         } else {
             all_students
         };
@@ -1224,229 +1086,6 @@ impl Store {
         })
     }
 
-    // ── E3: Knowledge-Gap Next Problem Recommendations ──────────────────────
-
-    pub fn recommend_next_problems(
-        &mut self,
-        actor: &Principal,
-        limit: usize,
-    ) -> Result<RecommendationsResponse> {
-        let limit = limit.clamp(1, 20);
-        self.sync_wrong_book_from_submissions(actor.id())?;
-        let mastery = self.knowledge_mastery_for_account(actor.id())?;
-
-        // Build tag -> mastery score map & find weakest tags.
-        let mut tag_score: HashMap<String, u8> = HashMap::new();
-        let mut weak_candidates: Vec<(u8, bool, String)> = Vec::new();
-        for item in &mastery.tags {
-            tag_score.insert(item.tag.clone(), item.score);
-            if item.score < 75 {
-                // Prioritize attempted weak tags first, then unattempted foundational tags.
-                weak_candidates.push((item.score, item.attempted_count > 0, item.tag.clone()));
-            }
-        }
-        weak_candidates.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| a.0.cmp(&b.0))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-        let weak_tags: Vec<String> = weak_candidates
-            .iter()
-            .take(5)
-            .map(|(_, _, t)| t.clone())
-            .collect();
-
-        // Active wrong-book problems & their tags for reinforcement.
-        let wb_rows = self.client.query(
-            "SELECT wb.problem_id, COALESCE(c.tags, ARRAY[]::text[])
-             FROM public.codenexus_v2_wrong_book wb
-             LEFT JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = wb.problem_id
-             WHERE wb.account_id = $1 AND wb.mastered_at IS NULL AND wb.dismissed_at IS NULL
-               AND (wb.fail_count > 0 OR wb.user_managed)",
-            &[&actor.id()],
-        )?;
-        let mut wb_problem_ids: HashSet<String> = HashSet::new();
-        let mut wb_tags: HashSet<String> = HashSet::new();
-        for r in wb_rows {
-            wb_problem_ids.insert(r.get(0));
-            for t in r.get::<_, Vec<String>>(1) {
-                let t = t.trim();
-                if !t.is_empty() {
-                    wb_tags.insert(t.to_owned());
-                }
-            }
-        }
-
-        // Load public catalog with solved flag for actor and global pass-rate stats.
-        let rows = self.client.query(
-            "WITH my_solved AS (
-                 SELECT DISTINCT s.problem_id
-                 FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
-                 WHERE s.learner_id = $1 AND s.class_id IS NULL AND s.contest_id IS NULL
-                   AND t.result = '\"accepted\"'::jsonb
-                 UNION
-                 SELECT DISTINCT problem_id
-                 FROM public.codenexus_v2_legacy_receipts
-                 WHERE owner = $1 AND confirmed_public_ac
-             ),
-             global_stats AS (
-                 SELECT s.problem_id,
-                        count(*)::bigint AS total_subs,
-                        count(*) FILTER (WHERE t.result = '\"accepted\"'::jsonb)::bigint AS ac_subs
-                 FROM public.codenexus_v2_submissions s
-                 JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
-                 WHERE s.class_id IS NULL AND s.contest_id IS NULL
-                   AND t.result IS NOT NULL AND t.result <> '\"system_error\"'::jsonb
-                 GROUP BY s.problem_id
-             )
-             SELECT c.problem_id, c.title, c.difficulty, c.tags,
-                    (ms.problem_id IS NOT NULL) AS solved,
-                    COALESCE(gs.total_subs, 0), COALESCE(gs.ac_subs, 0)
-             FROM public.codenexus_v2_visible_catalog c
-             LEFT JOIN my_solved ms ON ms.problem_id = c.problem_id
-             LEFT JOIN global_stats gs ON gs.problem_id = c.problem_id
-             ORDER BY c.problem_id COLLATE \"C\" ASC",
-            &[&actor.id()],
-        )?;
-
-        let mut solved_ranks: Vec<i8> = Vec::new();
-        struct Candidate {
-            problem_id: String,
-            title: String,
-            difficulty: String,
-            tags: Vec<String>,
-            pass_rate_bp: u16,
-        }
-        let mut unsolved = Vec::new();
-        for row in rows {
-            let difficulty: String = row.get(2);
-            let solved: bool = row.get(4);
-            if solved {
-                solved_ranks.push(difficulty_rank(&difficulty));
-                continue;
-            }
-            let total: i64 = row.get(5);
-            let ac: i64 = row.get(6);
-            let pass_rate_bp = if total > 0 {
-                u16::try_from(((ac * 10_000) / total).clamp(0, 10_000)).unwrap_or(5000)
-            } else {
-                5000
-            };
-            unsolved.push(Candidate {
-                problem_id: row.get(0),
-                title: row.get(1),
-                difficulty,
-                tags: row.get(3),
-                pass_rate_bp,
-            });
-        }
-
-        solved_ranks.sort_unstable();
-        let comfort_rank = if solved_ranks.is_empty() {
-            0
-        } else {
-            solved_ranks[(solved_ranks.len() * 65) / 100]
-        };
-        let stretch_rank = (comfort_rank + 1).min(6);
-
-        let mut scored: Vec<ProblemRecommendation> = Vec::with_capacity(unsolved.len());
-        for cand in unsolved {
-            let mut best_tag = cand
-                .tags
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "综合".to_owned());
-            let mut best_tag_score = 100u8;
-            let mut has_wb_tag = false;
-            for tag in &cand.tags {
-                let s = tag_score.get(tag).copied().unwrap_or(0);
-                if s < best_tag_score {
-                    best_tag_score = s;
-                    best_tag = tag.clone();
-                }
-                if wb_tags.contains(tag) {
-                    has_wb_tag = true;
-                }
-            }
-            if cand.tags.is_empty() {
-                best_tag_score = 0;
-            }
-            let in_wb = wb_problem_ids.contains(&cand.problem_id);
-            let d_rank = difficulty_rank(&cand.difficulty);
-
-            let gap_pts = ((100.0 - f64::from(best_tag_score)) / 100.0) * 45.0;
-            let wb_pts = if in_wb {
-                30.0
-            } else if has_wb_tag {
-                20.0
-            } else {
-                0.0
-            };
-            let diff_pts = if d_rank == stretch_rank {
-                20.0
-            } else if d_rank == comfort_rank {
-                15.0
-            } else if (d_rank - stretch_rank).abs() == 1 {
-                10.0
-            } else {
-                3.0
-            };
-            let pass_pts = (f64::from(cand.pass_rate_bp) / 10_000.0) * 10.0;
-            let total_score = (gap_pts + wb_pts + diff_pts + pass_pts).round() as u16;
-
-            let reason = if in_wb {
-                format!(
-                    "错题本待复习题，知识点「{}」当前掌握度 {}%，建议优先攻克。",
-                    best_tag, best_tag_score
-                )
-            } else if has_wb_tag {
-                format!(
-                    "关联错题薄弱知识点「{}」（掌握度 {}%），适合同专题巩固。",
-                    best_tag, best_tag_score
-                )
-            } else if d_rank == stretch_rank {
-                format!(
-                    "知识点「{}」掌握度 {}%，难度略高于当前舒适区（+1 档），推荐作为下一题突破。",
-                    best_tag, best_tag_score
-                )
-            } else {
-                format!(
-                    "知识点「{}」掌握度 {}%，匹配当前能力区间。",
-                    best_tag, best_tag_score
-                )
-            };
-
-            scored.push(ProblemRecommendation {
-                problem_id: cand.problem_id,
-                title: cand.title,
-                difficulty: cand.difficulty,
-                tags: cand.tags,
-                pass_rate_bp: cand.pass_rate_bp,
-                target_tag: best_tag,
-                target_tag_score: best_tag_score,
-                in_wrong_book: in_wb,
-                priority_score: total_score.min(100),
-                reason,
-            });
-        }
-
-        scored.sort_by(|a, b| {
-            b.priority_score
-                .cmp(&a.priority_score)
-                .then_with(|| b.pass_rate_bp.cmp(&a.pass_rate_bp))
-                .then_with(|| a.problem_id.cmp(&b.problem_id))
-        });
-        scored.truncate(limit);
-
-        Ok(RecommendationsResponse {
-            comfort_difficulty: difficulty_from_rank(comfort_rank).to_owned(),
-            stretch_difficulty: difficulty_from_rank(stretch_rank).to_owned(),
-            weak_tags,
-            recommendations: scored,
-        })
-    }
-
     // ── E4: Same-Topic Variant Matching ─────────────────────────────────────
 
     pub fn load_source_problem_context(
@@ -1627,401 +1266,6 @@ impl Store {
             variants: scored.into_iter().map(|(_, v)| v).collect(),
         })
     }
-
-    // ── E5: Student Long-Term Growth Portfolio ──────────────────────────────
-
-    pub fn user_growth_portfolio(
-        &mut self,
-        viewer: &Principal,
-        target_user_id: &str,
-    ) -> Result<GrowthPortfolio> {
-        if target_user_id.is_empty() || target_user_id.contains('\0') {
-            return Err(IntelligenceError::NotFound.into());
-        }
-        let Some(arow) = self.client.query_opt(
-            "SELECT a.id, a.role, COALESCE(NULLIF(btrim(n.display_name), ''), a.id) AS display_name,
-                    floor(extract(epoch FROM statement_timestamp()))::bigint AS now_ts
-             FROM public.codenexus_v2_accounts a
-             LEFT JOIN public.codenexus_v2_practice_ranking_names n ON n.account_id = a.id
-             WHERE a.id = $1 AND a.enabled",
-            &[&target_user_id],
-        )?
-        else {
-            return Err(IntelligenceError::NotFound.into());
-        };
-        let role: String = arow.get(1);
-        let display_name: String = arow.get(2);
-        let now_ts: i64 = arow.get(3);
-
-        // Determine privacy visibility ("full" for self or active teacher of this student, else "public").
-        let mut is_instructor = false;
-        if viewer.role() == Role::Teacher && viewer.id() != target_user_id {
-            let teaches_assignment: bool = self
-                .client
-                .query_one(
-                    "SELECT EXISTS (
-                         SELECT 1 FROM public.codenexus_v2_assignments
-                         WHERE $1 = ANY(teachers) AND $2 = ANY(students)
-                     )",
-                    &[&viewer.id(), &target_user_id],
-                )?
-                .get(0);
-            if teaches_assignment {
-                is_instructor = true;
-            } else {
-                is_instructor = self
-                    .client
-                    .query_one(
-                        "SELECT EXISTS (
-                             SELECT 1
-                             FROM public.codenexus_v2_school_rosters r
-                             CROSS JOIN LATERAL jsonb_array_elements(r.classes) c(members)
-                             WHERE r.classes @> jsonb_build_array(jsonb_build_array(jsonb_build_array($1::text)))
-                               AND (c.members->2) ? $1
-                               AND (c.members->1) ? $2
-                         )",
-                        &[&viewer.id(), &target_user_id],
-                    )?
-                    .get(0);
-            }
-        }
-        let full_visibility = viewer.id() == target_user_id || is_instructor;
-
-        // Public submissions + catalog difficulty for points, First-Try AC, languages & monthly trend.
-        let sub_rows = self.client.query(
-            "SELECT s.problem_id, s.language, s.received_at, t.result,
-                    COALESCE(c.difficulty, 'unrated') AS difficulty
-             FROM public.codenexus_v2_submissions s
-             JOIN public.codenexus_v2_learning_results t ON t.submission_id = s.id
-             INNER JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = s.problem_id
-             WHERE s.learner_id = $1
-               AND s.class_id IS NULL AND s.contest_id IS NULL
-               AND t.result IS NOT NULL AND t.result <> '\"system_error\"'::jsonb
-             ORDER BY s.received_at ASC, s.id COLLATE \"C\" ASC",
-            &[&target_user_id],
-        )?;
-
-        let mut total_public_submissions = 0usize;
-        let mut accepted_public_submissions = 0usize;
-        let mut lang_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        let mut active_days: BTreeSet<i64> = BTreeSet::new();
-        let cutoff_180 = now_ts - 180 * 86_400;
-
-        // Per-problem attempt tracking for First-Try AC and first-AC month/points.
-        let mut attempts_before_ac: HashMap<String, usize> = HashMap::new();
-        let mut solved_problems: HashMap<String, (String, u64, bool)> = HashMap::new();
-        let mut monthly_subs: BTreeMap<String, usize> = BTreeMap::new();
-        let mut monthly_solved: BTreeMap<String, (usize, u64)> = BTreeMap::new();
-
-        for row in &sub_rows {
-            let pid: String = row.get(0);
-            let lang: String = row.get(1);
-            let received_at: i64 = row.get(2);
-            let res_val: Value = row.get(3);
-            let verdict = res_val.as_str().unwrap_or("wrong_answer");
-            let difficulty: String = row.get(4);
-            let is_ac = verdict == "accepted";
-
-            total_public_submissions += 1;
-            if is_ac {
-                accepted_public_submissions += 1;
-            }
-            let lc = lang_counts.entry(lang).or_insert((0, 0));
-            lc.0 += 1;
-            if is_ac {
-                lc.1 += 1;
-            }
-            if received_at >= cutoff_180 {
-                active_days.insert(received_at.div_euclid(86_400));
-            }
-            let ym = epoch_to_year_month(received_at);
-            *monthly_subs.entry(ym.clone()).or_insert(0) += 1;
-
-            if let std::collections::hash_map::Entry::Vacant(e) = solved_problems.entry(pid) {
-                let prev_attempts = attempts_before_ac.entry(e.key().clone()).or_insert(0);
-                if is_ac {
-                    let first_try = *prev_attempts == 0;
-                    let pts = difficulty_points(&difficulty);
-                    e.insert((ym.clone(), pts, first_try));
-                    let ms = monthly_solved.entry(ym).or_insert((0, 0));
-                    ms.0 += 1;
-                    ms.1 += pts;
-                } else {
-                    *prev_attempts += 1;
-                }
-            }
-        }
-
-        // Include confirmed legacy public ACs not already solved in v2.
-        let legacy_rows = self.client.query(
-            "SELECT DISTINCT r.problem_id, COALESCE(c.difficulty, 'unrated')
-             FROM public.codenexus_v2_legacy_receipts r
-             INNER JOIN public.codenexus_v2_visible_catalog c ON c.problem_id = r.problem_id
-             WHERE r.owner = $1 AND r.confirmed_public_ac",
-            &[&target_user_id],
-        )?;
-        let mut practice_score: u64 = solved_problems.values().map(|(_, p, _)| *p).sum();
-        let mut public_solved = solved_problems.len();
-        for lr in legacy_rows {
-            let pid: String = lr.get(0);
-            if !solved_problems.contains_key(&pid) {
-                public_solved += 1;
-                practice_score += difficulty_points(&lr.get::<_, String>(1));
-            }
-        }
-
-        let solved_with_attempts_count = solved_problems.len();
-        let first_try_solved_count = solved_problems.values().filter(|(_, _, ft)| *ft).count();
-        let first_try_ac_rate_bp = rate_bp(first_try_solved_count, solved_with_attempts_count, 0);
-
-        // Wrong book stats (private study state: only exposed under full_visibility)
-        let (wrong_book_active, wrong_book_mastered) = if full_visibility {
-            self.sync_wrong_book_from_submissions(target_user_id)?;
-            let wb_stats = self.client.query_one(
-                "SELECT count(*) FILTER (WHERE mastered_at IS NULL AND dismissed_at IS NULL)::bigint,
-                        count(*) FILTER (WHERE mastered_at IS NOT NULL)::bigint
-                 FROM public.codenexus_v2_wrong_book
-                 WHERE account_id = $1 AND (fail_count > 0 OR user_managed)",
-                &[&target_user_id],
-            )?;
-            (
-                usize::try_from(wb_stats.get::<_, i64>(0)).unwrap_or(0),
-                usize::try_from(wb_stats.get::<_, i64>(1)).unwrap_or(0),
-            )
-        } else {
-            (0, 0)
-        };
-
-        // Contest Elo rating & monthly Elo history
-        let _ = self.sync_contest_ratings();
-        let rating_row = self.client.query_opt(
-            "SELECT rating, max_rating, contests_rated
-             FROM public.codenexus_v2_contest_ratings WHERE account_id = $1",
-            &[&target_user_id],
-        )?;
-        let (contest_rating, contest_max_rating, contests_rated, tier) =
-            if let Some(rr) = rating_row {
-                let r: i32 = rr.get(0);
-                (Some(r), Some(rr.get(1)), rr.get(2), Some(contest_tier(r)))
-            } else {
-                (None, None, 0, None)
-            };
-
-        let elo_hist = self.client.query(
-            "SELECT rating_after, settled_at
-             FROM public.codenexus_v2_contest_rating_history
-             WHERE account_id = $1
-             ORDER BY settled_at ASC",
-            &[&target_user_id],
-        )?;
-        let mut monthly_elo: BTreeMap<String, i32> = BTreeMap::new();
-        for er in elo_hist {
-            monthly_elo.insert(epoch_to_year_month(er.get(1)), er.get(0));
-        }
-
-        // Knowledge mastery snapshot
-        let mastery_report = self.knowledge_mastery_for_account(target_user_id)?;
-        let strongest_tags: Vec<TagMasteryItem> = mastery_report
-            .tags
-            .iter()
-            .filter(|t| t.attempted_count > 0)
-            .take(5)
-            .cloned()
-            .collect();
-        let mut focus_pool: Vec<TagMasteryItem> = mastery_report
-            .tags
-            .iter()
-            .filter(|t| t.attempted_count > 0 && t.score < 80)
-            .cloned()
-            .collect();
-        focus_pool.sort_by(|a, b| a.score.cmp(&b.score).then_with(|| a.tag.cmp(&b.tag)));
-        focus_pool.truncate(5);
-
-        // Private classroom metrics (ONLY when full_visibility is true; teacher viewers are
-        // strictly scoped to classes/assignments they personally teach).
-        let teacher_scope: Option<&str> = if viewer.id() == target_user_id {
-            None
-        } else {
-            Some(viewer.id())
-        };
-        let mut monthly_assignments: BTreeMap<String, usize> = BTreeMap::new();
-        let classroom = if full_visibility {
-            let asgn_rows = self.client.query(
-                "SELECT a.class_id, a.assignment_id,
-                        GREATEST(a.deadline, COALESCE(ext.extended_deadline, a.deadline)) AS eff_deadline,
-                        (SELECT min(s.received_at)
-                         FROM public.codenexus_v2_submissions s
-                         WHERE s.class_id = a.class_id AND s.assignment_id = a.assignment_id
-                           AND s.learner_id = $1) AS first_sub_at,
-                        (SELECT max(t.score_basis_points)::integer
-                         FROM public.codenexus_v2_submissions s
-                         JOIN public.codenexus_v2_all_tasks t ON t.submission_id = s.id
-                         WHERE s.class_id = a.class_id AND s.assignment_id = a.assignment_id
-                           AND s.learner_id = $1 AND t.score_basis_points IS NOT NULL) AS best_bp
-                 FROM public.codenexus_v2_assignments a
-                 LEFT JOIN public.codenexus_v2_assignment_extensions ext
-                   ON ext.class_id = a.class_id AND ext.assignment_id = a.assignment_id AND ext.learner_id = $1
-                 WHERE $1 = ANY(a.students)
-                   AND ($2::text IS NULL OR $2 = ANY(a.teachers))",
-                &[&target_user_id, &teacher_scope],
-            )?;
-            let total_assignments = asgn_rows.len();
-            let mut submitted_assignments = 0usize;
-            let mut on_time_assignments = 0usize;
-            let mut score_sum = 0i64;
-            for r in &asgn_rows {
-                let eff_deadline: i64 = r.get(2);
-                let first_sub: Option<i64> = r.get(3);
-                let best_bp: Option<i32> = r.get(4);
-                if let Some(sub_at) = first_sub {
-                    submitted_assignments += 1;
-                    if sub_at <= eff_deadline {
-                        on_time_assignments += 1;
-                    }
-                    *monthly_assignments
-                        .entry(epoch_to_year_month(sub_at))
-                        .or_insert(0) += 1;
-                }
-                score_sum += i64::from(best_bp.unwrap_or(0).clamp(0, 10_000));
-            }
-            let on_time_rate_bp = rate_bp(on_time_assignments, total_assignments, 0);
-            let avg_score_bp = if submitted_assignments > 0 {
-                u16::try_from((score_sum / submitted_assignments as i64).clamp(0, 10_000))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let rev_row = self.client.query_one(
-                "SELECT count(*)::bigint,
-                        count(*) FILTER (WHERE r.status = 'approved')::bigint
-                 FROM public.codenexus_v2_assignment_revisions r
-                 JOIN public.codenexus_v2_assignments a
-                   ON a.class_id = r.class_id AND a.assignment_id = r.assignment_id
-                 WHERE r.learner_id = $1
-                   AND ($2::text IS NULL OR $2 = ANY(a.teachers))",
-                &[&target_user_id, &teacher_scope],
-            )?;
-            let revisions_requested = usize::try_from(rev_row.get::<_, i64>(0)).unwrap_or(0);
-            let revisions_approved = usize::try_from(rev_row.get::<_, i64>(1)).unwrap_or(0);
-            let revision_closure_rate_bp = rate_bp(revisions_approved, revisions_requested, 10_000);
-            let annotations_received: i64 = self
-                .client
-                .query_one(
-                    "SELECT count(*)::bigint
-                     FROM public.codenexus_v2_code_annotations an
-                     JOIN public.codenexus_v2_submissions s ON s.id = an.submission_id
-                     JOIN public.codenexus_v2_assignments a
-                       ON a.class_id = s.class_id AND a.assignment_id = s.assignment_id
-                     WHERE s.learner_id = $1
-                       AND ($2::text IS NULL OR $2 = ANY(a.teachers))",
-                    &[&target_user_id, &teacher_scope],
-                )?
-                .get(0);
-
-            Some(ClassroomGrowthSummary {
-                total_assignments,
-                submitted_assignments,
-                on_time_assignments,
-                on_time_rate_bp,
-                avg_score_bp,
-                revisions_requested,
-                revisions_approved,
-                revision_closure_rate_bp,
-                annotations_received: usize::try_from(annotations_received).unwrap_or(0),
-            })
-        } else {
-            None
-        };
-
-        // Merge all active months (keep last 12 months chronologically).
-        let mut month_keys: BTreeSet<String> = BTreeSet::new();
-        month_keys.extend(monthly_subs.keys().cloned());
-        month_keys.extend(monthly_elo.keys().cloned());
-        if full_visibility {
-            month_keys.extend(monthly_assignments.keys().cloned());
-        }
-        if month_keys.is_empty() {
-            month_keys.insert(epoch_to_year_month(now_ts));
-        }
-        let all_months: Vec<String> = month_keys.into_iter().collect();
-        let start_idx = all_months.len().saturating_sub(12);
-        let monthly_trend: Vec<MonthlyGrowthPoint> = all_months[start_idx..]
-            .iter()
-            .map(|ym| {
-                let (solved, pts) = monthly_solved.get(ym).copied().unwrap_or((0, 0));
-                MonthlyGrowthPoint {
-                    month: ym.clone(),
-                    public_submissions: monthly_subs.get(ym).copied().unwrap_or(0),
-                    newly_solved: solved,
-                    points_earned: pts,
-                    contest_rating_end: monthly_elo.get(ym).copied(),
-                    assignments_completed: if full_visibility {
-                        Some(monthly_assignments.get(ym).copied().unwrap_or(0))
-                    } else {
-                        None
-                    },
-                }
-            })
-            .collect();
-
-        let mut languages: Vec<LanguageUsageItem> = lang_counts
-            .into_iter()
-            .map(|(language, (submissions, accepted))| LanguageUsageItem {
-                language,
-                submissions,
-                accepted,
-            })
-            .collect();
-        languages.sort_by(|a, b| {
-            b.submissions
-                .cmp(&a.submissions)
-                .then_with(|| a.language.cmp(&b.language))
-        });
-
-        let level_name = user_level(usize::try_from(practice_score).unwrap_or(usize::MAX)).name;
-
-        Ok(GrowthPortfolio {
-            visibility: if full_visibility {
-                "full".to_owned()
-            } else {
-                "public".to_owned()
-            },
-            generated_at: now_ts,
-            profile: PortfolioProfile {
-                account_id: target_user_id.to_owned(),
-                display_name,
-                role,
-                level_name: level_name.to_owned(),
-                practice_score,
-                public_solved,
-                contest_rating,
-                contest_max_rating,
-                contests_rated,
-                contest_tier_id: tier.map(|t| t.id),
-                contest_tier: tier.map(|t| t.name.to_owned()),
-            },
-            metrics: PortfolioMetrics {
-                total_public_submissions,
-                accepted_public_submissions,
-                first_try_ac_rate_bp,
-                first_try_solved_count,
-                solved_with_attempts_count,
-                active_days_180: active_days.len(),
-                wrong_book_active,
-                wrong_book_mastered,
-            },
-            languages,
-            monthly_trend,
-            mastery: MasteryPortfolioSummary {
-                overall_score: mastery_report.overall_score,
-                attempted_tags: mastery_report.attempted_tags,
-                mastered_tags: mastery_report.mastered_tags,
-                strongest_tags,
-                focus_tags: focus_pool,
-            },
-            classroom,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -2118,12 +1362,5 @@ mod tests {
         assert!(md.contains("讲评教案：Sum 1..N"));
         assert!(md.contains("共 2 人"));
         assert!(md.contains("n * (n + 1) // 2"));
-    }
-
-    #[test]
-    fn converts_epoch_seconds_to_year_month_accurately() {
-        assert_eq!(epoch_to_year_month(0), "1970-01");
-        assert_eq!(epoch_to_year_month(1_704_067_200), "2024-01");
-        assert_eq!(epoch_to_year_month(1_767_139_200), "2025-12");
     }
 }

@@ -115,7 +115,7 @@ def main():
             "CODENEXUS_DATABASE_URL": database_url,
             "CODENEXUS_WEB_ORIGIN": "http://" + gateway,
         }
-        service = subprocess.Popen([ROOT / "target/release/codenexus-web", "--learning"], env=env)
+        service = subprocess.Popen([ROOT / "target/release/codenexus-learning"], env=env)
         try:
             wait_server(service, [learning])
             remote = settings | {"CODENEXUS_LEARNING_MODE": "remote"}

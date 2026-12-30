@@ -92,12 +92,12 @@ Multi-problem homework grading with CSV export, academic roster transitions, liv
 | Sample Runner | `codenexus-samples` | Isolated Docker executor for public sample runs (stdio + File I/O) and custom `stdin` self-tests (`/v2/sample-runs`) with shared container pool & reaper |
 | Optional analysis | `codenexus-analysis` | Student code comparison and reference solution similarity |
 | Optional AI | `codenexus-ai` | Model requests, provider credentials and inference concurrency |
-| Optional community | `codenexus-web --community` | Messages, notifications, user SSE, follows, discussions, groups and moderation |
-| Optional learning | `codenexus-web --learning` | Wrong book, mastery, bookmarks, lists, training tracks, recommendations and growth portfolios |
-| Optional teaching | `codenexus-web --teaching` | Academic rosters, classroom workflows, homework authoring, reports and CSV exports |
+| Optional community | `codenexus-community` (`crates/community`) | Standalone service and sole DB writer for discussions, messages, notifications (+ `notification_outbox` drain), user SSE, follows, groups, announcements and moderation |
+| Optional learning | `codenexus-learning` (`crates/learning`) | Standalone service and sole DB writer for wrong book, mastery, favorites, lists, training tracks, recommendations and growth portfolios |
+| Optional teaching | `codenexus-teaching` (`crates/teaching`) | Standalone service and sole DB writer for academic rosters, classroom workflows, homework authoring, reports and CSV exports |
 | Events consumer | `codenexus-events` | Transactional judge outbox consumer maintaining Learning judgment projections (`--status`, `--backfill`, `--prune`) |
-| Schema Initializer | `codenexus-init` | Transactional PostgreSQL 16 schema initialization, 9-language toggles, cold-start account provisioning (`--create-account`), role grants (`--grant-site-operator`, `--set-school-admins`), and site policy (`--disable-registration`, `--restrict-guest-access`) |
-| Domain Core | `src/` (`codenexus-core`) | Shared library for rosters, assignments, judge state machine, Subtask DAGs, pure-Rust `.zip` codec, weighted progression, Elo ratings, Tree-sitter AST similarity, and UOJ migration |
+| Schema Initializer | `codenexus-init` | Transactional PostgreSQL 16 schema initialization (migrations 1–9 incl. single-writer role grants), 9-language toggles, cold-start account provisioning, role grants, and site policy |
+| Domain Core | `src/` (`codenexus-core`) + `crates/{contracts,judging}` | Core OJ kernel (zero dependency on Community/Learning/Teaching), single-writer 74-table ownership registry, judge state machine, Subtask DAGs, pure-Rust `.zip` codec, Elo ratings, and UOJ migration |
 | MCP Server | `mcp/codenexus-mcp/` | Official stdio Model Context Protocol bridge authenticating with scoped `cn_ak_...` API keys |
 
 ---
@@ -123,7 +123,7 @@ Requires stable Rust, Python 3, a running Docker daemon, and the base images:
 ```sh
 docker pull postgres:16-alpine
 docker pull public.ecr.aws/docker/library/python:3.12-alpine
-cargo build --locked --release --bins
+cargo build --workspace --locked --release --bins
 python3 scripts/dev_web.py --port 8080
 ```
 

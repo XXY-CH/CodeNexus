@@ -158,7 +158,7 @@ impl Store {
     }
 }
 
-pub(super) fn catalog_page_from_rows(rows: &[postgres::Row], limit: u16) -> Result<CatalogPage> {
+pub fn catalog_page_from_rows(rows: &[postgres::Row], limit: u16) -> Result<CatalogPage> {
     let more = rows.len() > usize::from(limit);
     let problems = rows
         .iter()

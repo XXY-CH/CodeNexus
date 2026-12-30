@@ -4,7 +4,10 @@ use super::{Result, StmtKey, Store};
 use crate::runtime::runner::ExecutionLimits;
 use crate::{ide::PublicSample, progression::Difficulty};
 
-pub use authoring::problem_similarity;
+pub use authoring::{
+    authorize_problem_binding, authorize_problem_bindings, problem_similarity,
+    ProblemBindingUnavailable,
+};
 
 pub struct PublicProblem<'a> {
     pub problem_id: &'a str,
@@ -65,9 +68,6 @@ pub(super) fn entry(row: &postgres::Row) -> Result<CatalogEntry> {
 
 mod authoring;
 use authoring::lock_problem;
-pub(crate) use authoring::{
-    authorize_problem_binding, authorize_problem_bindings, ProblemBindingUnavailable,
-};
 pub use authoring::{AuthoringError, DraftDetail, ProblemPublication, TeacherRevision};
 
 fn detail(row: &postgres::Row) -> Result<ProblemDetail> {

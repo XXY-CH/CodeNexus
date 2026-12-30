@@ -8,6 +8,7 @@ use codenexus_core::runtime::store::{
     ContestProblem, ContestRosterAudience, PublicProblem, Store,
 };
 use codenexus_core::runtime::TestCase;
+use codenexus_teaching::TeachingStore;
 use postgres::{Client, NoTls};
 
 #[test]
@@ -16,6 +17,7 @@ fn restricted_enrollment_uses_authorized_private_roster_snapshots() {
     let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
+    let mut teaching = TeachingStore::connect(&url).unwrap();
     let mut db = Client::connect(&url, NoTls).unwrap();
     let now: i64 = db
         .query_one(
@@ -65,7 +67,7 @@ fn restricted_enrollment_uses_authorized_private_roster_snapshots() {
         students: vec![student.into()],
         teachers: vec![teacher.into()],
     };
-    store
+    teaching
         .initialize_roster(
             &admin,
             &grade,
@@ -151,7 +153,7 @@ fn restricted_enrollment_uses_authorized_private_roster_snapshots() {
     store
         .publish_contest_with_eligibility(&admin, definition("school"), options, school_policy)
         .unwrap();
-    store
+    teaching
         .initialize_roster(
             &admin,
             &RosterScope {
@@ -165,7 +167,7 @@ fn restricted_enrollment_uses_authorized_private_roster_snapshots() {
             }],
         )
         .unwrap();
-    store
+    teaching
         .initialize_roster(
             &admin,
             &RosterScope {

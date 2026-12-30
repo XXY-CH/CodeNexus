@@ -8,6 +8,7 @@ use codenexus_core::{
         RunResult, Subtask, TestCase,
     },
 };
+use codenexus_teaching::TeachingStore;
 use postgres::{Client, NoTls};
 
 #[test]
@@ -229,7 +230,8 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
         Some(6000)
     );
     assert_eq!(store.public_solved_count(&student.principal).unwrap(), 0);
-    let grade = store
+    let mut teaching = TeachingStore::connect(&url).unwrap();
+    let grade = teaching
         .assignment_report(&teacher, "class", "a")
         .unwrap()
         .unwrap()

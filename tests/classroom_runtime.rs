@@ -10,6 +10,7 @@ use codenexus_core::judging::SubmissionContext;
 use codenexus_core::roster::{ClassLabel, ClassRoster, Grade, RosterScope, SchoolRosters};
 use codenexus_core::runtime::store::{AssignmentDefinition, Store};
 use codenexus_core::runtime::{RunResult, TestCase};
+use codenexus_teaching::TeachingStore;
 
 const ASSIGNMENT: &str = "week-1";
 const PROBLEM: &str = "sum";
@@ -47,6 +48,7 @@ fn classroom_runtime_postgres_docker() {
     let image = std::env::var("CODENEXUS_PYTHON_IMAGE").expect("set CODENEXUS_PYTHON_IMAGE");
     let mut store = connect(&url);
     store.init().unwrap();
+    let mut teaching = TeachingStore::connect(&url).unwrap();
     let mut database = postgres::Client::connect(&url, postgres::NoTls)
         .unwrap_or_else(|_| panic!("could not connect to the test database"));
     let empty: bool = database
@@ -142,7 +144,7 @@ fn classroom_runtime_postgres_docker() {
         revision,
         deadline,
     };
-    assert!(store
+    assert!(teaching
         .publish_assignment(&teacher, snapshot, label, definition(REVISION))
         .is_err());
     store
@@ -165,7 +167,7 @@ fn classroom_runtime_postgres_docker() {
             }],
         )
         .unwrap();
-    assert!(store
+    assert!(teaching
         .publish_assignment(&teacher, snapshot, label, definition(REVISION))
         .is_err());
     store
@@ -177,23 +179,23 @@ fn classroom_runtime_postgres_docker() {
         &school_teacher,
         &learner,
     ] {
-        assert!(store
+        assert!(teaching
             .publish_assignment(unauthorized, snapshot, label, definition(REVISION))
             .is_err());
     }
-    let class_id = store
+    let class_id = teaching
         .publish_assignment(&teacher, snapshot, label, definition(REVISION))
         .unwrap();
     store
         .set_legacy_problem_grant(PROBLEM, REVISION, teacher.id(), false)
         .unwrap();
     assert_eq!(
-        store
+        teaching
             .publish_assignment(&teacher, snapshot, label, definition(REVISION))
             .unwrap(),
         class_id
     );
-    assert!(store
+    assert!(teaching
         .publish_assignment(
             &teacher,
             snapshot,
@@ -205,7 +207,7 @@ fn classroom_runtime_postgres_docker() {
         )
         .is_err());
     assert_eq!(snapshot.class_id(label).as_deref(), Some(class_id.as_str()));
-    assert!(store
+    assert!(teaching
         .publish_assignment(&teacher, snapshot, label, definition("second"))
         .is_err());
     let context = SubmissionContext::ClassAssignment {
@@ -273,9 +275,11 @@ fn classroom_runtime_postgres_docker() {
     assert_ne!(accepted_first, accepted_second);
 
     drop(store);
+    drop(teaching);
     let mut store = connect(&url);
-    let report = |store: &mut Store| {
-        store
+    let mut teaching = TeachingStore::connect(&url).unwrap();
+    let report = |teaching: &mut TeachingStore| {
+        teaching
             .assignment_report(&teacher, &class_id, ASSIGNMENT)
             .unwrap()
             .unwrap()
@@ -286,12 +290,12 @@ fn classroom_runtime_postgres_docker() {
         &school_teacher,
         &learner,
     ] {
-        assert!(store
+        assert!(teaching
             .assignment_report(unauthorized, &class_id, ASSIGNMENT)
             .unwrap()
             .is_none());
     }
-    assert_eq!(report(&mut store).deadline, deadline);
+    assert_eq!(report(&mut teaching).deadline, deadline);
     assert!(store.status(&absent, "boundary").unwrap().is_none());
     assert_eq!(
         store.status(&learner, "boundary").unwrap().unwrap().state,
@@ -349,7 +353,7 @@ fn classroom_runtime_postgres_docker() {
     run_worker(&url, "codenexus-classroom-test-missing-image:never-pull");
     let job = classroom(&pending, "pending", deadline, SOURCE);
     store.enqueue_assignment(&pending, &job).unwrap();
-    let report = report(&mut store);
+    let report = report(&mut teaching);
     assert_eq!(report.revision, REVISION);
     assert_eq!(report.learners.len(), 4);
     let row = |principal: &Principal| {

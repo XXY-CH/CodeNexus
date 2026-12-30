@@ -79,6 +79,60 @@ impl fmt::Display for ApiKeyError {
 
 impl std::error::Error for ApiKeyError {}
 
+pub fn authenticate_api_key_client(
+    client: &mut postgres::Client,
+    token: &str,
+) -> Result<Option<Principal>> {
+    let Some((primary, legacy)) = digest_api_key_pair(token) else {
+        return Ok(None);
+    };
+    let primary_slice: &[u8] = &primary;
+    let row = match legacy {
+        Some(legacy_hash) => {
+            let legacy_slice: &[u8] = &legacy_hash;
+            client.query_opt(
+                "SELECT k.key_id, a.id, a.role, k.scopes
+                 FROM public.codenexus_v2_api_keys k
+                 JOIN public.codenexus_v2_accounts a ON a.id = k.account_id
+                 WHERE k.token_digest IN ($1, $2)
+                   AND a.enabled
+                   AND k.revoked_at IS NULL
+                   AND (k.expires_at IS NULL OR k.expires_at > statement_timestamp())
+                 LIMIT 1",
+                &[&primary_slice, &legacy_slice],
+            )?
+        }
+        None => client.query_opt(
+            "SELECT k.key_id, a.id, a.role, k.scopes
+             FROM public.codenexus_v2_api_keys k
+             JOIN public.codenexus_v2_accounts a ON a.id = k.account_id
+             WHERE k.token_digest = $1
+               AND a.enabled
+               AND k.revoked_at IS NULL
+               AND (k.expires_at IS NULL OR k.expires_at > statement_timestamp())",
+            &[&primary_slice],
+        )?,
+    };
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let key_id: String = row.get(0);
+    let account_id: String = row.get(1);
+    let role = match row.get::<_, &str>(2) {
+        "student" => Role::Student,
+        "teacher" | "admin" => Role::Teacher,
+        _ => return Ok(None),
+    };
+    let raw_scopes: Vec<String> = row.get(3);
+    let scopes: BTreeSet<ApiScope> = parse_scopes(&raw_scopes)
+        .into_iter()
+        .filter(|s| s.allowed_for(role))
+        .collect();
+    Ok(Some(Principal::from_api_key(
+        account_id, role, key_id, scopes,
+    )))
+}
+
 fn parse_scopes(raw: &[String]) -> BTreeSet<ApiScope> {
     raw.iter()
         .filter_map(|item| ApiScope::from_key(item))
@@ -232,54 +286,7 @@ impl Store {
     }
 
     pub fn authenticate_api_key(&mut self, token: &str) -> Result<Option<Principal>> {
-        let Some((primary, legacy)) = digest_api_key_pair(token) else {
-            return Ok(None);
-        };
-        let primary_slice: &[u8] = &primary;
-        let row = match legacy {
-            Some(legacy_hash) => {
-                let legacy_slice: &[u8] = &legacy_hash;
-                self.client.query_opt(
-                    "SELECT k.key_id, a.id, a.role, k.scopes
-                     FROM public.codenexus_v2_api_keys k
-                     JOIN public.codenexus_v2_accounts a ON a.id = k.account_id
-                     WHERE k.token_digest IN ($1, $2)
-                       AND a.enabled
-                       AND k.revoked_at IS NULL
-                       AND (k.expires_at IS NULL OR k.expires_at > statement_timestamp())
-                     LIMIT 1",
-                    &[&primary_slice, &legacy_slice],
-                )?
-            }
-            None => self.client.query_opt(
-                "SELECT k.key_id, a.id, a.role, k.scopes
-                 FROM public.codenexus_v2_api_keys k
-                 JOIN public.codenexus_v2_accounts a ON a.id = k.account_id
-                 WHERE k.token_digest = $1
-                   AND a.enabled
-                   AND k.revoked_at IS NULL
-                   AND (k.expires_at IS NULL OR k.expires_at > statement_timestamp())",
-                &[&primary_slice],
-            )?,
-        };
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let key_id: String = row.get(0);
-        let account_id: String = row.get(1);
-        let role = match row.get::<_, &str>(2) {
-            "student" => Role::Student,
-            "teacher" | "admin" => Role::Teacher,
-            _ => return Ok(None),
-        };
-        let raw_scopes: Vec<String> = row.get(3);
-        let scopes: BTreeSet<ApiScope> = parse_scopes(&raw_scopes)
-            .into_iter()
-            .filter(|s| s.allowed_for(role))
-            .collect();
-        Ok(Some(Principal::from_api_key(
-            account_id, role, key_id, scopes,
-        )))
+        authenticate_api_key_client(&mut self.client, token)
     }
 
     pub fn record_api_key_audit(
