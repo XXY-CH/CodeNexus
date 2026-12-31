@@ -1,5 +1,37 @@
 # 课堂交题、比赛与 3 万在线查分的混合验收
 
+## v2.0.0 发布前复测 · 2026-12-31
+
+本地 HTTP/1.1，PostgreSQL 16.16，Colima Linux arm64（4 vCPU），4 路 release Worker。每轮预热 30,000 个独立会话，再进行 60 秒错峰查分。每个会话每 2.5 秒查询已有提交，同时释放 300 份课堂作业、10 份比赛提交并读榜。查分走 HTTP，新任务和榜单走 Rust 服务端 API，逐一核对 310 份判题结果。每份 Python 程序只有一个短测试点。
+
+| 指标 | Docker 对照 | 初版 nsjail | 退出唤醒与启动优化 | Rust 监督器与通知领取 |
+| --- | ---: | ---: | ---: | ---: |
+| 查分成功 / 错误 | 720000 / 0 | 720000 / 0 | 720000 / 0 | 720000 / 0 |
+| 查分 p95 / p99（ms） | 3.313 / 7.803 | 2.307 / 6.921 | 2.365 / 7.323 | 2.369 / 7.002 |
+| 课堂提交确认 p95（ms） | 471 | 401 | 415 | 440 |
+| 课堂排队 p95（s） | 14.275 | 1.527 | 1.413 | 1.166 |
+| 课堂出分 p95（s） | 14.937 | 1.950 | 1.851 | 1.633 |
+| 比赛最慢出分（s） | 15.154 | 1.613 | 1.502 | 1.218 |
+
+各轮课堂 225 AC、75 WA，比赛 5 AC、5 WA。每种配置一次，确认与出分从整批释放开始计。Docker 对照由 macOS Worker 调用 Colima daemon，原生 Worker 在 VM 中直连测试库。连接路径、语言运行时与进程启动方式都影响结果。各轮查分 p95 有小幅波动。数据仅覆盖本机短题和本次负载，无法据此估算公网、多机或长题的性能。
+
+### 编译复用与测试点并行
+
+单独用 1 路 Worker 执行 6 份相同的 C++17 提交。每份 8 个测试点，每点等待 50 ms 再输出输入整数加一。各轮重启进程，耗时含启动探针、冷编译和其后的缓存复用。`CODENEXUS_CASE_CONCURRENCY` 为 1、2、4 时，`--drain` 总耗时分别为 3.711、1.925、1.271 秒。每轮 48 点全部通过。该负载刻意包含等待时间。另由 `native_gcc_batch` 断言相同编译请求复用同一 memfd，且写入被拒绝。
+
+### 原生复现
+
+按[原生节点说明](native-judge.md)准备委派环境、Go、Rust、Python 3、Docker 和足够的文件描述符。脚本使用临时 PostgreSQL，混合负载只启用 Python 消费队列，避免消费预置的静态查分样本。跨 VM 测试可通过 `--worker-binary` 提供负责传递数据库地址、并发参数和退出信号的启动器。
+
+~~~sh
+docker pull postgres:16-alpine
+cargo build --workspace --locked --release --bins
+python3 scripts/bench_status_http.py --postgres-image postgres:16-alpine --mixed \
+  --connections 30000 --rounds 1 --sustained-reads 0 --poll-rounds 24 --judge-workers 4
+~~~
+
+## 历史 Docker 基线
+
 2026-12-04，本地 HTTP/1.1、release、本地 PostgreSQL 16.16、4 CPU Docker。每种配置各成功运行一轮，用于发现排队瓶颈。单次结果不能确定最优并发数或生产 SLA。
 
 预热 30,000 个独立学生会话的长连接，先进行一次同步读取。随后 60 秒内每个连接每 2.5 秒错峰查本人已有提交；同时释放 300 份课堂作业，经 4 条数据库连接入队，另有 10 份比赛提交和约每秒 10 次已授权的 48 人榜单读取。判题使用真实 Python 容器，每份一道短用例。课堂和比赛写入、榜单走 Rust 服务端 API，查分走 HTTP。查分数据是状态固定的已有提交，新产生的 310 份判题结果另行逐条验证。
@@ -19,12 +51,13 @@
 
 两轮均为课堂 225 AC、75 WA，比赛 5 AC、5 WA，每份只领取一次。验证了本人结果、越权拒绝、最终名次与罚时，以及课堂/比赛成绩不计入公开通过数。判题负载集中在轮询开始后的前约 13–16 秒，其余时段继续查分、刷榜。未覆盖公网、TLS、多机、长题或整分钟持续交题。
 
-## 复现
+### Docker 对照复现
 
 本机需具备 Go、Rust、Docker，预先拉取现有压测脚本使用的 PostgreSQL 16 和 Python 3.12 镜像。每次运行创建独立数据库，结束时清理。对照组依次执行：
 
 ```sh
-cargo build --locked --release --bins
+cargo build --workspace --locked --release --bins --features docker-reference
+export CODENEXUS_JUDGE_BACKEND=docker
 for n in 4 16; do
   python3 scripts/bench_status_http.py --mixed --connections 30000 \
     --rounds 1 --sustained-reads 0 --poll-rounds 24 --judge-workers "$n"

@@ -11,11 +11,10 @@ codenexus-core = { path = "../CodeNexus" }
 
 ## 本地启动与验收
 
-在内核仓库使用稳定版 Rust、Python 3 和运行中的 Docker，先拉取两个验收所需的本地镜像。验收脚本会创建临时 PostgreSQL 16 容器、初始化数据库、启动 HTTP 服务，使用真实 Python Worker 验证错误答案和正确答案，退出时清理容器。题目和账号由测试准备，无需手工录入。
+在[已装配的原生 Linux 节点](native-judge.md)中使用稳定版 Rust、Python 3 和 Docker 提供的临时 PostgreSQL 16。脚本初始化数据库并启动 HTTP 服务，使用真实 Python Worker 验证错误答案和正确答案，退出时清理临时库。
 
 ```sh
 docker pull postgres:16-alpine
-docker pull public.ecr.aws/docker/library/python:3.12-alpine
 cargo build --locked --release --bins
 python3 scripts/verify_personal_http.py
 ```
@@ -32,23 +31,23 @@ target/release/codenexus-status
 在另一个终端向 Worker 提供同一个 `CODENEXUS_DATABASE_URL`，再运行以下命令。
 
 ```sh
-CODENEXUS_PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.12-alpine \
-  target/release/codenexus-worker
+target/release/codenexus-worker --check-sandbox
+target/release/codenexus-worker
 ```
 
 默认地址下，`curl -fsS http://127.0.0.1:8081/healthz` 检查 HTTP 进程，`curl -fsS http://127.0.0.1:8081/v2/judge/languages` 检查服务能读取数据库语言配置。全新库默认返回 `{"languages":["python3"]}`，题库需由可信配置端发布后才能交题。确认 Worker 可消费任务时，按[公开交题请求](practice-acceptance.md#学生刷题)向已发布题目提交已知答案，凭回执的 `submission_id` 查到终态和预期得分。
 
 ## 判题语言
 
-负责 C++ 的 Worker 还需设置 `CODENEXUS_CPP_IMAGE`，值为本地镜像 ID 或带摘要的镜像引用。`CODENEXUS_WORKER_CONCURRENCY` 控制判题并发。执行容器的 Worker 需要访问 Docker daemon。
+完整节点需要同时配置 `CODENEXUS_NATIVE_ROOTFS`、`CODENEXUS_NATIVE_GCC_ROOTFS`、`CODENEXUS_NATIVE_FULL_ROOTFS`、`CODENEXUS_NSJAIL` 与 `CODENEXUS_CGROUP_ROOT`。`CODENEXUS_WORKER_CONCURRENCY` 控制并发提交，`CODENEXUS_CASE_CONCURRENCY` 控制同组内并行测试点数。
 
 数据库保存正式提交语言配置。新数据库和首次迁移到该配置的数据库默认启用 Python。部署 C++ Worker 后，在同一数据库运行 `codenexus-init --enable-cpp`，随后用该 Worker 的环境运行 `codenexus-worker --check-languages` 来编译及执行探针。探针检查指定 Worker 环境覆盖当前启用的语言。要同时验证运行中的消费者和队列链路，通过公开 API 提交一份针对已知题目的 C++ 答案并等待判定。可在升级已有 C++ 部署时随迁移运行 `codenexus-init --enable-cpp`，继续接收新 C++ 提交。
 
-`GET /v2/judge/languages` 和 `Store::enabled_judge_languages` 读取当前配置。公开练习、课堂、比赛及批量正式提交均使用该配置。运行 `codenexus-init --disable-cpp` 后，C++ 新提交立即停止受理，原请求可用同一收件信息重试。已有任务及重判依旧由配置了 C++ 镜像的 Worker 处理。
+`GET /v2/judge/languages` 和 `Store::enabled_judge_languages` 读取当前配置。公开练习、课堂、比赛及批量正式提交均使用该配置。运行 `codenexus-init --disable-cpp` 后，C++ 新提交立即停止受理，原请求可用同一收件信息重试。已有任务及重判依旧由配置了 C++ 工具链的 Worker 处理。
 
 ## 会话与 Rust 调用
 
-`Store` 使用同步 PostgreSQL 连接。异步后端可在有界阻塞线程池内复用连接，把容器执行和外部模型调用放在独立任务中。下面的例子演示处理一个已经携带会话令牌的请求。
+`Store` 使用同步 PostgreSQL 连接。异步后端可在有界阻塞线程池内复用连接，把沙箱执行和外部模型调用放在独立任务中。下面的例子演示处理一个已经携带会话令牌的请求。
 
 ```rust
 use codenexus_core::runtime::{store::{CatalogFilter, CatalogPage, Store}, Result};
