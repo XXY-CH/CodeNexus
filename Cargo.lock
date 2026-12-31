@@ -217,7 +217,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "codenexus-analysis"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "codenexus-contracts",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "codenexus-community"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "bytes",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "codenexus-contracts"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "codenexus-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "argon2",
  "axum",
@@ -295,11 +295,11 @@ dependencies = [
 
 [[package]]
 name = "codenexus-judging"
-version = "2.0.0"
+version = "2.0.1"
 
 [[package]]
 name = "codenexus-learning"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "codenexus-contracts",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "codenexus-messaging"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "codenexus-contracts",
  "redis",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "codenexus-teaching"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "codenexus-web"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",

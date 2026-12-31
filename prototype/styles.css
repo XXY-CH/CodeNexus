@@ -7202,6 +7202,7 @@ body.is-resizing-y * {
 }
 
 /* ─── Phase B: Wrong Book, Cloud Drafts, Version Diff, Templates, Mastery ─── */
+#ide-draft-status { display: contents; }
 .draft-sync-pill {
   display: inline-flex;
   align-items: center;

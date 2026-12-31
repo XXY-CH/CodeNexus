@@ -30,6 +30,7 @@ import {
   renderTracksView,
   renderIdeContextBannerHtml,
   renderIdeLeftPaneInner,
+  renderIdeDraftStatus,
   renderIdeEditorBarInner,
   renderIdeJudgeDrawerInner,
   renderIdeView,
@@ -1385,6 +1386,15 @@ function refreshIdeEditorBarOnly() {
   }
 }
 
+// Autosave can finish between pointerdown and click on Run or Submit.
+// Keep the buttons and the active template form mounted throughout the save.
+function refreshIdeDraftStatus() {
+  const status = document.getElementById("ide-draft-status");
+  if (!status) return;
+  status.innerHTML = renderIdeDraftStatus(state);
+  translateDomTree(status);
+}
+
 function scheduleCloudDraftSync(problemId, editorLang, source, delay = 2000) {
   const apiLang = toApiLang(editorLang);
   const scopeKey = getCurrentDraftScopeKey();
@@ -1395,7 +1405,7 @@ function scheduleCloudDraftSync(problemId, editorLang, source, delay = 2000) {
   writeLocalDraftRecord(scopeKey, problemId, apiLang, source);
   state.live.cloudDraftConflict = null;
   state.live.draftSyncStatus = "dirty";
-  refreshIdeEditorBarOnly();
+  refreshIdeDraftStatus();
   if (!state.live.viewer) return;
 
   // Debounce per draft and serialize PUTs so an older write cannot land last.
@@ -1407,7 +1417,7 @@ function scheduleCloudDraftSync(problemId, editorLang, source, delay = 2000) {
   function setStatus(status) {
     if (latest() && currentIdeKey() === key) {
       state.live.draftSyncStatus = status;
-      refreshIdeEditorBarOnly();
+      refreshIdeDraftStatus();
     }
   }
   write.timer = setTimeout(async () => {
@@ -1453,7 +1463,7 @@ async function loadCloudDraftForCurrentIde() {
 
   const hasLocal = state.codeDrafts[key] !== undefined;
   state.live.draftSyncStatus = hasLocal ? "dirty" : "idle";
-  refreshIdeEditorBarOnly();
+  refreshIdeDraftStatus();
   if (!state.live.viewer || draftWrites.has(key)) return;
   try {
     const res = await API.listCodeDrafts({
@@ -1469,7 +1479,7 @@ async function loadCloudDraftForCurrentIde() {
     if (!cloud) {
       if (hasLocal) {
         state.live.draftSyncStatus = "unsynced";
-        refreshIdeEditorBarOnly();
+        refreshIdeDraftStatus();
       }
       return;
     }
@@ -1481,10 +1491,10 @@ async function loadCloudDraftForCurrentIde() {
       if (ideEditor && ideMountedKey === key) {
         ideEditor.setValue(cloud.source);
       }
-      refreshIdeEditorBarOnly();
+      refreshIdeDraftStatus();
     } else if (currentVal === cloud.source) {
       state.live.draftSyncStatus = "synced";
-      refreshIdeEditorBarOnly();
+      refreshIdeDraftStatus();
     } else {
       state.live.cloudDraftConflict = {
         problemId: problem.id,
@@ -1494,12 +1504,12 @@ async function loadCloudDraftForCurrentIde() {
         source: cloud.source,
         updatedAt: cloud.updated_at,
       };
-      refreshIdeEditorBarOnly();
+      refreshIdeDraftStatus();
     }
   } catch {
     if (!current()) return;
     state.live.draftSyncStatus = "load-error";
-    refreshIdeEditorBarOnly();
+    refreshIdeDraftStatus();
   }
 }
 
