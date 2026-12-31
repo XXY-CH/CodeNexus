@@ -126,6 +126,7 @@ def main():
                         help="poll through eight local codenexus-web gateways using browser session cookies")
     parser.add_argument("--web-poll-upstream", type=int,
                         help="override each gateway's poll request budget (default: use the gateway setting)")
+    parser.add_argument("--worker-binary", type=Path, default=ROOT / "target/release/codenexus-worker")
     parser.add_argument("--python-image", default="public.ecr.aws/docker/library/python:3.12-alpine")
     parser.add_argument("--judge-workers", type=int, default=4, choices=range(1, 65), metavar="1..64")
     args = parser.parse_args()
@@ -201,14 +202,20 @@ def main():
                 if args.mixed:
                     env.update({
                         "CODENEXUS_TEST_DATABASE_URL": env["CODENEXUS_DATABASE_URL"],
-                        "CODENEXUS_PYTHON_IMAGE": docker("image", "inspect", "--format", "{{index .RepoDigests 0}}", args.python_image),
                         "CODENEXUS_WORKER_CONCURRENCY": str(args.judge_workers),
                         **{f"CN_MIXED_{s.upper()}": str(temporary / s) for s in ("start", "stop", "ready")},
                     })
                     env.pop("CODENEXUS_CPP_IMAGE", None)
-                    worker = subprocess.Popen([ROOT / "target/release/codenexus-worker"], env=env)
+                    # The background status fixtures must stay on the inactive C++ queue.
+                    if env.get("CODENEXUS_JUDGE_BACKEND", "nsjail") == "docker":
+                        env["CODENEXUS_PYTHON_IMAGE"] = docker("image", "inspect", "--format", "{{.Id}}", args.python_image)
+                    else:
+                        env.pop("CODENEXUS_NATIVE_GCC_ROOTFS", None)
+                        env.pop("CODENEXUS_NATIVE_FULL_ROOTFS", None)
+                    worker = subprocess.Popen([args.worker_binary.resolve(strict=True)], env=env)
                     stack.callback(stop_process, worker)
-                    build = subprocess.check_output(["cargo", "test", "--release", "--locked",
+                    features = ["--features", "docker-reference"] if env.get("CODENEXUS_JUDGE_BACKEND") == "docker" else []
+                    build = subprocess.check_output(["cargo", "test", "--release", "--locked", *features,
                         "--test", "mixed_runtime", "--no-run", "--message-format=json"],
                         cwd=ROOT, text=True, timeout=180)
                     driver = next(msg["executable"] for msg in map(json.loads, build.splitlines())
@@ -231,6 +238,7 @@ def main():
                                   "gateway_poll_rate_per_source": 24_000 if args.web else None,
                                   "gateway_poll_burst_per_source": 32_000 if args.web else None,
                                   "gateway_poll_upstream_per_process": args.web_poll_upstream,
+                                  "judge_backend": env.get("CODENEXUS_JUDGE_BACKEND", "nsjail") if args.mixed else None,
                                   "judge_workers": args.judge_workers if args.mixed else 0}), flush=True)
                 for count in args.connections:
                     sustained = args.sustained_reads if count <= 300 else 0

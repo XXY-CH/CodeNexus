@@ -2,7 +2,7 @@
 """A3 Formal Contest Extreme Outage Survival E2E verification.
 
 Proves all three v2 architectural guarantees together against real processes,
-real Docker judging, and least-privilege PostgreSQL roles:
+real sandboxed judging, and least-privilege PostgreSQL roles:
 - A1: Standalone binaries (`codenexus-web`, `codenexus-status`, `codenexus-samples`,
       `codenexus-worker`, `codenexus-community`, `codenexus-learning`,
       `codenexus-teaching`, `codenexus-events`, `codenexus-analysis`, `codenexus-ai`).
@@ -195,7 +195,8 @@ def main():
         "internal": secrets.token_hex(32),
     }
     session_pepper = secrets.token_hex(32)
-    python_image_id = docker("image", "inspect", "--format", "{{.Id}}", PYTHON_IMAGE)
+    python_image_id = (docker("image", "inspect", "--format", "{{.Id}}", PYTHON_IMAGE)
+                       if os.getenv("CODENEXUS_JUDGE_BACKEND") == "docker" else "")
 
     with ExitStack() as stack:
         model_srv = ThreadingHTTPServer(("127.0.0.1", 0), StubModelHandler)
@@ -222,7 +223,7 @@ def main():
                 input=statement,
             )
 
-        # 1. Initialize schema (migrations 1..9) and provision all 9 least-privilege roles.
+        # 1. Initialize schema (migrations 1..11) and provision all 9 least-privilege roles.
         init_env = os.environ | {"CODENEXUS_DATABASE_URL": admin_url}
         subprocess.run([ROOT / "target/release/codenexus-init"], cwd=ROOT, env=init_env, check=True, timeout=60)
 
@@ -234,7 +235,7 @@ def main():
             for role, pw in role_passwords.items()
         )
         ddl.append("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-        ddl.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9, 10)")
+        ddl.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9, 10, 11)")
         sql(";\n".join(ddl) + ";")
         subprocess.run([ROOT / "target/release/codenexus-init"], cwd=ROOT, env=init_env, check=True, timeout=60)
 
@@ -316,59 +317,68 @@ def main():
                 healthz_addr=teaching_addr,
             )
 
-        community_proc = start_community()
-        learning_proc = start_learning()
-        teaching_proc = start_teaching()
-        analysis_proc = start_proc(
-            "codenexus-analysis",
-            {
-                "CODENEXUS_ANALYSIS_BIND": analysis_addr,
-                "CODENEXUS_ANALYSIS_TOKEN": tokens["analysis"],
-                "CODENEXUS_ANALYSIS_TIMEOUT_MS": "5000",
-            },
-            port_addr=analysis_addr,
-        )
-        ai_proc = start_proc(
-            "codenexus-ai",
-            {
-                "CODENEXUS_AI_BIND": ai_addr,
-                "CODENEXUS_AI_TOKEN": tokens["ai"],
-                "CODENEXUS_AI_ENDPOINT": f"http://127.0.0.1:{model_srv.server_port}/model",
-                "CODENEXUS_AI_MODEL": "fixture",
-                "CODENEXUS_AI_API_KEY": secrets.token_hex(16),
-            },
-            healthz_addr=ai_addr,
-        )
+        def start_analysis():
+            return start_proc(
+                "codenexus-analysis",
+                {
+                    "CODENEXUS_ANALYSIS_BIND": analysis_addr,
+                    "CODENEXUS_ANALYSIS_TOKEN": tokens["analysis"],
+                    "CODENEXUS_ANALYSIS_TIMEOUT_MS": "5000",
+                },
+                port_addr=analysis_addr,
+            )
+
+        def start_ai():
+            return start_proc(
+                "codenexus-ai",
+                {
+                    "CODENEXUS_AI_BIND": ai_addr,
+                    "CODENEXUS_AI_TOKEN": tokens["ai"],
+                    "CODENEXUS_AI_ENDPOINT": f"http://127.0.0.1:{model_srv.server_port}/model",
+                    "CODENEXUS_AI_MODEL": "fixture",
+                    "CODENEXUS_AI_API_KEY": secrets.token_hex(16),
+                },
+                healthz_addr=ai_addr,
+            )
+
+        factories = {
+            "community": start_community, "learning": start_learning, "teaching": start_teaching,
+            "analysis": start_analysis, "ai": start_ai,
+        }
+        optional = {name: start() for name, start in factories.items()}
 
         # 4. Launch codenexus-web strictly as least-privilege `codenexus_core` in full remote mode.
-        web_proc = start_proc(
-            "codenexus-web",
-            {
-                "CODENEXUS_DATABASE_URL": role_urls["codenexus_core"],
-                "CODENEXUS_WEB_BIND": web_addr,
-                "CODENEXUS_WEB_UPSTREAM": status_addr,
-                "CODENEXUS_WEB_STATIC_DIR": str(ROOT / "prototype"),
-                "CODENEXUS_INTERNAL_AUTH_TOKEN": tokens["internal"],
-                "CODENEXUS_WEB_SAMPLES_UPSTREAM": samples_addr,
-                "CODENEXUS_SAMPLES_TOKEN": tokens["samples"],
-                "CODENEXUS_COMMUNITY_MODE": "remote",
-                "CODENEXUS_COMMUNITY_ADDR": community_addr,
-                "CODENEXUS_COMMUNITY_TOKEN": tokens["community"],
-                "CODENEXUS_LEARNING_MODE": "remote",
-                "CODENEXUS_LEARNING_ADDR": learning_addr,
-                "CODENEXUS_LEARNING_TOKEN": tokens["learning"],
-                "CODENEXUS_TEACHING_MODE": "remote",
-                "CODENEXUS_TEACHING_ADDR": teaching_addr,
-                "CODENEXUS_TEACHING_TOKEN": tokens["teaching"],
-                "CODENEXUS_ANALYSIS_MODE": "remote",
-                "CODENEXUS_ANALYSIS_URL": f"http://{analysis_addr}",
-                "CODENEXUS_ANALYSIS_TOKEN": tokens["analysis"],
-                "CODENEXUS_AI_MODE": "remote",
-                "CODENEXUS_AI_URL": f"http://{ai_addr}",
-                "CODENEXUS_AI_TOKEN": tokens["ai"],
-            },
-            healthz_addr=web_addr,
-        )
+        web_env = {
+            "CODENEXUS_DATABASE_URL": role_urls["codenexus_core"],
+            "CODENEXUS_WEB_BIND": web_addr,
+            "CODENEXUS_WEB_UPSTREAM": status_addr,
+            "CODENEXUS_WEB_STATIC_DIR": str(ROOT / "prototype"),
+            "CODENEXUS_INTERNAL_AUTH_TOKEN": tokens["internal"],
+            "CODENEXUS_WEB_SAMPLES_UPSTREAM": samples_addr,
+            "CODENEXUS_SAMPLES_TOKEN": tokens["samples"],
+            "CODENEXUS_COMMUNITY_MODE": "remote",
+            "CODENEXUS_COMMUNITY_ADDR": community_addr,
+            "CODENEXUS_COMMUNITY_TOKEN": tokens["community"],
+            "CODENEXUS_LEARNING_MODE": "remote",
+            "CODENEXUS_LEARNING_ADDR": learning_addr,
+            "CODENEXUS_LEARNING_TOKEN": tokens["learning"],
+            "CODENEXUS_TEACHING_MODE": "remote",
+            "CODENEXUS_TEACHING_ADDR": teaching_addr,
+            "CODENEXUS_TEACHING_TOKEN": tokens["teaching"],
+            "CODENEXUS_ANALYSIS_MODE": "remote",
+            "CODENEXUS_ANALYSIS_URL": f"http://{analysis_addr}",
+            "CODENEXUS_ANALYSIS_TOKEN": tokens["analysis"],
+            "CODENEXUS_AI_MODE": "remote",
+            "CODENEXUS_AI_URL": f"http://{ai_addr}",
+            "CODENEXUS_AI_TOKEN": tokens["ai"],
+        }
+
+        def start_web(enabled):
+            modes = {f"CODENEXUS_{name.upper()}_MODE": "disabled" if name == "ai" else "off"
+                     for name in factories if name not in enabled}
+            return start_proc("codenexus-web", web_env | modes, healthz_addr=web_addr)
+
+        web_proc = start_web(optional)
         assert status_proc.poll() is None and samples_proc.poll() is None and web_proc.poll() is None
 
         req = http_requests(web_addr, cookie_name=COOKIE)
@@ -464,8 +474,61 @@ def main():
         api("POST", f"/v2/contests/{CONTEST}/register", 204, actor=ALICE)
         print("[PASS] Phase 1: full 10-service least-privilege baseline verified", flush=True)
 
+        def read_baseline(label):
+            samples = []
+            for _ in range(20):
+                started = time.monotonic_ns()
+                board = api("GET", f"/v2/contests/{CONTEST}/scoreboard", actor=ALICE)
+                samples.append((time.monotonic_ns() - started) / 1e6)
+                assert any(row["learner_id"] == ALICE for row in board["rows"])
+            print(f"[scoreboard] {label} n=20 p95_ms={sorted(samples)[18]:.3f}", flush=True)
+
+        def compare_contest(contest_id):
+            path = f"/v2/contests/{contest_id}"
+            api("POST", "/v2/contests", actor=ORGANIZER, payload={
+                "contest_id": contest_id, "title": "Release parity", "format": "ACM",
+                "starts_at": now - 60, "ends_at": now + 3600, "freeze_at": now + 1800,
+                "spectator_scoreboard": True, "problems": [{"problem_id": PROBLEM, "revision": "v1"}],
+            })
+            api("POST", path + "/register", 204, actor=ALICE)
+            sid = api("POST", path + f"/problems/{PROBLEM}/submissions", 202, actor=ALICE,
+                      payload={"revision": "v1", "language": "python3", "source": REF_SOURCE},
+                      extra_headers={"Idempotency-Key": contest_id})["submission_id"]
+            status = f"/v2/submissions/{quote(sid, safe='')}/status"
+            for attempt in (1, 2):
+                if attempt == 2:
+                    api("POST", path + "/rejudge", 403, actor=ALICE, payload={})
+                    result = api("POST", path + "/rejudge", actor=ORGANIZER, payload={})
+                    assert result["requeued"] == 1, result
+                run_worker_as_role(role_urls["codenexus_worker"])
+                receipt = api("GET", status, actor=ALICE)
+                assert receipt["result"] == "accepted" and receipt["score_basis_points"] == 10000, receipt
+                board = api("GET", path + "/scoreboard", actor=ALICE)
+                assert [(r["learner_id"], r["solved"]) for r in board["rows"]] == [(ALICE, 1)], board
+                api("GET", status, 404, actor=BOB)
+
+        login(BOB)
+        stop_process(web_proc)
+        for process in optional.values():
+            stop_process(process)
+        optional.clear()
+        web_proc = start_web(optional)
+        compare_contest("minimal-cup")
+        read_baseline("minimal")
+        for name, start in factories.items():
+            stop_process(web_proc)
+            optional[name] = start()
+            web_proc = start_web(optional)
+            read_baseline(f"enabled-through-{name}")
+        compare_contest("full-cup")
+        for name, start in factories.items():
+            stop_process(optional[name])
+            read_baseline(f"{name}-down")
+            optional[name] = start()
+        print("[PASS] Minimal and Full submission, rejudge, scoreboard and access checks", flush=True)
+
         # ── PHASE 2: TOTAL NON-CORE CATASTROPHE (SIGKILL + DB NOLOGIN) ───────
-        for proc in (community_proc, learning_proc, teaching_proc, analysis_proc, ai_proc):
+        for proc in optional.values():
             proc.send_signal(signal.SIGKILL)
             proc.wait(timeout=10)
         sql(
@@ -516,6 +579,7 @@ def main():
         assert hint_down["status"] == "failed" and hint_down["error"] == "transport", hint_down
         print("[PASS] Phase 2a: all 5 killed optional services fail fast (503 / transport) & contest AI guard intact", flush=True)
 
+        read_baseline("all-down")
         # 1. Fresh logins & bootstrap during total non-core outage.
         boot = api("GET", "/v2/browser/bootstrap", 200, actor=BOB)
         assert boot["viewer"] and boot["viewer"]["id"] == BOB, boot

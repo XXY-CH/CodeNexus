@@ -12,7 +12,7 @@ import os
 import secrets
 import subprocess
 import sys
-from time import monotonic, sleep, time
+from time import monotonic, sleep
 from urllib.parse import quote, urlencode, urlsplit
 
 from bench_status_http import ROOT
@@ -91,25 +91,21 @@ def seed_empty_database(statement):
         raise AssertionError(f"compose exec postgres fixture failed (exit {result.returncode})")
 
 
-def verify_container_cleanup():
-    """Exercise both Docker listing paths while a fresh container is still in created."""
-    def docker(*args):
-        return subprocess.check_output(["docker", *args], cwd=ROOT, text=True, timeout=45).strip()
-
-    image = docker("compose", "images", "-q", "worker").splitlines()[0]
-    container_ids = []
-    try:
-        for age in (0, 180):
-            name = "codenexus-judge-" + secrets.token_hex(16)
-            container_ids.append(docker("create", "--name", name, "--label", "codenexus.managed=judge",
-                                   "--label", f"codenexus.created_at={int(time()) - age}", image, "true"))
-        docker("compose", "exec", "-T", "worker", "codenexus-worker", "--drain")
-        kept = [bool(docker("ps", "-aq", "--filter", "id=" + cid)) for cid in container_ids]
-        if kept != [True, False]:
-            raise AssertionError("expected only the fresh created container to survive cleanup")
-    finally:
-        for cid in container_ids:
-            subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=15)
+def verify_native_services():
+    for service in ("worker", "samples"):
+        container = subprocess.check_output(
+            ["docker", "compose", "ps", "-q", service], cwd=ROOT, text=True, timeout=30
+        ).strip()
+        settings = subprocess.check_output(
+            ["docker", "inspect", "--format", '{{range .Config.Env}}{{println .}}{{end}}', container],
+            cwd=ROOT, text=True, timeout=30,
+        ).splitlines()
+        assert "CODENEXUS_JUDGE_BACKEND=nsjail" in settings, service
+        mounts = subprocess.check_output(
+            ["docker", "inspect", "--format", '{{range .Mounts}}{{println .Destination}}{{end}}', container],
+            cwd=ROOT, text=True, timeout=30,
+        )
+        assert "docker.sock" not in mounts, service
 
 
 def student_api(request, origin):
@@ -151,6 +147,7 @@ def verify_sample(api, solution, mode, sample_id, stdin, stdout):
     payload = solution | {"scope": SAMPLE["scope"]} | fields
     feedback = api("POST", SAMPLES, payload=payload)
     job = feedback["job_id"]
+    assert feedback["cpu_time_us"] > 0 and feedback["peak_memory_bytes"] > 0
     print(f"  {mode} job={job} result={feedback['result']}", flush=True)
     expected = {"sample_id": sample_id, "judge_mode": mode, "result": "accepted",
                 "input": {"text": stdin, "truncated": False},
@@ -183,6 +180,7 @@ def verify_submission(api, solution, timeout):
     if details["revision"] != "v1" or details["verdict"] != "accepted" or details["score_basis_points"] != 10000:
         raise AssertionError(f"details verdict={details['verdict']} score={details['score_basis_points']}")
     cases = details["cases"]
+    assert cases[0]["cpu_time_us"] > 0 and cases[0]["peak_memory_bytes"] > 0
     case = {"case_index": 0, "state": "judged", "verdict": "accepted"}
     if len(cases) != 1 or not case.items() <= cases[0].items():
         raise AssertionError("expected one accepted hidden case")
@@ -212,7 +210,7 @@ def main():
         parser.error("timeout must be positive")
     request = http_requests(url.netloc)
     fixtures(seed_empty_database)
-    verify_container_cleanup()
+    verify_native_services()
     api = student_api(request, origin)
     enabled = api("GET", "/v2/judge/languages")["languages"]
     print("Enabled:", ",".join(enabled), flush=True)

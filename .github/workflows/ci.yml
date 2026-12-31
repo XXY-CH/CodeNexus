@@ -72,7 +72,9 @@ jobs:
         run: cargo check --workspace --release --bins --locked
 
   backend-acceptance:
-    name: Hosted Backend Acceptance (native check separate)
+    name: Backend contracts and native Compose
+    env:
+      CODENEXUS_JUDGE_BACKEND: docker
     needs: [static-gates, rust-quality]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -88,7 +90,7 @@ jobs:
           python-version: "3.12"
 
       - name: Build release services
-        run: cargo build --workspace --release --bins --locked
+        run: cargo build --workspace --release --bins --locked --features docker-reference
 
       - name: Pull isolated PostgreSQL and Python runtime images
         shell: bash
@@ -131,19 +133,22 @@ jobs:
 
       - name: Build release services for native acceptance
         run: |
-          cargo build --locked --release \
-            --bin codenexus-init \
-            --bin codenexus-worker \
-            --bin codenexus-samples
+          cargo build --workspace --release --locked --bins
+          cargo test --release --locked -p codenexus-core --lib --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .profile.test) | .executable' > /tmp/native-suite
+          test -x "$(cat /tmp/native-suite)"
+          cargo test --release --locked --test subtask_runtime --test special_judge --test interactive_judge \
+            --no-run --message-format=json | jq -r 'select(.executable != null and .profile.test and (.target.kind | index("test"))) | .executable' > /tmp/native-workers
+          test "$(wc -l < /tmp/native-workers)" -eq 3
 
-      - name: Cache native nsjail and bookworm Python/GCC rootfs
+      - name: Cache native nsjail and nine-language rootfs
         id: native-cache
         uses: actions/cache@v4
         with:
           path: /tmp/cn-native-cache/cn-native.tar.gz
-          key: native-rootfs-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup_native_node.sh') }}
+          key: native-rootfs-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Dockerfile', 'scripts/setup_native_node.sh', 'scripts/build_native_rootfs.sh', 'scripts/build_nsjail.sh', 'scripts/native_supervisor.rs') }}
 
-      - name: Provision native nsjail and bookworm rootfs
+      - name: Provision nsjail, Rust supervisor and toolchains
         run: |
           mkdir -p /tmp/cn-native-cache
           if [ "${{ steps.native-cache.outputs.cache-hit }}" != "true" ]; then
@@ -203,6 +208,7 @@ jobs:
             -E "CODENEXUS_NSJAIL=/usr/local/lib/cn-native/nsjail" \
             -E "CODENEXUS_NATIVE_ROOTFS=/usr/local/lib/cn-native/root" \
             -E "CODENEXUS_NATIVE_GCC_ROOTFS=/usr/local/lib/cn-native/root" \
+            -E "CODENEXUS_NATIVE_FULL_ROOTFS=/usr/local/lib/cn-native/root" \
             /bin/bash -se <<'CHECK'
           set -euo pipefail
           export CODENEXUS_CGROUP_ROOT="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
@@ -222,7 +228,16 @@ jobs:
             exit 1
           fi
 
+          "$(cat /tmp/native-suite)" --ignored --test-threads=1 native_full_toolchains native_dialogue native_dual_limits native_parallel_cases native_gcc_batch native_limits_and_accounting
+          while read -r executable; do
+            db="cn_test_${RANDOM}_${RANDOM}"
+            createdb -h 127.0.0.1 "$db"
+            CODENEXUS_TEST_DATABASE_URL="postgres://$PGUSER:$PGPASSWORD@127.0.0.1:$PGPORT/$db" \
+              "$executable" --ignored --test-threads=1
+            dropdb -h 127.0.0.1 "$db"
+          done < /tmp/native-workers
           python3 scripts/verify_native.py --bin-dir "$PWD/target/release"
+          python3 scripts/verify_contest_survival.py
 
           if compgen -G "$CODENEXUS_CGROUP_ROOT/cnx-*" >/dev/null; then
             echo "Residual native cgroups found!" >&2
@@ -231,11 +246,12 @@ jobs:
           CHECK
 
   e2e-docker:
-    name: E2E HTTP & 5-Language Docker Suites
+    name: HTTP and Docker reference comparison
     needs: [static-gates, rust-quality]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
+      CODENEXUS_JUDGE_BACKEND: docker
       CODENEXUS_POSTGRES_IMAGE: postgres:16-alpine
       CODENEXUS_REDIS_IMAGE: redis:7-alpine
       CODENEXUS_PYTHON_IMAGE: python:3.12-alpine
@@ -255,7 +271,7 @@ jobs:
           python-version: "3.12"
 
       - name: Build release binaries
-        run: cargo build --workspace --release --bins --locked
+        run: cargo build --workspace --release --bins --locked --features docker-reference
 
       - name: Pull isolated runtime Docker images with mirror fallback
         shell: bash
@@ -287,6 +303,11 @@ jobs:
       - name: Verify migrations and transactional judge events
         run: |
           python3 scripts/verify_core.py --only schema_migrations
+          export CODENEXUS_CPP_IMAGE="$(docker image inspect --format '{{.Id}}' gcc:14)"
+          python3 scripts/verify_core.py --only subtask_runtime
+          python3 scripts/verify_core.py --only special_judge
+          python3 scripts/verify_core.py --only interactive_judge
+          unset CODENEXUS_CPP_IMAGE
           python3 scripts/verify_core.py --only judge_operations
           python3 scripts/verify_core.py --only judge_corrections
           python3 scripts/verify_core.py --only outbox_delivery

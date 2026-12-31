@@ -343,18 +343,23 @@ pub(super) fn check_output(
     case: &TestCase,
     actual: &[u8],
 ) -> Result<RunResult> {
-    validate_docker_image(image)?;
     let actual_b64 = STANDARD.encode(actual);
     let payload = serde_json::to_vec(&(checker, &case.input, &case.expected, &actual_b64))?;
-    let (mut command, name) = docker_container(&[
-        "--memory=128m",
-        "--memory-swap=128m",
-        RUN_FSIZE_LIMIT,
-        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
-        "--entrypoint=/usr/local/bin/python3",
-    ])?;
-    command.args(["--", image, "-I", "-B", "-c", CHECKER]);
-    match run_container(&mut command, &name, payload, 4096, DOCKER_TIMEOUT)? {
+    let result = if image == super::toolchains::NSJAIL_PYTHON {
+        super::native::check(CHECKER, payload)?
+    } else {
+        validate_docker_image(image)?;
+        let (mut command, name) = docker_container(&[
+            "--memory=128m",
+            "--memory-swap=128m",
+            RUN_FSIZE_LIMIT,
+            "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
+            "--entrypoint=/usr/local/bin/python3",
+        ])?;
+        command.args(["--", image, "-I", "-B", "-c", CHECKER]);
+        run_container(&mut command, &name, payload, 4096, DOCKER_TIMEOUT)?
+    };
+    match result {
         CommandResult::Exited(code, stdout, _) if code.success() && stdout == b"AC" => {
             Ok(RunResult::Accepted)
         }

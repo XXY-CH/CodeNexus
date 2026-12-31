@@ -428,7 +428,8 @@ impl Store {
             "SELECT s.language, s.source, v.time_limit_ms, v.memory_limit_mib, v.checker_source,
                     (SELECT r.reference_solutions
                      FROM public.codenexus_v2_problem_references r
-                     WHERE r.problem_id = $2 AND r.revision = $3) AS reference_solutions
+                     WHERE r.problem_id = $2 AND r.revision = $3) AS reference_solutions,
+                    CASE WHEN v.io_mode = 'file' THEN v.io_filename END AS io_filename
              FROM public.codenexus_v2_submissions s
              JOIN public.codenexus_v2_problem_versions v
                ON v.problem_id = $2 AND v.revision = $3
@@ -460,6 +461,7 @@ impl Store {
             target_source,
             hack_input: String::from_utf8_lossy(&hack_input_bytes).into_owned(),
             references,
+            io_filename: detail_row.get("io_filename"),
             checker_source,
             limits,
         }))

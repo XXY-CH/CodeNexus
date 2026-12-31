@@ -419,9 +419,6 @@ async fn run(
                         .map_err(preparation_error)?
                         .ok_or(StatusCode::NOT_FOUND)?
                 };
-                if prepare_service.toolchains.is_native() && !prepared.supports_native_stdio() {
-                    return Err(StatusCode::UNPROCESSABLE_ENTITY);
-                }
                 let python_image = prepare_service.toolchains.python.clone();
                 if prepared.requires_python_judge() && python_image.is_none() {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);

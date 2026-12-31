@@ -1,9 +1,12 @@
-use super::{native, validate_cpp_image, validate_docker_image, Result};
+use super::{native, Result};
+#[cfg(feature = "docker-reference")]
+use super::{validate_cpp_image, validate_docker_image};
 use crate::ide::Language;
 use std::env;
 
 // The existing execution APIs accept a toolchain reference by string. This
 // reference is deliberately invalid as a Docker image, including on legacy paths.
+pub(super) const NSJAIL_FULL: &str = "<nsjail:full>";
 pub(super) const NSJAIL_PYTHON: &str = "<nsjail:python3>";
 pub(super) const NSJAIL_GCC: &str = "<nsjail:gcc>";
 
@@ -19,6 +22,7 @@ pub struct Toolchains {
     pub pypy3: Option<String>,
 }
 
+#[cfg(feature = "docker-reference")]
 fn image(key: &str, pinned: bool) -> Result<Option<String>> {
     let value = match env::var(key) {
         Ok(value) if value.trim().is_empty() => return Ok(None),
@@ -37,23 +41,29 @@ fn image(key: &str, pinned: bool) -> Result<Option<String>> {
 impl Toolchains {
     pub fn configured() -> Result<Self> {
         match env::var("CODENEXUS_JUDGE_BACKEND").as_deref() {
-            Ok("nsjail") => {
+            Ok("nsjail") | Err(env::VarError::NotPresent) => {
                 native::validate_config()?;
+                let full = native::full_enabled().then(|| NSJAIL_FULL.to_owned());
                 let gcc = native::gcc_enabled().then(|| NSJAIL_GCC.to_owned());
-                return Ok(Self {
+                Ok(Self {
                     cpp: gcc.clone(),
                     c11: gcc,
                     python: Some(NSJAIL_PYTHON.into()),
-                    java: None,
-                    rust: None,
-                    go: None,
-                    nodejs: None,
-                    pypy3: None,
-                });
+                    java: full.clone(),
+                    rust: full.clone(),
+                    go: full.clone(),
+                    nodejs: full.clone(),
+                    pypy3: full,
+                })
             }
-            Ok("docker") | Err(env::VarError::NotPresent) => {}
-            _ => return Err("CODENEXUS_JUDGE_BACKEND must be docker or nsjail".into()),
+            #[cfg(feature = "docker-reference")]
+            Ok("docker") => Self::docker_reference(),
+            _ => Err("expected CODENEXUS_JUDGE_BACKEND=nsjail".into()),
         }
+    }
+
+    #[cfg(feature = "docker-reference")]
+    fn docker_reference() -> Result<Self> {
         Ok(Self {
             python: image("CODENEXUS_PYTHON_IMAGE", false)?,
             cpp: image("CODENEXUS_CPP_IMAGE", true)?,
@@ -64,6 +74,16 @@ impl Toolchains {
             nodejs: image("CODENEXUS_NODE_IMAGE", false)?,
             pypy3: image("CODENEXUS_PYPY_IMAGE", false)?,
         })
+    }
+
+    pub fn has_all_languages(&self) -> bool {
+        self.python.is_some()
+            && self.cpp.is_some()
+            && self.java.is_some()
+            && self.rust.is_some()
+            && self.go.is_some()
+            && self.nodejs.is_some()
+            && self.pypy3.is_some()
     }
 
     pub fn is_native(&self) -> bool {

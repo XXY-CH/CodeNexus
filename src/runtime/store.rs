@@ -846,6 +846,23 @@ impl Store {
         Ok(())
     }
 
+    /// Subscribe before the first queue scan so a concurrent commit cannot be missed.
+    pub fn listen_for_judge_tasks(&mut self) -> Result<()> {
+        self.client
+            .batch_execute("LISTEN codenexus_v2_judge_ready")?;
+        Ok(())
+    }
+
+    /// Coalesce bursts. The queue and its expiring leases remain authoritative.
+    pub fn wait_for_judge_tasks(&mut self, timeout: Duration) -> Result<bool> {
+        use postgres::fallible_iterator::FallibleIterator;
+        let mut notifications = self.client.notifications();
+        let ready = notifications.timeout_iter(timeout).next()?.is_some();
+        let buffered = notifications.len();
+        notifications.iter().take(buffered).count()?;
+        Ok(ready)
+    }
+
     pub fn claim(&mut self, lease_secs: i32) -> Result<Option<Claim>> {
         self.claim_for(Language::Python3, lease_secs)
     }

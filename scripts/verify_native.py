@@ -2,7 +2,7 @@
 """Verify a dedicated Linux nsjail node with psql and a disposable database.
 
 Set CODENEXUS_NSJAIL, CODENEXUS_NATIVE_ROOTFS and CODENEXUS_CGROUP_ROOT.
-Set CODENEXUS_NATIVE_GCC_ROOTFS and optional per-language rootfs variables to select native toolchains.
+Set CODENEXUS_NATIVE_GCC_ROOTFS and CODENEXUS_NATIVE_FULL_ROOTFS for the nine-language node.
 Use PGUSER, PGPASSWORD and PGPORT for a test server at 127.0.0.1 with CREATEDB.
 """
 
@@ -49,6 +49,15 @@ int main() {
 }
 
 
+FULL_SOURCES = {
+    "java": "import java.util.Scanner; class Main { public static void main(String[] args) { Scanner s = new Scanner(System.in); System.out.println(s.nextInt()+s.nextInt()); } }",
+    "rust": "fn main(){let mut s=String::new();std::io::stdin().read_line(&mut s).unwrap();println!(\"{}\",s.split_whitespace().map(|x|x.parse::<i32>().unwrap()).sum::<i32>());}",
+    "go": 'package main\nimport "fmt"\nfunc main(){var x,y int;fmt.Scan(&x,&y);fmt.Println(x+y)}',
+    "nodejs": "console.log(require('fs').readFileSync(0,'utf8').trim().split(/\\s+/).map(Number).reduce((a,b)=>a+b));",
+    "pypy3": SOURCE,
+}
+
+
 def sql(database, statement):
     # Keep libpq on the same loopback server as the Rust processes.
     pg_env = {key: os.environ[key] for key in ("PATH", "PGUSER", "PGPASSWORD")}
@@ -91,7 +100,7 @@ def judge_once(bin_dir, env, database, name, source, cases, limit_ms, language="
     details = json.loads(receipt)
     if details["attempt"] != 1 or len(details["cases"]) != len(cases):
         raise RuntimeError(f"unexpected {name} attempt details")
-    if details["verdict"] == "compilation_error" and language in GCC_SOURCES:
+    if details["verdict"] == "compilation_error" and language not in ("python3", "pypy3", "nodejs"):
         diagnostic = sql(database, f"""
             SELECT length(message) FROM codenexus_v2_compile_diagnostics
             WHERE submission_id='{name}' AND attempt=1;
@@ -137,6 +146,17 @@ def verify_gcc(bin_dir, env, database):
             if details["verdict"] != expected or details["score_basis_points"] != score:
                 raise RuntimeError(f"{name}: got {details['verdict']} score={details['score_basis_points']}")
             print(f"worker {language}: {expected}, score={score}, cases={len(inputs)}")
+
+
+def verify_full(bin_dir, env, database):
+    cases = [{"input": "2 3", "expected": "5"}, {"input": "-21 63", "expected": "42"}]
+    for language, source in FULL_SOURCES.items():
+        details = judge_once(bin_dir, env, database, language + "-ok", source, cases, 2000, language)
+        assert details["verdict"] == "accepted" and details["score_basis_points"] == 10000, language
+        if language in ("java", "rust", "go"):
+            ce = judge_once(bin_dir, env, database, language + "-ce", "invalid !", cases, 2000, language)
+            assert ce["verdict"] == "compilation_error" and ce["score_basis_points"] == 0, language
+        print(f"worker {language} accepted, score=10000, cases=2")
 
 
 def verify_limits(bin_dir, env, database):
@@ -207,6 +227,8 @@ def verify_samples(bin_dir, env, database):
                     (language, GCC_INVALID, "compilation_error"),
                     (language, GCC_BUSY, "time_limit_exceeded"),
                 ])
+        if "CODENEXUS_NATIVE_FULL_ROOTFS" in env:
+            workloads.extend((language, source, "accepted") for language, source in FULL_SOURCES.items())
         for language, source, expected in workloads:
             payload.update(language=language, source=source)
             connection.request("POST", "/v2/sample-runs", json.dumps(payload), headers)
@@ -249,14 +271,15 @@ def main():
     env = {key: os.environ[key] for key in (
         "PATH", "CODENEXUS_NSJAIL", "CODENEXUS_NATIVE_ROOTFS", "CODENEXUS_CGROUP_ROOT",
     )}
-    if os.environ.get("CODENEXUS_NATIVE_GCC_ROOTFS"):
-        env["CODENEXUS_NATIVE_GCC_ROOTFS"] = os.environ["CODENEXUS_NATIVE_GCC_ROOTFS"]
     env.update(CODENEXUS_JUDGE_BACKEND="nsjail", CODENEXUS_WORKER_CONCURRENCY="1", RUST_LOG="warn")
     init = [bin_dir / "codenexus-init"]
     if "CODENEXUS_NATIVE_GCC_ROOTFS" in os.environ:
         env["CODENEXUS_NATIVE_GCC_ROOTFS"] = os.environ["CODENEXUS_NATIVE_GCC_ROOTFS"]
         init.extend(["--enable-c11", "--enable-cpp", "--enable-cpp20"])
-    subprocess.run([bin_dir / "codenexus-worker", "--check-sandbox"], env=env, check=True, timeout=30)
+    if os.environ.get("CODENEXUS_NATIVE_FULL_ROOTFS"):
+        env["CODENEXUS_NATIVE_FULL_ROOTFS"] = os.environ["CODENEXUS_NATIVE_FULL_ROOTFS"]
+        init.extend(f"--enable-{language}" for language in FULL_SOURCES)
+    subprocess.run([bin_dir / "codenexus-worker", "--check-sandbox"], env=env, check=True, timeout=90)
     user = quote(os.environ["PGUSER"], safe="")
     password = quote(os.environ["PGPASSWORD"], safe="")
     port = int(os.environ.get("PGPORT", "5432"))
@@ -275,6 +298,8 @@ def main():
         verify_limits(bin_dir, env, database)
         if "CODENEXUS_NATIVE_GCC_ROOTFS" in env:
             verify_gcc(bin_dir, env, database)
+        if "CODENEXUS_NATIVE_FULL_ROOTFS" in env:
+            verify_full(bin_dir, env, database)
         verify_samples(bin_dir, env, database)
     finally:
         sql("postgres", f"DROP DATABASE {database}")

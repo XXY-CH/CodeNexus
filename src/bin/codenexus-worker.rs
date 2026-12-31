@@ -14,8 +14,7 @@ use std::{env, thread, time::Duration};
 use tracing::error;
 
 const LEASE_SECONDS: i32 = runner::JUDGE_LEASE_SECONDS;
-const MIN_IDLE_DELAY: Duration = Duration::from_millis(15);
-const MAX_IDLE_DELAY: Duration = Duration::from_millis(200);
+const LEASE_RESCAN: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -41,7 +40,7 @@ fn judge_hack(store: &mut Store, images: &Toolchains, hack: &HackClaim) -> Resul
             "error",
             None,
             None,
-            "no compatible reference solution or worker image available",
+            "no compatible reference solution or worker toolchain available",
         );
     };
 
@@ -76,42 +75,45 @@ fn judge_hack(store: &mut Store, images: &Toolchains, hack: &HackClaim) -> Resul
         Some(compiled) => compiled.as_learner(),
         None => runner::LearnerProgram::Python(ref_source),
     };
-    let expected_output =
-        match runner::run_program_capture(ref_img, ref_learner, &hack.hack_input, hack.limits) {
-            Ok(captured) if captured.failure.is_none() => {
-                match String::from_utf8(captured.stdout) {
-                    Ok(out) => out,
-                    Err(_) => {
-                        return store.finish_hack(
-                            hack,
-                            "invalid_input",
-                            None,
-                            None,
-                            "reference solution produced non-UTF-8 output",
-                        );
-                    }
-                }
-            }
-            Ok(captured) => {
+    let expected_output = match runner::run_program_capture_io(
+        ref_img,
+        ref_learner,
+        &hack.hack_input,
+        hack.limits,
+        hack.io_filename.as_deref(),
+    ) {
+        Ok(captured) if captured.failure.is_none() => match String::from_utf8(captured.stdout) {
+            Ok(out) => out,
+            Err(_) => {
                 return store.finish_hack(
                     hack,
                     "invalid_input",
-                    captured.failure,
                     None,
-                    "reference solution failed on hack input",
+                    None,
+                    "reference solution produced non-UTF-8 output",
                 );
             }
-            Err((_, err)) => {
-                error!("reference execution error during hack: {err}");
-                return store.finish_hack(
-                    hack,
-                    "error",
-                    Some(RunResult::SystemError),
-                    None,
-                    "reference execution infrastructure error",
-                );
-            }
-        };
+        },
+        Ok(captured) => {
+            return store.finish_hack(
+                hack,
+                "invalid_input",
+                captured.failure,
+                None,
+                "reference solution failed on hack input",
+            );
+        }
+        Err((_, err)) => {
+            error!("reference execution error during hack: {err}");
+            return store.finish_hack(
+                hack,
+                "error",
+                Some(RunResult::SystemError),
+                None,
+                "reference execution infrastructure error",
+            );
+        }
+    };
 
     let Some(target_img) = images.image_for(hack.target_language) else {
         return store.finish_hack(
@@ -119,7 +121,7 @@ fn judge_hack(store: &mut Store, images: &Toolchains, hack: &HackClaim) -> Resul
             "error",
             None,
             Some(&expected_output),
-            "target submission language image is not configured on this worker",
+            "target submission language toolchain is not configured on this worker",
         );
     };
     let target_compiled = if !hack.target_language.is_interpreted() {
@@ -165,7 +167,15 @@ fn judge_hack(store: &mut Store, images: &Toolchains, hack: &HackClaim) -> Resul
         input: hack.hack_input.clone(),
         expected: expected_output.clone(),
     };
-    match runner::judge_case(target_img, target_learner, &case, hack.limits, checker) {
+    match runner::judge_case_measured_io(
+        target_img,
+        target_learner,
+        &case,
+        hack.limits,
+        checker,
+        hack.io_filename.as_deref(),
+        &mut runner::CaseMetrics::default(),
+    ) {
         Ok(RunResult::Accepted) => store.finish_hack(
             hack,
             "unsuccessful",
@@ -200,7 +210,13 @@ fn judge_hack(store: &mut Store, images: &Toolchains, hack: &HackClaim) -> Resul
     }
 }
 
-fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Claim) -> Result<()> {
+fn judge_claim(
+    store: &mut Store,
+    image: &str,
+    checker_image: &str,
+    claim: &Claim,
+    case_concurrency: usize,
+) -> Result<()> {
     let mut details = JudgeAttemptDetails {
         attempt: claim.attempt,
         revision: claim.revision().to_owned(),
@@ -253,9 +269,110 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
             .iter()
             .all(|&dep| group_passed.get(usize::from(dep)).copied().unwrap_or(false));
         let mut passed = deps_satisfied;
-        for _ in 0..group.case_count {
-            let case_index = details.cases.len();
-            let mut record = JudgeCaseRecord {
+        let end = details.cases.len() + usize::from(group.case_count);
+        while passed && !aborted && details.cases.len() < end {
+            let start = details.cases.len();
+            let mut cases = Vec::new();
+            for index in start..end.min(start + case_concurrency) {
+                let Some(case) = store.renew_and_claim_case(claim, LEASE_SECONDS, index)? else {
+                    return Ok(());
+                };
+                cases.push(case);
+            }
+            // No shared DB connection in the sandboxes. Join a bounded window
+            // and reduce it in case order, even when a later case exits first.
+            let run = |(offset, case): (usize, &TestCase)| {
+                let case_index = start + offset;
+                let program = program.as_ref();
+                let checker = claim
+                    .checker_source
+                    .as_deref()
+                    .map(|source| (checker_image, source));
+                let mut metrics = runner::CaseMetrics::default();
+                let verdict = if claim.answer_only {
+                    let extracted = runner::extract_answer_for_case(
+                        &claim.source,
+                        case_index,
+                        claim.case_count,
+                    );
+                    metrics.elapsed_ms = Some(0);
+                    runner::judge_answer_only_case(extracted.as_deref(), case, checker)
+                } else {
+                    let learner = match (program, claim.language) {
+                        (Some(compiled), _) => compiled.as_learner(),
+                        (None, Language::NodeJs) => runner::LearnerProgram::NodeJs(&claim.source),
+                        (None, Language::PyPy3) => runner::LearnerProgram::PyPy3(&claim.source),
+                        (None, _) => runner::LearnerProgram::Python(&claim.source),
+                    };
+                    match &claim.interactor_source {
+                        Some(interactor) => runner::judge_interactive_case_measured(
+                            image,
+                            learner,
+                            case,
+                            claim.limits,
+                            checker_image,
+                            interactor,
+                            &mut metrics,
+                        ),
+                        None => runner::judge_case_measured_io(
+                            image,
+                            learner,
+                            case,
+                            claim.limits,
+                            checker,
+                            claim.io_filename.as_deref(),
+                            &mut metrics,
+                        ),
+                    }
+                };
+                (metrics, verdict)
+            };
+            let outcomes = thread::scope(|scope| {
+                let mut tasks = cases.iter().enumerate();
+                let first = tasks.next().unwrap();
+                let extra: Vec<_> = tasks.map(|task| scope.spawn(move || run(task))).collect();
+                let mut outcomes = vec![run(first)];
+                for handle in extra {
+                    outcomes.push(handle.join().expect("case thread failed"));
+                }
+                outcomes
+            });
+            for (metrics, verdict) in outcomes {
+                let verdict = match verdict {
+                    Ok(verdict) => verdict,
+                    Err((reason, error)) => {
+                        error!(?claim.language, "execution infrastructure error: {error}");
+                        fault = reason;
+                        RunResult::SystemError
+                    }
+                };
+                if verdict != RunResult::Accepted {
+                    passed = false;
+                    aborted = matches!(
+                        verdict,
+                        RunResult::SystemError | RunResult::CompilationError
+                    );
+                    if aborted || details.verdict == RunResult::Accepted {
+                        details.verdict = verdict;
+                    }
+                }
+                details.cases.push(JudgeCaseRecord {
+                    case_index: details.cases.len(),
+                    group_index,
+                    state: CaseState::Judged,
+                    verdict: Some(verdict),
+                    elapsed_ms: metrics.elapsed_ms,
+                    learner_wall_ms: metrics.learner_wall_ms,
+                    cpu_time_us: metrics.cpu_time_us,
+                    peak_memory_bytes: metrics.peak_memory_bytes,
+                });
+                if !passed {
+                    break;
+                }
+            }
+        }
+        for case_index in details.cases.len()..end {
+            details.cases.push(JudgeCaseRecord {
                 case_index,
                 group_index,
                 state: CaseState::Skipped,
@@ -264,77 +381,7 @@ fn judge_claim(store: &mut Store, image: &str, checker_image: &str, claim: &Clai
                 learner_wall_ms: None,
                 cpu_time_us: None,
                 peak_memory_bytes: None,
-            };
-            if !passed || aborted {
-                details.cases.push(record);
-                continue;
-            }
-            let Some(case) = store.renew_and_claim_case(claim, LEASE_SECONDS, case_index)? else {
-                return Ok(());
-            };
-            let checker = claim
-                .checker_source
-                .as_deref()
-                .map(|source| (checker_image, source));
-            let mut metrics = runner::CaseMetrics::default();
-            let verdict = if claim.answer_only {
-                let extracted =
-                    runner::extract_answer_for_case(&claim.source, case_index, claim.case_count);
-                metrics.elapsed_ms = Some(0);
-                runner::judge_answer_only_case(extracted.as_deref(), &case, checker)
-            } else {
-                let learner = match (&program, claim.language) {
-                    (Some(compiled), _) => compiled.as_learner(),
-                    (None, Language::NodeJs) => runner::LearnerProgram::NodeJs(&claim.source),
-                    (None, Language::PyPy3) => runner::LearnerProgram::PyPy3(&claim.source),
-                    (None, _) => runner::LearnerProgram::Python(&claim.source),
-                };
-                match &claim.interactor_source {
-                    Some(interactor) => runner::judge_interactive_case_measured(
-                        image,
-                        learner,
-                        &case,
-                        claim.limits,
-                        checker_image,
-                        interactor,
-                        &mut metrics,
-                    ),
-                    None => runner::judge_case_measured_io(
-                        image,
-                        learner,
-                        &case,
-                        claim.limits,
-                        checker,
-                        claim.io_filename.as_deref(),
-                        &mut metrics,
-                    ),
-                }
-            };
-            let verdict = match verdict {
-                Ok(verdict) => verdict,
-                Err((reason, error)) => {
-                    error!(?claim.language, "execution infrastructure error: {error}");
-                    fault = reason;
-                    RunResult::SystemError
-                }
-            };
-            if verdict != RunResult::Accepted {
-                passed = false;
-                aborted = matches!(
-                    verdict,
-                    RunResult::SystemError | RunResult::CompilationError
-                );
-                if aborted || details.verdict == RunResult::Accepted {
-                    details.verdict = verdict;
-                }
-            }
-            record.state = CaseState::Judged;
-            record.verdict = Some(verdict);
-            record.elapsed_ms = metrics.elapsed_ms;
-            record.learner_wall_ms = metrics.learner_wall_ms;
-            record.cpu_time_us = metrics.cpu_time_us;
-            record.peak_memory_bytes = metrics.peak_memory_bytes;
-            details.cases.push(record);
+            });
         }
         let earned = (!aborted).then_some(if passed { group.score_basis_points } else { 0 });
         group_passed.push(!aborted && passed);
@@ -381,8 +428,24 @@ fn process_queue(
     stop: &AtomicBool,
 ) -> Result<()> {
     let mut start_idx: usize = 0;
-    let mut idle_delay = MIN_IDLE_DELAY;
+    if mode == Mode::Serve {
+        store.listen_for_judge_tasks()?;
+    }
     let python = images.python()?;
+    let case_concurrency = if images.is_native() {
+        let parallelism: usize = env::var("CODENEXUS_CASE_CONCURRENCY")
+            .unwrap_or_else(|_| "2".into())
+            .parse()?;
+        if !(1..=8).contains(&parallelism) {
+            return Err("CODENEXUS_CASE_CONCURRENCY must be between 1 and 8".into());
+        }
+        let workers: usize = env::var("CODENEXUS_WORKER_CONCURRENCY")
+            .unwrap_or_else(|_| "1".into())
+            .parse()?;
+        parallelism.min(64 / workers)
+    } else {
+        1
+    };
     let active_queues: Vec<_> = [
         Language::Python3,
         Language::Cpp,
@@ -403,31 +466,24 @@ fn process_queue(
         for offset in 0..queue_len {
             let idx = (start_idx + offset) % queue_len;
             let (language, image) = active_queues[idx];
-            let next = if images.is_native() {
-                store.claim_stdio_for(language, LEASE_SECONDS)?
-            } else {
-                store.claim_for(language, LEASE_SECONDS)?
-            };
+            let next = store.claim_for(language, LEASE_SECONDS)?;
             if let Some(claim) = next {
-                judge_claim(&mut store, image, python, &claim)?;
+                judge_claim(&mut store, image, python, &claim, case_concurrency)?;
                 start_idx = (idx + 1) % queue_len;
                 processed = true;
-                idle_delay = MIN_IDLE_DELAY;
                 break;
             }
         }
-        if !processed && !images.is_native() {
+        if !processed && (!images.is_native() || images.has_all_languages()) {
             if let Some(hack) = store.claim_hack(LEASE_SECONDS)? {
                 judge_hack(&mut store, images, &hack)?;
                 processed = true;
-                idle_delay = MIN_IDLE_DELAY;
             }
         }
         match (processed, mode) {
             (true, Mode::Once) | (false, Mode::Once | Mode::Drain) => break,
             (false, Mode::Serve) => {
-                thread::sleep(idle_delay);
-                idle_delay = (idle_delay * 2).min(MAX_IDLE_DELAY);
+                store.wait_for_judge_tasks(LEASE_RESCAN)?;
             }
             _ => {}
         }
@@ -458,6 +514,9 @@ fn main() -> Result<()> {
                 if toolchains.cpp.is_some() {
                     println!("nsjail C11, C++17 and C++20 probes passed");
                 }
+                if toolchains.has_all_languages() {
+                    check_languages(&["java", "rust", "go", "nodejs", "pypy3"], &toolchains)?;
+                }
                 return Ok(());
             }
             [arg] if arg == "--check-languages" => Mode::CheckLanguages,
@@ -478,7 +537,7 @@ fn main() -> Result<()> {
     let mut first = Store::connect(&url)?;
     first.init()?;
     if mode == Mode::CheckLanguages {
-        return check_languages(&mut first, &images);
+        return check_languages(&first.enabled_judge_languages()?, &images);
     }
     let stop = Arc::new(AtomicBool::new(false));
     if mode == Mode::Serve {
@@ -516,8 +575,7 @@ fn install_signal_handler(stop: Arc<AtomicBool>) {
         });
 }
 
-fn check_languages(store: &mut Store, images: &Toolchains) -> Result<()> {
-    let languages = store.enabled_judge_languages()?;
+fn check_languages(languages: &[&str], images: &Toolchains) -> Result<()> {
     let case = TestCase {
         input: String::new(),
         expected: "42".into(),
@@ -525,7 +583,7 @@ fn check_languages(store: &mut Store, images: &Toolchains) -> Result<()> {
     if runner::evaluate(images.python()?, "print(42)", std::slice::from_ref(&case))?
         != RunResult::Accepted
     {
-        return Err("the Python worker image did not pass the judge probe".into());
+        return Err("the Python worker toolchain did not pass the judge probe".into());
     }
     let probes: &[(&str, Language, Option<&str>, &str, &str)] = &[
         (
@@ -579,7 +637,7 @@ fn check_languages(store: &mut Store, images: &Toolchains) -> Result<()> {
             format!("{id} is enabled for submissions but this worker has no {env_var}")
         })?;
         let compiled = runner::compile_for_language_with_diagnostic(image, lang, src)?
-            .map_err(|_| format!("the {id} worker image could not compile the judge probe"))?;
+            .map_err(|_| format!("the {id} worker toolchain could not compile the judge probe"))?;
         let mut metrics = runner::CaseMetrics::default();
         let verdict = runner::judge_case_measured(
             image,
@@ -591,7 +649,7 @@ fn check_languages(store: &mut Store, images: &Toolchains) -> Result<()> {
         )
         .map_err(|(_, err)| err)?;
         if verdict != RunResult::Accepted {
-            return Err(format!("the {id} worker image did not pass the judge probe").into());
+            return Err(format!("the {id} worker toolchain did not pass the judge probe").into());
         }
     }
     let interpreted_probes: &[(&str, Language, Option<&str>, &str, &str)] = &[
@@ -632,7 +690,7 @@ fn check_languages(store: &mut Store, images: &Toolchains) -> Result<()> {
         )
         .map_err(|(_, err)| err)?;
         if verdict != RunResult::Accepted {
-            return Err(format!("the {id} worker image did not pass the judge probe").into());
+            return Err(format!("the {id} worker toolchain did not pass the judge probe").into());
         }
     }
     println!("{}", languages.join(","));

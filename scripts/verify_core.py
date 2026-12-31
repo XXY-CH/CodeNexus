@@ -54,12 +54,14 @@ def main():
     args = parser.parse_args()
     env = os.environ | {'PYTHONDONTWRITEBYTECODE': '1'}
     env.setdefault('CODENEXUS_PYTHON_IMAGE', 'public.ecr.aws/docker/library/python:3.12-alpine')
-    if 'CODENEXUS_CPP_IMAGE' not in env and args.only in (None, 'cpp_runtime', 'ide_sample_runtime', 'subtask_runtime', 'special_judge', 'interactive_judge'):
+    reference = env.get('CODENEXUS_JUDGE_BACKEND') == 'docker'
+    if reference and 'CODENEXUS_CPP_IMAGE' not in env and args.only in (None, 'cpp_runtime', 'ide_sample_runtime', 'subtask_runtime', 'special_judge', 'interactive_judge'):
         env['CODENEXUS_CPP_IMAGE'] = docker('image', 'inspect', 'public.ecr.aws/docker/library/gcc:14',
                                               '--format', '{{index .RepoDigests 0}}')
-    cargo = ['cargo', 'test', '--release', '--locked']
+    features = ['--features', 'docker-reference'] if reference else []
+    cargo = ['cargo', 'test', '--release', '--locked', *features]
     if not args.only:
-        run(['cargo', 'build', '--release', '--locked', '--bins'], env)
+        run(['cargo', 'build', '--release', '--locked', '--bins', *features], env)
         run(cargo, env)
         run([sys.executable, 'scripts/verify_personal_http.py'], env)
         run([sys.executable, 'scripts/verify_auth_http.py'], env)

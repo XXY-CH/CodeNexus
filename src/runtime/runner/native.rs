@@ -1,9 +1,52 @@
-//! Linux nsjail stdio execution. The operator provisions trusted rootfs images
+//! Linux nsjail execution. The operator provisions trusted rootfs images
 //! for the selected languages. The cgroup parent must delegate cpu, memory and
 //! pids. Run the probe before accepting work and propagate errors to the worker.
-use super::{CaseOutput, CompileOutcome, CppProgram, ExecutionLimits, Result};
+use super::{
+    Artifact, CaseOutput, CommandResult, CompileOutcome, CompiledProgram, CppProgram,
+    ExecutionLimits, Result, RunResult,
+};
 use crate::ide::Language;
+use std::process::Command;
 const GCC_ROOT: &str = "CODENEXUS_NATIVE_GCC_ROOTFS";
+
+const FULL_ROOT: &str = "CODENEXUS_NATIVE_FULL_ROOTFS";
+
+pub(super) fn full_enabled() -> bool {
+    std::env::var_os(FULL_ROOT).is_some_and(|path| !path.is_empty())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Stage {
+    Python,
+    Compile,
+    Elf,
+    ExtendedCompile,
+    Binary,
+    Java,
+    Node,
+    PyPy,
+}
+
+pub(super) enum Payload<'a> {
+    Source(&'a [u8]),
+    Compiled(&'a Artifact),
+}
+
+pub(super) fn cached_compile(
+    image: &str,
+    language: Language,
+    source: &str,
+) -> Result<std::result::Result<CompiledProgram, (RunResult, Vec<u8>)>> {
+    let gcc = image == super::toolchains::NSJAIL_GCC;
+    let root = std::env::var(if gcc { GCC_ROOT } else { FULL_ROOT })?;
+    super::artifact::cached_compile(language, &root, source, || {
+        if gcc {
+            Ok(compile(language, source)?.map(CompiledProgram::Cpp))
+        } else {
+            unix::compile_extended(language, source)
+        }
+    })
+}
 
 pub(super) fn gcc_enabled() -> bool {
     std::env::var_os(GCC_ROOT).is_some_and(|path| !path.is_empty())
@@ -24,12 +67,16 @@ pub(super) fn run_gcc(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
-    if io_filename.is_some() {
-        return Err("native GCC requires standard I/O".into());
-    }
     #[cfg(unix)]
     if cfg!(target_os = "linux") {
-        return unix::execute(&program.0, input, limits, stdout_limit, unix::Stage::Elf);
+        return unix::execute(
+            Payload::Compiled(&program.0),
+            input,
+            limits,
+            stdout_limit,
+            Stage::Elf,
+            io_filename,
+        );
     }
     Err("native GCC requires Linux".into())
 }
@@ -50,6 +97,19 @@ except PermissionError:
     let output = run_python(probe, "", ExecutionLimits::default(), 32, None)?;
     if output.failure.is_some() || output.stdout != b"ok\n" || output.learner_wall_ms.is_none() {
         return Err("native Python sandbox probe failed".into());
+    }
+    if full_enabled() {
+        if !gcc_enabled() {
+            return Err("the full native node requires CODENEXUS_NATIVE_GCC_ROOTFS".into());
+        }
+        for stage in [
+            Stage::ExtendedCompile,
+            Stage::Java,
+            Stage::Node,
+            Stage::PyPy,
+        ] {
+            unix::command(2000, stage)?;
+        }
     }
     if gcc_enabled() {
         for (language, source) in [
@@ -91,9 +151,6 @@ pub(super) fn run_python(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
-    if io_filename.is_some() {
-        return Err("native Python requires standard I/O".into());
-    }
     if !cfg!(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -102,19 +159,48 @@ pub(super) fn run_python(
     }
     #[cfg(unix)]
     return unix::execute(
-        source.as_bytes(),
+        Payload::Source(source.as_bytes()),
         input,
         limits,
         stdout_limit,
-        unix::Stage::Python,
+        Stage::Python,
+        io_filename,
     );
     #[cfg(not(unix))]
     unreachable!()
 }
 
+pub(super) fn run_extended(
+    stage: Stage,
+    source: Payload<'_>,
+    input: &str,
+    limits: ExecutionLimits,
+    stdout_limit: usize,
+    io_filename: Option<&str>,
+) -> Result<CaseOutput> {
+    unix::execute(source, input, limits, stdout_limit, stage, io_filename)
+}
+
+pub(super) use unix::{judge_command, learner_command, Group};
+
+pub(super) fn check(script: &str, payload: Vec<u8>) -> Result<CommandResult> {
+    let (mut command, group) = judge_command(script, 5000)?;
+    let result = super::run_command(
+        &mut command,
+        Some(payload),
+        4096,
+        std::time::Duration::from_secs(8),
+    )?;
+    drop(command);
+    if group.finish()?.2 {
+        return Err("checker memory limit exceeded".into());
+    }
+    Ok(result)
+}
+
 #[cfg(unix)]
 mod unix {
-    use super::super::{batch_exit, run_command, CommandResult, RunResult, LEARNER_SUPERVISOR};
+    use super::super::{batch_exit, io_env_flag, run_command};
     use super::*;
     use rand_core::{OsRng, RngCore};
     use std::fs::{self, File, OpenOptions};
@@ -122,7 +208,6 @@ mod unix {
     use std::os::fd::AsRawFd;
     use std::os::unix::{fs::MetadataExt, process::CommandExt};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::time::{Duration, Instant};
 
     fn configured_path(key: &str) -> Result<PathBuf> {
@@ -143,27 +228,13 @@ mod unix {
         Ok(())
     }
 
-    #[derive(Clone, Copy, PartialEq)]
-    pub(super) enum Stage {
-        Python,
-        Compile,
-        Elf,
-    }
-
-    fn command(wall_ms: u32, stage: Stage) -> Result<Command> {
-        let key = match stage {
-            Stage::Python => "CODENEXUS_NATIVE_ROOTFS",
-            Stage::Compile | Stage::Elf => GCC_ROOT,
+    pub(super) fn command(wall_ms: u32, stage: Stage) -> Result<Command> {
+        let (key, marker) = match stage {
+            Stage::Python => ("CODENEXUS_NATIVE_ROOTFS", ".codenexus-python3"),
+            Stage::Compile | Stage::Elf => (GCC_ROOT, ".codenexus-gcc"),
+            _ => (FULL_ROOT, ".codenexus-full"),
         };
-        command_for_root(wall_ms, stage, key)
-    }
-
-    fn command_for_root(wall_ms: u32, stage: Stage, key: &str) -> Result<Command> {
         let binary = configured_path("CODENEXUS_NSJAIL")?;
-        let marker = match stage {
-            Stage::Python => ".codenexus-python3",
-            Stage::Compile | Stage::Elf => ".codenexus-gcc",
-        };
         let root = configured_path(key)?;
         trusted(&binary)?;
         trusted(&root.join(marker))?;
@@ -177,14 +248,23 @@ mod unix {
             Ok(())
         };
         check_tool("usr/bin/python3")?;
-        let compiling = stage == Stage::Compile;
-        if compiling {
-            check_tool("usr/bin/gcc")?;
-            check_tool("usr/bin/g++")?;
-            trusted(&root.join("dev/null"))?;
-            if !root.join("dev/null").is_file() {
-                return Err("expected /dev/null mount point".into());
-            }
+        check_tool("usr/bin/cn-supervisor")?;
+        let compiling = matches!(stage, Stage::Compile | Stage::ExtendedCompile);
+        let managed = key == FULL_ROOT;
+        let tools: &[&str] = match stage {
+            Stage::Compile => &["gcc", "g++"],
+            Stage::ExtendedCompile => &["javac", "rustc", "go", "cc"],
+            Stage::Node => &["node"],
+            Stage::Java => &["java"],
+            Stage::PyPy => &["pypy3"],
+            _ => &[],
+        };
+        for tool in tools {
+            check_tool(&format!("usr/bin/{tool}"))?;
+        }
+        trusted(&root.join("dev/null"))?;
+        if !root.join("dev/null").is_file() {
+            return Err("expected /dev/null mount point".into());
         }
         let host = fs::metadata("/")?;
         let jail = root.metadata()?;
@@ -215,9 +295,10 @@ mod unix {
         cmd.env_clear()
             .current_dir("/")
             .args(["-Mo", "--really_quiet", "--chroot"])
-            .arg(root)
+            .arg(&root)
             .args([
-                "--disable_proc",
+                "--bindmount",
+                "/dev/null:/dev/null",
                 "--iface_no_lo",
                 "--user",
                 "65534:65534:1",
@@ -225,29 +306,44 @@ mod unix {
                 "65534:65534:1",
                 "--cwd",
                 "/tmp",
-                "--tmpfsmount",
-                "/tmp",
+                "--mount",
+                if compiling {
+                    "none:/tmp:tmpfs:size=192m,mode=1777"
+                } else {
+                    "none:/tmp:tmpfs:size=64m,mode=1777"
+                },
                 "--rlimit_core",
                 "0",
                 "--rlimit_fsize",
-                if compiling { "32" } else { "4" },
+                "32",
                 "--rlimit_nofile",
-                if compiling { "256" } else { "32" },
+                if compiling || managed { "256" } else { "32" },
                 "--time_limit",
             ])
             .arg((wall_ms.div_ceil(1000) + 1).to_string())
             .arg("--seccomp_string")
             .arg(policy(stage));
-        if compiling {
-            cmd.args(["--bindmount", "/dev/null:/dev/null"]);
+        if managed {
+            trusted(&root.join("dev/urandom"))?;
+            cmd.args([
+                "--bindmount_ro",
+                "/dev/urandom:/dev/urandom",
+                "--rlimit_as",
+                "max",
+            ]);
         }
+        cmd.arg("--disable_proc");
         Ok(cmd)
     }
 
     fn policy(stage: Stage) -> String {
         let extra = match stage {
-            Stage::Python => "",
-            Stage::Elf => "memfd_create, execveat, clone { clone_flags == 0x3d0f00 },",
+            Stage::Python => "clone { clone_flags == 0x4111 },",
+            Stage::ExtendedCompile | Stage::Binary | Stage::Java | Stage::Node | Stage::PyPy => {
+                // glibc pthreads and the Go runtime use different, fixed CLONE_THREAD flags.
+                "memfd_create, execveat, fchmod, fchmodat, renameat, renameat2, fchdir, preadv, pwrite64, fadvise64, sched_getparam, sched_getscheduler, getcpu, getresuid, getresgid, getpgid, getpriority, setpriority, rt_sigpending, rt_sigtimedwait, eventfd2, epoll_pwait2, futex_waitv, tgkill, setpgid, faccessat2, clone { clone_flags == 0x4111 || clone_flags == 0x3d0f00 || clone_flags == 0x50f00 || clone_flags == 0x90f00 || clone_flags == 0xd0f00 },"
+            }
+            Stage::Elf => "execveat, clone { clone_flags == 0x4111 || clone_flags == 0x3d0f00 },",
             Stage::Compile if cfg!(target_arch = "x86_64") => {
                 "vfork, unlink, rename, chmod, fchmod, fchmodat, renameat, clone { clone_flags == 0x4111 || clone_flags == 0x3d0f00 },"
             }
@@ -255,6 +351,23 @@ mod unix {
                 "fchmod, fchmodat, renameat, clone { clone_flags == 0x4111 || clone_flags == 0x3d0f00 },"
             }
         };
+        let managed = matches!(
+            stage,
+            Stage::ExtendedCompile | Stage::Binary | Stage::Java | Stage::Node | Stage::PyPy
+        );
+        // rustc uses an AF_UNIX pair for linker startup errors. No network sockets.
+        let compiler = if stage == Stage::ExtendedCompile {
+            "socketpair { family == 1 }, recvfrom, waitid, flock,"
+        } else {
+            ""
+        };
+        let more = if managed && cfg!(target_arch = "x86_64") {
+            "vfork, unlink, rename, chmod, getpgrp,"
+        } else {
+            ""
+        };
+        // Force glibc to use clone with checkable flags instead of an opaque clone3 argument.
+        let fallback = "ERRNO(38) { clone3 }";
         // glibc fork uses clone with CHILD_SETTID, CHILD_CLEARTID and SIGCHLD.
         let legacy = if cfg!(target_arch = "x86_64") {
             "arch_prctl, access, readlink, open, newstat, newlstat, dup2, pipe, poll, epoll_wait, fork, select, getrlimit, time, alarm, mkdir, rmdir, getdents,"
@@ -263,7 +376,7 @@ mod unix {
         };
         format!(
             r#"ALLOW {{
-            {legacy} {extra} execve, exit, exit_group, clone {{ clone_flags == 0x1200011 }}, wait4,
+            {legacy} {extra} {more} {compiler} execve, exit, exit_group, clone {{ clone_flags == 0x1200011 }}, wait4,
             read, readv, pread64, write, writev, close, lseek, dup, dup3, pipe2, fcntl, ioctl,
             openat, newfstat, newfstatat, statx, statfs, fstatfs, readlinkat, faccessat,
             getcwd, getdents64, chdir, unlinkat, mkdirat, umask, ftruncate,
@@ -273,7 +386,7 @@ mod unix {
             rt_sigaction, rt_sigprocmask, rt_sigreturn, sigaltstack, setitimer, getitimer,
             clock_gettime, clock_getres, gettimeofday, times, nanosleep, clock_nanosleep,
             sched_getaffinity, sched_yield, epoll_create1, epoll_ctl, epoll_pwait, ppoll, pselect6
-        }} DEFAULT ERRNO(1)"#
+        }} {fallback} DEFAULT ERRNO(1)"#
         )
     }
 
@@ -288,10 +401,10 @@ mod unix {
         Err(format!("missing cgroup counter {key}").into())
     }
 
-    struct Group(PathBuf);
+    pub(in crate::runtime::runner) struct Group(PathBuf);
 
     impl Group {
-        fn create(memory_mib: u32) -> Result<Self> {
+        fn create(memory_mib: u32, pids: &str) -> Result<Self> {
             let parent = configured_path("CODENEXUS_CGROUP_ROOT")?;
             let base = Path::new("/sys/fs/cgroup");
             if !parent.starts_with(base)
@@ -314,7 +427,7 @@ mod unix {
             )?;
             fs::write(dir.join("memory.swap.max"), "0")?;
             fs::write(dir.join("memory.oom.group"), "1")?;
-            fs::write(dir.join("pids.max"), "8")?;
+            fs::write(dir.join("pids.max"), pids)?;
             fs::write(dir.join("cpu.max"), "100000 100000")?;
             fs::write(dir.join("cgroup.kill"), "1")?;
             group.measure()?;
@@ -358,7 +471,7 @@ mod unix {
             Ok((cpu, peak, oom > 0))
         }
 
-        fn finish(self) -> Result<(u64, u64, bool)> {
+        pub(in crate::runtime::runner) fn finish(self) -> Result<(u64, u64, bool)> {
             let dir = &self.0;
             fs::write(dir.join("cgroup.kill"), "1")?;
             let start = Instant::now();
@@ -381,7 +494,12 @@ mod unix {
         fn drop(&mut self) {
             if self.0.exists() {
                 let _ = fs::write(self.0.join("cgroup.kill"), "1");
-                let _ = fs::remove_dir(&self.0);
+                for _ in 0..100 {
+                    if fs::remove_dir(&self.0).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
         }
     }
@@ -432,7 +550,7 @@ with open('submission', 'rb') as artifact:
         cmd.args(["--", "/usr/bin/python3", "-I", "-B", "-u", "-c", GCC_DRIVER])
             .arg(timeout.as_secs().to_string())
             .arg(standard);
-        let group = Group::create(512)?;
+        let group = Group::create(512, "8")?;
         group.attach(&mut cmd)?;
         let result = run_command(
             &mut cmd,
@@ -450,7 +568,9 @@ with open('submission', 'rb') as artifact:
                 return Err("native compiler infrastructure deadline exceeded".into())
             }
             CommandResult::Exited(status, artifact, stderr) => match status.code() {
-                Some(0) if artifact.starts_with(b"\x7fELF") => return Ok(Ok(CppProgram(artifact))),
+                Some(0) if artifact.starts_with(b"\x7fELF") => {
+                    return Ok(Ok(CppProgram(Artifact::seal(&artifact)?)))
+                }
                 Some(43) if !stderr.is_empty() => stderr,
                 Some(124) => super::super::compilation_timeout(label, timeout, "compiler", stderr),
                 _ => return Err(format!("native compiler failed ({status})").into()),
@@ -459,54 +579,167 @@ with open('submission', 'rb') as artifact:
         Ok(Err((RunResult::CompilationError, message)))
     }
 
-    pub(super) fn execute(
-        source: &[u8],
-        input: &str,
-        limits: ExecutionLimits,
-        stdout_limit: usize,
-        stage: Stage,
-    ) -> Result<CaseOutput> {
-        let root = match stage {
-            Stage::Python => "CODENEXUS_NATIVE_ROOTFS",
-            Stage::Compile | Stage::Elf => GCC_ROOT,
+    pub(in crate::runtime::runner) fn compile_extended(
+        language: Language,
+        source: &str,
+    ) -> Result<std::result::Result<CompiledProgram, (RunResult, Vec<u8>)>> {
+        use super::super::{
+            CompileBudget, GoProgram, JavaProgram, RustProgram, COMPILED_ARTIFACT_LIMIT,
         };
-        execute_in(source, input, limits, stdout_limit, stage, root)
-    }
-
-    pub(super) fn execute_in(
-        source: &[u8],
-        input: &str,
-        limits: ExecutionLimits,
-        stdout_limit: usize,
-        stage: Stage,
-        root: &str,
-    ) -> Result<CaseOutput> {
-        // The maximum outer deadline is 33.5s within Samples' 35s request window.
-        let wall_ms = limits.time_ms() * 3 + 500;
-        let mut cmd = command_for_root(wall_ms, stage, root)?;
-        let mut stdin = u32::try_from(source.len())?.to_be_bytes().to_vec();
-        stdin.extend_from_slice(source);
-        stdin.extend_from_slice(input.as_bytes());
-        let group = Group::create(limits.memory_mib())?;
-        let fd = group.attach(&mut cmd)?.to_string();
+        let (label, memory) = match language {
+            Language::Java => ("Java", 512),
+            Language::Rust => ("Rust", 1024),
+            Language::Go => ("Go", 1024),
+            _ => return Err("expected a native Java, Rust or Go compiler".into()),
+        };
+        let budget = CompileBudget::configured();
+        let mut cmd = command(budget.compiler.as_millis() as u32, Stage::ExtendedCompile)?;
         cmd.args([
-            "--pass_fd",
-            &fd,
             "--",
             "/usr/bin/python3",
             "-I",
             "-B",
             "-u",
             "-c",
-            LEARNER_SUPERVISOR,
+            include_str!("native/compile.py"),
         ])
-        .arg(wall_ms.to_string())
-        .arg("native")
-        .arg(limits.time_ms().to_string())
-        .arg(fd);
-        if stage == Stage::Elf {
-            cmd.arg("elf");
+        .arg(budget.compiler.as_secs().to_string())
+        .arg(language.as_str());
+        let group = Group::create(memory, "64")?;
+        group.attach(&mut cmd)?;
+        let result = run_command(
+            &mut cmd,
+            Some(source.as_bytes().to_vec()),
+            COMPILED_ARTIFACT_LIMIT,
+            budget.compiler + Duration::from_secs(3),
+        )?;
+        drop(cmd);
+        if group.finish()?.2 {
+            return Ok(Err((
+                RunResult::CompilationError,
+                b"Compiler memory limit exceeded".to_vec(),
+            )));
         }
+        if let CommandResult::Exited(status, artifact, _) = &result {
+            let magic: &[u8] = if language == Language::Java {
+                b"PK"
+            } else {
+                b"\x7fELF"
+            };
+            if status.success() && !artifact.starts_with(magic) {
+                return Err("invalid native compiler artifact".into());
+            }
+            if !matches!(status.code(), Some(0 | 43 | 124)) {
+                return Err(
+                    format!("native {label} compiler infrastructure error ({status})").into(),
+                );
+            }
+        }
+        if matches!(result, CommandResult::Timeout) {
+            return Err("native compiler infrastructure deadline exceeded".into());
+        }
+        let bytes = match super::super::compile_result(result, label, budget)? {
+            Ok(bytes) => bytes,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        let artifact = Artifact::seal(&bytes)?;
+        Ok(Ok(match language {
+            Language::Java => CompiledProgram::Java(JavaProgram(artifact)),
+            Language::Go => CompiledProgram::Go(GoProgram(artifact)),
+            Language::Rust => CompiledProgram::Rust(RustProgram(artifact)),
+            _ => unreachable!(),
+        }))
+    }
+
+    pub(in crate::runtime::runner) fn judge_command(
+        script: &str,
+        wall_ms: u32,
+    ) -> Result<(Command, Group)> {
+        let mut cmd = command(wall_ms, Stage::Python)?;
+        cmd.args(["--", "/usr/bin/python3", "-I", "-B", "-u", "-c", script]);
+        let group = Group::create(128, "8")?;
+        group.attach(&mut cmd)?;
+        Ok((cmd, group))
+    }
+
+    pub(in crate::runtime::runner) fn learner_command(
+        stage: Stage,
+        source: Payload<'_>,
+        limits: ExecutionLimits,
+        interactive: bool,
+        io_filename: Option<&str>,
+    ) -> Result<(Command, Group, Vec<u8>)> {
+        let wall_ms = if interactive {
+            limits.time_ms() + 12000
+        } else {
+            limits.time_ms() * 3 + 500
+        };
+        let env = io_env_flag(io_filename)?;
+        let mut cmd = command(wall_ms, stage)?;
+        if let Some(io) = env {
+            cmd.arg("--env").arg(io);
+        }
+        let (runtime, memory, pids) = match stage {
+            Stage::Python => ("python", limits.memory_mib(), "8"),
+            Stage::Elf => ("elf", limits.memory_mib(), "8"),
+            Stage::Binary => ("elf", limits.memory_mib(), "64"),
+            Stage::Java => ("java", limits.memory_mib().max(96), "64"),
+            Stage::Node => ("node", limits.memory_mib().max(64), "64"),
+            Stage::PyPy => ("pypy", limits.memory_mib().max(64), "8"),
+            _ => return Err("compiler stage cannot run a learner".into()),
+        };
+        let group = Group::create(memory, pids)?;
+        let fd = group.attach(&mut cmd)?.to_string();
+        let mut stdin = Vec::new();
+        let mut artifact_fd = None;
+        match source {
+            Payload::Source(bytes) => {
+                stdin.extend_from_slice(&u32::try_from(bytes.len())?.to_be_bytes());
+                stdin.extend_from_slice(bytes);
+            }
+            Payload::Compiled(Artifact::Shared(file)) => {
+                let shared = file.clone();
+                let handle = shared.as_raw_fd();
+                // SAFETY: clear CLOEXEC only in this fork. The closure retains
+                // the sealed file until the child gets its own descriptor.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::fcntl(shared.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                cmd.arg("--pass_fd").arg(handle.to_string());
+                artifact_fd = Some(handle);
+            }
+            Payload::Compiled(_) => return Err("unsealed native program".into()),
+        }
+        cmd.args(["--pass_fd", &fd, "--", "/usr/bin/cn-supervisor"])
+            .arg(wall_ms.to_string())
+            .arg(limits.time_ms().to_string())
+            .arg(fd)
+            .arg(runtime)
+            .arg(if interactive { "interactive" } else { "batch" })
+            .arg(memory.to_string());
+        if let Some(handle) = artifact_fd {
+            cmd.arg(handle.to_string());
+        }
+        Ok((cmd, group, stdin))
+    }
+
+    pub(super) fn execute(
+        source: Payload<'_>,
+        input: &str,
+        limits: ExecutionLimits,
+        stdout_limit: usize,
+        stage: Stage,
+        io_filename: Option<&str>,
+    ) -> Result<CaseOutput> {
+        let wall_ms = limits.time_ms() * 3 + 500;
+        let (mut cmd, group, mut stdin) =
+            learner_command(stage, source, limits, false, io_filename)?;
+        stdin.extend_from_slice(input.as_bytes());
         let result = run_command(
             &mut cmd,
             Some(stdin),
@@ -608,6 +841,19 @@ print('ok')
             else {
                 panic!("GCC compile failed")
             };
+            let start = Instant::now();
+            let Ok(CompiledProgram::Cpp(hit)) =
+                compile_for_language_output(image, language, source)?
+            else {
+                panic!("expected a cached program")
+            };
+            let (Artifact::Shared(first), Artifact::Shared(second)) = (&program.0, &hit.0) else {
+                panic!("expected sealed artifacts")
+            };
+            assert!(std::sync::Arc::ptr_eq(first, second));
+            use std::os::unix::fs::FileExt;
+            assert!(first.write_at(b"x", 0).is_err());
+            eprintln!("{language:?} sealed cache hit in {:?}", start.elapsed());
             for (input, verdict) in [
                 ("2", RunResult::Accepted),
                 ("3", RunResult::WrongAnswer),
@@ -723,14 +969,93 @@ print('ok')
     }
 
     #[test]
-    fn file_io_is_rejected_before_launch() {
-        assert!(run_python("", "", ExecutionLimits::default(), 32, Some("task")).is_err());
+    #[ignore = "requires the full nine-language native node"]
+    fn native_full_toolchains() -> Result<()> {
+        use super::super::{
+            compile_for_language_output, judge_case_measured_io, CaseMetrics, LearnerProgram,
+            TestCase,
+        };
+        let tools = Toolchains::configured()?;
+        assert!(tools.is_native() && full_enabled());
+        let file_python = "open('sum.out','w').write(str(int(open('sum.in').read())+1))";
+        let file_c = "#include <stdio.h>\nint main(){int x;fscanf(fopen(\"sum.in\",\"r\"),\"%d\",&x);fprintf(fopen(\"sum.out\",\"w\"),\"%d\",x+1);}";
+        for (language, source) in [
+            (Language::Python3, file_python),
+            (Language::C11, file_c), (Language::Cpp, file_c), (Language::Cpp20, file_c),
+            (Language::Java, r#"import java.nio.file.*; class Main { public static void main(String[] args) throws Exception { Files.writeString(Path.of("sum.out"), ""+(Integer.parseInt(Files.readString(Path.of("sum.in")))+1)); }}"#),
+            (Language::Rust, r#"fn main(){let x:i32=std::fs::read_to_string("sum.in").unwrap().parse().unwrap();std::fs::write("sum.out",(x+1).to_string()).unwrap();}"#),
+            (Language::Go, "package main\nimport (\"os\"; \"fmt\")\nfunc main(){ f,_:=os.Open(\"sum.in\"); var n int; fmt.Fscan(f,&n); o,_:=os.Create(\"sum.out\");fmt.Fprint(o,n+1) }"),
+            (Language::NodeJs, "const fs=require('fs'); fs.writeFileSync('sum.out',String(Number(fs.readFileSync('sum.in'))+1));"),
+            (Language::PyPy3, "with open('sum.out','w') as f: f.write(str(int(open('sum.in').read())+1))"),
+        ] {
+            eprintln!("testing {language:?} file I/O");
+            let image = tools.image_for(language).unwrap();
+            let compiled;
+            let program = match language {
+                Language::Python3 => LearnerProgram::Python(source),
+                Language::NodeJs => LearnerProgram::NodeJs(source),
+                Language::PyPy3 => LearnerProgram::PyPy3(source),
+                _ => {
+                    compiled = compile_for_language_output(image, language, source)?.map_err(|(_, message)| String::from_utf8_lossy(&message).into_owned())?;
+                    compiled.as_learner()
+                }
+            };
+            let mut metrics = CaseMetrics::default();
+            let case = TestCase { input: "41".into(), expected: "42".into() };
+            let checker = "def check(i,e,a): return a.decode() == e and int(i)+1 == int(e)";
+            let result = judge_case_measured_io(image, program, &case, ExecutionLimits::default(), Some((tools.python()?,checker)), Some("sum"), &mut metrics).map_err(|(_, error)| error)?;
+            assert_eq!(result, RunResult::Accepted, "{language:?}");
+            assert!(metrics.cpu_time_us.unwrap() > 0 && metrics.peak_memory_bytes.unwrap() > 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the native Python node"]
+    fn native_dialogue() -> Result<()> {
+        use super::super::{
+            judge_interactive_case_measured, CaseMetrics, LearnerProgram, TestCase,
+        };
+        let tools = Toolchains::configured()?;
+        assert!(tools.is_native());
+        let case = TestCase {
+            input: "41".into(),
+            expected: "42".into(),
+        };
+        let interactor = "def interact(i,e,send,read):\n send(i)\n return read()==e";
+        for (source, expected) in [
+            ("print(int(input())+1)", RunResult::Accepted),
+            ("print(input())", RunResult::WrongAnswer),
+            ("while True: pass", RunResult::TimeLimitExceeded),
+        ] {
+            let mut metrics = CaseMetrics::default();
+            let result = judge_interactive_case_measured(
+                tools.python()?,
+                LearnerProgram::Python(source),
+                &case,
+                ExecutionLimits::new(500, 128)?,
+                tools.python()?,
+                interactor,
+                &mut metrics,
+            )
+            .map_err(|(_, error)| error)?;
+            assert_eq!(result, expected);
+            if result == RunResult::Accepted {
+                assert!(metrics.cpu_time_us.unwrap() > 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_file_io_is_rejected_before_launch() {
+        assert!(run_python("", "", ExecutionLimits::default(), 32, Some("../task")).is_err());
         assert!(run_gcc(
-            &CppProgram(Vec::new()),
+            &CppProgram(Artifact::Reference(Vec::new())),
             "",
             ExecutionLimits::default(),
             32,
-            Some("task")
+            Some("../task")
         )
         .is_err());
     }

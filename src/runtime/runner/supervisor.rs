@@ -100,35 +100,27 @@ def read_exact(size):
 if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
     os._exit(125)
 signal.signal(signal.SIGINT, signal.SIG_DFL)
-native = len(sys.argv) > 2 and sys.argv[2] == 'native'
 interactive = len(sys.argv) > 2 and sys.argv[2] == 'interactive'
 cpp = len(sys.argv) > 3 and sys.argv[3] == 'cpp'
-native_elf = native and len(sys.argv) > 5 and sys.argv[5] == 'elf'
-
 cpu_fd = None
 cpu_limit_us = None
-if native:
-    seconds = int(sys.argv[1]) / 1000
-    cpu_limit_us = int(sys.argv[3]) * 1000
-    cpu_fd = int(sys.argv[4])
-else:
-    base_ms = int(sys.argv[1])
-    if not interactive:
-        try:
-            fd = os.open("/sys/fs/cgroup/cpu.stat", os.O_RDONLY)
-            val = None
-            for line in os.pread(fd, 4096, 0).splitlines():
-                if line.startswith(b'usage_usec ') and line[11:].isdigit():
-                    val = int(line[11:])
-                    break
-            if val is not None:
-                cpu_fd = fd
-                cpu_limit_us = base_ms * 1000
-            else:
-                os.close(fd)
-        except OSError:
-            pass
-    seconds = (base_ms * 3 + 500) / 1000 if cpu_fd is not None else base_ms / 1000
+base_ms = int(sys.argv[1])
+if not interactive:
+    try:
+        fd = os.open("/sys/fs/cgroup/cpu.stat", os.O_RDONLY)
+        val = None
+        for line in os.pread(fd, 4096, 0).splitlines():
+            if line.startswith(b'usage_usec ') and line[11:].isdigit():
+                val = int(line[11:])
+                break
+        if val is not None:
+            cpu_fd = fd
+            cpu_limit_us = base_ms * 1000
+        else:
+            os.close(fd)
+    except OSError:
+        pass
+seconds = (base_ms * 3 + 500) / 1000 if cpu_fd is not None else base_ms / 1000
 
 def group_cpu_us():
     # An open cgroup v2 seq_file must be reread from offset zero each time.
@@ -145,15 +137,7 @@ def group_cpu_us():
 deadline = time.monotonic() + seconds
 signal.signal(signal.SIGALRM, lambda *_: os._exit(124))
 signal.setitimer(signal.ITIMER_REAL, seconds)
-if native_elf:
-    executable = os.memfd_create('submission', os.MFD_CLOEXEC)
-    remaining = int.from_bytes(read_exact(4), 'big')
-    while remaining:
-        chunk = read_exact(min(remaining, 65536))
-        if os.write(executable, chunk) != len(chunk):
-            os._exit(125)
-        remaining -= len(chunk)
-elif not cpp:
+if not cpp:
     source = read_exact(int.from_bytes(read_exact(4), "big"))
     try:
         code = compile(source.decode("utf-8"), "submission.py", "exec")
@@ -167,21 +151,13 @@ if interactive:
 io_name = os.environ.get("CODENEXUS_IO_FILENAME", "")
 is_file_io = bool(io_name) and not interactive
 if is_file_io:
-    in_chunks = []
-    while True:
-        chunk = os.read(0, 65536)
-        if not chunk:
-            break
-        in_chunks.append(chunk)
     with open(f"/tmp/{io_name}.in", "wb") as f:
-        for c in in_chunks:
-            f.write(c)
+        while chunk := os.read(0, 65536):
+            f.write(chunk)
 signal.setitimer(signal.ITIMER_REAL, 0)
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 
 stderr_read, stderr_write = os.pipe()
-if native_elf:
-    exec_read, exec_write = os.pipe()
 if cpu_fd is not None:
     cpu_start_us = group_cpu_us()
 started_ns = time.monotonic_ns()
@@ -197,13 +173,6 @@ if child == 0:
         os.dup2(devnull, 0)
         os.dup2(devnull, 1)
         os.close(devnull)
-    if native_elf:
-        os.close(exec_read)
-        try:
-            os.execve(executable, ['/tmp/submission'], {})
-        except BaseException:
-            os.write(exec_write, b'!')
-            os._exit(125)
     if cpp:
         os.execv("/tmp/submission", ["/tmp/submission"])
     signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -216,12 +185,6 @@ if child == 0:
         os._exit(1)
     os._exit(0)
 
-if native_elf:
-    os.close(executable)
-    os.close(exec_write)
-    if os.read(exec_read, 1):
-        os._exit(125)
-    os.close(exec_read)
 os.close(stderr_write)
 os.set_blocking(stderr_read, False)
 selector = selectors.DefaultSelector()
@@ -256,7 +219,7 @@ def forward_stderr(timeout=0.0):
         stderr_open = False
 
 def finish(status, stopped_ns):
-    if status == 124 and not native:
+    if status == 124:
         try:
             os.kill(child, signal.SIGKILL)
         except OSError:
@@ -265,7 +228,7 @@ def finish(status, stopped_ns):
             os.waitpid(child, 0)
         except OSError:
             pass
-    if not native and status != 44:
+    if status != 44:
         try:
             with open("/sys/fs/cgroup/memory.events", encoding="ascii") as events:
                 if any(line.startswith("oom_kill ") and int(line.split()[1]) > 0 for line in events):
@@ -293,7 +256,7 @@ def finish(status, stopped_ns):
     # supervisor's stderr. Mark its presence in the supervisor's exit code.
     if not interactive:
         wall_ms = (stopped_ns - started_ns) // 1_000_000
-        if cpu_fd is not None and not native:
+        if cpu_fd is not None:
             used_us = max(1, group_cpu_us() - cpu_start_us)
             trailer = f"\nCODENEXUS_BATCH_V2={wall_ms},{value},{used_us}\n".encode("ascii")
         else:

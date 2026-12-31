@@ -113,6 +113,16 @@ pub(super) fn run_pypy(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
+    if image == toolchains::NSJAIL_FULL {
+        return native::run_extended(
+            native::Stage::PyPy,
+            native::Payload::Source(source.as_bytes()),
+            input,
+            limits,
+            stdout_limit,
+            io_filename,
+        );
+    }
     let (mut run, name, mut stdin) =
         pypy_command(image, source, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -173,6 +183,16 @@ pub(super) fn run_nodejs(
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
+    if image == toolchains::NSJAIL_FULL {
+        return native::run_extended(
+            native::Stage::Node,
+            native::Payload::Source(source.as_bytes()),
+            input,
+            limits,
+            stdout_limit,
+            io_filename,
+        );
+    }
     let (mut run, name, mut stdin) =
         nodejs_command(image, source, limits, false, input.len(), io_filename)?;
     stdin.extend_from_slice(input.as_bytes());
@@ -400,14 +420,14 @@ pub(super) fn cpp_command(
         "-c",
         CPP_RUN,
         "codenexus-cpp",
-        &program.0.len().to_string(),
+        &program.0.reference()?.len().to_string(),
         &format!("{}.{:03}s", limits.time_ms / 1000, limits.time_ms % 1000),
         if interactive { "interactive" } else { "batch" },
         LEARNER_SUPERVISOR,
         &limits.time_ms.to_string(),
     ]);
-    let mut stdin = Vec::with_capacity(program.0.len() + extra_stdin_bytes);
-    stdin.extend_from_slice(&program.0);
+    let mut stdin = Vec::with_capacity(program.0.reference()?.len() + extra_stdin_bytes);
+    stdin.extend_from_slice(program.0.reference()?);
     Ok((run, name, stdin))
 }
 
@@ -514,28 +534,60 @@ pub(super) fn java_command(
 
 pub(super) fn run_elf(
     image: &str,
-    binary: &[u8],
+    binary: &Artifact,
     input: &str,
     limits: ExecutionLimits,
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
-    let (mut run, name, mut stdin) =
-        elf_command(image, binary, limits, false, input.len(), io_filename)?;
+    if image == toolchains::NSJAIL_FULL {
+        return native::run_extended(
+            native::Stage::Binary,
+            native::Payload::Compiled(binary),
+            input,
+            limits,
+            stdout_limit,
+            io_filename,
+        );
+    }
+    let (mut run, name, mut stdin) = elf_command(
+        image,
+        binary.reference()?,
+        limits,
+        false,
+        input.len(),
+        io_filename,
+    )?;
     stdin.extend_from_slice(input.as_bytes());
     run_learner(&mut run, &name, stdin, limits, stdout_limit)
 }
 
 pub(super) fn run_java(
     image: &str,
-    jar: &[u8],
+    jar: &Artifact,
     input: &str,
     limits: ExecutionLimits,
     stdout_limit: usize,
     io_filename: Option<&str>,
 ) -> Result<CaseOutput> {
-    let (mut run, name, mut stdin) =
-        java_command(image, jar, limits, false, input.len(), io_filename)?;
+    if image == toolchains::NSJAIL_FULL {
+        return native::run_extended(
+            native::Stage::Java,
+            native::Payload::Compiled(jar),
+            input,
+            limits,
+            stdout_limit,
+            io_filename,
+        );
+    }
+    let (mut run, name, mut stdin) = java_command(
+        image,
+        jar.reference()?,
+        limits,
+        false,
+        input.len(),
+        io_filename,
+    )?;
     stdin.extend_from_slice(input.as_bytes());
     run_learner(&mut run, &name, stdin, limits, stdout_limit)
 }
@@ -733,15 +785,20 @@ pub(super) fn run_command(
         });
     }
     let stdout_overflow = Arc::new(AtomicBool::new(false));
+    let (wake, ready) = std::sync::mpsc::channel();
     let stdout = read_bounded(
         child.stdout.take().unwrap(),
         stdout_limit,
         Arc::clone(&stdout_overflow),
+        Some(wake),
     );
     // Cap stderr independently while preserving the trailing bytes (e.g. CODENEXUS_PEAK_BYTES=)
     // so noisy learner stderr never falsely triggers stdout OutputLimitExceeded.
     let stderr = read_stderr_capped(child.stderr.take().unwrap(), OUTPUT_LIMIT);
     let deadline = Instant::now() + timeout;
+    // The writer normally closes stdout at exit. Wake immediately on EOF or
+    // overflow, and only poll if stdout closes while the process is still alive.
+    let _ = ready.recv_timeout(timeout);
     let mut poll_ms = 1u64;
     loop {
         if stdout_overflow.load(Ordering::Acquire) {
@@ -821,12 +878,16 @@ pub(super) fn read_bounded(
     pipe: impl Read + Send + 'static,
     limit: usize,
     overflow: Arc<AtomicBool>,
+    wake: Option<std::sync::mpsc::Sender<()>>,
 ) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
         let mut bytes = Vec::new();
         pipe.take((limit + 1) as u64).read_to_end(&mut bytes)?;
         if bytes.len() > limit {
             overflow.store(true, Ordering::Release);
+        }
+        if let Some(wake) = wake {
+            let _ = wake.send(());
         }
         Ok(bytes)
     })

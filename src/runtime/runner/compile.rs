@@ -141,7 +141,7 @@ pub(super) fn compile_gcc_script(
     ])?;
     run.args(["--", image, "--noprofile", "--norc", "-c", script]);
     compile_shell_artifact(&mut run, &name, source, CPP_ARTIFACT_LIMIT, label)
-        .map(|result| result.map(CppProgram))
+        .map(|result| result.map(|bytes| CppProgram(Artifact::Reference(bytes))))
 }
 
 pub fn compile_for_language_with_diagnostic(
@@ -167,6 +167,9 @@ pub(super) fn compile_for_language_output(
     source: &str,
 ) -> Result<std::result::Result<CompiledProgram, (RunResult, Vec<u8>)>> {
     use crate::ide::Language;
+    if matches!(image, toolchains::NSJAIL_FULL | toolchains::NSJAIL_GCC) {
+        return native::cached_compile(image, language, source);
+    }
     match language {
         Language::Python3 | Language::NodeJs | Language::PyPy3 => {
             Err("interpreted language does not use ahead-of-time compilation".into())
@@ -186,8 +189,11 @@ pub(super) fn compile_for_language_output(
                 "--entrypoint=/bin/sh",
             ])?;
             run.args(["--", image, "-c", RUST_COMPILE]);
-            compile_shell_artifact(&mut run, &name, source, COMPILED_ARTIFACT_LIMIT, "Rust")
-                .map(|res| res.map(|bytes| CompiledProgram::Rust(RustProgram(bytes))))
+            compile_shell_artifact(&mut run, &name, source, COMPILED_ARTIFACT_LIMIT, "Rust").map(
+                |res| {
+                    res.map(|bytes| CompiledProgram::Rust(RustProgram(Artifact::Reference(bytes))))
+                },
+            )
         }
         Language::Go => {
             validate_docker_image(image)?;
@@ -201,8 +207,9 @@ pub(super) fn compile_for_language_output(
                 "--entrypoint=/bin/sh",
             ])?;
             run.args(["--", image, "-c", GO_COMPILE]);
-            compile_shell_artifact(&mut run, &name, source, COMPILED_ARTIFACT_LIMIT, "Go")
-                .map(|res| res.map(|bytes| CompiledProgram::Go(GoProgram(bytes))))
+            compile_shell_artifact(&mut run, &name, source, COMPILED_ARTIFACT_LIMIT, "Go").map(
+                |res| res.map(|bytes| CompiledProgram::Go(GoProgram(Artifact::Reference(bytes)))),
+            )
         }
         Language::Java => {
             validate_docker_image(image)?;
@@ -216,8 +223,9 @@ pub(super) fn compile_for_language_output(
                 "--entrypoint=/bin/sh",
             ])?;
             run.args(["--", image, "-c", JAVA_COMPILE]);
-            compile_shell_artifact(&mut run, &name, source, CPP_ARTIFACT_LIMIT, "Java")
-                .map(|res| res.map(|bytes| CompiledProgram::Java(JavaProgram(bytes))))
+            compile_shell_artifact(&mut run, &name, source, CPP_ARTIFACT_LIMIT, "Java").map(|res| {
+                res.map(|bytes| CompiledProgram::Java(JavaProgram(Artifact::Reference(bytes))))
+            })
         }
     }
 }

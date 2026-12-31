@@ -18,16 +18,23 @@ x-database-web: &database-web
   CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
   CODENEXUS_REDIS_URL: ${CODENEXUS_REDIS_URL:-redis://:${CODENEXUS_REDIS_PASSWORD:?Run scripts/prepare_compose.py}@redis:6379/0}
 
-x-judge-images: &judge-images
+x-judge: &judge
+  <<: *app
+  cgroup: private
+  cap_drop: [ALL]
+  cap_add: [SYS_ADMIN, SETUID, SETGID, SETPCAP, SYS_CHROOT]
+  security_opt: ["apparmor:unconfined", "seccomp:unconfined", "no-new-privileges:true"]
+  entrypoint: ["/usr/local/bin/start-native-judge"]
+
+x-judge-env: &judge-env
   CODENEXUS_ALLOW_INSECURE_REMOTE_DB: "1"
   CODENEXUS_SESSION_PEPPER: ${CODENEXUS_SESSION_PEPPER:?Run scripts/prepare_compose.py}
-  CODENEXUS_PYTHON_IMAGE: ${CODENEXUS_PYTHON_IMAGE:?Missing Python image}
-  CODENEXUS_CPP_IMAGE: ${CODENEXUS_CPP_IMAGE:?Missing pinned GCC image}
-  CODENEXUS_JAVA_IMAGE: ${CODENEXUS_JAVA_IMAGE:?Missing Java image}
-  CODENEXUS_GO_IMAGE: ${CODENEXUS_GO_IMAGE:?Missing Go image}
-  CODENEXUS_RUST_IMAGE: ${CODENEXUS_RUST_IMAGE:?Missing Rust image}
-  CODENEXUS_NODE_IMAGE: ${CODENEXUS_NODE_IMAGE:?Missing Node image}
-  CODENEXUS_PYPY_IMAGE: ${CODENEXUS_PYPY_IMAGE:?Missing PyPy image}
+  CODENEXUS_JUDGE_BACKEND: nsjail
+  CODENEXUS_NSJAIL: /opt/cn-native/nsjail
+  CODENEXUS_NATIVE_ROOTFS: /opt/cn-native/root
+  CODENEXUS_NATIVE_GCC_ROOTFS: /opt/cn-native/root
+  CODENEXUS_NATIVE_FULL_ROOTFS: /opt/cn-native/root
+  CODENEXUS_CGROUP_ROOT: /sys/fs/cgroup/judge
   CODENEXUS_COMPILE_TIMEOUT_SECS: ${CODENEXUS_COMPILE_TIMEOUT_SECS:-15}
 
 services:
@@ -237,12 +244,10 @@ services:
     command: ["codenexus-status"]
 
   samples:
-    <<: *app
+    <<: *judge
     network_mode: "service:web"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
     environment:
-      <<: *judge-images
+      <<: *judge-env
       CODENEXUS_DATABASE_URL: postgres://codenexus_samples:${CODENEXUS_SAMPLES_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
       CODENEXUS_SAMPLES_ADDR: 127.0.0.1:3013
       CODENEXUS_SAMPLES_TOKEN: ${CODENEXUS_SAMPLES_TOKEN:?Missing samples token}
@@ -363,13 +368,12 @@ services:
       retries: 10
 
   worker:
-    <<: *app
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+    <<: *judge
     environment:
-      <<: *judge-images
+      <<: *judge-env
       CODENEXUS_DATABASE_URL: postgres://codenexus_worker:${CODENEXUS_WORKER_DB_PASSWORD:?Run scripts/prepare_compose.py}@postgres:5432/codenexus?sslmode=disable
       CODENEXUS_WORKER_CONCURRENCY: ${CODENEXUS_WORKER_CONCURRENCY:-2}
+      CODENEXUS_CASE_CONCURRENCY: ${CODENEXUS_CASE_CONCURRENCY:-2}
     command: ["codenexus-worker"]
 
 volumes:

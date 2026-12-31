@@ -12,7 +12,7 @@ use codenexus_teaching::TeachingStore;
 use postgres::{Client, NoTls};
 
 #[test]
-#[ignore = "requires dedicated PostgreSQL and locally installed judge images"]
+#[ignore = "requires dedicated PostgreSQL and Python and C++ judge toolchains"]
 fn real_workers_persist_partial_credit_for_practice_and_classwork() {
     let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
     let mut store = Store::connect(&url).unwrap();
@@ -54,6 +54,17 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
         .unwrap();
     assert!(store.publish("p", "v", &cases).is_err());
     store.publish("p", "legacy", &cases).unwrap();
+    let mut dependent = subtask(1, 2000);
+    dependent.depends_on.push(1);
+    store
+        .publish_judge_package(
+            "p",
+            "dag",
+            &cases,
+            limits,
+            &[subtask(1, 3000), subtask(1, 5000), dependent],
+        )
+        .unwrap();
     let draft = codenexus_core::runtime::store::PublicProblem {
         problem_id: "author-p",
         revision: "v",
@@ -99,6 +110,7 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
     for (id, language, revision, source, class, time) in [
         ("public", "python3", "v", python, false, 10i64),
         ("legacy", "python3", "legacy", python, false, 11),
+        ("dag", "python3", "dag", python, false, 14),
         ("low", "python3", "v", python, true, 12),
         ("high", "cpp", "v", cpp, true, 13),
     ] {
@@ -138,6 +150,14 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
             ],
         ),
         (
+            "dag",
+            [
+                Some(RunResult::Accepted),
+                Some(RunResult::WrongAnswer),
+                None,
+            ],
+        ),
+        (
             "legacy",
             [
                 Some(RunResult::Accepted),
@@ -161,7 +181,11 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
         assert_eq!(details.attempt, 1);
         assert_eq!(
             details.revision,
-            if id == "legacy" { "legacy" } else { "v" }
+            if matches!(id, "legacy" | "dag") {
+                id
+            } else {
+                "v"
+            }
         );
         assert_eq!(details.cases.len(), verdicts.len());
         for (index, (case, verdict)) in details.cases.iter().zip(verdicts).enumerate() {
@@ -204,6 +228,7 @@ fn real_workers_persist_partial_credit_for_practice_and_classwork() {
     for (id, points) in [
         ("public", 4000),
         ("legacy", 0),
+        ("dag", 3000),
         ("low", 4000),
         ("high", 6000),
     ] {

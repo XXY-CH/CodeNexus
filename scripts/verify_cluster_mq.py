@@ -3,7 +3,7 @@
 
 Proves all cluster & message-queue invariants against real standalone binaries,
 4 physically separated logical PostgreSQL databases, Redis 7 Streams (AOF + auth),
-real Docker judging, and 2 concurrent gateway replicas:
+real sandboxed judging, and 2 concurrent gateway replicas:
 
 1. Physical 4-DB isolation & independent versioned migrations:
    - `codenexus-init --core-only` creates ZERO Community/Learning/Teaching base tables in `codenexus_core`.
@@ -191,11 +191,11 @@ def redis_cmd(container_name, password, *args):
 def main():
     pg_image, _ = resolve_image("CODENEXUS_POSTGRES_IMAGE", "postgres:16-alpine", "public.ecr.aws/docker/library/postgres:16-alpine")
     redis_image, _ = resolve_image("CODENEXUS_REDIS_IMAGE", "redis:7-alpine", "public.ecr.aws/docker/library/redis:7-alpine")
-    python_image, python_image_id = resolve_image(
-        "CODENEXUS_PYTHON_IMAGE",
-        "python:3.12-alpine",
-        "public.ecr.aws/docker/library/python:3.12-alpine",
-    )
+    python_image = python_image_id = ""
+    if os.getenv("CODENEXUS_JUDGE_BACKEND") == "docker":
+        python_image, python_image_id = resolve_image(
+            "CODENEXUS_PYTHON_IMAGE", "python:3.12-alpine", "public.ecr.aws/docker/library/python:3.12-alpine",
+        )
 
     binds = loopback_binds(8)
     (

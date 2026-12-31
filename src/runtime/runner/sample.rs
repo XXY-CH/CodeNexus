@@ -1,9 +1,10 @@
 use std::time::Instant;
 
 use super::{
-    checker::check_output, compile_for_language_output, judge_interactive_case, output_matches,
-    run_cpp, run_elf, run_java, run_nodejs, run_pypy, run_python, CaseOutput, CompiledProgram,
-    ExecutionLimits, LearnerProgram, Result, RunResult, TestCase, OUTPUT_LIMIT,
+    checker::check_output, compile_for_language_output, judge_interactive_case_measured,
+    output_matches, run_cpp, run_elf, run_java, run_nodejs, run_pypy, run_python, CaseMetrics,
+    CaseOutput, CompiledProgram, ExecutionLimits, LearnerProgram, Result, RunResult, TestCase,
+    OUTPUT_LIMIT,
 };
 use crate::ide::{Language, PublicSampleJob, MAX_PREVIEW_BYTES};
 use serde::{Deserialize, Serialize};
@@ -150,7 +151,7 @@ pub(crate) fn execute_judged_sample(
                         result,
                         (!stderr.is_empty())
                             .then(|| TextPreview::new(&String::from_utf8_lossy(&stderr))),
-                        None,
+                        CaseMetrics::default(),
                     ))
                 }
             },
@@ -161,11 +162,18 @@ pub(crate) fn execute_judged_sample(
             (None, Language::PyPy3) => LearnerProgram::PyPy3(job.source()),
             (None, _) => LearnerProgram::Python(job.source()),
         };
-        let start = Instant::now();
-        let result = judge_interactive_case(image, program, &case, limits, python_image, source)
-            .map_err(|(_, error)| error)?;
-        let elapsed_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
-        return Ok(interactive_feedback(job, result, None, Some(elapsed_ms)));
+        let mut metrics = CaseMetrics::default();
+        let result = judge_interactive_case_measured(
+            image,
+            program,
+            &case,
+            limits,
+            python_image,
+            source,
+            &mut metrics,
+        )
+        .map_err(|(_, error)| error)?;
+        return Ok(interactive_feedback(job, result, None, metrics));
     }
     let (output, elapsed_ms) = match job.language() {
         Language::Python3 => {
@@ -318,7 +326,7 @@ fn interactive_feedback(
     job: &PublicSampleJob,
     result: RunResult,
     diagnostic: Option<TextPreview>,
-    elapsed_ms: Option<u32>,
+    metrics: CaseMetrics,
 ) -> SampleExecution {
     SampleExecution {
         job_id: job.id().to_owned(),
@@ -330,9 +338,9 @@ fn interactive_feedback(
         first_different_line: None,
         diagnostic,
         judge_mode: SampleJudgeMode::Interactive,
-        elapsed_ms,
-        learner_wall_ms: None,
-        cpu_time_us: None,
-        peak_memory_bytes: None,
+        elapsed_ms: metrics.elapsed_ms,
+        learner_wall_ms: metrics.learner_wall_ms,
+        cpu_time_us: metrics.cpu_time_us,
+        peak_memory_bytes: metrics.peak_memory_bytes,
     }
 }

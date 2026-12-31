@@ -127,6 +127,7 @@ def verify(address, sql):
 
 
 def main():
+    features = ["--features", "docker-reference"] if os.getenv("CODENEXUS_JUDGE_BACKEND") == "docker" else []
     with practice_fixture() as (name, db_url, address, sql):
         subprocess.run(
             [
@@ -134,6 +135,7 @@ def main():
                 "test",
                 "--release",
                 "--locked",
+                *features,
                 "--test",
                 "public_catalog",
                 "--",
@@ -155,6 +157,7 @@ def main():
                 "test",
                 "--release",
                 "--locked",
+                *features,
                 "--test",
                 "practice_http",
                 "--",

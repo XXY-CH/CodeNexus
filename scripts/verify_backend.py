@@ -43,6 +43,7 @@ MIGRATION_HISTORY = (
     "8|core_runtime_roles",
     "9|strict_table_ownership",
     "10|logical_domain_isolation",
+    "11|judge_wakeup",
 )
 SERVICE_SUITES = (
     ("Community service", "verify_community.py"),
@@ -96,7 +97,7 @@ def verify_migrations():
             FROM public.codenexus_v2_schema_migrations ORDER BY version;
         """).splitlines()
         assert repeated == history, repeated
-    print("[PASS] migrations 1..10 apply in order and reapply idempotently", flush=True)
+    print("[PASS] migrations 1..11 apply in order and reapply idempotently", flush=True)
 
 
 def verify_service_database_roles():
@@ -119,7 +120,7 @@ def verify_service_database_roles():
             f"ALTER DEFAULT PRIVILEGES FOR ROLE codenexus IN SCHEMA public GRANT ALL ON SEQUENCES TO {roles}",
             "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
         ))
-        statements.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9, 10)")
+        statements.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9, 10, 11)")
         sql(";\n".join(statements) + ";")
         subprocess.run(
             [ROOT / "target/release/codenexus-init"],
@@ -164,7 +165,9 @@ def verify_service_database_roles():
         }
         run(
             "service_database_roles runtime permissions and failure isolation",
-            ["cargo", "test", "--release", "--locked", "--test", "service_database_roles", "--", "--ignored"],
+            ["cargo", "test", "--release", "--locked",
+             *(["--features", "docker-reference"] if os.getenv("CODENEXUS_JUDGE_BACKEND") == "docker" else []),
+             "--test", "service_database_roles", "--", "--ignored"],
             env=test_env,
             timeout=900,
         )
@@ -174,7 +177,7 @@ def native_configuration(require_native):
     nsjail = os.environ.get("CODENEXUS_NSJAIL") or shutil.which("nsjail")
     required = ["CODENEXUS_NATIVE_ROOTFS", "CODENEXUS_CGROUP_ROOT", "PGUSER", "PGPASSWORD"]
     if require_native:
-        required.append("CODENEXUS_NATIVE_GCC_ROOTFS")
+        required.extend(["CODENEXUS_NATIVE_GCC_ROOTFS", "CODENEXUS_NATIVE_FULL_ROOTFS"])
     missing = []
     if sys.platform != "linux":
         missing.append("Linux")
@@ -193,20 +196,11 @@ def verify_native(require_native):
         print("[SKIP] native nsjail: " + ", ".join(missing), flush=True)
         return False
     env = os.environ | {"CODENEXUS_NSJAIL": nsjail}
-    for key in (
-        "CODENEXUS_NATIVE_JAVA_ROOTFS",
-        "CODENEXUS_NATIVE_RUST_ROOTFS",
-        "CODENEXUS_NATIVE_GO_ROOTFS",
-        "CODENEXUS_NATIVE_NODE_ROOTFS",
-        "CODENEXUS_NATIVE_PYPY_ROOTFS",
-    ):
-        env.pop(key, None)
     run("native nsjail worker", [PYTHON, "scripts/verify_native.py"], env=env, timeout=900)
-    if not os.environ.get("CODENEXUS_NATIVE_GCC_ROOTFS"):
-        print("[SKIP] native GCC C11/C++17/C++20: CODENEXUS_NATIVE_GCC_ROOTFS is not configured", flush=True)
+    if not os.environ.get("CODENEXUS_NATIVE_FULL_ROOTFS"):
+        print("[SKIP] full nine-language native node is not configured", flush=True)
         return False
-    print("[INFO] Native scope passed: Python and GCC C11/C++17/C++20. "
-          "Java, Rust, Go, Node.js and PyPy are out of scope.", flush=True)
+    print("[PASS] native nine-language Worker and Samples", flush=True)
     return True
 
 
@@ -274,9 +268,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--quick", action="store_true", help="run deterministic service and judge contracts")
-    mode.add_argument("--full", action="store_true", help="also run all nine Docker language API contracts")
+    mode.add_argument("--full", action="store_true", help="also run all nine native language API contracts")
     parser.add_argument("--require-native", action="store_true",
-                        help="fail unless Linux nsjail, Python/GCC rootfs, cgroup and PostgreSQL are configured")
+                        help="fail unless Linux nsjail, nine-language rootfs, cgroup and PostgreSQL are configured")
     args = parser.parse_args()
     started = time.monotonic()
     if args.require_native:
@@ -294,11 +288,11 @@ def main():
 
     if args.full:
         with isolated_compose() as (env, origin):
-            run("Docker nine-language IDE/API contract",
+            run("Native nine-language IDE/API contract",
                 [PYTHON, "scripts/verify_compose.py", "--origin", origin, "--timeout", "150"],
                 env=env, timeout=1800)
     else:
-        print("[INFO] Docker nine-language IDE/API contract is selected by --full", flush=True)
+        print("[INFO] Native nine-language IDE/API contract is selected by --full", flush=True)
 
     elapsed = time.monotonic() - started
     selected_mode = "full" if args.full else "quick"

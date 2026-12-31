@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use super::{Result, RunResult, TestCase};
 
+mod artifact;
+use artifact::Artifact;
 mod compile;
 use compile::*;
 pub use compile::{compile_cpp, compile_cpp_with_diagnostic, compile_for_language_with_diagnostic};
@@ -24,7 +26,8 @@ pub use toolchains::Toolchains;
 mod checker;
 pub use checker::{
     extract_answer_for_case, judge_answer_only_case, judge_case, judge_case_measured,
-    judge_case_measured_io, run_program_capture, CapturedRun, LearnerProgram,
+    judge_case_measured_io, run_program_capture, run_program_capture_io, CapturedRun,
+    LearnerProgram,
 };
 mod diagnostics;
 pub use diagnostics::{compilation_diagnostic, CompilationDiagnostic};
@@ -145,11 +148,16 @@ impl CaseOutput {
     }
 }
 
-pub struct CppProgram(pub(super) Vec<u8>);
-pub struct JavaProgram(pub(super) Vec<u8>);
-pub struct RustProgram(pub(super) Vec<u8>);
-pub struct GoProgram(pub(super) Vec<u8>);
+#[derive(Clone)]
+pub struct CppProgram(Artifact);
+#[derive(Clone)]
+pub struct JavaProgram(Artifact);
+#[derive(Clone)]
+pub struct RustProgram(Artifact);
+#[derive(Clone)]
+pub struct GoProgram(Artifact);
 
+#[derive(Clone)]
 pub enum CompiledProgram {
     Cpp(CppProgram),
     Java(JavaProgram),

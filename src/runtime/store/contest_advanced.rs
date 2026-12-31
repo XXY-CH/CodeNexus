@@ -154,6 +154,7 @@ pub struct HackClaim {
     pub target_source: String,
     pub hack_input: String,
     pub references: Vec<SavedReference>,
+    pub io_filename: Option<String>,
     pub checker_source: Option<String>,
     pub limits: ExecutionLimits,
 }

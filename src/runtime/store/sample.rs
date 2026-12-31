@@ -183,19 +183,6 @@ impl PreparedSample {
         self.execute_with_python(image, python_image)
     }
 
-    pub fn supports_native_python(&self) -> bool {
-        self.job.language() == Language::Python3 && self.supports_native_stdio()
-    }
-
-    pub fn supports_native_stdio(&self) -> bool {
-        matches!(
-            self.job.language(),
-            Language::Python3 | Language::C11 | Language::Cpp | Language::Cpp20
-        ) && !self.requires_python_judge()
-            && self.io_filename.is_none()
-            && !self.answer_only
-    }
-
     pub fn requires_python_judge(&self) -> bool {
         self.checker.is_some() || self.interactor.is_some()
     }

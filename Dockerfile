@@ -1,7 +1,30 @@
 # Multi-stage production Dockerfile for CodeNexus V2 Online Judge
 # Build the services and the optional analysis worker.
 
-FROM docker:29-cli AS cli
+ARG JAIL_BASE=debian:bookworm-slim
+FROM ${JAIL_BASE} AS jail-builder
+RUN apt-get update -qq && apt-get install -qy --no-install-recommends \
+    ca-certificates curl build-essential flex bison libprotobuf-dev protobuf-compiler \
+    pkg-config libnl-route-3-dev patchelf
+COPY scripts/build_nsjail.sh /build_nsjail.sh
+RUN bash /build_nsjail.sh
+
+FROM debian:trixie-slim AS toolchains
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends \
+    python3 gcc g++ libc6-dev openjdk-21-jdk-headless golang-go rustc nodejs pypy3
+COPY scripts/build_native_rootfs.sh /build_native_rootfs.sh
+RUN bash /build_native_rootfs.sh
+
+FROM rust:1.90.0-bookworm AS supervisor
+COPY scripts/native_supervisor.rs /native_supervisor.rs
+RUN rustc --edition 2021 -O -D warnings /native_supervisor.rs -o /supervisor
+
+FROM debian:bookworm-slim AS native
+COPY --from=jail-builder /fixture/ /opt/cn-native/
+COPY --from=toolchains /fixture/root/ /opt/cn-native/root/
+COPY --from=supervisor /supervisor /opt/cn-native/root/usr/bin/cn-supervisor
+
+
 FROM node:22-alpine AS frontend
 WORKDIR /web
 COPY package.json package-lock.json ./
@@ -31,7 +54,8 @@ RUN cargo build --workspace --release --locked \
       --bin codenexus-worker
 
 FROM debian:bookworm-slim AS runtime
-COPY --from=cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=native /opt/cn-native /opt/cn-native
+COPY scripts/start_native_judge.sh /usr/local/bin/start-native-judge
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*

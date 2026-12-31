@@ -23,10 +23,11 @@ fn account(store: &mut Store, id: &str, role: Role) -> Principal {
 
 #[test]
 #[ignore = "requires a dedicated empty PostgreSQL database"]
-fn native_worker_leaves_unsupported_tasks_for_other_workers() {
+fn stdio_only_claims_filter_on_effective_revision() {
     let url = std::env::var("CODENEXUS_TEST_DATABASE_URL").unwrap();
     let mut store = Store::connect(&url).unwrap();
     store.init().unwrap();
+    store.listen_for_judge_tasks().unwrap();
     let mut db = Client::connect(&url, NoTls).unwrap();
     db.batch_execute(
         r#"
@@ -48,6 +49,7 @@ fn native_worker_leaves_unsupported_tasks_for_other_workers() {
             VALUES ('cpp-file'), ('cpp'), ('cpp20'), ('c11'), ('go');
         "#,
     ).unwrap();
+    assert!(store.wait_for_judge_tasks(Duration::from_secs(2)).unwrap());
     assert_eq!(
         store.claim_python_stdio(60).unwrap().unwrap().submission_id,
         "b"
@@ -409,19 +411,28 @@ fn rejudges_are_authorized_durable_and_invalidate_previous_scores_and_leases() {
     assert_eq!(queued.state, "queued");
     assert_eq!(queued.fault_count, 1);
     assert!(queued.last_fault.unwrap().recorded_at.is_none());
-    let worker = std::process::Command::new(env!("CARGO_BIN_EXE_codenexus-worker"))
-        .arg("--once")
-        .env("CODENEXUS_DATABASE_URL", &url)
-        .env("CODENEXUS_PYTHON_IMAGE", "unused")
-        .env_remove("CODENEXUS_CPP_IMAGE")
-        .env("PATH", "")
-        .output()
-        .unwrap(); // Docker executable unavailable.
-    assert!(
-        worker.status.success(),
-        "{}",
-        String::from_utf8_lossy(&worker.stderr)
-    );
+    if cfg!(feature = "docker-reference") {
+        let worker = std::process::Command::new(env!("CARGO_BIN_EXE_codenexus-worker"))
+            .arg("--once")
+            .env("CODENEXUS_DATABASE_URL", &url)
+            .env("CODENEXUS_PYTHON_IMAGE", "unused")
+            .env_remove("CODENEXUS_CPP_IMAGE")
+            .env("CODENEXUS_JUDGE_BACKEND", "docker")
+            .env("PATH", "")
+            .output()
+            .unwrap(); // Docker executable unavailable.
+        assert!(
+            worker.status.success(),
+            "{}",
+            String::from_utf8_lossy(&worker.stderr)
+        );
+    } else {
+        let claim = store.claim(60).unwrap().unwrap();
+        assert_eq!(claim.submission_id, "public");
+        assert!(store
+            .finish_system_error(&claim, JudgeFault::ExecutionInfrastructure)
+            .unwrap());
+    }
     let failed = public(&mut store);
     assert_eq!(failed.fault_count, 2);
     assert_eq!(
