@@ -95,6 +95,8 @@ fn upgrades_unversioned_database_once_and_rejects_incompatible_history() {
     )
     .unwrap();
     store.init().unwrap();
+    let error = store.init_core_only().unwrap_err();
+    assert!(error.to_string().contains("dedicated Core database"));
     assert!(db
         .query_one(
             "SELECT user_managed AND notes='keep' FROM public.codenexus_v2_wrong_book

@@ -41,6 +41,10 @@ while [[ $# -gt 0 ]]; do
         echo "ERROR: --domain requires one of: core, community, learning, teaching" >&2
         exit 1
       fi
+      case "$2" in
+        core|community|learning|teaching) ;;
+        *) echo "ERROR: Unsupported domain '$2'." >&2; exit 1 ;;
+      esac
       MODE="domain"
       SINGLE_DOMAIN="$2"
       shift 2
@@ -80,113 +84,78 @@ else
   exit 1
 fi
 
-domain_url() {
-  case "$1" in
-    core) printf '%s' "${CODENEXUS_DATABASE_URL:-}" ;;
-    community) printf '%s' "${CODENEXUS_COMMUNITY_DATABASE_URL:-}" ;;
-    learning) printf '%s' "${CODENEXUS_LEARNING_DATABASE_URL:-}" ;;
-    teaching) printf '%s' "${CODENEXUS_TEACHING_DATABASE_URL:-}" ;;
-    *)
-      echo "ERROR: Unsupported domain '$1'. Must be core, community, learning, or teaching." >&2
-      exit 1
-      ;;
-  esac
-}
-
 domain_env_name() {
   case "$1" in
-    core) printf 'CODENEXUS_DATABASE_URL' ;;
+    single|core) printf 'CODENEXUS_DATABASE_URL' ;;
     community) printf 'CODENEXUS_COMMUNITY_DATABASE_URL' ;;
     learning) printf 'CODENEXUS_LEARNING_DATABASE_URL' ;;
     teaching) printf 'CODENEXUS_TEACHING_DATABASE_URL' ;;
+    *) echo "ERROR: Unsupported domain '$1'." >&2; exit 1 ;;
   esac
 }
 
-mkdir -p "$BACKUP_DIR"
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-TMP_FILES=()
+CLIENT="$(dirname "$0")/postgres_client.py"
+case "$MODE" in
+  single) DOMAINS=(single) ;;
+  domain) DOMAINS=("$SINGLE_DOMAIN") ;;
+  all) DOMAINS=(core community learning teaching) ;;
+esac
+for d in "${DOMAINS[@]}"; do
+  variable="$(domain_env_name "$d")"
+  if [[ -z "${!variable:-}" ]]; then
+    echo "ERROR: $variable is required for $d backup." >&2
+    exit 1
+  fi
+done
 
-cleanup() {
-  for f in "${TMP_FILES[@]:-}"; do
-    [[ -n "$f" ]] && rm -f "$f"
-  done
-}
-trap cleanup EXIT
+mkdir -p "$BACKUP_DIR"
+STAGE="$(mktemp -d "$BACKUP_DIR/.backup.XXXXXXXX")"
+trap 'rm -f "$STAGE"/*; rmdir "$STAGE"' EXIT
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)-${STAGE##*.}"
+MANIFEST="MANIFEST-${STAMP}.txt"
+if [[ "$MODE" == all ]]; then
+  printf '# domain\tfile\tbytes\tsha256\n' > "$STAGE/$MANIFEST"
+fi
 
 dump_one() {
-  local label="$1"
-  local url="$2"
-  local latest_file="$3"
-  local manifest_file="${4:-}"
-
-  local base_name="codenexus-${label}-${STAMP}"
-  if [[ "$label" == "single" ]]; then
-    base_name="codenexus-${STAMP}"
+  local label="$1" variable archive latest size digest
+  variable="$(domain_env_name "$label")"
+  archive="codenexus-${label}-${STAMP}.dump"
+  latest="LATEST-${label}"
+  if [[ "$label" == single ]]; then
+    archive="codenexus-${STAMP}.dump"
+    latest="LATEST"
   fi
-  local tmp_dump="${BACKUP_DIR}/.${base_name}.dump.tmp"
-  local final_dump="${BACKUP_DIR}/${base_name}.dump"
-  local sha_file="${final_dump}.sha256"
-  TMP_FILES+=("$tmp_dump")
 
-  echo "[backup] Starting pg_dump (${label}) -> ${final_dump}"
-  pg_dump \
-    --format=custom \
-    --compress=6 \
-    --no-owner \
-    --no-privileges \
-    --file="$tmp_dump" \
-    "$url"
-
-  echo "[backup] Verifying archive table-of-contents via pg_restore --list (${label})"
-  pg_restore --list "$tmp_dump" >/dev/null
-
-  mv "$tmp_dump" "$final_dump"
-
-  if [[ "$SHA_CMD" == "shasum" ]]; then
-    (cd "$BACKUP_DIR" && shasum -a 256 "$(basename "$final_dump")" > "$(basename "$sha_file")")
+  echo "[backup] Starting pg_dump ($label)"
+  python3 "$CLIENT" "$variable" pg_dump \
+    --format=custom --compress=6 --no-owner --no-privileges --file="$STAGE/$archive"
+  pg_restore --list "$STAGE/$archive" >/dev/null
+  if [[ "$SHA_CMD" == shasum ]]; then
+    (cd "$STAGE" && shasum -a 256 "$archive" > "$archive.sha256")
   else
-    (cd "$BACKUP_DIR" && sha256sum "$(basename "$final_dump")" > "$(basename "$sha_file")")
+    (cd "$STAGE" && sha256sum "$archive" > "$archive.sha256")
   fi
-
-  printf '%s\n' "$(basename "$final_dump")" > "${BACKUP_DIR}/${latest_file}"
-  local size_bytes
-  size_bytes="$(wc -c < "$final_dump" | tr -d ' ')"
-  local digest
-  digest="$(awk '{print $1}' "$sha_file")"
-  if [[ -n "$manifest_file" ]]; then
-    printf '%s\t%s\t%s\t%s\n' "$label" "$(basename "$final_dump")" "$size_bytes" "$digest" >> "$manifest_file"
+  printf '%s\n' "$archive" > "$STAGE/$latest"
+  size="$(wc -c < "$STAGE/$archive" | tr -d ' ')"
+  if [[ "$MODE" == all ]]; then
+    digest="$(awk '{print $1}' "$STAGE/$archive.sha256")"
+    printf '%s\t%s\t%s\t%s\n' "$label" "$archive" "$size" "$digest" >> "$STAGE/$MANIFEST"
   fi
-  echo "[backup] Completed (${label}): ${final_dump} (${size_bytes} bytes, retention=${RETENTION_DAYS}d)"
+  echo "[backup] Verified $archive ($size bytes)"
 }
 
-if [[ "$MODE" == "single" ]]; then
-  if [[ -z "${CODENEXUS_DATABASE_URL:-}" ]]; then
-    echo "ERROR: CODENEXUS_DATABASE_URL is not set." >&2
-    exit 1
-  fi
-  dump_one "single" "$CODENEXUS_DATABASE_URL" "LATEST"
-elif [[ "$MODE" == "domain" ]]; then
-  URL="$(domain_url "$SINGLE_DOMAIN")"
-  if [[ -z "$URL" ]]; then
-    echo "ERROR: $(domain_env_name "$SINGLE_DOMAIN") is not set for --domain ${SINGLE_DOMAIN}." >&2
-    exit 1
-  fi
-  dump_one "$SINGLE_DOMAIN" "$URL" "LATEST-${SINGLE_DOMAIN}"
-elif [[ "$MODE" == "all" ]]; then
-  for d in core community learning teaching; do
-    if [[ -z "$(domain_url "$d")" ]]; then
-      echo "ERROR: $(domain_env_name "$d") is required for --all-domains backup." >&2
-      exit 1
-    fi
-  done
-  MANIFEST="${BACKUP_DIR}/MANIFEST-${STAMP}.txt"
-  printf '# domain\tfile\tbytes\tsha256\n' > "$MANIFEST"
-  for d in core community learning teaching; do
-    dump_one "$d" "$(domain_url "$d")" "LATEST-${d}" "$MANIFEST"
-  done
-  cp "${BACKUP_DIR}/LATEST-core" "${BACKUP_DIR}/LATEST"
-  echo "[backup] Cluster manifest written: ${MANIFEST}"
+# Keep the previous recovery points until every requested dump has succeeded.
+for d in "${DOMAINS[@]}"; do
+  dump_one "$d"
+done
+mv "$STAGE"/*.dump "$STAGE"/*.sha256 "$BACKUP_DIR/"
+if [[ "$MODE" == all ]]; then
+  cp "$STAGE/LATEST-core" "$STAGE/LATEST"
+  mv "$STAGE/$MANIFEST" "$BACKUP_DIR/"
+  echo "[backup] Cluster manifest written: $BACKUP_DIR/$MANIFEST"
 fi
+mv "$STAGE"/LATEST* "$BACKUP_DIR/"
 
 # Prune backups older than RETENTION_DAYS
 find "$BACKUP_DIR" -maxdepth 1 -type f \( -name 'codenexus-*.dump' -o -name 'codenexus-*.dump.sha256' -o -name 'MANIFEST-*.txt' \) \

@@ -30,11 +30,10 @@ def main():
         }
         additions = []
         for name in (
-            "DB_ADMIN", "CORE", "WEB", "WORKER", "STATUS", "SAMPLES",
+            "CORE", "WEB", "WORKER", "STATUS", "SAMPLES",
             "COMMUNITY", "LEARNING", "TEACHING", "EVENTS",
         ):
-            key = ("CODENEXUS_DB_ADMIN_PASSWORD" if name == "DB_ADMIN"
-                   else f"CODENEXUS_{name}_DB_PASSWORD")
+            key = f"CODENEXUS_{name}_DB_PASSWORD"
             if key in existing:
                 continue
             value = os.getenv(key, secrets.token_urlsafe(32))
@@ -71,11 +70,10 @@ def main():
             parser.error(f"Use 32 to 256 characters for {key}")
         values[key] = value
     for name in (
-        "DB_ADMIN", "CORE", "WEB", "WORKER", "STATUS", "SAMPLES",
+        "CORE", "WEB", "WORKER", "STATUS", "SAMPLES",
         "COMMUNITY", "LEARNING", "TEACHING", "EVENTS",
     ):
-        key = ("CODENEXUS_DB_ADMIN_PASSWORD" if name == "DB_ADMIN"
-               else f"CODENEXUS_{name}_DB_PASSWORD")
+        key = f"CODENEXUS_{name}_DB_PASSWORD"
         value = os.getenv(key, secrets.token_urlsafe(32))
         if not re.fullmatch(r"[A-Za-z0-9._~-]+", value):
             parser.error(f"Use URL-safe characters for {key}")

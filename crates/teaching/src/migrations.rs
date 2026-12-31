@@ -42,6 +42,7 @@ pub fn apply(client: &mut Client) -> Result<()> {
          DECLARE obj record;
          BEGIN
              IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'codenexus_teaching') THEN
+                 EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
                  EXECUTE format('GRANT CONNECT ON DATABASE %I TO codenexus_teaching', current_database());
                  EXECUTE 'GRANT USAGE ON SCHEMA public TO codenexus_teaching';
                  FOR obj IN
@@ -75,6 +76,7 @@ pub fn apply(client: &mut Client) -> Result<()> {
              END IF;
          END $$;",
     )?;
+    codenexus_core::runtime::store::secure_outbox_triggers(&mut tx)?;
     tx.commit()?;
     Ok(())
 }

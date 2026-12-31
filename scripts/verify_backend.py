@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 
 CORE_SUITES = (
+    "classroom_reads",
     "outbox_delivery",
     "learning_rejudge",
     "judge_operations",

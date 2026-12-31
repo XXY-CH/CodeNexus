@@ -550,6 +550,12 @@ pub(super) fn connect_client(url: &str, default_connect_timeout: Duration) -> Re
         .map_err(|err| redact_database_url(&format!("database connection failed: {err}")).into())
 }
 
+/// Apply the same trigger policy to new, upgraded and restored logical databases.
+pub fn secure_outbox_triggers(tx: &mut Transaction<'_>) -> Result<()> {
+    tx.batch_execute(include_str!("store/outbox_trigger_access.sql"))?;
+    Ok(())
+}
+
 pub fn connect_postgres(url: &str) -> Result<Client> {
     let mut client = connect_client(url, Duration::from_secs(10))?;
     client.batch_execute(
