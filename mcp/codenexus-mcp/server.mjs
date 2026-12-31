@@ -1700,7 +1700,7 @@ async function handleRequest(msg) {
           result: {
             protocolVersion: clientVersion,
             capabilities: { tools: {}, resources: {} },
-            serverInfo: { name: "codenexus-mcp", version: "2.0.0" },
+            serverInfo: { name: "codenexus-mcp", version: "2.0.1" },
           },
         });
       }
