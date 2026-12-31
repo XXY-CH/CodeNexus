@@ -74,18 +74,21 @@ def verify_unavailable(address, origin, cookies, submission_id):
 
 
 def main():
-    gateway_addr, community_addr = loopback_binds(2)
     token = secrets.token_hex(32)
-    settings = {
-        "CODENEXUS_COMMUNITY_ADDR": community_addr,
-        "CODENEXUS_COMMUNITY_TOKEN": token,
-        "CODENEXUS_ALLOW_INSECURE_COOKIE": "1",
-    }
+    community_addr = None
     service = None
 
     @contextmanager
     def remote_gateway(database_url, upstream, overrides):
-        nonlocal service
+        nonlocal service, community_addr
+        # Select both ports after the status service owns its listener. Its
+        # health endpoint also returns 200, even for a misdirected Web probe.
+        gateway_addr, community_addr = loopback_binds(2)
+        settings = {
+            "CODENEXUS_COMMUNITY_ADDR": community_addr,
+            "CODENEXUS_COMMUNITY_TOKEN": token,
+            "CODENEXUS_ALLOW_INSECURE_COOKIE": "1",
+        }
         env = os.environ | overrides | settings | {
             "CODENEXUS_DATABASE_URL": database_url,
             "CODENEXUS_WEB_ORIGIN": "http://" + gateway_addr,

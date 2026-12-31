@@ -26,9 +26,9 @@
 
 ## 概览
 
-CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root 的 9 语言 Docker 判题与试跑沙箱（Python 3 / C11 / C++17 / C++20 / Java 21 / Rust / Go / Node.js / PyPy 3）、合批查分与同源网关，以及 Vite 构建的 Web 前端组成；前端原生支持**中/英双语切换（`zh-CN` / `en`）**与浅/深双主题。
+CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root 的 9 语言 Linux nsjail 判题与试跑沙箱（Python 3 / C11 / C++17 / C++20 / Java 21 / Rust / Go / Node.js / PyPy 3）、合批查分与同源网关，以及 Vite 构建的 Web 前端组成；前端原生支持**中/英双语切换（`zh-CN` / `en`）**与浅/深双主题。
 
-适用课堂规模的题包，每版最多 256 个测试点，每个输入或答案最多 1 MiB，合计最多 16 MiB。ZIP 解压总量 16 MiB 含配置文件。
+每版题包最多 256 个测试点，每个输入或答案最多 16 MiB，合计最多 128 MiB。ZIP 解压总量上限为 128 MiB，包含配置文件。
 
 ### 核心能力
 
@@ -39,7 +39,7 @@ CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root
 - **教师出题、测试点 ZIP、插图托管与合规运维**：多版本题目草稿与公开发布/定时公开/私有权限控制，支持标准文本比对、Python Checker、交互题 Interactor 与提交答案题，内置指定文件名 I/O 配置与可视化 Subtask DAG 编辑器；零外部依赖纯 Rust 测试点 `.zip` 批量导入/导出（`GET/POST /v2/teacher/problems/{id}/testdata.zip`）；基于魔数校验的题目插图上传托管（`POST /v2/teacher/media`，仅允许 PNG/JPEG/GIF/WEBP，`nosniff` + `default-src 'none'`，阻断 SVG/HTML）；纯前端导入 Hydro/UOJ `.zip`、FPS `.xml`、CodeNexus `.json`、Markdown 及 `.in/.out/.ans` 配对；Tree-sitter 参考解 AST 结构查重；支持自助改密、站级运维账号管理、全站公告横幅、**合规审计日志一键导出**（`GET /v2/ops/audit-export` 支持 CSV/JSON）、**PostgreSQL 定时逻辑备份与校验恢复脚本**（`scripts/backup_postgres.sh` / `scripts/restore_postgres.sh`）、实时队列健康条、提交诊断与单条/批量重判。
 - **现代化社区、SSE 实时推送、受限 API 密钥与可选辅助**：现代化社区动态流，内置用户级 Server-Sent Events（`GET /v2/events/stream`）实时推送未读通知、私信与公告徽标；统一消息中心与防骚扰站内私信、班级与年级范围公告、邀请码学习小组（共享题单与小组打卡排行）、用户关注与仅聚合公开信号的动态流、讨论举报与内容审核队列、脱敏全站公开评测记录（严格过滤源码、作业与赛中提交）、题目讨论与 AC 门槛题解；最小权限 `cn_ak_...` 受限 API 密钥与调用审计日志、官方 MCP Server（`mcp/codenexus-mcp`），以及默认克制、可按需开启的辅助能力（赛中禁用的 L1–L3 思路提示、默认折叠的辅助起草、班级教学参考）。
 - **智能讲评、错因聚类与长期成长档案**：面向课堂作业与赛题自动聚类学生高频错因（按首个失败测试点/子任务、判定类型、规范化编译错误签名与 Tree-sitter AST 结构相似度分组，并脱敏展示典型片段），一键生成结构化 Markdown 讲评教案（确定性模板保底 + 可选 AI 润色，支持复制、下载 `.md` 与打印）；结合知识点掌握度、自动错题本与题库通过率提供可解释的下一题薄弱项推荐；支持同知识点变式题举一反三（题库匹配 + 教师端可选 AI 一键生成未发布变式草稿）；提供严格分级隐私保护的学生长期编程成长档案（月度刷题与 Elo 双轨 SVG 趋势图、一次 AC 率、语言分布、优势/待强化知识点、仅本人及任课教师可见的课堂履约统计与打印/导出 PDF）。
-- **判题容器加固、缓存与环境兼容**：全局公平 Docker 并行容器槽位池（`CODENEXUS_DOCKER_MAX_CONCURRENT`）、统一容器标签（`codenexus.managed=judge`）与启动及每 60 秒后台残留容器自动回收、Docker daemon 瞬时故障自动退避重试与双次强制清理；热点读接口内置并发有界 `RwLock` TTL 缓存，赛事榜单采用 `StandingsCache`，查分轮询由 `PollDispatcher` 合批，静态 `.js`/`.css` 启用 `Cache-Control`；前端兼容 Chrome 109+ 及非 HTTPS 校园局域网。
+- **原生判题与并发调度**。Rust 监督器按 cgroups v2 的 CPU 增量判限。Worker 通过 PostgreSQL 通知领取任务，在组内受控并行测试点，复用只读编译产物。热点读接口使用有界 TTL 缓存，榜单采用 `StandingsCache`，查分轮询由 `PollDispatcher` 合批。
 
 ---
 
@@ -88,15 +88,15 @@ CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root
 | Web 前端 | `prototype/` | Vite 打包的同源单页应用（15 个视图，含训练营与极简访客门户），原生 `zh-CN` / `en` 国际化、浅/深双主题、SSE 实时同步与 Markdown+LaTeX LRU 缓存 |
 | 同源网关 | `codenexus-web` | 托管静态资源（含 `Cache-Control`）、同源 Cookie 会话、站点策略门禁、Origin 校验、竞赛自动解榜定时器、SSE 实时流及教学/竞赛/训练营/插图/社区/运维路由，反代查分服务 |
 | 查分与认证服务 | `codenexus-status` | Hyper 服务，承接认证、带并发读缓存的公开题库、合批轮询（`PollDispatcher`）与公开交题 |
-| 判题 Worker | `codenexus-worker` | 基于 PostgreSQL 租约队列领取任务，在带并发槽位池与自动回收的无网络非 root Docker 容器中评测 9 种语言、文件 I/O、提交答案与 Subtask DAG |
-| 样例与自测服务 | `codenexus-samples` | 独立隔离容器执行器，承接 IDE 公开样例批量试跑（含文件 I/O）与自定义 `stdin` 自测（`/v2/sample-runs`），共用容器槽位池与回收器 |
+| 判题 Worker | `codenexus-worker` | 通过 PostgreSQL 通知和租约领取任务，用 nsjail 隔离九语言执行、Checker、Interactor 和 Hack，支持文件 I/O、提交答案与子任务依赖计分 |
+| 样例与自测服务 | `codenexus-samples` | 使用独立原生沙箱执行 IDE 公开样例、文件 I/O 与自定义输入（`/v2/sample-runs`） |
 | 可选分析服务 | `codenexus-analysis` | 学生代码查重、参考解相似度比较 |
 | 可选 AI 服务 | `codenexus-ai` | 模型调用、服务端密钥和并发控制 |
 | 可选社区服务 | `codenexus-community`（`crates/community`） | 独立二进制与独立逻辑库（`codenexus_community`，支持 `--migrate`），唯一写入 9 张社区表并消费 Redis Streams 通知与投影 |
 | 可选学习服务 | `codenexus-learning`（`crates/learning`） | 独立二进制与独立逻辑库（`codenexus_learning`，支持 `--migrate`），唯一写入 5 张学习表并消费 Redis Streams 判题与核心投影 |
 | 可选教学服务 | `codenexus-teaching`（`crates/teaching`） | 独立二进制与独立逻辑库（`codenexus_teaching`，支持 `--migrate`），唯一写入 8 张教学表并经 Redis Streams 发布名册、作业与通知 |
 | 事件中继与消息层 | `codenexus-events` + `crates/messaging` | 基于 Redis 7 Streams 的事务 Outbox 中继与消费组（5 条流）及多网关 fail-open 共享缓存（支持 `--status`、`--backfill`、`--prune`） |
-| 数据库初始化 | `codenexus-init` | 事务化初始化与升级 PostgreSQL 16 schema（迁移 1–10，含 `--core-only` 四库隔离与单写入方角色授权），开关 9 种判题语言，冷启动建号与站点策略 |
+| 数据库初始化 | `codenexus-init` | 事务化初始化与升级 PostgreSQL 16 schema（迁移 1–11，含 `--core-only` 四库隔离与单写入方角色授权），开关 9 种判题语言，冷启动建号与站点策略 |
 | Rust 领域内核 | `src/`（`codenexus-core`）+ `crates/{contracts,judging}` | 核心 OJ 内核（零跨库 SQL、零依赖 Community/Learning/Teaching）、129 表唯一写入方清单、判题状态机、Subtask DAG、纯 Rust `.zip` 编解码、Elo 评级与 UOJ 迁移 |
 | 官方 MCP Server | `mcp/codenexus-mcp/` | 基于受限 API 密钥（`cn_ak_...`）的 stdio Model Context Protocol 接入服务 |
 
@@ -106,7 +106,7 @@ CodeNexus V2 由 Rust 领域内核、PostgreSQL 16 持久层、无网络非 root
 
 ### 本地九语言 Compose
 
-需要 Python 3、Docker Engine 和 Compose v2 或更新版本。首次在空目录配置时，准备脚本将七套工具链固定为当前 Docker daemon 的镜像 ID，并在仓库根目录生成权限为 0600 的 `.env`。复用已有数据库时先按[升级说明](docs/v2.0.0-refactor.md)保留凭据。
+需要 Python 3、Docker Engine、Compose 2.15+ 和支持 cgroups v2 的专用 Linux 主机或虚拟机。判题服务建立嵌套沙箱需要 `SYS_ADMIN` 等权限，部署前请阅读[原生节点说明](docs/native-judge.md)。准备脚本生成私有 `.env`，复用已有数据库时先按[升级说明](docs/v2.0.0-refactor.md)保留凭据。
 
 ~~~sh
 python3 scripts/prepare_compose.py
@@ -114,15 +114,14 @@ docker compose build init
 docker compose up -d --no-build --wait
 ~~~
 
-访问 `http://127.0.0.1:8080`。新库初始为空，包含独立样例服务。仅在专用空测试库运行 `python3 scripts/verify_compose.py`，它会创建题目和学生并验证九种语言。默认判题仍使用 Docker。独立 Linux 节点可试用 [Python / C11 / C++17 / C++20 标准输入输出的 nsjail 后端](docs/native-judge.md)。
+访问 `http://127.0.0.1:8080`。新库初始为空，包含独立样例服务。仅在专用空测试库运行 `python3 scripts/verify_compose.py`，它会创建题目和学生并验证九种语言。判题由 nsjail 执行，Worker 和 Samples 均无需 Docker socket。
 
 ### 1. 一键本地全栈联调
 
-需要稳定版 Rust、Python 3、运行中的 Docker 以及以下基础镜像：
+先按[原生节点说明](docs/native-judge.md)准备 Linux 判题环境并在委派的 cgroup 中运行。开发脚本用 Docker 创建临时 PostgreSQL。
 
 ```sh
 docker pull postgres:16-alpine
-docker pull public.ecr.aws/docker/library/python:3.12-alpine
 cargo build --workspace --locked --release --bins
 python3 scripts/dev_web.py --port 8080
 ```
@@ -144,12 +143,9 @@ target/release/codenexus-status
 CODENEXUS_ALLOW_INSECURE_COOKIE=1 CODENEXUS_WEB_ORIGIN=http://127.0.0.1:8080 \
   target/release/codenexus-web
 
-docker pull gcc:14
-CODENEXUS_PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.12-alpine \
-CODENEXUS_CPP_IMAGE="$(docker image inspect --format '{{.Id}}' gcc:14)" \
-CODENEXUS_WORKER_CONCURRENCY=4 \
-CODENEXUS_DOCKER_MAX_CONCURRENT=16 \
-  target/release/codenexus-worker
+# 在已配置工具链和 cgroup 的独立 Linux 服务中运行
+target/release/codenexus-worker --check-sandbox
+CODENEXUS_WORKER_CONCURRENCY=4 target/release/codenexus-worker
 ```
 
 ---
@@ -177,7 +173,9 @@ cargo test --locked
 # 静态与冒烟门禁（JS 语法、Safari 15.4 兼容、OpenAPI $ref、MCP stdio、README 链接）
 python3 scripts/check_static_gates.py
 
-# 端到端 Web HTTP 验收（需本地 PostgreSQL 与 Docker 镜像）
+# 旧版 HTTP 验收套件使用显式开启的 Docker 对照构建
+cargo build --workspace --locked --release --bins --features docker-reference
+export CODENEXUS_JUDGE_BACKEND=docker
 python3 scripts/verify_web.py
 python3 scripts/verify_web_phase2.py
 python3 scripts/verify_web_phase3.py

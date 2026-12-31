@@ -26,9 +26,9 @@ Open-source Online Judge for algorithm practice, school classroom teaching, and 
 
 ## Overview
 
-CodeNexus V2 combines a Rust domain core, a PostgreSQL 16 backing store, isolated Docker sandboxes for 9 languages (Python 3, C11, C++17, C++20, Java 21, Rust, Go, Node.js, and PyPy 3), a batched status/polling gateway, and a Vite-built same-origin web frontend with native Chinese / English i18n (`zh-CN` / `en`) and Light / Dark themes.
+CodeNexus V2 combines a Rust domain core, a PostgreSQL 16 backing store, isolated Linux nsjail sandboxes for 9 languages (Python 3, C11, C++17, C++20, Java 21, Rust, Go, Node.js, and PyPy 3), a batched status/polling gateway, and a Vite-built same-origin web frontend with native Chinese / English i18n (`zh-CN` / `en`) and Light / Dark themes.
 
-Classroom data limits per revision are 256 cases, 1 MiB per input or expected output and 16 MiB combined. The 16 MiB expanded ZIP limit includes metadata.
+Each revision supports up to 256 cases, 16 MiB per input or expected output and 128 MiB combined. The 128 MiB expanded ZIP limit includes metadata.
 
 ### Core Capabilities
 
@@ -39,7 +39,7 @@ Classroom data limits per revision are 256 cases, 1 MiB per input or expected ou
 - **Authoring, Testdata Packages, Media Hosting & Operations** — Multi-revision problem publishing (public, scheduled, or private), Standard Diff / Python Checker / Interactive Interactor / Answer-Only modes, named file I/O configuration, visual Subtask DAG editor, pure-Rust `.zip` testdata import/export (`GET/POST /v2/teacher/problems/{id}/testdata.zip`), magic-byte-verified raster diagram upload hosting (`POST /v2/teacher/media`, PNG/JPEG/GIF/WEBP with `nosniff` and `default-src 'none'`, blocking SVG/HTML), client-side import for Hydro/UOJ `.zip`, FPS `.xml`, CodeNexus `.json`, Markdown, and `.in/.out/.ans` pairs, Tree-sitter AST reference similarity checking, self-service password change (with cross-device session revocation), site-operator account management and site-wide announcement banners, unified compliance audit log export (`GET /v2/ops/audit-export` CSV/JSON), automated PostgreSQL backup & verified restore scripts (`scripts/backup_postgres.sh`, `scripts/restore_postgres.sh`), live queue health strip, submission diagnostics, and single or batch revision rejudging.
 - **Community, Real-Time SSE, API Keys & Optional Helpers** — Modern social community feed, real-time Server-Sent Events (`GET /v2/events/stream`) syncing unread notifications, direct messages, and announcements live, unified notification center and rate-limited direct messages, scoped class and grade announcements with automatic notification delivery, invite-code study groups with shared problem lists and member checkin leaderboards, user follows and public-only activity feeds, discussion reporting and teacher/operator moderation queues, sanitized public recent-submissions feed (excluding private code, homework, and contest runs), problem discussions and solve-gated editorials, least-privilege scoped API keys (`cn_ak_...`) with audit logging, an official MCP server (`mcp/codenexus-mcp`), and optional, unobtrusive built-in assistants (guided L1–L3 hints disabled in contests, collapsed draft helper, and classroom notes).
 - **Intelligent Teaching, Error Clustering & Growth Portfolios** — Automatic student error clustering across assignments and contests (grouped by first failing testcase/subtask, verdict, normalized compiler signature, and Tree-sitter AST similarity with anonymized code excerpts), one-click Markdown Review-Kit lesson generation (deterministic template + optional AI polish, copy/download/print), explainable knowledge-gap next-problem recommendations combining mastery and wrong-book signals, same-topic catalog variant training with optional teacher AI variant draft generation, and privacy-scoped Long-Term Student Growth Portfolios (dual-track monthly solved & Elo SVG trend chart, First-Try AC rate, language breakdown, strongest/focus knowledge tags, classroom metrics for self/teachers only, and print/PDF export).
-- **Judge Hardening, Concurrency & Compatibility** — Bounded parallel Docker container slot pool (`CODENEXUS_DOCKER_MAX_CONCURRENT`), managed container labels (`codenexus.managed=judge`) with startup and 60-second background stale-container reaping, transient Docker daemon error retry with backoff and resilient `docker rm -f` cleanup; concurrent `RwLock` bounded TTL read caches on hot problem/feed routes, `StandingsCache` for contest scoreboards, HTTP `PollDispatcher` batching, static asset `Cache-Control` headers, Chrome 109+ sRGB token fallbacks, and non-HTTPS campus LAN support.
+- **Native judging and scheduling**. A Rust supervisor enforces CPU budgets with cgroups v2. Workers wake on PostgreSQL notifications, run bounded batches of test cases, and reuse read-only compiler output. Bounded TTL caches, `StandingsCache` and `PollDispatcher` handle hot reads, standings and batched polling.
 
 ---
 
@@ -49,7 +49,7 @@ All screenshots below are captured directly from the live 5-service Docker stack
 
 ### Coding IDE — Light & Dark
 
-Resizable statement/editor/drawer panes, cached Markdown + LaTeX rendering, live Docker sample & custom `stdin` execution with time and peak memory reporting.
+Resizable statement/editor/drawer panes, cached Markdown + LaTeX rendering, live nsjail sample & custom `stdin` execution with time and peak memory reporting.
 
 | Light Mode | Dark Mode |
 | :---: | :---: |
@@ -88,15 +88,15 @@ Multi-problem homework grading with CSV export, academic roster transitions, liv
 | Web Frontend | `prototype/` | Vite-built same-origin SPA (15 views incl. Training Tracks & Guest Portal), `zh-CN` / `en` i18n, Light/Dark themes, live SSE sync, Markdown + LaTeX LRU cache |
 | Same-Origin Gateway | `codenexus-web` | Serves static assets (`Cache-Control`), Cookie sessions (`/v2/browser/*`), site-policy gate, CSRF Origin checks, contest auto-unfreeze ticker, SSE streams, teaching/contest/track/media/community/ops APIs, proxies status routes |
 | Status & Polling Service | `codenexus-status` | Hyper service for auth, cached public catalog, batched status polling (`PollDispatcher`), and public submissions |
-| Judge Worker | `codenexus-worker` | Lease-based PostgreSQL queue worker executing 9 language runtimes (incl. File I/O, Answer-Only, Subtask DAGs) inside bounded, reaped, networkless, non-root Docker containers |
-| Sample Runner | `codenexus-samples` | Isolated Docker executor for public sample runs (stdio + File I/O) and custom `stdin` self-tests (`/v2/sample-runs`) with shared container pool & reaper |
+| Judge Worker | `codenexus-worker` | PostgreSQL notifications and leases, nine nsjail toolchains, file I/O, answer-only scoring, dependent subtasks, checkers, interactors and Hacks |
+| Sample Runner | `codenexus-samples` | Independent native sandboxes for public samples, file I/O and custom input (`/v2/sample-runs`) |
 | Optional analysis | `codenexus-analysis` | Student code comparison and reference solution similarity |
 | Optional AI | `codenexus-ai` | Model requests, provider credentials and inference concurrency |
 | Optional community | `codenexus-community` (`crates/community`) | Standalone service with independent DB (`codenexus_community`, `--migrate`) and sole writer for 9 community tables; consumes Redis Streams notifications & projections |
 | Optional learning | `codenexus-learning` (`crates/learning`) | Standalone service with independent DB (`codenexus_learning`, `--migrate`) and sole writer for 5 learning tables; consumes Redis Streams judge & core projections |
 | Optional teaching | `codenexus-teaching` (`crates/teaching`) | Standalone service with independent DB (`codenexus_teaching`, `--migrate`) and sole writer for 8 teaching tables; publishes rosters, assignments & notifications via Redis Streams |
 | Events & MQ Relay | `codenexus-events` + `crates/messaging` | Transactional outbox relay & consumer across Redis 7 Streams (`codenexus:events:{judge,notifications,core,teaching,community}`) + fail-open multi-gateway Redis cache (`--status`, `--backfill`, `--prune`) |
-| Schema Initializer | `codenexus-init` | Transactional PostgreSQL 16 schema initialization (migrations 1–10 incl. `--core-only` 4-DB isolation & single-writer role grants), 9-language toggles, cold-start account provisioning, and site policy |
+| Schema Initializer | `codenexus-init` | Transactional PostgreSQL 16 schema initialization (migrations 1–11 incl. `--core-only` 4-DB isolation & single-writer role grants), 9-language toggles, cold-start account provisioning, and site policy |
 | Domain Core | `src/` (`codenexus-core`) + `crates/{contracts,judging}` | Core OJ kernel (zero cross-DB SQL, zero dependency on Community/Learning/Teaching), 129-table ownership registry, judge state machine, Subtask DAGs, pure-Rust `.zip` codec, Elo ratings, and UOJ migration |
 | MCP Server | `mcp/codenexus-mcp/` | Official stdio Model Context Protocol bridge authenticating with scoped `cn_ak_...` API keys |
 
@@ -106,7 +106,7 @@ Multi-problem homework grading with CSV export, academic roster transitions, liv
 
 ### Local nine-language Compose stack
 
-Requires Python 3, Docker Engine and Compose v2 or later. The first-run helper pins seven toolchains to local image IDs and creates a private `.env` in the repository root. For an existing database, preserve credentials first using the [upgrade notes](docs/v2.0.0-refactor.md).
+Use Python 3, Docker Engine, Compose 2.15+ and a dedicated Linux host or VM with cgroups v2. The judge services need `SYS_ADMIN` and other permissions to start nested sandboxes. Review the [native node setup](docs/native-judge.md) and [upgrade notes](docs/v2.0.0-refactor.md) before deploying. The setup script creates a private `.env`.
 
 ~~~sh
 python3 scripts/prepare_compose.py
@@ -114,15 +114,14 @@ docker compose build init
 docker compose up -d --no-build --wait
 ~~~
 
-Open `http://127.0.0.1:8080`. The stack includes Samples and starts with an empty catalog. On a dedicated empty test instance, `python3 scripts/verify_compose.py` creates a student and a problem and verifies all nine languages. Docker remains the default judge. A separate Linux node can run the [experimental nsjail Python / C11 / C++17 / C++20 stdio backend](docs/native-judge.md).
+Open `http://127.0.0.1:8080`. The stack includes Samples and starts with an empty catalog. On a dedicated empty test instance, `python3 scripts/verify_compose.py` creates a student and a problem and verifies all nine languages. Worker and Samples launch nsjail directly and require no Docker socket.
 
 ### 1. Local Full-Stack Development
 
-Requires stable Rust, Python 3, a running Docker daemon, and the base images:
+Run in a delegated cgroup on a [configured Linux judge node](docs/native-judge.md) with Rust and Python 3. The development script uses Docker for disposable PostgreSQL.
 
 ```sh
 docker pull postgres:16-alpine
-docker pull public.ecr.aws/docker/library/python:3.12-alpine
 cargo build --workspace --locked --release --bins
 python3 scripts/dev_web.py --port 8080
 ```
@@ -144,12 +143,9 @@ target/release/codenexus-status
 CODENEXUS_ALLOW_INSECURE_COOKIE=1 CODENEXUS_WEB_ORIGIN=http://127.0.0.1:8080 \
   target/release/codenexus-web
 
-docker pull gcc:14
-CODENEXUS_PYTHON_IMAGE=public.ecr.aws/docker/library/python:3.12-alpine \
-CODENEXUS_CPP_IMAGE="$(docker image inspect --format '{{.Id}}' gcc:14)" \
-CODENEXUS_WORKER_CONCURRENCY=4 \
-CODENEXUS_DOCKER_MAX_CONCURRENT=16 \
-  target/release/codenexus-worker
+# Run in a separate Linux service with the native toolchains and cgroup configured
+target/release/codenexus-worker --check-sandbox
+CODENEXUS_WORKER_CONCURRENCY=4 target/release/codenexus-worker
 ```
 
 ---
@@ -177,7 +173,9 @@ cargo test --locked
 # Static & smoke gates (JS syntax, Safari 15.4 compat, OpenAPI $ref, MCP stdio, README links)
 python3 scripts/check_static_gates.py
 
-# End-to-end HTTP integration suites (requires local PostgreSQL & Docker images)
+# Legacy HTTP suites use an explicit Docker reference build
+cargo build --workspace --locked --release --bins --features docker-reference
+export CODENEXUS_JUDGE_BACKEND=docker
 python3 scripts/verify_web.py
 python3 scripts/verify_web_phase2.py
 python3 scripts/verify_web_phase3.py

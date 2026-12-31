@@ -118,7 +118,7 @@ const firstStatus = await api(statusUrl);
 
 请求体上限 400 KiB，源码和执行输出上限各为 64 KiB。请求体读取限时 5 秒，网关等待试跑响应最多 80 秒，查询历史结果最多 40 秒。原生 GCC 的编译与执行分开计时，Samples 为两阶段合计预留 75 秒，其他路径为 35 秒。浏览器试跑默认超时 90 秒。单个账号同时执行一个试跑。失败或断线后可以再次发起请求，每次试跑使用新的服务端编号。网关未配置执行服务时返回 `404`。
 
-试跑服务用 `cargo run --locked --bin codenexus-samples` 启动，使用与网关相同的 `CODENEXUS_DATABASE_URL`。服务仅监听回环地址，`CODENEXUS_SAMPLES_ADDR` 默认 `127.0.0.1:3013`，网关的 `CODENEXUS_WEB_SAMPLES_UPSTREAM` 填写该地址。两个进程通过部署环境注入相同的 `CODENEXUS_SAMPLES_TOKEN`，长度为 32–256 个无空格的可见 ASCII 字符。配置 `CODENEXUS_PYTHON_IMAGE` 或 `CODENEXUS_CPP_IMAGE` 后，对应语言仍须在数据库中启用。全局执行位和数据库并发分别由 `CODENEXUS_SAMPLES_CONCURRENCY`、`CODENEXUS_SAMPLES_DB_CONCURRENCY` 控制，默认分别是 2 和 4。
+试跑服务用 `cargo run --locked --bin codenexus-samples` 启动，使用与网关相同的 `CODENEXUS_DATABASE_URL`。服务仅监听回环地址，`CODENEXUS_SAMPLES_ADDR` 默认 `127.0.0.1:3013`，网关的 `CODENEXUS_WEB_SAMPLES_UPSTREAM` 填写该地址。两个进程通过部署环境注入相同的 `CODENEXUS_SAMPLES_TOKEN`，长度为 32–256 个无空格的可见 ASCII 字符。按[原生节点说明](native-judge.md)配置工具链后，对应语言仍须在数据库中启用。全局执行位和数据库并发分别由 `CODENEXUS_SAMPLES_CONCURRENCY`、`CODENEXUS_SAMPLES_DB_CONCURRENCY` 控制，默认分别是 2 和 4。
 
 ## 源码、编译诊断和个人题单
 

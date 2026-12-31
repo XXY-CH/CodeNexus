@@ -1,6 +1,6 @@
 # 在正式提交中使用特殊判题器
 
-多解题、构造题和允许浮点误差的题目可以使用教师编写的 Python checker。Python 和 C++ 正式提交共用同一份 checker。Worker 对每个成功运行的用例调用一次 checker，并按题目版本的子任务权重累计得分。
+多解题、构造题和允许浮点误差的题目可以使用教师编写的 Python checker。九种语言的正式提交共用同一份 checker。Worker 对每个成功运行的用例调用一次 checker，并按题目版本的子任务权重累计得分。
 
 ## 教师发布接口
 
@@ -19,13 +19,13 @@ def check(problem_input, expected, actual):
 
 ## Worker 与复跑
 
-Worker 使用 `CODENEXUS_PYTHON_IMAGE` 为每个检查启动单独的只读、断网容器，限时 2 秒，内存限额 128 MiB。C++ 选手程序使用 `CODENEXUS_CPP_IMAGE`。选手程序收到该用例的输入。checker 源码、参考答案与故障详情只在 Worker 的判题流程中使用。学生状态接口返回判定与分数。
+Worker 在独立的 [nsjail 沙箱](native-judge.md) 内运行 Python 检查器，限时 2 秒，内存限额 128 MiB。选手程序收到该用例的输入。checker 源码、参考答案与故障详情只在 Worker 的判题流程中使用。学生状态接口返回判定与分数。
 
-IDE 的公开样例试跑使用对应版本的判题模式和公开样例。正式判定使用提交时固定的题目版本。教师 HTTP 配置和样例反馈见 [判题配置与校正重判](judge-admin-api.md)。用以下命令复跑从教师发布、正式提交到读取结果的 PostgreSQL 与 Docker 验收。
+IDE 的公开样例试跑使用对应版本的判题模式和公开样例。正式判定使用提交时固定的题目版本。教师 HTTP 配置和样例反馈见 [判题配置与校正重判](judge-admin-api.md)。用以下命令复跑从教师发布、正式提交到读取结果的 PostgreSQL 与原生沙箱 验收。
 
 ```sh
 python3 scripts/verify_core.py --only special_judge
 ```
 # 行协议交互题
 
-教师可以对草稿调用 `Store::set_draft_interactor`，发布后该程序与版本固定。每个用例启动独立的选手容器和交互器容器。交互器实现 Python 函数 `interact(problem_input, expected, send_line, read_line)`，通过这两个回调与选手交换 UTF-8 文本行，返回布尔值决定 AC 或 WA。交互器独享隐藏输入和预期输出，选手只能读取交互器主动发出的内容。每个方向最多传输 64 KiB。交互器异常产生未计分的系统故障。使用 `python3 scripts/verify_core.py --only interactive_judge` 可验证 Python、C++、错误答案、超时和故障归因。
+教师可以对草稿调用 `Store::set_draft_interactor`，发布后该程序与版本固定。每个用例启动独立的选手沙箱和交互器沙箱。交互器实现 Python 函数 `interact(problem_input, expected, send_line, read_line)`，通过这两个回调与选手交换 UTF-8 文本行，返回布尔值决定 AC 或 WA。交互器独享隐藏输入和预期输出，选手只能读取交互器主动发出的内容。每个方向最多传输 64 KiB。交互器异常产生未计分的系统故障。使用 `python3 scripts/verify_core.py --only interactive_judge` 可验证 Python、C++、错误答案、超时和故障归因。
