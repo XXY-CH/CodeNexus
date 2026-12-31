@@ -221,7 +221,7 @@ function parseMemoryMib(raw, unitHint = "") {
   return Math.round(val);
 }
 
-function normalizeLimits(rawTimeMs, rawMemoryMib, warnings) {
+function normalizeLimits(rawTimeMs, rawMemoryMib, warnings, policy) {
   let time_ms = Number.isFinite(rawTimeMs) && rawTimeMs > 0 ? Math.round(rawTimeMs) : 1000;
   let memory_mib = Number.isFinite(rawMemoryMib) && rawMemoryMib > 0 ? Math.round(rawMemoryMib) : 256;
   if (time_ms < 50) {
@@ -238,7 +238,10 @@ function normalizeLimits(rawTimeMs, rawMemoryMib, warnings) {
     warnings.push(`内存限制 ${memory_mib}MiB 超过上限，已调整为 512MiB`);
     memory_mib = 512;
   }
-  return { time_ms, memory_mib };
+  if (policy != null && policy !== "uniform" && policy !== "language_v1") {
+    throw new Error("不支持的语言时限策略");
+  }
+  return { time_ms, memory_mib, ...(policy && { time_policy: policy }) };
 }
 
 export function distributeBasisPoints(caseCounts, weights = null) {
@@ -346,6 +349,7 @@ export function buildDraftPayload(item) {
     item?.limits?.time_ms ?? item?.timeLimitMs,
     item?.limits?.memory_mib ?? item?.memoryLimitMb,
     warnings,
+    item?.limits?.time_policy,
   );
   const subtasks = normalizeSubtasks(item?.subtasks, hidden_cases.length);
 
@@ -372,6 +376,7 @@ function finalizeImportItem(raw) {
     raw.limits?.time_ms ?? raw.timeLimitMs,
     raw.limits?.memory_mib ?? raw.memoryLimitMb,
     warnings,
+    raw.limits?.time_policy,
   );
   const rawRefs = Array.isArray(raw.references) ? raw.references : [];
   const references = [];
@@ -1362,7 +1367,7 @@ export async function parseZipProblemPackage(fileName, arrayBuffer) {
     statement,
     difficulty,
     tags,
-    limits: { time_ms: timeMs, memory_mib: memMib },
+    limits: { time_ms: timeMs, memory_mib: memMib, time_policy: meta.limits?.time_policy },
     samples,
     hidden_cases: paired.hidden_cases,
     subtasks,

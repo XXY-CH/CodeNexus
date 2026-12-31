@@ -79,7 +79,7 @@ fn judge_hack(store: &mut Store, images: &Toolchains, hack: &HackClaim) -> Resul
         ref_img,
         ref_learner,
         &hack.hack_input,
-        hack.limits,
+        hack.limits.for_language(ref_lang),
         hack.io_filename.as_deref(),
     ) {
         Ok(captured) if captured.failure.is_none() => match String::from_utf8(captured.stdout) {
@@ -171,7 +171,7 @@ fn judge_hack(store: &mut Store, images: &Toolchains, hack: &HackClaim) -> Resul
         target_img,
         target_learner,
         &case,
-        hack.limits,
+        hack.limits.for_language(hack.target_language),
         checker,
         hack.io_filename.as_deref(),
         &mut runner::CaseMetrics::default(),
@@ -217,6 +217,7 @@ fn judge_claim(
     claim: &Claim,
     case_concurrency: usize,
 ) -> Result<()> {
+    let limits = claim.limits.for_language(claim.language);
     let mut details = JudgeAttemptDetails {
         attempt: claim.attempt,
         revision: claim.revision().to_owned(),
@@ -309,7 +310,7 @@ fn judge_claim(
                             image,
                             learner,
                             case,
-                            claim.limits,
+                            limits,
                             checker_image,
                             interactor,
                             &mut metrics,
@@ -318,7 +319,7 @@ fn judge_claim(
                             image,
                             learner,
                             case,
-                            claim.limits,
+                            limits,
                             checker,
                             claim.io_filename.as_deref(),
                             &mut metrics,
@@ -364,6 +365,7 @@ fn judge_claim(
                     elapsed_ms: metrics.elapsed_ms,
                     learner_wall_ms: metrics.learner_wall_ms,
                     cpu_time_us: metrics.cpu_time_us,
+                    judged_cpu_time_us: metrics.judged_cpu_time_us,
                     peak_memory_bytes: metrics.peak_memory_bytes,
                 });
                 if !passed {
@@ -380,6 +382,7 @@ fn judge_claim(
                 elapsed_ms: None,
                 learner_wall_ms: None,
                 cpu_time_us: None,
+                judged_cpu_time_us: None,
                 peak_memory_bytes: None,
             });
         }

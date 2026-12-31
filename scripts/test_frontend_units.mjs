@@ -5,6 +5,7 @@
  */
 
 import assert from "node:assert/strict";
+import { buildDraftPayload, exportProblemToJson, parseCodeNexusJson } from "../prototype/problem-import.js";
 import { renderMarkdownCached, getMarkdownCacheStats, clearMarkdownCache } from "../prototype/markdown.js";
 import { setLocale, tr } from "../prototype/i18n.js";
 import { computeLineDiff, buildSideBySideRows } from "../prototype/diff.js";
@@ -38,8 +39,14 @@ import {
 
 assert.equal(formatJudgeTime({ learner_wall_ms: 0, elapsed_ms: 122 }), "0 ms");
 assert.equal(formatJudgeTime({ elapsed_ms: 122 }), "122 ms (Worker)");
+assert.equal(formatJudgeTime({ judged_cpu_time_us: 9600, cpu_time_us: 14800, learner_wall_ms: 19 }), "10 ms (CPU)");
 assert.equal(formatJudgeTime({ cpu_time_us: 14800 }), "15 ms (CPU)");
 assert.equal(formatJudgeTime({ state: "skipped" }), "—");
+
+const limits = { time_ms: 500, memory_mib: 128, time_policy: "language_v1" };
+const [timedProblem] = parseCodeNexusJson(exportProblemToJson({ title: "Timed", limits }));
+assert.deepEqual(buildDraftPayload(timedProblem).limits, limits);
+assert.throws(() => buildDraftPayload({ limits: { ...limits, time_policy: "unknown" } }));
 
 // 1. Markdown + LaTeX math, LRU caching, XSS/URL sanitization & recursion DoS guard
 clearMarkdownCache();

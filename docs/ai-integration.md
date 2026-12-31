@@ -47,5 +47,7 @@ export CODENEXUS_AI_API_KEY="sk-..." # 本机模型可省略
 
 ## 3. 官方 MCP Server 与 OpenAPI 3.1
 
+v2.0.2 的 `oj_save_problem_draft` 支持 `limits.time_policy`。维护已有草稿时先用 `oj_get_problem_draft` 读取完整 `problem.limits`，保存时一并传回。省略策略会选用统一时限。按语言调整的版本通过 `oj_get_problem` 返回 `language_time_ms`。[MCP 参数示例](../mcp/codenexus-mcp/README.md)
+
 - MCP Server 位于 [`mcp/codenexus-mcp/server.mjs`](../mcp/codenexus-mcp/server.mjs)，参见 [`mcp/codenexus-mcp/README.md`](../mcp/codenexus-mcp/README.md)。
 - 完整 HTTP 契约同步维护在 [`docs/openapi.yaml`](openapi.yaml)。

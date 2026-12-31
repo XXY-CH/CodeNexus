@@ -39,11 +39,11 @@ cargo run --locked --bin codenexus-web
 | 请求 | 响应与页面行为 |
 |---|---|
 | `GET /v2/problems` | `{problems,next}`。题目按 ID 升序，字段为 `problem_id`、`revision`、`title`、`difficulty`、`color`、`tags`。公开筛选可组合 `id`、`title`、`tag`、`difficulty`。标题按忽略大小写的字面子串匹配。登录后可追加 `progress=unattempted\|attempted\|solved` 或旧参数 `solved=true\|false`，二者只能选一个。 |
-| `GET /v2/problems/{id}` | 题库条目的字段，加上 `statement`、`samples`（每项有 `id`、`input`、`expected`）以及 `limits`（`time_ms`、`memory_mib`）。 |
+| `GET /v2/problems/{id}` | 题库条目的字段，加上 `statement`、`samples`（每项有 `id`、`input`、`expected`）以及 `limits`。当前语言每例的 CPU 时限取 `language_time_ms?.[language] ?? limits.time_ms`，单位为毫秒。 |
 | `GET /v2/judge/languages` | `{languages}`，包含当前开放交题的语言标识，例如 `python3`、`cpp`。 |
 | `POST /v2/practice/submissions` | 发送 `problem_id`、`revision`、`language`、`source`、`request_id`。收到 `202 {submission_id}` 后开始查分。 |
 | `GET /v2/submissions/{id}/status` | `{submission_id,problem_id,revision,state,result,score_basis_points}`。`state` 取 `queued`、`running`、`finished`。终态前分数和判定可能为 `null`，满分为 10000 基点。 |
-| `GET /v2/submissions/{id}/details` | `{attempt,revision,verdict,score_basis_points,groups,cases}`。详情包含当前评测版本、组得分及逐点状态、判定、可用的毫秒耗时和字节内存。详情缺失、当前不可见或无权访问都返回 `404`。 |
+| `GET /v2/submissions/{id}/details` | `{attempt,revision,verdict,score_basis_points,groups,cases}`。详情包含当前评测版本、组得分及逐点状态、判定、耗时和内存。原生执行有计量时，`judged_cpu_time_us` 为判限所用 CPU 微秒数，`cpu_time_us` 为整组总量。详情缺失、当前不可见或无权访问都返回 `404`。 |
 | `GET /v2/me/submissions` | `{entries,next}`。每项在状态字段之外含 `received_at`（Unix 秒）、`language` 和 `context`（`public`、`assignment`、`contest`）。按接收时间倒序，同秒按提交 ID 倒序。 |
 | `GET /v2/me/profile` | `{user_id,public_solved,practice_score,level,color,remaining_to_next,solved_by_difficulty,contest_rating,contest_max_rating,contests_rated,contest_last_delta,contest_tier}`。按公开题难度加分计算 `practice_score` 与 6 档练习等级，同时附带独立结算的比赛 Rating 摘要。 |
 | `GET /v2/rankings/practice` | `{entries:[{rank,display_name,score,solved}],next_offset}`。公开练习榜，按题目难度分级加分（`0/1/2/5/10/20/35/50`）累加 `score` 降序排名。 |
@@ -114,11 +114,11 @@ const firstStatus = await api(statusUrl);
 
 通过网关调用 `POST /v2/sample-runs`，登录身份须为学生。请求包含 `problem_id`、`revision`、`sample_id`、`language`、`source` 和 `scope`。公开练习使用 `{"kind":"practice"}`。课堂使用 `{"kind":"assignment","class_id":"…","assignment_id":"…"}`，比赛使用 `{"kind":"contest","contest_id":"…"}`。服务按当前会话和场景资格选择授权版本、公开样例和题目限额。
 
-成功时同步返回 `200`，字段为 `job_id`、`sample_id`、`result`、`judge_mode`、`input`、`expected`、`actual`、`first_different_line`、`diagnostic`。结果已持久化，可用同一账号调用 `GET /v2/sample-runs/{job_id}` 回查。文本预览为 `{text,truncated}`，最多 4096 UTF-8 字节。`actual`、`first_different_line` 和 `diagnostic` 可为 `null`。文本模式的首个差异行从 1 起算，在截断预览前计算。样例按绑定版本的文本比较、checker 或交互模式执行。前端读取 `result` 判断编译错误、运行时错误和超时。试跑独立于正式队列、通过数、课堂成绩和比赛榜单。
+成功时同步返回 `200`，字段为 `job_id`、`sample_id`、`result`、`judge_mode`、`input`、`expected`、`actual`、`first_different_line`、`diagnostic`。原生执行还可返回 `judged_cpu_time_us`、`cpu_time_us`、`learner_wall_ms` 和 `peak_memory_bytes`。结果已持久化，可用同一账号调用 `GET /v2/sample-runs/{job_id}` 回查。文本预览为 `{text,truncated}`，最多 4096 UTF-8 字节。`actual`、`first_different_line` 和 `diagnostic` 可为 `null`。文本模式的首个差异行从 1 起算，在截断预览前计算。样例按绑定版本的文本比较、checker 或交互模式执行。前端读取 `result` 判断编译错误、运行时错误和超时。试跑独立于正式队列、通过数、课堂成绩和比赛榜单。
 
-请求体上限 400 KiB，源码和执行输出上限各为 64 KiB。请求体读取限时 5 秒，网关等待试跑响应最多 80 秒，查询历史结果最多 40 秒。原生 GCC 的编译与执行分开计时，Samples 为两阶段合计预留 75 秒，其他路径为 35 秒。浏览器试跑默认超时 90 秒。单个账号同时执行一个试跑。失败或断线后可以再次发起请求，每次试跑使用新的服务端编号。网关未配置执行服务时返回 `404`。
+请求体上限 400 KiB，源码和执行输出上限各为 64 KiB。请求体读取限时 5 秒，网关等待试跑响应最多 80 秒，查询历史结果最多 40 秒。原生 Samples 为 C、C++、Java、Rust 和 Go 的编译与执行合计预留 75 秒，Python、PyPy 和 Node.js 使用 35 秒请求预算。浏览器试跑默认超时 90 秒。单个账号同时执行一个试跑。失败或断线后可以再次发起请求，每次试跑使用新的服务端编号。网关未配置执行服务时返回 `404`。
 
-试跑服务用 `cargo run --locked --bin codenexus-samples` 启动，使用与网关相同的 `CODENEXUS_DATABASE_URL`。服务仅监听回环地址，`CODENEXUS_SAMPLES_ADDR` 默认 `127.0.0.1:3013`，网关的 `CODENEXUS_WEB_SAMPLES_UPSTREAM` 填写该地址。两个进程通过部署环境注入相同的 `CODENEXUS_SAMPLES_TOKEN`，长度为 32–256 个无空格的可见 ASCII 字符。按[原生节点说明](native-judge.md)配置工具链后，对应语言仍须在数据库中启用。全局执行位和数据库并发分别由 `CODENEXUS_SAMPLES_CONCURRENCY`、`CODENEXUS_SAMPLES_DB_CONCURRENCY` 控制，默认分别是 2 和 4。
+试跑服务用 `cargo run --locked --bin codenexus-samples` 启动，使用自己的 `CODENEXUS_DATABASE_URL` 连接网关所在的业务主库，并配置[原生执行环境](native-judge.md)。服务仅监听回环地址，`CODENEXUS_SAMPLES_ADDR` 默认 `127.0.0.1:3013`，网关的 `CODENEXUS_WEB_SAMPLES_UPSTREAM` 填写该地址。两个进程通过部署环境注入相同的 `CODENEXUS_SAMPLES_TOKEN`，长度为 32–256 个无空格的可见 ASCII 字符。按[原生节点说明](native-judge.md)配置工具链后，对应语言仍须在数据库中启用。全局执行位和数据库并发分别由 `CODENEXUS_SAMPLES_CONCURRENCY`、`CODENEXUS_SAMPLES_DB_CONCURRENCY` 控制，默认分别是 2 和 4。
 
 ## 源码、编译诊断和个人题单
 
@@ -193,6 +193,8 @@ async function restoreSubmission(submissionId) {
 
 列表使用 `after` 和 `limit`，每页默认 20 条，可取 1–100。草稿示例使用普通文本判题。省略 `limits` 时使用 2000 ms、128 MiB。分组的总分以 10000 基点为满分。
 
+`limits` 包含 `time_ms`（50–10000）、`memory_mib`（16–512）和可选的 `time_policy`。省略策略或传 `uniform` 时使用统一时限。传 `language_v1` 时按语言调整，题目详情额外返回 `language_time_ms`，键为语言 ID。策略随版本发布，重判沿用实际评测版本的策略。详见[九语言标定表](native-judge.md)。
+
 ```js
 const authorProblem = "/v2/teacher/problems/double";
 const revisionQuery = new URLSearchParams({ revision: "v1" });
@@ -203,6 +205,7 @@ await api(`${authorProblem}/draft?${revisionQuery}`, {
     statement: "读入一个整数并输出它的两倍。",
     difficulty: "introductory",
     tags: ["arithmetic"],
+    limits: { time_ms: 1000, memory_mib: 128, time_policy: "language_v1" },
     samples: [{ id: "sample-1", input: "2\n", expected: "4\n" }],
     hidden_cases: [{ input: "9\n", expected: "18\n" }],
     subtasks: [{ case_count: 1, score_basis_points: 10000 }],

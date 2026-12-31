@@ -429,7 +429,7 @@ impl Store {
                     (SELECT r.reference_solutions
                      FROM public.codenexus_v2_problem_references r
                      WHERE r.problem_id = $2 AND r.revision = $3) AS reference_solutions,
-                    CASE WHEN v.io_mode = 'file' THEN v.io_filename END AS io_filename
+                    CASE WHEN v.io_mode = 'file' THEN v.io_filename END AS io_filename, v.time_policy
              FROM public.codenexus_v2_submissions s
              JOIN public.codenexus_v2_problem_versions v
                ON v.problem_id = $2 AND v.revision = $3

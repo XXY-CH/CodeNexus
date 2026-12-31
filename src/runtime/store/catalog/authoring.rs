@@ -275,20 +275,20 @@ impl Store {
         };
         let io_mode_str = io_mode.as_str();
         let saved = tx.execute("INSERT INTO public.codenexus_v2_problem_drafts
-            (problem_id,revision,title,statement,difficulty,tags,samples,cases,time_limit_ms,memory_limit_mib,subtasks,io_mode,io_filename)
-            SELECT $1,$2,$3,$4,$5,$6,$7,$8,$10,$11,$12,$13,$14 FROM public.codenexus_v2_problem_authors a
+            (problem_id,revision,title,statement,difficulty,tags,samples,cases,time_limit_ms,memory_limit_mib,subtasks,io_mode,io_filename,time_policy)
+            SELECT $1,$2,$3,$4,$5,$6,$7,$8,$10,$11,$12,$13,$14,$15 FROM public.codenexus_v2_problem_authors a
             WHERE a.problem_id=$1 AND a.teacher_id=$9 AND NOT EXISTS
                (SELECT FROM public.codenexus_v2_problem_versions WHERE problem_id=$1 AND revision=$2)
             ON CONFLICT(problem_id,revision) DO UPDATE SET title=excluded.title,
             statement=excluded.statement,difficulty=excluded.difficulty,tags=excluded.tags,
             samples=excluded.samples,cases=excluded.cases,time_limit_ms=excluded.time_limit_ms,
             memory_limit_mib=excluded.memory_limit_mib,subtasks=excluded.subtasks,
-            io_mode=excluded.io_mode,io_filename=excluded.io_filename",
+            io_mode=excluded.io_mode,io_filename=excluded.io_filename,time_policy=excluded.time_policy",
             &[
                 &problem.problem_id, &problem.revision, &problem.title, &statement,
                 &difficulty.as_str(), &problem.tags, &samples, &cases, &principal.id(),
                 &i32::try_from(limits.time_ms())?, &i32::try_from(limits.memory_mib())?, &subtasks,
-                &io_mode_str, &clean_io_filename,
+                &io_mode_str, &clean_io_filename, &limits.time_policy_name(),
             ],
         )?;
         if saved != 1 {
@@ -350,7 +350,7 @@ impl Store {
     ) -> Result<Option<DraftDetail>> {
         require_teacher(principal)?;
         let row = self.client.query_opt(
-            "SELECT d.problem_id,revision,title,difficulty,tags,statement,samples,time_limit_ms,memory_limit_mib,cases,checker_source,interactor_source,subtasks,io_mode,io_filename,answer_only
+            "SELECT d.problem_id,revision,title,difficulty,tags,statement,samples,time_limit_ms,memory_limit_mib,cases,checker_source,interactor_source,subtasks,io_mode,io_filename,answer_only,time_policy
              FROM public.codenexus_v2_problem_drafts d JOIN public.codenexus_v2_problem_authors a USING(problem_id)
              WHERE d.problem_id=$1 AND revision=$2 AND a.teacher_id=$3",
             &[&problem, &revision, &principal.id()],
@@ -460,7 +460,7 @@ impl Store {
     ) -> Result<Option<DraftDetail>> {
         require_teacher(principal)?;
         let row = self.client.query_opt(
-            "SELECT s.problem_id,s.revision,s.title,s.difficulty,s.tags,s.statement,s.samples,v.time_limit_ms,v.memory_limit_mib,v.cases,v.checker_source,v.interactor_source,v.subtasks,v.io_mode,v.io_filename,v.answer_only
+            "SELECT s.problem_id,s.revision,s.title,s.difficulty,s.tags,s.statement,s.samples,v.time_limit_ms,v.memory_limit_mib,v.cases,v.checker_source,v.interactor_source,v.subtasks,v.io_mode,v.io_filename,v.answer_only,v.time_policy
              FROM public.codenexus_v2_problem_statements s
              JOIN public.codenexus_v2_problem_authors a USING(problem_id)
              JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
@@ -500,8 +500,8 @@ impl Store {
     ) -> Result<()> {
         let mut tx = self.client.transaction()?;
         lock_owner(&mut tx, principal, problem)?;
-        let cases = tx.execute("INSERT INTO public.codenexus_v2_problem_versions (problem_id,revision,cases,time_limit_ms,memory_limit_mib,checker_source,interactor_source,subtasks,io_mode,io_filename,answer_only)
-            SELECT problem_id,revision,cases,time_limit_ms,memory_limit_mib,checker_source,interactor_source,subtasks,io_mode,io_filename,answer_only FROM public.codenexus_v2_problem_drafts
+        let cases = tx.execute("INSERT INTO public.codenexus_v2_problem_versions (problem_id,revision,cases,time_limit_ms,memory_limit_mib,checker_source,interactor_source,subtasks,io_mode,io_filename,answer_only,time_policy)
+            SELECT problem_id,revision,cases,time_limit_ms,memory_limit_mib,checker_source,interactor_source,subtasks,io_mode,io_filename,answer_only,time_policy FROM public.codenexus_v2_problem_drafts
             WHERE problem_id=$1 AND revision=$2 AND btrim(statement) <> '' AND jsonb_array_length(cases)>0",
             &[&problem,&revision])?;
         if cases != 1 {
@@ -611,7 +611,7 @@ impl Store {
                 }
                 self.client.query_opt(
                     "SELECT s.problem_id, s.revision, s.title, s.difficulty, s.tags, s.statement, s.samples,
-                            v.time_limit_ms, v.memory_limit_mib, v.io_mode, v.io_filename, v.answer_only
+                            v.time_limit_ms, v.memory_limit_mib, v.io_mode, v.io_filename, v.answer_only, v.time_policy
                      FROM public.codenexus_v2_scoped_statements s
                      JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
                      JOIN public.codenexus_v2_core_proj_assignments a USING(problem_id,revision)
@@ -626,7 +626,7 @@ impl Store {
                 }
                 self.client.query_opt(
                     "SELECT s.problem_id, s.revision, s.title, s.difficulty, s.tags, s.statement, s.samples,
-                            v.time_limit_ms, v.memory_limit_mib, v.io_mode, v.io_filename, v.answer_only
+                            v.time_limit_ms, v.memory_limit_mib, v.io_mode, v.io_filename, v.answer_only, v.time_policy
                      FROM public.codenexus_v2_scoped_statements s
                      JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
                      JOIN public.codenexus_v2_visible_contest_problems($2,$3,$4) p USING(problem_id,revision)
@@ -653,7 +653,7 @@ impl Store {
             SubmissionContext::PublicPractice => self.client.query_opt(
                 "SELECT c.problem_id, c.revision, c.title, c.difficulty, c.tags, c.statement, c.samples,
                         v.time_limit_ms, v.memory_limit_mib, v.checker_source, v.interactor_source,
-                        v.io_mode, v.io_filename, v.answer_only
+                        v.io_mode, v.io_filename, v.answer_only, v.time_policy
                  FROM public.codenexus_v2_visible_catalog c
                  JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
                  WHERE c.problem_id=$1",
@@ -669,7 +669,7 @@ impl Store {
                 self.client.query_opt(
                     "SELECT s.problem_id, s.revision, s.title, s.difficulty, s.tags, s.statement, s.samples,
                             v.time_limit_ms, v.memory_limit_mib, v.checker_source, v.interactor_source,
-                            v.io_mode, v.io_filename, v.answer_only
+                            v.io_mode, v.io_filename, v.answer_only, v.time_policy
                      FROM public.codenexus_v2_scoped_statements s
                      JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
                      JOIN public.codenexus_v2_core_proj_assignments a USING(problem_id,revision)
@@ -685,7 +685,7 @@ impl Store {
                 self.client.query_opt(
                     "SELECT s.problem_id, s.revision, s.title, s.difficulty, s.tags, s.statement, s.samples,
                             v.time_limit_ms, v.memory_limit_mib, v.checker_source, v.interactor_source,
-                            v.io_mode, v.io_filename, v.answer_only
+                            v.io_mode, v.io_filename, v.answer_only, v.time_policy
                      FROM public.codenexus_v2_scoped_statements s
                      JOIN public.codenexus_v2_problem_versions v USING(problem_id,revision)
                      JOIN public.codenexus_v2_visible_contest_problems($2,$3,$4) p USING(problem_id,revision)

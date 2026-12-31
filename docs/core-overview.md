@@ -1,6 +1,6 @@
 # CodeNexus V2 Core 内核文档
 
-`codenexus-core` 是 CodeNexus V2 的 Rust 领域内核与运行时库，向上提供账号会话、学年名册、题库与版本、判题队列与 Docker 执行器、公开样例试跑、班级作业与教学分析、ACM/IOI 赛事计分、参考解结构相似度以及 UOJ 迁移能力。
+`codenexus-core` 是 CodeNexus V2 的 Rust 领域内核与运行时库，向上提供账号会话、学年名册、题库与版本、判题队列与九语言 Linux 原生执行器、公开样例试跑、班级作业与教学分析、ACM/IOI 赛事计分、参考解结构相似度以及 UOJ 迁移能力。
 
 完整 Rust 公共类型与函数签名见 [Rust Core API 参考](core-api.md)，服务端集成与本地验收流程见 [后端集成说明](backend-integration.md)。
 
@@ -28,25 +28,27 @@
 
 ## IDE 与提交结果
 
-服务层用 `Store::prepare_scoped_sample` 按身份、场景和题目版本选择公开样例。在有 Docker 权限的工作线程调用 `PreparedSample::execute`，用 `save_sample_result` 保存反馈。本人可凭试跑编号通过 `sample_result` 读取期望输出、实际输出、编译诊断及首个不同行。每项预览最多 4 KiB，行号按完整输出计算。
+服务层用 `Store::prepare_scoped_sample` 按身份、场景和题目版本选择公开样例。在具备 nsjail 和 cgroups v2 委派的 Samples 节点调用 `PreparedSample::execute`，用 `save_sample_result` 保存反馈。本人可凭试跑编号通过 `sample_result` 读取期望输出、实际输出、编译诊断及首个不同行。每项预览最多 4 KiB，行号按完整输出计算。
 
 正式提交固定源码、语言、题目版本和接收时间。公开练习、课堂作业与比赛使用持久队列。`Store::status` 返回本人的状态与分数，`own_compilation_diagnostic` 返回当前判题尝试的编译诊断。
 
-## 本地 Python 与 C++ 判题
+## Linux 原生判题和时限
 
-运行环境需要 PostgreSQL、Docker daemon 和本机已拉取的可信 Python 3.12 Alpine 镜像。服务端以 `Store::init` 建表，以 `Store::publish` 固定题号、版本和测试数据，再把 `ide::submit` 返回的正式提交传给 `Store::enqueue`。数据库用一个事务保存提交和任务。题目版本一经发布即不可更换用例。Worker 按题目版本为每个执行用例设置时间和内存限制，默认值为 2 秒和 128 MiB。
+部署时以迁移账号运行 `codenexus-init`，v2.0.2 对应核心迁移 12。`Store::publish` 固定题号、版本和测试数据，`Store::publish_judge_package` 还可指定资源与子任务。服务端将 `ide::submit` 返回的正式提交传给 `Store::enqueue`。数据库在同一事务中写入提交和任务，提交后通过 PostgreSQL 通知唤醒 Worker。
 
-向 Worker 提供本地 PostgreSQL 的 `CODENEXUS_DATABASE_URL` 和可信的 `CODENEXUS_PYTHON_IMAGE`（可指定已拉取的镜像摘要）。运行 `cargo run --locked --bin codenexus-worker` 持续领取任务；附加 `-- --once` 最多处理一份提交，`-- --drain` 处理当前可领取的任务后退出。环境变量 `CODENEXUS_WORKER_CONCURRENCY` 指定并发数（1–64，默认 1）；持续运行和 drain 模式下每路使用独立数据库连接，同一提交内的用例顺序执行。Worker 需要操作 Docker daemon 的权限，学生代码则在无网络、无宿主挂载、非 root、限制内存和输出的独立 Linux 容器中执行。预期答案在 Worker 侧比较。数据库连接当前使用本地明文传输。
+`ExecutionLimits::default()` 为 2000 ms、128 MiB 和统一时限。`TimePolicy::LanguageV1` 按语言计算每例 CPU 预算，含启动补偿，封顶 10000 ms。正式判题使用有效评测版本。样例使用所选题面版本，Hack 分别解析参考解和目标程序的预算。原生监督器返回判限用的 `judged_cpu_time_us`，另记录整组 `cpu_time_us` 和 `learner_wall_ms`。[资源口径与标定表](native-judge.md)
 
-C++ 使用 GNU C++17。数据库初次初始化或升级到语言配置版本后默认只接受 Python。部署具备 GCC 镜像的 Worker 后，运行 `codenexus-init --enable-cpp` 为目标数据库开放 C++ 提交。Worker 的 `CODENEXUS_CPP_IMAGE` 须为已拉取 GCC 镜像的完整摘要引用或本地镜像 ID。只配置 Python 的 Worker 只领取 Python 任务。成功编译的程序供同一任务的各用例复用，每个用例以独立容器运行。启用与停用流程见 [后端集成](backend-integration.md)。C++ 验收使用同样的数据库和镜像变量，执行 `cargo test --locked --test cpp_runtime -- --ignored`。
-
-要复现集成验收，准备一个独立的空测试库，通过 `CODENEXUS_TEST_DATABASE_URL` 指向它，配置上述镜像变量，然后运行：
+独立节点需要专用 Linux 主机或 VM、nsjail、受信任工具链和 cgroups v2 委派。Compose 的外层 Worker 和 Samples 持有高权限。两者以独立 jail 执行编译器、选手和评测程序。成功编译的产物以只读方式在同一进程内复用。配置工具链、权限与服务数据库连接后运行以下命令。[原生节点装配](native-judge.md)
 
 ```sh
-cargo test --locked --test python_runtime python_runtime_postgres_docker -- --ignored --exact
+target/release/codenexus-worker --check-sandbox
+target/release/codenexus-worker --check-languages
+target/release/codenexus-worker
 ```
 
-用例通过真实登录和内核交题入口发布并提交一道求和题，启动独立 Worker，再核对终态、归属和计数；同时覆盖任务竞争、租约失效和重复回报。验收数据保留在指定测试库中。
+`--once` 最多处理一份提交，`--drain` 处理当前可领取任务。`CODENEXUS_WORKER_CONCURRENCY` 控制并发提交数（1–64，独立进程默认 1，Compose 默认 2）。`CODENEXUS_CASE_CONCURRENCY` 控制同组每批测试点数（1–8，默认 2）。每路提交持有一条数据库连接，同组内按原序归并，后续子任务遵循依赖。单进程最多同时调度 64 个测试点。
+
+新建独立数据库默认开放 Python，Compose 初始化开放九种语言。完整原生节点支持 C11、C++17、C++20、Java 21、Rust、Go、Node.js、Python 3 和 PyPy 3。Worker 按已配置工具链领取任务，编译器与选手程序分别计量。验收入口见[后端集成](backend-integration.md)。
 
 ## 班级作业判题和成绩单
 
@@ -62,7 +64,7 @@ cargo test --locked --test python_runtime python_runtime_postgres_docker -- --ig
 
 `contest_scoreboard` 供组织老师和已报名学生查询。ACM 按解题数降序、总罚时升序排名，同分并列；每题只取首次通过，罚时为开赛至该次收件的整分钟数加此前每次有效失败的 20 分钟，系统异常和待判不计入罚时。冻结期间，学生榜只统计封榜前收到的提交，老师可查全榜；比赛结束后由组织老师调用 `unfreeze_contest` 解榜，补题保留提交结果，不改正式排名。IOI 及参赛资格细节见 [赛事内核规则](contest-core.md)。
 
-比赛集成验收使用独立空 PostgreSQL 数据库和本地 Python 镜像，运行 `cargo test --locked --test contest_runtime -- --ignored`。吞吐对照工具见 `scripts/bench_worker.py --help`。
+比赛集成验收使用独立空 PostgreSQL 数据库和具备 Python 工具链的原生节点，运行 `cargo test --locked --test contest_runtime -- --ignored`。吞吐对照工具见 `scripts/bench_worker.py --help`。
 
 ## 分析课堂的出题偏向
 

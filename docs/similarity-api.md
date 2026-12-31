@@ -1,5 +1,7 @@
 # Teacher problem similarity
 
+The nine-language judge and the reference comparison API have separate language sets. For draft CPU limits, use `limits.time_policy` on the draft endpoint. Structural comparisons use source and language only. [Draft API](backend-api.md#教师出题)
+
 The teacher API compares two exact problem revisions using structural evidence from Python 3 or C++ reference solutions. Use the same-origin browser session or a Bearer lease. Cookie-authenticated PUT and POST requests must include the configured Origin. All responses carry `Cache-Control: no-store`.
 
 | Method and path | Behavior |

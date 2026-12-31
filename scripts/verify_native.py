@@ -72,12 +72,12 @@ def sql(database, statement):
     return result.stdout.strip()
 
 
-def judge_once(bin_dir, env, database, name, source, cases, limit_ms, language="python3"):
+def judge_once(bin_dir, env, database, name, source, cases, limit_ms, language="python3", *, policy="uniform"):
     tasks = "codenexus_v2_tasks" if language == "python3" else "codenexus_v2_cpp_tasks"
     pending = sql(database, f"""
         BEGIN;
-        INSERT INTO codenexus_v2_problem_versions(problem_id,revision,cases,time_limit_ms)
-          VALUES ('{name}','r1','{json.dumps(cases)}',{limit_ms});
+        INSERT INTO codenexus_v2_problem_versions(problem_id,revision,cases,time_limit_ms,time_policy)
+          VALUES ('{name}','r1','{json.dumps(cases)}',{limit_ms},'{policy}');
         INSERT INTO codenexus_v2_submissions(id,learner_id,problem_id,revision,received_at,source,language)
           VALUES ('{name}','student','{name}','r1',1,decode('{source.encode().hex()}','hex'),'{language}');
         INSERT INTO {tasks}(submission_id) VALUES ('{name}');
@@ -114,9 +114,11 @@ def judge_once(bin_dir, env, database, name, source, cases, limit_ms, language="
     for index, case in enumerate(details["cases"]):
         if case["case_index"] != index or case["state"] != "judged" or case["verdict"] != details["verdict"]:
             raise RuntimeError(f"unexpected {name} case {index} verdict")
-        for metric in ("cpu_time_us", "peak_memory_bytes"):
+        for metric in ("cpu_time_us", "judged_cpu_time_us", "peak_memory_bytes"):
             if type(case.get(metric)) is not int or case[metric] <= 0:
                 raise RuntimeError(f"{name} case {index} missing positive {metric}")
+        if case["judged_cpu_time_us"] > case["cpu_time_us"]:
+            raise RuntimeError(f"{name} case {index} charged more CPU than the whole group")
     return details
 
 
@@ -172,10 +174,10 @@ def verify_limits(bin_dir, env, database):
         cases = [{"input": "", "expected": "7"}]
         details = judge_once(bin_dir, env, database, name, program, cases, 250)
         case = details["cases"][0]
-        cpu = case["cpu_time_us"]
+        cpu = case["judged_cpu_time_us"]
         wall = case["learner_wall_ms"]
         verdict = case["verdict"]
-        print(f"{name}: {verdict} cpu_time_us={cpu} learner_wall_ms={wall}")
+        print(f"{name}: {verdict} judged_cpu_time_us={cpu} learner_wall_ms={wall}")
         expected = "accepted" if name == "sleep" else "time_limit_exceeded"
         if verdict != expected or type(wall) is not int:
             raise RuntimeError(f"unexpected {name} result")
@@ -185,6 +187,14 @@ def verify_limits(bin_dir, env, database):
             raise RuntimeError("short sleep did not complete")
         if name == "wall" and (cpu >= 250000 or not 1200 <= wall < 2000):
             raise RuntimeError("long sleep did not reach the wall deadline below the CPU budget")
+
+    # A second application of the Python multiplier would let this program finish.
+    details = judge_once(bin_dir, env, database, "adjusted", workloads["cpu"] + "\nprint(7)",
+                         [{"input": "", "expected": "7"}], 50, policy="language_v1")
+    charged = details["cases"][0]["judged_cpu_time_us"]
+    if details["verdict"] != "time_limit_exceeded" or charged < 355_000:
+        raise RuntimeError(f"unexpected adjusted Python cutoff at {charged} us")
+    print(f"language_v1: 50 ms base, 355 ms Python budget, TLE at {charged} us")
 
 
 def verify_samples(bin_dir, env, database):

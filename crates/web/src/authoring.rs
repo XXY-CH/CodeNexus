@@ -16,7 +16,7 @@ use codenexus_core::{
     identity::{Principal, Role},
     progression::Difficulty,
     runtime::{
-        runner::ExecutionLimits,
+        runner::{ExecutionLimits, TimePolicy},
         store::{
             catalog::{AuthoringError, DraftDetail, ProblemPublication, TeacherRevision},
             ProblemDetail, ProblemPrefix, PublicProblem, Store, MAX_ALLOCATE_BATCH,
@@ -380,6 +380,7 @@ async fn download_testdata_zip(
         let cfg = serde_json::to_vec_pretty(&serde_json::json!({
             "problem_id": detail.problem.entry.problem_id,
             "revision": detail.problem.entry.revision,
+            "limits": detail.problem.limits,
             "time_limit_ms": detail.problem.limits.time_ms(),
             "memory_limit_mib": detail.problem.limits.memory_mib(),
             "io_mode": detail.problem.io_mode,
@@ -534,6 +535,8 @@ struct SampleInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LimitsInput {
+    #[serde(default)]
+    time_policy: TimePolicy,
     time_ms: u32,
     memory_mib: u32,
 }
@@ -567,9 +570,9 @@ async fn save(
         return Err(invalid);
     }
     let limits = match input.limits {
-        Some(limits) => {
-            ExecutionLimits::new(limits.time_ms, limits.memory_mib).map_err(|_| invalid)?
-        }
+        Some(limits) => ExecutionLimits::new(limits.time_ms, limits.memory_mib)
+            .map_err(|_| invalid)?
+            .with_time_policy(limits.time_policy),
         None => ExecutionLimits::default(),
     };
     let samples = input

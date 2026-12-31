@@ -11,6 +11,8 @@ codenexus-core = { path = "../CodeNexus" }
 
 ## 本地启动与验收
 
+单教师从源码启动时使用[单库五服务配置](v2.0.0-refactor.md)。Redis 缓存和四库 Streams 分别由 `--with-redis` 和 `--cluster` 启用。v2.0.2 使用迁移 12，先升级数据库以及原生工具链中的 Rust 监督器，再启动 Worker 和 Samples。
+
 在[已装配的原生 Linux 节点](native-judge.md)中使用稳定版 Rust、Python 3 和 Docker 提供的临时 PostgreSQL 16。脚本初始化数据库并启动 HTTP 服务，使用真实 Python Worker 验证错误答案和正确答案，退出时清理临时库。
 
 ```sh
@@ -28,7 +30,7 @@ target/release/codenexus-init
 target/release/codenexus-status
 ```
 
-在另一个终端向 Worker 提供同一个 `CODENEXUS_DATABASE_URL`，再运行以下命令。
+在另一个终端为 Worker 设置指向同一数据库、使用判题角色的 `CODENEXUS_DATABASE_URL`，再运行以下命令。
 
 ```sh
 target/release/codenexus-worker --check-sandbox
@@ -40,6 +42,8 @@ target/release/codenexus-worker
 ## 判题语言
 
 完整节点需要同时配置 `CODENEXUS_NATIVE_ROOTFS`、`CODENEXUS_NATIVE_GCC_ROOTFS`、`CODENEXUS_NATIVE_FULL_ROOTFS`、`CODENEXUS_NSJAIL` 与 `CODENEXUS_CGROUP_ROOT`。`CODENEXUS_WORKER_CONCURRENCY` 控制并发提交，`CODENEXUS_CASE_CONCURRENCY` 控制同组内并行测试点数。
+
+题目版本保存基础 CPU 毫秒数和 `time_policy`。`uniform` 采用统一预算，`language_v1` 由服务端计算每种语言的有效时限。浏览器和其他客户端可直接读取题目详情中的 `language_time_ms`，缺失时使用 `limits.time_ms`。[出题 API](backend-api.md#教师出题)
 
 数据库保存正式提交语言配置。新数据库和首次迁移到该配置的数据库默认启用 Python。部署 C++ Worker 后，在同一数据库运行 `codenexus-init --enable-cpp`，随后用该 Worker 的环境运行 `codenexus-worker --check-languages` 来编译及执行探针。探针检查指定 Worker 环境覆盖当前启用的语言。要同时验证运行中的消费者和队列链路，通过公开 API 提交一份针对已知题目的 C++ 答案并等待判定。可在升级已有 C++ 部署时随迁移运行 `codenexus-init --enable-cpp`，继续接收新 C++ 提交。
 
@@ -85,9 +89,11 @@ fn my_catalog(store: &mut Store, bearer: &str) -> Result<Option<CatalogPage>> {
 
 新赛事的逐名邀请须对应已启用的学生账号。升级后，旧赛事的逐名邀请资格进入待确认状态，既有报名、提交和成绩仍保存在数据库中。赛事组织者用 `pending_contest_invitations` 获取待确认者，核实身份后用 `confirm_contest_invitation` 恢复资格。挂起期间，按当前有效资格计算参赛访问和正式榜单。[赛事资格与可见性](contest-core.md)列出了名册及旁观等情况。
 
-构建 release 二进制后，运行 `python3 scripts/verify_v2_upgrade.py` 从 `ae659f2` 和 `c047cce` 的历史 schema 复跑升级。脚本需要这两个 Git 对象、临时 PostgreSQL 和本地 Python 判题镜像，验证重复初始化、旧判定保留、旧任务出分，以及旧邀请挂起且报名记录保留。使用 `python3 scripts/verify_core.py --only contest_eligibility` 验证邀请确认后的资格恢复。
+构建 release 二进制后，运行 `python3 scripts/verify_v2_upgrade.py` 从 `ae659f2` 和 `c047cce` 的历史 schema 复跑升级。脚本需要这两个 Git 对象、临时 PostgreSQL 和 Python 判题环境，验证迁移 12、统一时限兼容、重复初始化、旧判定保留、旧任务出分，以及旧邀请挂起且报名记录保留。使用 `python3 scripts/verify_core.py --only contest_eligibility` 验证邀请确认后的资格恢复。
 
 `session_principal` 返回 `None` 时答 401。按身份读取对象返回 `Ok(None)` 时答 404。公开交题 `PracticeReceipt::Queued` 对应 202，`Conflict` 对应 409，`Invalid` 对应 400，`Unpublished` 对应 404，`LanguageDisabled` 对应 422。数据库连接故障或服务过载可答 503。部分教师写接口当前使用 `runtime::Result` 报告校验和授权失败，错误文本是诊断信息。后端对外定义自己的稳定错误码。
+
+`python3 scripts/verify_backend.py --full` 组合校验迁移、权限、业务域、故障演练和四库 Compose 九语言 API。使用具备委派、工具链及 PostgreSQL 测试账号的 Linux 节点时可附加 `--require-native`。其他平台可单独在 Linux 执行 `scripts/verify_native.py`，核实 CPU 截止、墙钟保护、编译诊断和 Samples 请求截止时间。
 
 本地功能验收用临时数据库和实际 Worker。脚本会加载仓库内的 UOJ DDL 与合成数据，结束后清理容器。所需本地镜像、默认标签和可覆盖的环境变量见 `scripts/verify_core.py`。300 并发和 3 万连接的负载试验有独立命令。
 

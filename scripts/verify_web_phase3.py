@@ -37,7 +37,7 @@ DRAFT = {
     "tags": ["math"],
     "samples": [SAMPLE],
     "hidden_cases": [HIDDEN],
-    "limits": {"time_ms": 1000, "memory_mib": 128},
+    "limits": {"time_ms": 1000, "memory_mib": 128, "time_policy": "language_v1"},
     "subtasks": [{"case_count": 1, "score_basis_points": 10000}],
 }
 CORRECT_SOURCE = "print(int(input()) + 1)\n"
@@ -97,10 +97,13 @@ def verify_authoring(api):
     api("GET", AUTHOR_PROBLEMS, 401)
     api("PUT", draft, 403, actor=LEARNER, payload=DRAFT)
     api("PUT", draft, 403, actor=AUTHOR, payload=DRAFT, origin="https://other.invalid")
+    api("PUT", draft, 400, actor=AUTHOR,
+        payload=DRAFT | {"limits": DRAFT["limits"] | {"time_policy": "unknown"}})
     api("PUT", draft, 204, actor=AUTHOR, payload=DRAFT)
     assert api("GET", AUTHOR_PROBLEMS, actor=AUTHOR)["problems"] == [PROBLEM]
     authored = api("GET", draft, actor=AUTHOR)
     assert authored["problem"]["samples"] == [SAMPLE]
+    assert authored["problem"]["limits"] == DRAFT["limits"]
     assert authored["hidden_cases"] == [HIDDEN]
     assert authored["subtasks"] == DRAFT["subtasks"]
     assert api("GET", revisions, actor=AUTHOR)["revisions"] == [{
@@ -176,6 +179,9 @@ def verify_rosters(api):
 def assert_student_problem(problem):
     assert problem["revision"] == REVISION
     assert problem["samples"] == [SAMPLE]
+    assert problem["limits"] == DRAFT["limits"]
+    times = problem["language_time_ms"]
+    assert len(times) == 9 and times["python3"] > times["cpp"] == 1000
     serialized = json.dumps(problem)
     for value in ("hidden_cases", "checker_source", "interactor_source",
                   HIDDEN["input"].strip(), HIDDEN["expected"].strip()):

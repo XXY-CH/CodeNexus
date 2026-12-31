@@ -103,8 +103,14 @@ jobs:
           cp scripts/postgres_client.py scripts/backup_postgres.sh scripts/restore_postgres.sh scripts/setup_native_node.sh \
             scripts/build_native_rootfs.sh scripts/build_nsjail.sh scripts/native_supervisor.rs scripts/verify_native.py "dist/${PKG}/scripts/"
           cp Dockerfile "dist/${PKG}/"
-          mkdir -p "dist/${PKG}/docs"
-          cp docs/openapi.yaml docs/*.md "dist/${PKG}/docs/"
+          mkdir -p "dist/$PKG/docs"
+          cp -R docs/assets docs/releases docs/openapi.yaml "dist/$PKG/docs/"
+          # Code references in the binary packages open the exact source revision.
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
+          for page in docs/*.md; do
+            sed -E "s@\]\(\.\./(crates|src|tests|scripts|prototype)/@]($source_url/\1/@g" \
+              "$page" > "dist/$PKG/$page"
+          done
           cp LICENSE README.md README.zh-CN.md "dist/${PKG}/"
           cat > "dist/${PKG}/BUILD_INFO.txt" <<EOF
           version=$VERSION

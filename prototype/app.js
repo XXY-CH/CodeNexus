@@ -656,6 +656,7 @@ const state = {
     difficulty: "basic",
     tags: "",
     timeLimitMs: 1000,
+    timePolicy: "language_v1",
     memoryLimitMb: 256,
     visibility: "public",
     ioMode: "stdio",
@@ -1011,6 +1012,7 @@ function normalizeLiveProblemSummary(p) {
     submissionCount: Number(p.submission_count ?? 0),
     acceptedCount: Number(p.accepted_count ?? 0),
     timeLimitMs: p.limits?.time_ms ?? 1000,
+    languageTimeMs: p.language_time_ms,
     memoryLimitMb: p.limits?.memory_mib ?? 256,
     ioMode: p.io_mode || "stdio",
     ioFilename: p.io_filename || null,
@@ -1771,7 +1773,8 @@ function getIdeViewModel() {
   const rawActive = state.live.activeSubmission;
   const scopedActive = rawActive && (!problem || rawActive.problemId === problem.id) ? rawActive : null;
   const activeJudge = scopedActive || problemSubs[0] || null;
-  return { viewer, problem, detailKey, problemSubs, activeJudge, isAssignment, isContest, activeContest };
+  const timeLimitMs = problem?.languageTimeMs?.[toApiLang(state.language)] ?? problem?.timeLimitMs;
+  return { viewer, problem, detailKey, problemSubs, activeJudge, isAssignment, isContest, activeContest, timeLimitMs };
 }
 
 function getProblemTitle(pid) {
@@ -3673,6 +3676,7 @@ function applyImportItemToForm(item) {
   f.difficulty = item.difficulty || "basic";
   f.tags = (item.tags || []).join(", ");
   f.timeLimitMs = item.limits?.time_ms || 1000;
+  f.timePolicy = item.limits?.time_policy || "uniform";
   f.memoryLimitMb = item.limits?.memory_mib || 256;
   f.statement = item.statement || "";
   f.sampleIn = item.samples?.[0]?.input || "";
@@ -5726,6 +5730,7 @@ document.addEventListener("click", (e) => {
         state.problemForm.tags = (p.tags || []).join(", ");
         state.problemForm.statement = p.statement || "";
         state.problemForm.timeLimitMs = p.limits?.time_ms || 1000;
+        state.problemForm.timePolicy = p.limits?.time_policy || "uniform";
         state.problemForm.memoryLimitMb = p.limits?.memory_mib || 256;
         state.problemForm.ioMode = p.io_mode || "stdio";
         state.problemForm.ioFilename = p.io_filename || "";
@@ -6769,6 +6774,7 @@ document.addEventListener("click", (e) => {
             ? d.tags.filter((t) => !/^ai/i.test(String(t || "").trim())).join(", ")
             : "";
           pf.timeLimitMs = d.limits?.time_ms || 1000;
+          pf.timePolicy = d.limits?.time_policy || "uniform";
           pf.memoryLimitMb = d.limits?.memory_mib || 256;
           pf.statement = d.statement || "";
           const firstSample = Array.isArray(d.samples) && d.samples[0] ? d.samples[0] : null;
@@ -7500,7 +7506,7 @@ document.addEventListener("click", (e) => {
       statement: f.statement || "",
       difficulty: f.difficulty || "basic",
       tags,
-      limits: { time_ms: Number(f.timeLimitMs) || 1000, memory_mib: Number(f.memoryLimitMb) || 256 },
+      limits: { time_policy: f.timePolicy, time_ms: Number(f.timeLimitMs) || 1000, memory_mib: Number(f.memoryLimitMb) || 256 },
       samples: [{ id: "s1", input: f.sampleIn || "", expected: f.sampleOut || "" }],
       hidden_cases: (f.hiddenCases || []).filter((c) => c.input !== "" || c.expected !== ""),
       checker_source: f.judgeMode === "checker" ? f.judgeSource : null,
@@ -8035,6 +8041,7 @@ document.addEventListener("change", (e) => {
     render();
     return;
   }
+  if (id === "cp-time-policy") { state.problemForm.timePolicy = e.target.value; return; }
   if (id === "cp-io-mode") { state.problemForm.ioMode = e.target.value; render(); return; }
   if (id === "cp-testdata-zip-input") {
     const file = e.target.files?.[0];
@@ -8934,6 +8941,7 @@ document.addEventListener("submit", async (e) => {
       io_mode: f.ioMode || "stdio",
       io_filename: f.ioMode === "file" ? (f.ioFilename || "").trim() : null,
       limits: {
+        time_policy: f.timePolicy,
         time_ms: Math.min(10000, Math.max(50, Number(f.timeLimitMs) || 1000)),
         memory_mib: Math.min(512, Math.max(16, Number(f.memoryLimitMb) || 256)),
       },

@@ -14,11 +14,13 @@
 
 学生调用配置接口返回 `403`。其他教师或请求不存在的草稿时返回 `404`。作者尝试修改已发布的判题配置时返回 `409`，修改应保存为新版本。
 
+时限策略属于题包的 `limits`。通过 `PUT /v2/teacher/problems/{id}/draft?revision={revision}` 保存 `time_ms`、`memory_mib` 和 `time_policy`。`language_v1` 解析选手语言的 CPU 时限，`uniform` 使用基础时限。修改判题器的请求只配置模式与源码。[教师出题](backend-api.md#教师出题)
+
 ## 公开样例反馈
 
 `POST /v2/sample-runs` 使用请求范围可见的固定版本、该版本的限额和所选公开样例。返回的 `judge_mode` 为 `text`、`checker` 或 `interactive`，历史结果读取时默认为 `text`。
 
-文本模式可返回 `first_different_line`。checker 模式以 checker 的布尔返回值决定结果并保留选手输出预览，差异行始终为 `null`。交互模式执行完整行协议，`actual` 和 `first_different_line` 均为 `null`。checker 和交互模式需要样例服务配置 `CODENEXUS_PYTHON_IMAGE`，缺少镜像配置时返回 `503`。样例结果仅供提交者读取，正式提交仍由 Worker 使用正式题包判分。
+文本模式可返回 `first_different_line`。checker 模式以 checker 的布尔返回值决定结果并保留选手输出预览，差异行始终为 `null`。交互模式执行完整行协议，`actual` 和 `first_different_line` 均为 `null`。Checker 与交互器使用原生节点的 Python 工具链，独立于选手执行。原生计量可用时，`judged_cpu_time_us` 对应该语言限额，`cpu_time_us` 还包含启动与清理。样例结果仅供提交者读取，正式提交仍由 Worker 使用正式题包判分。
 
 ## 运维校正重判
 
@@ -35,7 +37,7 @@
 }
 ```
 
-站点运维也可使用 `{"kind":"practice"}` 或 `{"kind":"contest","contest_id":"..." }`。作用范围内的题目绑定、提交回执和原始版本保持不变，目标版本用于本批历史提交和该范围内之后收到的提交。首次校正时，`expected_judge_revision` 使用原始版本，之后使用当前生效的判题版本。Worker 按新版本重新执行。数据库在同一个事务中记录校正请求与每条受影响提交此前的判题状态，旧 Worker 尝试不能覆盖重排队后的结果。
+站点运维也可使用 `{"kind":"practice"}` 或 `{"kind":"contest","contest_id":"..." }`。作用范围内的题目绑定、提交回执和原始版本保持不变，目标版本用于本批历史提交和该范围内之后收到的提交。首次校正时，`expected_judge_revision` 使用原始版本，之后使用当前生效的判题版本。Worker 按 `judge_revision` 的测试数据和语言时限策略重新执行。数据库在同一个事务中记录校正请求与每条受影响提交此前的判题状态，旧 Worker 尝试不能覆盖重排队后的结果。
 
 | 状态码 | 响应 |
 | --- | --- |

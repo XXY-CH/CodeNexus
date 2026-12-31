@@ -1,4 +1,14 @@
-# CodeNexus V2 后端构建计划
+# CodeNexus V2 后端构建计划与交付记录
+
+## v2.0.2 部署状态
+
+- `crates/web` 提供同源网关。单教师使用同库本地业务域和五个常驻服务，独立域集群使用四个逻辑库与 Redis Streams。[部署与升级](v2.0.0-refactor.md)
+- Worker 和 Samples 使用专用 Linux 主机或 VM 上的 nsjail、cgroups v2 与 Rust 监督器。迁移 12 将时限策略固定在题目版本。正式任务、样例和自测均按语言计算 CPU 预算。[节点装配与标定](native-judge.md)
+- 现行验收覆盖九语言浏览器操作、迁移、权限、停服和事件恢复。[场景验收](oj-scenario-audit.md)
+
+## 早期规划和阶段验收
+
+以下各阶段保留当时的设计、Docker 对照环境和原始测量值。
 
 **第一阶段实现进度**：同源网关和浏览器会话接口已可联调。[浏览器接口与示例](backend-api.md) · [OpenAPI](openapi.yaml) · [Core 接口](core-api.md) · [Web 前端与导题说明](frontend-guide.md)。`scripts/verify_web.py` 已用临时 PostgreSQL 和真实 Python Worker 验证注册、WA 后 AC、个人历史、跨账号限制与注销；Firefox 已单独验过 cookie 登录、刷新和注销。`prototype/` 前端已完成全部阶段 HTTP 接口接入、Chrome 109+ / 非 HTTPS 局域网兼容与多格式题包快捷导入，并在真实 PostgreSQL 与 `codenexus-web` 上通过端到端浏览器联调。
 

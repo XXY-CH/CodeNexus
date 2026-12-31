@@ -226,10 +226,12 @@ pub struct Status {
 }
 
 fn limits_from_row(row: &postgres::Row) -> Result<ExecutionLimits> {
-    ExecutionLimits::new(
+    let limits = ExecutionLimits::new(
         row.try_get::<_, i32>("time_limit_ms")?.try_into()?,
         row.try_get::<_, i32>("memory_limit_mib")?.try_into()?,
-    )
+    )?;
+    let policy = serde_json::from_value(serde_json::Value::String(row.try_get("time_policy")?))?;
+    Ok(limits.with_time_policy(policy))
 }
 
 // Serialize per-account quota checks and replacements without requiring UPDATE
@@ -321,7 +323,7 @@ const CLAIM_DETAIL_SQL: &str =
         ) ELSE 0 END AS hack_case_count,
         version.time_limit_ms, version.memory_limit_mib, version.subtasks,
         version.checker_source, version.interactor_source,
-        version.io_mode, version.io_filename, version.answer_only
+        version.io_mode, version.io_filename, version.answer_only, version.time_policy
  FROM public.codenexus_v2_submissions AS submission
  JOIN public.codenexus_v2_problem_versions AS version
    ON version.problem_id = submission.problem_id
@@ -682,16 +684,16 @@ impl Store {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()?;
         let inserted = transaction.execute(
-            "INSERT INTO public.codenexus_v2_problem_versions (problem_id, revision, cases, time_limit_ms, memory_limit_mib, subtasks)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (problem_id, revision) DO NOTHING",
-            &[&problem, &revision, &cases, &time_ms, &memory_mib, &subtasks],
+            "INSERT INTO public.codenexus_v2_problem_versions (problem_id, revision, cases, time_limit_ms, memory_limit_mib, subtasks, time_policy)
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (problem_id, revision) DO NOTHING",
+            &[&problem, &revision, &cases, &time_ms, &memory_mib, &subtasks, &limits.time_policy_name()],
         )?;
         if inserted == 0 {
             let identical: bool = transaction
                 .query_one(
-                    "SELECT cases = $3 AND time_limit_ms=$4 AND memory_limit_mib=$5 AND subtasks=$6 FROM public.codenexus_v2_problem_versions
+                    "SELECT cases = $3 AND time_limit_ms=$4 AND memory_limit_mib=$5 AND subtasks=$6 AND time_policy=$7 FROM public.codenexus_v2_problem_versions
                      WHERE problem_id = $1 AND revision = $2",
-                    &[&problem, &revision, &cases, &time_ms, &memory_mib, &subtasks],
+                    &[&problem, &revision, &cases, &time_ms, &memory_mib, &subtasks, &limits.time_policy_name()],
                 )?
                 .get(0);
             if !identical {

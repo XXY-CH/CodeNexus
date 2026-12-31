@@ -13,7 +13,7 @@
 | `POST /v2/students` | 发送 `id`、`password` 创建个人学生账号，成功返回 201，ID 已占用返回 409。 |
 | `POST /v2/sessions` | 发送 JSON 字段 `id`、`password`，成功返回 200 和 `{"token":"…"}`，凭据无效返回 401。 |
 | `GET /v2/problems` | 游客可组合 `id`、`title`（忽略大小写的字面子串）、`tag`、`difficulty`。登录后可追加 `progress=unattempted/attempted/solved`，或使用旧参数 `solved=true/false`。`limit` 为 1–100。把 `next` 的值 URL 编码后传给 `after` 取下一页。 |
-| `GET /v2/problems/{id}` | 取得题面、当前版本、公开样例和难度颜色。 |
+| `GET /v2/problems/{id}` | 取得题面、当前版本、公开样例和资源配置。每例时限读取 `language_time_ms?.[language] ?? limits.time_ms`。 |
 | `GET /v2/judge/languages` | 公开读取本部署接受的新提交语言。响应形如 `{"languages":["python3","cpp"]}`。 |
 | `POST /v2/practice/submissions` | 发送 JSON 字段 `problem_id`、题面返回的 `revision`、`language`、`source`、`request_id`。收到 202 和 `{"submission_id":"…"}` 表示提交和任务已经持久化。同一账号重试同一提交时复用 `request_id`，收到原提交编号。改码重新提交使用新值。相同键对应不同内容返回 409，未公开版本返回 404。使用停用语言发起新提交时返回 422 和 `{"error":"language_disabled"}`。 |
 | `GET /v2/submissions/{id}/status` | 用回执的 `submission_id` 查看本人提交。`state` 取 `queued`、`running` 或 `finished`。读取 `result` 和 `score_basis_points` 获取可用的判定及分数，满分为 10000 基点。 |
@@ -27,7 +27,7 @@
 
 公开题库的个人进度、按难度统计和 `public_solved_count` 采用同一份记录。线上公开练习的 AC 和已显式确认的 UOJ 公开练习 AC 按在线题号去重，等级只计当前公开题目。
 
-`tests/practice_http.rs` 验证学生自助注册、教师账号冲突、游客按标题找题、个人筛选鉴权，以及一次真实 Python WA 和一次 AC 后的进度变化、历史与难度统计。它还核对首次公开前不可提交、样例内容、两个请求并发重试只写入一次、改码重用键返回冲突和排队状态。`scripts/verify_personal_http.py` 另检查撤销会话、跨用户游标、同秒翻页、运行中与排队中记录。公开样例执行和编译诊断已用真实 Worker 验证，浏览器联调仍待完成。
+`tests/practice_http.rs` 验证学生自助注册、教师账号冲突、游客按标题找题、个人筛选鉴权，以及一次真实 Python WA 和一次 AC 后的进度变化、历史与难度统计。它还核对首次公开前不可提交、样例内容、两个请求并发重试只写入一次、改码重用键返回冲突和排队状态。`scripts/verify_personal_http.py` 另检查撤销会话、跨用户游标、同秒翻页、运行中与排队中记录。v2.0.2 使用 Chromium 和 WebKit 核对九语言时限、样例与正式提交。[浏览器复验](v2.0.0-refactor.md#验收)
 
 集成版的 `scripts/verify_core.py` 共记录 58 次测试通过，包含一个子进程测试辅助项，使用临时数据库、原 UOJ DDL、合成数据及本地判题镜像。容量基准单独执行。生产快照仍待验证。需求覆盖范围见[场景清单](oj-scenario-audit.md)。
 
@@ -73,7 +73,7 @@
 
 ## 复跑
 
-使用本机 Docker、Rust、Python。3 万连接另需 Go 及充足的文件描述符。脚本创建临时数据库并在结束时清理。
+正式出分验收需配置[原生判题节点](native-judge.md)。临时 PostgreSQL 由 Docker 启动。构建和脚本需要 Rust、Python。3 万连接另需 Go 及充足的文件描述符。脚本创建临时数据库并在结束时清理。
 
 ```sh
 cargo build --release --locked --bins

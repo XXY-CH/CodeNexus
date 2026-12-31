@@ -25,7 +25,18 @@
 ### 备选认证（账号密码会话）
 若暂未生成 API 密钥，也可改传 `CODENEXUS_USERNAME` 与 `CODENEXUS_PASSWORD`（自动调用 `POST /v2/sessions` 并在 401 时刷新令牌）。建议生产环境优先使用受限 API 密钥，所有调用将自动写入 `codenexus_v2_api_key_audit`。
 
+## 命题时限
+
+`oj_save_problem_draft` 在 `limits` 中接受基础 CPU 毫秒数、内存 MiB 和时限策略。保存已有草稿前，用 `oj_get_problem_draft` 读取 `problem.limits` 并随草稿传回。下例为工具参数中的资源字段。
+
+```json
+{"limits":{"time_ms":1000,"memory_mib":128,"time_policy":"language_v1"}}
+```
+
+`language_v1` 按语言计算每例时限，最高 10000 ms。`oj_get_problem` 返回 `language_time_ms` 时可按语言 ID 查询，示例中的 `cpp` 为 1000 ms，`python3` 为 7005 ms。省略 `time_policy` 或传入 `uniform` 使用统一时限，读取 `limits.time_ms` 即可。已发布题目通过新版本变更策略。[标定表](../../docs/native-judge.md)
+
 ## 核心工具与安全护栏
+
 - **只读查询 (`read`)**：`oj_health`、`oj_list_problems`、`oj_get_problem`、`oj_list_rankings`、`oj_my_profile`、`oj_get_user_profile`、`oj_list_announcements`、`oj_list_recent_submissions`、`oj_list_teacher_problems`、`oj_get_problem_draft`、`oj_list_contests`、`oj_get_contest_scoreboard`、`oj_list_classes`、`oj_list_assignments`、`oj_list_api_keys_and_audit`
 - **命题与查重 (`problems:draft` / `problems:publish`)**：`oj_allocate_problem_ids`（原子分配 `P/B/T/U` 标准题号）、`oj_save_problem_draft`（省略 `problem_id` 自动分配）、`oj_set_draft_judge_mode`、`oj_publish_problem`、`oj_set_problem_publication`、`oj_replace_reference_solutions`（支持全部 5 种语言）、`oj_check_problem_similarity`
 - **竞赛、讨论与教学 (`contests:manage` / `teaching:manage`)**：`oj_create_contest`（支持 ACM/IOI/OI、团队人数上限与 Hack 开关）、`oj_unfreeze_contest`（解榜 / 公布 OI 成绩，须 `confirm: true`）、`oj_contest_teams`（团队赛组队/加入/退出）、`oj_contest_scoreboard_replay`（赛后榜单动态回放事件流）、`oj_contest_hacks`（Hack 反例验证与全赛场 System Test 补测，补测须 `confirm: true`）、`oj_contest_appeals`（赛后成绩申诉与裁判仲裁）、`oj_contest_clarifications`、`oj_problem_discussions`、`oj_publish_assignment`、`oj_get_assignment_report`、`oj_manage_roster`（`initialize`/`regroup`/`promote` 须 `confirm: true`）、`oj_scan_student_plagiarism`（全 5 语言学生两两查重）、`oj_code_annotations`（逐行批注）、`oj_assignment_revision`（作业订正与复核）、`oj_assignment_extension`（个别延期）、`oj_grade_appeals`（成绩申诉与裁定）、`oj_class_tiers`（班级分层管理）、`oj_scoped_announcements`（班级/年级公告）、`oj_content_moderation`（讨论举报与内容审核）
