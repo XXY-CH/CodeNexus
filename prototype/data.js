@@ -207,6 +207,7 @@ export function safeHref(url, fallback = "#") {
 }
 
 export function formatJudgeTime(run, fallback = "—") {
+  if (Number.isFinite(run?.judged_cpu_time_us)) return `${Math.round(run.judged_cpu_time_us / 1000)} ms (CPU)`;
   const wall = run?.learner_wall_ms ?? run?.time_ms;
   if (Number.isFinite(wall)) return `${wall} ms`;
   if (Number.isFinite(run?.elapsed_ms)) return `${run.elapsed_ms} ms (Worker)`;

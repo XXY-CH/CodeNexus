@@ -60,7 +60,7 @@ python3 scripts/verify_core.py --only subtask_runtime
 
 每组记录满分 `possible_basis_points` 和本组所得分 `earned_basis_points`。系统故障或编译中止时，未完成组的所得分为 `null`。用例索引和组索引均从 0 开始。每个用例有 `judged` 或 `skipped` 状态。跳过用例的判定、耗时和峰值内存均为 `null`。记录中只有判定、分数和计量值，没有隐藏输入、参考答案、选手输出或评测程序日志。
 
-`elapsed_ms` 是 Worker 观测的执行耗时，含启动沙箱。交互判题从双方就绪开始。`learner_wall_ms` 从选手进程启动前计至观测到退出或超时，包含等待。`cpu_time_us` 为选手组完整 CPU 总量，`peak_memory_bytes` 取自 `memory.peak`。CPU 判限使用启动选手前后的增量。普通题和 SPJ 的墙钟保护为题目时限的 3 倍加 500 ms。编译、独立 Checker 与交互器分别在自己的资源组运行。历史记录、跳过、仅提交答案或提前终止的用例可能出现 `null` 指标。
+`elapsed_ms` 是 Worker 观测的执行耗时，含启动沙箱。交互判题从双方就绪开始。`learner_wall_ms` 从选手进程启动前计至观测到退出或超时，包含等待。`cpu_time_us` 为选手组完整 CPU 总量，`peak_memory_bytes` 取自 `memory.peak`。`judged_cpu_time_us` 是启动选手后用于判限的 CPU 增量。普通题和 SPJ 的墙钟保护为该语言实际时限的 3 倍加 500 ms。时限随题目版本保存，详见[九语言标定表](native-judge.md)。编译、独立 Checker 与交互器分别在自己的资源组运行。历史记录、跳过、仅提交答案或提前终止的用例可能出现 `null` 指标。
 
 学生详情接口只返回自己的当前已完成尝试。比赛详情在赛后解榜开放，未设冻结的比赛在结束后开放。升级前只有总判定的旧尝试、仍在排队或运行的尝试及无权访问的详情均返回 404。作业教师、比赛组织者和具备权限的运维可按提交查阅各自范围内已记录的历史尝试。
 

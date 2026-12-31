@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: CodeNexus HTTP API
-  version: 2.0.1
+  version: 2.0.2
   description: Browser clients use the same-origin HTTPS gateway. The legacy operations also work directly on codenexus-status with Bearer authentication.
 servers:
   - url: /
@@ -5370,7 +5370,12 @@ components:
       type: object
       required: [time_ms, memory_mib]
       properties:
-        time_ms: { type: integer, minimum: 50, maximum: 10000 }
+        time_ms: { type: integer, minimum: 50, maximum: 10000, description: Base CPU time in milliseconds per test case. }
+        time_policy:
+          type: string
+          enum: [uniform, language_v1]
+          default: uniform
+          description: Stored with the revision. language_v1 adjusts CPU and wall limits by language up to 10000 ms CPU.
         memory_mib: { type: integer, minimum: 16, maximum: 512 }
     Subtask:
       type: object
@@ -5686,6 +5691,7 @@ components:
         judge_mode: { type: string, enum: [text, checker, interactive, custom, answer_only] }
         elapsed_ms: { type: integer, minimum: 0 }
         cpu_time_us: { type: integer, minimum: 0, description: Total CPU time for the native sandbox cgroup including setup and supervision. }
+        judged_cpu_time_us: { type: integer, minimum: 0, description: Native CPU delta compared with the effective time limit. Excludes jail setup. }
         learner_wall_ms: { type: integer, minimum: 0, description: Learner wall time excluding sandbox startup when measured. }
         peak_memory_bytes: { type: integer, minimum: 0 }
         diagnostic: { $ref: '#/components/schemas/NullableTextPreview' }
@@ -5759,6 +5765,11 @@ components:
               type: array
               items: { $ref: '#/components/schemas/Sample' }
             limits: { $ref: '#/components/schemas/ProblemLimits' }
+            language_time_ms:
+              type: object
+              readOnly: true
+              description: Effective CPU limit per language ID for language_v1. Otherwise use limits.time_ms.
+              additionalProperties: { type: integer, minimum: 50, maximum: 10000 }
     RunResult:
       type: string
       enum: [accepted, wrong_answer, time_limit_exceeded, memory_limit_exceeded, runtime_error, compilation_error, output_limit_exceeded, system_error]
@@ -5809,6 +5820,7 @@ components:
               verdict: { $ref: '#/components/schemas/NullableResult' }
               elapsed_ms: { type: [integer, 'null'], minimum: 0 }
               cpu_time_us: { type: integer, minimum: 0, description: Total CPU time for the native sandbox cgroup including setup and supervision. }
+              judged_cpu_time_us: { type: integer, minimum: 0, description: Native CPU delta compared with the effective time limit. Excludes jail setup. }
               learner_wall_ms:
                 type: [integer, 'null']
                 minimum: 0

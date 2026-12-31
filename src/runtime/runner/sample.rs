@@ -48,6 +48,8 @@ pub struct SampleExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_time_us: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_cpu_time_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_memory_bytes: Option<u64>,
 }
 
@@ -96,6 +98,7 @@ pub(crate) fn execute_judged_sample(
     judge: SampleJudge<'_>,
     io_filename: Option<&str>,
 ) -> Result<SampleExecution> {
+    let limits = limits.for_language(job.language());
     let sample = job.sample();
     let case = TestCase {
         input: sample.input().to_owned(),
@@ -133,6 +136,7 @@ pub(crate) fn execute_judged_sample(
             elapsed_ms: Some(0),
             learner_wall_ms: None,
             cpu_time_us: None,
+            judged_cpu_time_us: None,
             peak_memory_bytes: None,
         });
     }
@@ -254,6 +258,7 @@ pub(crate) fn execute_judged_sample(
                 CaseOutput {
                     learner_wall_ms: None,
                     cpu_time_us: None,
+                    judged_cpu_time_us: None,
                     peak_memory_bytes: None,
                     failure: Some(result),
                     stdout: Vec::new(),
@@ -318,6 +323,7 @@ pub(crate) fn execute_judged_sample(
         elapsed_ms,
         learner_wall_ms: output.learner_wall_ms,
         cpu_time_us: output.cpu_time_us,
+        judged_cpu_time_us: output.judged_cpu_time_us,
         peak_memory_bytes: output.peak_memory_bytes,
     })
 }
@@ -341,6 +347,7 @@ fn interactive_feedback(
         elapsed_ms: metrics.elapsed_ms,
         learner_wall_ms: metrics.learner_wall_ms,
         cpu_time_us: metrics.cpu_time_us,
+        judged_cpu_time_us: metrics.judged_cpu_time_us,
         peak_memory_bytes: metrics.peak_memory_bytes,
     }
 }

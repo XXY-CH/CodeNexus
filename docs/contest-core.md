@@ -1,6 +1,6 @@
 # 后端接入比赛
 
-调用 `Store::publish_contest_with_options` 时设置 `ContestOptions.format` 为 `ContestFormat::Acm` 或 `ContestFormat::Ioi`。已有比赛及 `publish_contest` 入口默认采用 ACM。规则和题目版本在发布时固定，同一赛事 ID 重试时，内核会核对赛制、选题和时间设置。
+调用 `Store::publish_contest_with_options` 时设置 `ContestOptions.format` 为 `ContestFormat::Acm`、`ContestFormat::Ioi` 或 `ContestFormat::Oi`。已有比赛及 `publish_contest` 入口默认采用 ACM。规则和题目版本在发布时固定，同一赛事 ID 重试时，内核会核对赛制、选题和时间设置。
 
 | 项目 | ACM | IOI |
 | --- | --- | --- |
@@ -8,7 +8,11 @@
 | 单题 | 从开赛到第一次 AC 的整分钟数，加上此前每次有效错误的 20 分钟罚时 | 满分 10000 基点，普通题按 0 或 10000 计分，子任务题使用 Worker 返回的实际基点 |
 | 榜单字段 | `solved`、`penalty_minutes` | `total_basis_points`、`problem_basis_points`、满分题数 `solved` |
 
+OI 在赛中隐藏判决与榜单，按每题最后一次正式提交计分。组织者解榜或配置赛后自动解榜后可查看成绩。
+
 IOI 的 `problem_basis_points` 只包含有有效成绩的题。有效零分会显示为 `0`。待判、系统故障及赛后补题不参与正式计分。下调成绩的重判会重新计算该选手在此题上的最高分。客户端展示每题百分制成绩时，将基点除以 100。
+
+赛题按版本固定 `limits.time_policy`。采用 `language_v1` 时，题面中的 `language_time_ms` 列出各语言的每例预算。Hack 分别按参考解和被挑战提交的语言计算时限。普通重判使用原评测版本，校正重判使用校正版的时限策略。[判题配置与校正重判](judge-admin-api.md)
 
 `contests` 可按游标分页。`contest_info` 返回报名窗口、登录者的报名状态和赛制。报名时间使用数据库时间，开始时刻包含在窗口内，关闭时刻排除在窗口外。`contest_problems` 列出可读的固定版本，`scoped_problem` 返回题面和公开样例。组织者可在赛前预览，选手从开赛时起可读，赛后仍可补题。
 

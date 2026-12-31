@@ -2276,13 +2276,21 @@ function renderProblemDraftTab(state, f, teacherProbs) {
               </div>
 
               <div class="form-field">
-                <label for="cp-time">时间限制 (ms)</label>
+                <label for="cp-time">基础时限 (ms)</label>
                 <input id="cp-time" class="field-input" type="number" min="50" max="10000" value="${f.timeLimitMs}">
               </div>
 
               <div class="form-field">
                 <label for="cp-mem">内存限制 (MB)</label>
                 <input id="cp-mem" class="field-input" type="number" min="16" max="512" value="${f.memoryLimitMb}">
+              </div>
+
+              <div class="form-field form-field--full">
+                <label for="cp-time-policy">语言时限</label>
+                <select id="cp-time-policy" class="field-select">
+                  <option value="language_v1" ${f.timePolicy === "language_v1" ? "selected" : ""}>按语言调整（v1，最高 10 秒）</option>
+                  <option value="uniform" ${f.timePolicy === "uniform" ? "selected" : ""}>所有语言使用基础时限</option>
+                </select>
               </div>
 
               <div class="form-field">

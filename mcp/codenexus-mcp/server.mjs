@@ -274,7 +274,11 @@ const TOOLS = [
         tags: { type: "array", items: { type: "string" } },
         limits: {
           type: "object",
-          properties: { time_ms: { type: "integer" }, memory_mib: { type: "integer" } },
+          properties: {
+            time_ms: { type: "integer" },
+            memory_mib: { type: "integer" },
+            time_policy: { type: "string", enum: ["uniform", "language_v1"] },
+          },
         },
         samples: {
           type: "array",
@@ -1700,7 +1704,7 @@ async function handleRequest(msg) {
           result: {
             protocolVersion: clientVersion,
             capabilities: { tools: {}, resources: {} },
-            serverInfo: { name: "codenexus-mcp", version: "2.0.1" },
+            serverInfo: { name: "codenexus-mcp", version: "2.0.2" },
           },
         });
       }

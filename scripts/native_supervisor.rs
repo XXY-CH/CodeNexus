@@ -209,11 +209,12 @@ fn supervise() -> io::Result<i32> {
     let mut diagnostic = Vec::new();
     let mut status = None;
     let mut stopped = Duration::ZERO;
+    let mut used = 0;
     let code = loop {
         if status.is_none() {
             status = child.try_wait()?;
             stopped = start.elapsed();
-            let used = cpu_us(&stats)?
+            used = cpu_us(&stats)?
                 .checked_sub(baseline)
                 .ok_or_else(|| io::Error::other("cpu counter"))?;
             if used >= limit_us || stopped >= wall {
@@ -270,7 +271,7 @@ fn supervise() -> io::Result<i32> {
     if code == 43 {
         return Ok(code);
     }
-    writeln!(err, "\nCODENEXUS_BATCH_V1={},0", stopped.as_millis())?;
+    writeln!(err, "\nCODENEXUS_BATCH_V2={},0,{used}", stopped.as_millis())?;
     Ok(code + 60)
 }
 

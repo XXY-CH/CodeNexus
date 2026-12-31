@@ -38,6 +38,8 @@ pub struct JudgeCaseRecord {
     pub learner_wall_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_time_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_cpu_time_us: Option<u64>,
     pub peak_memory_bytes: Option<u64>,
 }
 

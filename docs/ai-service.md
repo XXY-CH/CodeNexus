@@ -4,6 +4,8 @@
 
 ## 启动
 
+单库与四库 Compose 均默认关闭 AI。选择远程模式时，将 `ai` 加入原有 `COMPOSE_PROFILES` 列表并设置 `CODENEXUS_AI_MODE=remote`。例如四库站点使用 `COMPOSE_PROFILES=cluster,ai`，保留已有的数据库与 Streams 服务。[部署说明](v2.0.0-refactor.md)
+
 使用 `openssl rand -hex 32` 生成专用令牌，通过两个进程各自的环境注入同一份 `CODENEXUS_AI_TOKEN`。它至少包含 32 个可见 ASCII 字符，须与模型密钥及其他服务令牌分开。Web 和 AI 共享主机或网络命名空间。
 
 | 进程 | 环境变量 | 取值 |

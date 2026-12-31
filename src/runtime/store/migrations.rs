@@ -58,6 +58,10 @@ const MIGRATIONS: &[(&str, &[&str])] = &[
         &[include_str!("logical_domain_isolation.sql"), DOMAIN_GRANTS],
     ),
     ("judge_wakeup", &[include_str!("judge_wakeup.sql")]),
+    (
+        "language_time_policy",
+        &[include_str!("language_time_policy.sql")],
+    ),
 ];
 
 const SINGLE_DB_DOMAIN_SCHEMAS: &[&str] = &[

@@ -66,7 +66,7 @@ func main() {
 }
 
 
-def seed_empty_database(statement):
+def seed_empty_database(compose, statement):
     guard = """
         DO $$ BEGIN
             IF EXISTS (SELECT FROM public.codenexus_v2_accounts)
@@ -76,12 +76,14 @@ def seed_empty_database(statement):
         END; $$;
     """
     statement += """
+        UPDATE codenexus_v2_problem_versions SET time_policy='language_v1', time_limit_ms=500
+        WHERE problem_id = 'plus/one+%加' AND revision = 'v1';
         UPDATE codenexus_v2_public_catalog
         SET samples = samples || '[{"id":"demo2","input":"-3","expected":"-2"}]'::jsonb
         WHERE problem_id = 'plus/one+%加' AND revision = 'v1';
     """
     result = subprocess.run(
-        ["docker", "compose", "exec", "-T", "postgres", "psql", "-X", "-1", "-f", "-",
+        [*compose, "exec", "-T", "postgres", "psql", "-X", "-1", "-f", "-",
          "-v", "ON_ERROR_STOP=1", "-U", "codenexus", "-d", "codenexus"],
         cwd=ROOT, input=guard + statement, text=True, capture_output=True, timeout=30,
     )
@@ -91,10 +93,32 @@ def seed_empty_database(statement):
         raise AssertionError(f"compose exec postgres fixture failed (exit {result.returncode})")
 
 
-def verify_native_services():
+def verify_topology(command, cluster):
+    def compose(*args):
+        return subprocess.check_output(
+            [*command, *args], cwd=ROOT, timeout=30, text=True,
+        ).splitlines()
+
+    expected = {"postgres", "web", "status", "worker", "samples"}
+    databases = {"codenexus"}
+    if cluster:
+        expected.update({"redis", "community", "learning", "teaching", "events", "analysis"})
+        databases.update({"codenexus_community", "codenexus_learning", "codenexus_teaching"})
+    running = set(compose("ps", "--status", "running", "--services"))
+    assert running == expected, running
+    actual = compose("exec", "-T", "postgres", "psql", "-XAt", "-U", "codenexus", "-d", "codenexus",
+                     "-c", "SELECT datname FROM pg_database WHERE datname LIKE 'codenexus%'")
+    assert set(actual) == databases, actual
+    cache = compose("exec", "-T", "web", "sh", "-c",
+                    'if [ -n "$CODENEXUS_REDIS_URL" ]; then echo enabled; else echo off; fi')
+    assert cache == (["enabled"] if cluster else ["off"]), cache
+    print(f"Topology: services={len(expected)} databases={len(databases)} Redis={cache[0]}", flush=True)
+
+
+def verify_native_services(compose):
     for service in ("worker", "samples"):
         container = subprocess.check_output(
-            ["docker", "compose", "ps", "-q", service], cwd=ROOT, text=True, timeout=30
+            [*compose, "ps", "-q", service], cwd=ROOT, text=True, timeout=30
         ).strip()
         settings = subprocess.check_output(
             ["docker", "inspect", "--format", '{{range .Config.Env}}{{println .}}{{end}}', container],
@@ -106,6 +130,11 @@ def verify_native_services():
             cwd=ROOT, text=True, timeout=30,
         )
         assert "docker.sock" not in mounts, service
+        namespace = subprocess.check_output(
+            ["docker", "inspect", "--format", "{{.HostConfig.CgroupnsMode}}", container],
+            cwd=ROOT, text=True, timeout=30,
+        )
+        assert namespace.strip() == "private", service
 
 
 def student_api(request, origin):
@@ -147,7 +176,7 @@ def verify_sample(api, solution, mode, sample_id, stdin, stdout):
     payload = solution | {"scope": SAMPLE["scope"]} | fields
     feedback = api("POST", SAMPLES, payload=payload)
     job = feedback["job_id"]
-    assert feedback["cpu_time_us"] > 0 and feedback["peak_memory_bytes"] > 0
+    assert 0 < feedback["judged_cpu_time_us"] <= feedback["cpu_time_us"] and feedback["peak_memory_bytes"] > 0
     print(f"  {mode} job={job} result={feedback['result']}", flush=True)
     expected = {"sample_id": sample_id, "judge_mode": mode, "result": "accepted",
                 "input": {"text": stdin, "truncated": False},
@@ -180,7 +209,7 @@ def verify_submission(api, solution, timeout):
     if details["revision"] != "v1" or details["verdict"] != "accepted" or details["score_basis_points"] != 10000:
         raise AssertionError(f"details verdict={details['verdict']} score={details['score_basis_points']}")
     cases = details["cases"]
-    assert cases[0]["cpu_time_us"] > 0 and cases[0]["peak_memory_bytes"] > 0
+    assert 0 < cases[0]["judged_cpu_time_us"] <= cases[0]["cpu_time_us"] and cases[0]["peak_memory_bytes"] > 0
     case = {"case_index": 0, "state": "judged", "verdict": "accepted"}
     if len(cases) != 1 or not case.items() <= cases[0].items():
         raise AssertionError("expected one accepted hidden case")
@@ -196,8 +225,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     port = os.getenv("CODENEXUS_PORT", "8080")
     parser.add_argument("--origin", default=os.getenv("CODENEXUS_WEB_ORIGIN", f"http://127.0.0.1:{port}"))
+    parser.add_argument("--env-file", help="Compose environment file for the disposable project")
     parser.add_argument("--languages", help="comma-separated enabled subset (default: all nine)")
     parser.add_argument("--timeout", type=int, default=180, help="judge wait in seconds per submission")
+    topology = parser.add_mutually_exclusive_group()
+    topology.add_argument("--single-db", action="store_true", help="require the five-service stack without Redis")
+    topology.add_argument("--cluster", action="store_true", help="require all four databases and Redis")
     args = parser.parse_args()
     origin = args.origin.rstrip("/")
     url = urlsplit(origin)
@@ -209,8 +242,13 @@ def main():
     if args.timeout <= 0:
         parser.error("timeout must be positive")
     request = http_requests(url.netloc)
-    fixtures(seed_empty_database)
-    verify_native_services()
+    compose = ["docker", "compose"]
+    if args.env_file:
+        compose.extend(["--env-file", os.path.abspath(args.env_file)])
+    if args.single_db or args.cluster:
+        verify_topology(compose, args.cluster)
+    verify_native_services(compose)
+    fixtures(partial(seed_empty_database, compose))
     api = student_api(request, origin)
     enabled = api("GET", "/v2/judge/languages")["languages"]
     print("Enabled:", ",".join(enabled), flush=True)
@@ -223,6 +261,17 @@ def main():
     ]
     if problem["samples"] != samples or "cases" in problem:
         raise AssertionError("unexpected public problem fixture")
+    times = problem["language_time_ms"]
+    assert problem["limits"]["time_policy"] == "language_v1"
+    assert set(times) == set(SOURCES) and times["cpp"] == 500 and times["python3"] > 800
+    if "python3" in languages:
+        # Both paths must use the same effective CPU budget. This program would
+        # exceed the base limit even with no startup or scheduling overhead.
+        source = "import time\nwhile time.process_time() < 0.8: pass\n" + CORRECT_SOURCE
+        timed = {"language": "python3", "source": source, "problem_id": PROBLEM, "revision": "v1"}
+        verify_sample(api, timed, "text", "demo", "1", "2\n")
+        verify_submission(api, timed, args.timeout)
+        print("[PASS] adjusted CPU budget in Samples and Worker", flush=True)
     failed = []
     for language in languages:
         print(f"[{language}]", flush=True)

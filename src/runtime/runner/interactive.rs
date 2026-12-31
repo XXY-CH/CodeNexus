@@ -89,6 +89,7 @@ impl Guest {
                 metrics.peak_memory_bytes = Some(peak);
                 let (exit, measured) = batch_exit(status.code(), &mut self.stderr_bytes);
                 metrics.learner_wall_ms = measured.learner_wall_ms;
+                metrics.judged_cpu_time_us = measured.cpu_time_us;
                 code = if oom { 44 } else { exit.unwrap_or(-1) };
             } else if oom {
                 return Err((side, "interactor memory limit exceeded".into()));

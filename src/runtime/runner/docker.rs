@@ -271,6 +271,7 @@ pub(super) fn run_learner(
             };
             Ok(CaseOutput {
                 cpu_time_us: metrics.cpu_time_us,
+                judged_cpu_time_us: None,
                 failure,
                 stdout,
                 learner_wall_ms: metrics.learner_wall_ms,
@@ -280,6 +281,7 @@ pub(super) fn run_learner(
         }
         CommandResult::Overflow => Ok(CaseOutput {
             cpu_time_us: None,
+            judged_cpu_time_us: None,
             learner_wall_ms: None,
             failure: Some(RunResult::OutputLimitExceeded),
             stdout: Vec::new(),

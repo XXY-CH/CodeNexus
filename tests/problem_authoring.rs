@@ -46,7 +46,9 @@ fn authored_drafts_public_release_and_scoped_revision_pins() {
         tags: &["io"],
         samples: &samples,
     };
-    let limits = codenexus_core::runtime::runner::ExecutionLimits::new(900, 64).unwrap();
+    let limits = codenexus_core::runtime::runner::ExecutionLimits::new(900, 64)
+        .unwrap()
+        .with_time_policy(codenexus_core::runtime::runner::TimePolicy::LanguageV1);
     let mut cases = vec![
         TestCase {
             input: "hidden input".into(),
@@ -143,6 +145,9 @@ fn authored_drafts_public_release_and_scoped_revision_pins() {
         .unwrap()
         .unwrap();
     assert_eq!(detail.limits, limits);
+    let times = detail.language_time_ms.as_ref().unwrap();
+    assert_eq!(times["cpp"], 900);
+    assert_eq!(times["python3"], 6305);
     assert_eq!(store.authored_problem_ids(&author, None, 2).unwrap(), [id]);
     assert!(store
         .authored_problem_ids(&other, None, 2)

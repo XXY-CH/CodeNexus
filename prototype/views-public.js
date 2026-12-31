@@ -1555,7 +1555,7 @@ export function renderIdeLeftPaneInner(state, vm) {
           <div class="statement-meta">
             ${renderDifficultyBadge(problem.difficulty)}
             ${viewer.canSubmit ? renderVerdictBadge(problem.status) : ""}
-            <span>时限 <span class="cell-code">${problem.timeLimitMs}&nbsp;ms</span></span>
+            <span>时限 <span class="cell-code">${escapeHtml(String(vm.timeLimitMs))}&nbsp;ms</span></span>
             <span>内存 <span class="cell-code">${problem.memoryLimitMb}&nbsp;MB</span></span>
             ${
               problem.ioMode === "file" && problem.ioFilename

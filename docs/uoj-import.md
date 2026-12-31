@@ -59,7 +59,7 @@ python3 scripts/uoj_import.py verify --instance app_uoj233-2026-12-03
 }
 ```
 
-将清单保存为 `activation.json`，将题目的真实测试数据放在同一目录。每个版本需要 1–256 组测试。输入和预期输出均为最多 16 MiB 的 UTF-8 文件，禁止 NUL 字节，保留文件中的换行。每个版本的输入和预期输出合计最多 128 MiB。默认只允许激活源标志为公开的题目。若有权释放原隐藏题，在对应条目显式加入 `"allow_hidden": true`。归档必须含有该题的非空题面。导入后的题面仍可从归档读取，在线题目版本表只存评测数据，前端若需展示题面须另行接入。
+将清单保存为 `activation.json`，将题目的真实测试数据放在同一目录。每个版本需要 1–256 组测试。输入和预期输出均为最多 16 MiB 的 UTF-8 文件，禁止 NUL 字节，保留文件中的换行。每个版本的输入和预期输出合计最多 128 MiB。默认只允许激活源标志为公开的题目。若有权释放原隐藏题，在对应条目显式加入 `"allow_hidden": true`。归档必须含有该题的非空题面。导入后的题面仍可从归档读取，可通过 `catalog: true` 将题面发布到公开目录。激活版本采用统一时限。需要按语言调整时，教师应另发采用 `language_v1` 的版本，并核对固定版本的作业和比赛。
 
 ```sh
 python3 scripts/uoj_activate.py /path/to/activation.json
@@ -71,7 +71,7 @@ CLI 创建禁用账号，密码哈希为空。源账号分组只保留在归档�
 
 ### 在线端到端回归
 
-准备加载了两份 fixture 的临时 MariaDB 源库、一个空 PostgreSQL 测试库及本地 Python Docker 镜像。配置 `UOJ_MYSQL_COMMAND` 和 `UOJ_PSQL_COMMAND`，并将 `CODENEXUS_TEST_DATABASE_URL` 指向与 `UOJ_PSQL_COMMAND` 相同的 PostgreSQL 测试库。将 `CODENEXUS_PYTHON_IMAGE` 设为本地 Python 镜像名。
+准备加载了两份 fixture 的临时 MariaDB 源库、一个空 PostgreSQL 测试库及[原生 Python 判题节点](native-judge.md)。配置 `UOJ_MYSQL_COMMAND` 和 `UOJ_PSQL_COMMAND`，并将 `CODENEXUS_TEST_DATABASE_URL` 指向与 `UOJ_PSQL_COMMAND` 相同的 PostgreSQL 测试库。该测试夹具会读取 `CODENEXUS_PYTHON_IMAGE`，可用 `scripts/verify_core.py --only uoj_activation` 自动设置并管理临时测试库。
 
 ```sh
 cargo test --test uoj_activation -- --ignored --nocapture

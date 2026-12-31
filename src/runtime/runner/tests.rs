@@ -6,6 +6,49 @@ use std::thread;
 use super::*;
 
 #[test]
+fn revision_time_policy_resolves_once_within_existing_deadlines() {
+    let base = ExecutionLimits::new(1000, 128).unwrap();
+    assert_eq!(base.for_language(Language::Python3), base);
+    assert!(base.language_times().is_none());
+    assert_eq!(
+        serde_json::to_value(base).unwrap(),
+        serde_json::json!({"time_ms": 1000, "memory_mib": 128})
+    );
+    let timed = base.with_time_policy(TimePolicy::LanguageV1);
+    let times = timed.language_times().unwrap();
+    assert_eq!(times.len(), 9);
+    for (language, expected) in [
+        (Language::Cpp, 1000),
+        (Language::Cpp20, 1000),
+        (Language::C11, 1000),
+        (Language::Rust, 1000),
+        (Language::Go, 1000),
+        (Language::NodeJs, 1540),
+        (Language::Java, 3015),
+        (Language::PyPy3, 4010),
+        (Language::Python3, 7005),
+    ] {
+        let resolved = timed.for_language(language);
+        assert_eq!(times[language.as_str()], expected);
+        assert_eq!(resolved.time_ms(), expected);
+        assert_eq!(resolved.memory_mib(), 128);
+        assert_eq!(resolved.for_language(language), resolved);
+    }
+    let odd = ExecutionLimits::new(51, 16)
+        .unwrap()
+        .with_time_policy(TimePolicy::LanguageV1);
+    assert_eq!(odd.for_language(Language::NodeJs).time_ms(), 117);
+    let max = ExecutionLimits::new(10_000, 512)
+        .unwrap()
+        .with_time_policy(TimePolicy::LanguageV1);
+    assert!(max
+        .language_times()
+        .unwrap()
+        .values()
+        .all(|time| *time == 10_000));
+}
+
+#[test]
 fn batch_metrics_require_matching_exit_and_complete_final_record() {
     let fake = b"\nCODENEXUS_BATCH_V1=999,999\n";
     for status in [0, 42, 44, 124] {

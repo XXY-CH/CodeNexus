@@ -25,7 +25,7 @@
 | 调用 | 参数及返回 |
 | --- | --- |
 | `guest_catalog(filter: &CatalogFilter, limit: u16)`、`public_catalog(viewer, filter, limit)` | `CatalogPage { problems, next }`。使用 `filter.after = next` 翻页，`limit` 为 1–100。筛选字段为 `problem_id`（精确）、`title`（不区分大小写的子串）、`difficulty`、`tag`。登录后可选 `solved` 或 `progress: PracticeProgress`，两者互斥。进度有 `Unattempted`、`Attempted`（有提交且未通过）和 `Solved`。 |
-| `public_problem(id)`、`scoped_problem(viewer, scope: &SubmissionContext, problem)` | `Option<ProblemDetail>`，含题目元数据、题面、公开样例 JSON 和资源限制。公开场景读当前可见版本，课堂和比赛读按权限绑定的版本。 |
+| `public_problem(id)`、`scoped_problem(viewer, scope: &SubmissionContext, problem)` | `Option<ProblemDetail>`，含题目元数据、题面、公开样例 JSON 和资源限制。启用语言倍率时 `language_time_ms` 列出各语言的实际 CPU 毫秒数。公开场景读当前可见版本，课堂和比赛读按权限绑定的版本。 |
 | `public_solved_count(viewer)`、`public_solved_by_difficulty(viewer)` | 分别为总数及 `BTreeMap<String, i64>`。按当前公开目录统计不同题目的通过证据。等级使用 `progression::user_level(public_solved: usize)` 得到 `UserLevel`。 |
 | `create_problem_list(viewer, key, title)`、`rename_problem_list(viewer, key, title)`、`delete_problem_list(viewer, key)` | `bool`。创建时 `false` 表示键已存在，改名及删除时表示没有对应的本人题单。 |
 | `my_problem_lists(viewer, after: Option<&str>, limit: u16)` | `PersonalListsPage { lists, next }`。每项含 `key`、`title`。 |
@@ -36,7 +36,7 @@
 | 调用 | 参数及返回 |
 | --- | --- |
 | `submit_public_practice(principal, problem, revision, key, language: ide::Language, source)` | `PracticeReceipt`。使用当前公开版本，数据库记录首次收件时间。键按账号隔离，支持 1–128 字节 ASCII 字母、数字和 `-_.`。题目和版本最多 256 字节，源码需有非空白内容且最多 64 KiB。 |
-| `submit_practice_batch(requests: &[(&str, &PracticeInput)])` | `Vec<Option<PracticeReceipt>>`，按原顺序。每项传会话令牌和包含 `problem_id, revision, request_id, language, source` 的对象。语言字符串为 `python3` 或 `cpp`，批次上限为 `MAX_PRACTICE_BATCH`。`None` 表示该项无有效会话。 |
+| `submit_practice_batch(requests: &[(&str, &PracticeInput)])` | `Vec<Option<PracticeReceipt>>`，按原顺序。每项传会话令牌和包含 `problem_id, revision, request_id, language, source` 的对象。语言 ID 取自 `enabled_judge_languages`，批次上限为 `MAX_PRACTICE_BATCH`。`None` 表示该项无有效会话。 |
 | `enqueue_assignment(principal, formal: &FormalSubmission)` | `()`。要求学生是收件人本人、在作业发布名单内且题目和版本匹配。使用可信后端记录的 `JobReceipt.received_at`（Unix 秒）划分按时与迟交。 |
 | `enqueue_contest(principal, formal: &FormalSubmission)` | `()`。要求学生本人、当前有效报名、比赛已开始，且题目及版本匹配。数据库确定收件时间，结束前为正式参赛，结束后为赛后补题。 |
 | `status(principal, id)`、`status_batch(requests: &[(&str, &str)])` | 单项返回 `Option<Status>`。合批传令牌与编号，按输入顺序返回 `Vec<runtime::poll::PollOutcome>`，每项为 `Unauthorized`、`NotFound` 或 `Found(Status)`，上限为 `runtime::poll::MAX_BATCH_SIZE`。 |
@@ -123,6 +123,8 @@ fn scoped_submit(
 | `authored_problem_ids(actor, after: Option<&str>, limit: u16)`、`teacher_problem_revisions(actor, problem, after_revision: Option<&str>, limit: u16)` | `Vec<String>`、`Vec<TeacherRevision>`。按题目 ID 或版本游标翻页。 |
 | `publish_problem_draft(actor, problem, revision, visibility: ProblemPublication)` | `()`。题面和判题包一起发布，草稿移除。发布后修改内容要新版本。重复发布按当前记录的可见性确认成功。 |
 | `set_problem_publication(actor, problem, revision, visibility)` | `()`。修改本人已发布版本的公开时间。枚举为 `Scoped`、`PublicNow`、`PublicAt(unix_seconds)`。课堂和赛事绑定继续使用原版本。 |
+
+`ExecutionLimits::new(time_ms, memory_mib)?` 默认使用 `TimePolicy::Uniform`。调用 `.with_time_policy(TimePolicy::LanguageV1)` 可保存按语言调整的策略。持久化时传入基础限额，执行时用 `limits.for_language(language)` 解析实际预算。重新发布同一题号和版本时，策略也参与一致性检查。[九语言时限标定](native-judge.md)
 
 `ProblemPublication`、`DraftDetail`、`TeacherRevision` 从 `runtime::store::catalog` 导入。可信导入端调用 `publish(problem, revision, cases)` 或 `publish_judge_package(problem, revision, cases, limits, subtasks)` 写不可变题包，再用 `publish_public_problem(PublicProblem)` 发布公开题面。
 

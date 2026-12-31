@@ -19,13 +19,14 @@ def check(problem_input, expected, actual):
 
 ## Worker 与复跑
 
-Worker 在独立的 [nsjail 沙箱](native-judge.md) 内运行 Python 检查器，限时 2 秒，内存限额 128 MiB。选手程序收到该用例的输入。checker 源码、参考答案与故障详情只在 Worker 的判题流程中使用。学生状态接口返回判定与分数。
+Worker 在独立的 [nsjail 沙箱](native-judge.md) 内运行 Python 检查器，限时 2 秒，内存限额 128 MiB。选手程序收到该用例的输入。`language_v1` 只调整选手的 CPU 时限与相应墙钟保护，Checker 使用自己的资源预算。checker 源码、参考答案与故障详情只在 Worker 的判题流程中使用。学生状态接口返回判定与分数。
 
-IDE 的公开样例试跑使用对应版本的判题模式和公开样例。正式判定使用提交时固定的题目版本。教师 HTTP 配置和样例反馈见 [判题配置与校正重判](judge-admin-api.md)。用以下命令复跑从教师发布、正式提交到读取结果的 PostgreSQL 与原生沙箱 验收。
+IDE 的公开样例试跑使用对应版本的判题模式和公开样例。正式判定使用有效评测版本，校正重判沿用校正版的时限策略。教师 HTTP 配置和样例反馈见 [判题配置与校正重判](judge-admin-api.md)。用以下命令复跑从教师发布、正式提交到读取结果的 PostgreSQL 与原生沙箱验收。
 
 ```sh
 python3 scripts/verify_core.py --only special_judge
 ```
-# 行协议交互题
 
-教师可以对草稿调用 `Store::set_draft_interactor`，发布后该程序与版本固定。每个用例启动独立的选手沙箱和交互器沙箱。交互器实现 Python 函数 `interact(problem_input, expected, send_line, read_line)`，通过这两个回调与选手交换 UTF-8 文本行，返回布尔值决定 AC 或 WA。交互器独享隐藏输入和预期输出，选手只能读取交互器主动发出的内容。每个方向最多传输 64 KiB。交互器异常产生未计分的系统故障。使用 `python3 scripts/verify_core.py --only interactive_judge` 可验证 Python、C++、错误答案、超时和故障归因。
+## 行协议交互题
+
+教师可以对草稿调用 `Store::set_draft_interactor`，发布后该程序与版本固定。每个用例启动独立的选手沙箱和交互器沙箱。交互器实现 Python 函数 `interact(problem_input, expected, send_line, read_line)`，通过这两个回调与选手交换 UTF-8 文本行，返回布尔值决定 AC 或 WA。选手 CPU 时限按题目版本和所选语言解析，交互器使用独立的资源组和对话预算。交互器独享隐藏输入和预期输出，选手只能读取交互器主动发出的内容。每个方向最多传输 64 KiB。交互器异常产生未计分的系统故障。使用 `python3 scripts/verify_core.py --only interactive_judge` 可验证 Python、C++、错误答案、超时和故障归因。

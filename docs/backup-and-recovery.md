@@ -2,6 +2,12 @@
 
 CodeNexus stores all accounts, rosters, problems, testdata, media assets, submissions, standings, and compliance audit logs in PostgreSQL.
 
+## Upgrading to v2.0.2
+
+Core migration 12 stores `time_policy` on problem drafts and immutable revisions. Existing rows use `uniform`. Before upgrading, pause writers, let active judgments finish, and record the outbox and stream offsets. Save the Compose project name, enabled profiles, volumes, original credentials, session pepper and the previous judge toolchain alongside the protected recovery record.
+
+Run the appropriate initializer below, then replace the Worker and Samples binaries and their `cn-supervisor` together. Verify the last row of `codenexus_v2_schema_migrations` is `12 | language_time_policy`. Check an existing problem and run a known submission before reopening traffic. For rollback, restore the pre-upgrade snapshot into a separate database, switch back to the matching services and toolchain, and reconcile later writes and events. [Upgrade procedure](v2.0.0-refactor.md)
+
 ## Automated Backup (`scripts/backup_postgres.sh`)
 
 Install Python 3, `pg_dump`, `pg_restore`, `psql` and either `shasum` or `sha256sum`. Keep `scripts/postgres_client.py` alongside the two shell scripts. Configure PostgreSQL URIs through a private environment file or a secret manager. The helper moves URI credentials into the individual client process environment. Use a dedicated OS account. For encrypted client keys, configure a libpq service profile and omit `sslpassword` from the URI.

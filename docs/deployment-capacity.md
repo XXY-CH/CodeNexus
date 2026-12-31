@@ -2,6 +2,12 @@
 
 先按目标负载估算 HTTP 请求数和套接字，再按各进程的 worker 数给 PostgreSQL 留连接。增加监听地址只分散连接入口，同一个 `codenexus-status` 进程的连接上限、队列和数据库 worker 由所有监听共享。
 
+## 单教师和集群规模
+
+单教师 Compose 常驻五个服务，一个业务库。启用 `--with-redis` 后加一个共享缓存。`--cluster` 使用四个业务库、十一个常驻服务，需额外计算社区、学习、教学和 Events 的连接池及投影同步负载。四个逻辑库共用同一 PostgreSQL 实例时，共享连接总额。[部署说明](v2.0.0-refactor.md)
+
+原生判题每路提交默认同时运行最多两个同组测试点。单进程并发测试点上限为 `worker 数 × min(每批点数, floor(64 / worker 数))`。Compose 默认两路提交，最多同时运行四个测试点。估算内存时还需计入独立编译器、Checker、Interactor 和 Samples。按语言调整时，Python 的 1000 ms 基础时限对应 7005 ms CPU 预算，普通题墙钟保护达到 21515 ms。使用赛机实测各语言长题的排队与出分分位数。[原生资源预算](native-judge.md)
+
 ## PostgreSQL 连接
 
 每个 worker 或样例数据库槽最多保留一条 PostgreSQL 会话。使用直连 PostgreSQL 时，按每个实例上同时运行的进程逐一相加。
@@ -13,7 +19,7 @@
 | `codenexus-status` 注册和登录 | `CODENEXUS_AUTH_WORKERS`，默认 2，范围 1–32 | `CODENEXUS_AUTH_QUEUE` 默认 64、上限 4,096。`CODENEXUS_AUTH_UPLOADS` 默认 16，单独限制并发读认证请求体。 |
 | `codenexus-web` 浏览器和业务接口 | `CODENEXUS_WEB_STORE_WORKERS`，默认 4，范围 1–32 | `CODENEXUS_WEB_STORE_QUEUE` 默认 64、上限 4,096。反代请求用上游对应服务的连接。 |
 | `codenexus-samples` 样例服务 | `CODENEXUS_SAMPLES_DB_CONCURRENCY`，默认 4，范围 1–64 | `CODENEXUS_SAMPLES_CONCURRENCY` 默认 2，单独限制样例执行。 |
-| `codenexus-worker` 正式判题 | `CODENEXUS_WORKER_CONCURRENCY`，默认 1，范围 1–64 | 持续运行和 `--drain` 各路打开一条连接。`--once` 与 `--check-languages` 各用一条。 |
+| `codenexus-worker` 正式判题 | `CODENEXUS_WORKER_CONCURRENCY`，独立进程默认 1，Compose 默认 2，范围 1–64 | 持续运行和 `--drain` 各路打开一条连接。`--once` 与 `--check-languages` 各用一条。 |
 
 ```text
 应用连接峰值 = ∑(每个 status 的查分 + 练习 + 认证 worker)
@@ -58,11 +64,11 @@ ORDER BY sessions DESC;
 
 队列满或代理在途槽不足会返回 `503`。用错峰、同步和混合负载分别测 `429`、`503`、断连、延迟分位数、数据库连接数，以及判题队列最老任务的等待时间。
 
-判题吞吐以代表性题目的完成数/秒实测。仓库的 [32 份 Python 提交基准](performance.md#判题吞吐)中，4 路和 16 路的中位完成时间分别为 3.764 秒和 2.851 秒，相当于每秒约 8.5 和 11.2 份。[混合负载验收](mixed-load.md)中，16 路更早完成出分，查分的 p99 从 8.90 ms 增至 14.16 ms，课堂交题确认的 p99 从 448 ms 增至 1,320 ms。
+判题吞吐以代表性题目的完成数/秒实测。历史 Docker 对照的 [32 份 Python 提交基准](performance.md#判题吞吐)中，4 路和 16 路的中位完成时间分别为 3.764 秒和 2.851 秒，相当于每秒约 8.5 和 11.2 份。[混合负载验收](mixed-load.md)中，16 路更早完成出分，查分的 p99 从 8.90 ms 增至 14.16 ms，课堂交题确认的 p99 从 448 ms 增至 1,320 ms。
 
 ## PostgreSQL 超时
 
-查分、练习、认证、Web Store 和样例数据库槽都使用 `Store::connect_for_reads`，每次套接字建连默认限时 5 秒，可用数据库连接参数 `connect_timeout` 覆盖。连接后应用执行 `SET statement_timeout = '5s'`，使 PostgreSQL 对单条 SQL（含锁等待）限时 5 秒。正式判题和 `codenexus-init` 使用 `Store::connect`，建连默认限时 10 秒，SQL 超时沿用数据库会话配置。
+查分、练习、认证、Web Store 和样例数据库槽都使用 `Store::connect_for_reads`，每次套接字建连默认限时 5 秒，可用数据库连接参数 `connect_timeout` 覆盖。连接后应用执行 `SET statement_timeout = '5s'`，使 PostgreSQL 对单条 SQL（含锁等待）限时 5 秒。正式判题和 `codenexus-init` 使用 `Store::connect`，建连默认限时 10 秒，语句超时和事务内空闲超时均为 60 秒，锁等待上限 30 秒。读连接另设事务内空闲超时 30 秒、锁等待上限 10 秒。
 
 查分、练习、认证和 Web Store 等待 worker 返回结果最多 30 秒，包含排队。HTTP 等待到期后，已开始的 SQL 继续执行，直到完成或达到 PostgreSQL 的超时。连续出现数据库语句超时时，按 `application_name` 查看 `pg_stat_activity` 的 `wait_event_type`、`wait_event` 和运行时长，再用有代表性的数据复核慢查询及锁争用。单条语句与锁等待超时的定义见 [PostgreSQL 16 客户端连接设置](https://www.postgresql.org/docs/16/runtime-config-client.html)。
 

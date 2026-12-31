@@ -2,6 +2,8 @@
 
 CodeNexus 提供两套完全隔离的公开排名体系：**公开练习榜（按题目难度分级加分）**与**比赛 Ranking（独立 Elo / Codeforces 风格赛后 Rating）**。两套榜单共用同一套隐私昵称 opt-in 偏好设置。
 
+时限策略只影响每次提交的判定。公开练习按最终有效 AC 计分，比赛按赛制结算，语言倍率不会再乘到积分上。普通重判沿用评测版本，批量校正使用目标版本的策略。[重判规则](judge-operations.md)
+
 ## 1. 公开练习榜（`GET /v2/rankings/practice`）
 
 游客可通过 Web 服务的 `GET /v2/rankings/practice` 浏览刷题榜。每行含名次 `rank`、公开昵称 `display_name`、练习总积分 `score` 和公开通过题数 `solved`。账号默认隐藏，停用账号与零解题账号也不会上榜。

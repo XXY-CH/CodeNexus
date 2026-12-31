@@ -305,6 +305,7 @@ pub fn judge_case_measured_io(
         metrics.elapsed_ms = Some(elapsed_ms(started));
         metrics.learner_wall_ms = output.learner_wall_ms;
         metrics.cpu_time_us = output.cpu_time_us;
+        metrics.judged_cpu_time_us = output.judged_cpu_time_us;
         metrics.peak_memory_bytes = output.peak_memory_bytes;
     }
     if let Some(failure) = output.failure {

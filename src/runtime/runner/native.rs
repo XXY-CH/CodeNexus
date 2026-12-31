@@ -756,6 +756,7 @@ with open('submission', 'rb') as artifact:
             learner_wall_ms: None,
             peak_memory_bytes: Some(peak),
             cpu_time_us: Some(cpu),
+            judged_cpu_time_us: None,
         };
         output.failure = match result {
             _ if oom => Some(RunResult::MemoryLimitExceeded),
@@ -768,6 +769,7 @@ with open('submission', 'rb') as artifact:
                 }
                 let (code, metrics) = batch_exit(status.code(), &mut stderr);
                 output.learner_wall_ms = metrics.learner_wall_ms;
+                output.judged_cpu_time_us = metrics.cpu_time_us;
                 output.stdout = stdout;
                 output.stderr = stderr;
                 match code {

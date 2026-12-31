@@ -35,14 +35,21 @@ npm run build
 
 ## 启动方式
 
-后端准备好 PostgreSQL 与 Docker 镜像后，构建并运行同源开发栈（`codenexus-web` 默认托管 `prototype/`）：
+使用[源码 Compose](v2.0.0-refactor.md)可以同时启动网关、查分、试跑、判题和 PostgreSQL。调试未打包前端时，在[具备原生工具链和 cgroup 委派的 Linux 节点](native-judge.md)执行下列命令，开发脚本通过 Docker 创建临时 PostgreSQL。
 
 ```sh
-cargo build --locked --release --bins
+docker pull postgres:16-alpine
+cargo build --workspace --locked --release --bins
 python3 scripts/dev_web.py --port 8080
 ```
 
-访问 `http://127.0.0.1:8080`。启动时前端请求 `GET /v2/browser/bootstrap` 获取会话与可用入口，使用 `__Host-` 会话 Cookie 完成登录、注册与注销；若后端不可达，页面会显示连接错误与重试入口，不展示假数据。
+访问 `http://127.0.0.1:8080`。启动时前端请求 `GET /v2/browser/bootstrap` 获取会话与可用入口，HTTPS 使用 `__Host-codenexus_session`，本地 HTTP 开发模式使用 `codenexus_session`；若后端不可达，页面会显示连接错误与重试入口，不展示假数据。
+
+## 出题与 IDE 时限
+
+网页新建题目时默认选中“按语言调整”，教师可改为“所有语言使用基础时限”。草稿保存和 CodeNexus JSON 导入导出使用 `limits.time_policy`。旧草稿、缺少策略的导入题包按统一时限处理。发布后改变策略需新建版本。
+
+IDE 切换语言时从当前题目版本的 `language_time_ms` 读取预算，缺少该字段时回退到 `limits.time_ms`。试跑和逐点明细优先显示 `judged_cpu_time_us` 转换后的毫秒值，旧数据可显示墙钟或 Worker 耗时。`scripts/verify_ide.py` 在 Chromium 和 WebKit 逐语言核对显示值、试跑和正式提交。[标定表](native-judge.md)
 
 ## 视觉规范与旧版浏览器兼容
 
@@ -64,7 +71,7 @@ python3 scripts/dev_web.py --port 8080
 | `#view=auth` | 居中登录与学生注册表单，支持受限访客门户与首次登录临时密码强制改密弹窗 |
 | `#view=problems` / `#view=submissions` | 公开题库（8 档难度/标签/进度筛选、游标翻页、收藏与薄弱项推荐）与全站脱敏公开评测流 |
 | `#view=tracks` | 官方与教师自定义阶段式训练营，按关卡顺序解锁并实时追踪进度 |
-| `#view=ide` | 左右/上下可拖拽分栏做题工作区（支持专注模式、快速切题、双击复位与比例持久化）：9 语言高亮、云端草稿与自定义模板、样例批量试跑与自定义 `stdin`、幂等交题与 SSE 查分、逐点耗时（优先 `learner_wall_ms`）与编译诊断 |
+| `#view=ide` | 左右/上下可拖拽分栏做题工作区（支持专注模式、快速切题、双击复位与比例持久化）：9 语言高亮、云端草稿与自定义模板、样例批量试跑与自定义 `stdin`、幂等交题与 SSE 查分、逐点耗时（优先 `judged_cpu_time_us`）与编译诊断 |
 | `#view=profile` / `#view=user` | 公开练习积分与 6 档等级、长期成长档案、错题本、代码模板、个人题单、UOJ 历史提交、受限 API 密钥、账号安全及公开选手名片 |
 | `#view=community` | 动态广场、站内私信、学习小组、消息通知、内容审核与用户级 SSE 实时同步（社区服务停用时降级提示且不影响核心做题） |
 | `#view=leaderboard` | 双页签全站榜单：「公开练习榜」（按 8 档题目难度加分排名）与「比赛 Ranking」（独立 Elo Rating 总榜与 7 档赛场段位），共享展示昵称设置/隐藏与游标翻页 |

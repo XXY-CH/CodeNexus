@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use super::{Result, RunResult, TestCase};
+use crate::ide::Language;
 
 mod artifact;
 use artifact::Artifact;
@@ -37,9 +38,27 @@ mod sample;
 pub(crate) use sample::{execute_judged_sample, SampleJudge};
 pub use sample::{execute_public_sample, SampleExecution, TextPreview};
 
+/// Persisted with the judge package. New calibrations must use a new version
+/// so that rejudging a published revision remains reproducible.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimePolicy {
+    #[default]
+    Uniform,
+    LanguageV1,
+}
+
+impl TimePolicy {
+    fn is_uniform(&self) -> bool {
+        *self == Self::Uniform
+    }
+}
+
 /// Limits on one execution of learner code. Compiler resources are independent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ExecutionLimits {
+    #[serde(skip_serializing_if = "TimePolicy::is_uniform")]
+    time_policy: TimePolicy,
     time_ms: u32,
     memory_mib: u32,
 }
@@ -50,9 +69,71 @@ impl ExecutionLimits {
             return Err("execution limits require 50..10000 ms and 16..512 MiB".into());
         }
         Ok(Self {
+            time_policy: TimePolicy::Uniform,
             time_ms,
             memory_mib,
         })
+    }
+
+    pub fn with_time_policy(self, time_policy: TimePolicy) -> Self {
+        Self {
+            time_policy,
+            ..self
+        }
+    }
+
+    pub(crate) fn time_policy_name(self) -> &'static str {
+        match self.time_policy {
+            TimePolicy::Uniform => "uniform",
+            TimePolicy::LanguageV1 => "language_v1",
+        }
+    }
+
+    /// Resolve once, before computing the CPU, wall and dialogue budgets. Keep
+    /// the 10s upper bound required by the sample gateway and worker leases.
+    pub fn for_language(self, language: Language) -> Self {
+        if self.time_policy == TimePolicy::Uniform {
+            return self;
+        }
+        // Half-unit multipliers and startup allowances measured by
+        // scripts/calibrate_languages.py. See docs/native-judge.md.
+        let (halves, startup_ms) = match language {
+            Language::C11 | Language::Cpp | Language::Cpp20 | Language::Rust | Language::Go => {
+                (2, 0)
+            }
+            Language::Java => (6, 15),
+            Language::NodeJs => (3, 40),
+            Language::PyPy3 => (8, 10),
+            Language::Python3 => (14, 5),
+        };
+        Self {
+            time_ms: ((self.time_ms * halves).div_ceil(2) + startup_ms).min(10_000),
+            time_policy: TimePolicy::Uniform,
+            ..self
+        }
+    }
+
+    pub(crate) fn language_times(self) -> Option<std::collections::BTreeMap<&'static str, u32>> {
+        if self.time_policy == TimePolicy::Uniform {
+            return None;
+        }
+        let languages = [
+            Language::Cpp,
+            Language::Cpp20,
+            Language::C11,
+            Language::Rust,
+            Language::Go,
+            Language::Java,
+            Language::NodeJs,
+            Language::PyPy3,
+            Language::Python3,
+        ];
+        Some(
+            languages
+                .into_iter()
+                .map(|lang| (lang.as_str(), self.for_language(lang).time_ms))
+                .collect(),
+        )
     }
 
     pub fn time_ms(self) -> u32 {
@@ -69,6 +150,7 @@ impl ExecutionLimits {
 impl Default for ExecutionLimits {
     fn default() -> Self {
         Self {
+            time_policy: TimePolicy::Uniform,
             time_ms: 2000,
             memory_mib: 128,
         }
@@ -124,11 +206,14 @@ pub struct CaseMetrics {
     pub learner_wall_ms: Option<u32>,
     /// Whole sandbox cgroup including supervisor, when measured.
     pub cpu_time_us: Option<u64>,
+    /// CPU delta used for the verdict, excluding native jail setup.
+    pub judged_cpu_time_us: Option<u64>,
     pub peak_memory_bytes: Option<u64>,
 }
 
 struct CaseOutput {
     cpu_time_us: Option<u64>,
+    judged_cpu_time_us: Option<u64>,
     learner_wall_ms: Option<u32>,
     failure: Option<RunResult>,
     stdout: Vec<u8>,

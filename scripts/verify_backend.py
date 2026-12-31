@@ -45,6 +45,7 @@ MIGRATION_HISTORY = (
     "9|strict_table_ownership",
     "10|logical_domain_isolation",
     "11|judge_wakeup",
+    "12|language_time_policy",
 )
 SERVICE_SUITES = (
     ("Community service", "verify_community.py"),
@@ -98,7 +99,7 @@ def verify_migrations():
             FROM public.codenexus_v2_schema_migrations ORDER BY version;
         """).splitlines()
         assert repeated == history, repeated
-    print("[PASS] migrations 1..11 apply in order and reapply idempotently", flush=True)
+    print("[PASS] migrations 1..12 apply in order and reapply idempotently", flush=True)
 
 
 def verify_service_database_roles():
@@ -121,7 +122,7 @@ def verify_service_database_roles():
             f"ALTER DEFAULT PRIVILEGES FOR ROLE codenexus IN SCHEMA public GRANT ALL ON SEQUENCES TO {roles}",
             "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
         ))
-        statements.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9, 10, 11)")
+        statements.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12)")
         sql(";\n".join(statements) + ";")
         subprocess.run(
             [ROOT / "target/release/codenexus-init"],
@@ -220,39 +221,21 @@ def isolated_compose():
     env = os.environ | {"COMPOSE_PROJECT_NAME": project, "CODENEXUS_PORT": str(port)}
     try:
         run("prepare isolated Compose environment",
-            [PYTHON, "scripts/prepare_compose.py", "--env-file", str(env_path)],
+            [PYTHON, "scripts/prepare_compose.py", "--cluster", "--env-file", str(env_path)],
             env=env, timeout=900)
-        env.update(
-            line.split("=", 1)
-            for line in env_path.read_text().splitlines()
-            if "=" in line
-        )
-        env["COMPOSE_PROJECT_NAME"] = project
-        env["CODENEXUS_PORT"] = str(port)
-        compose = ["docker", "compose", "--project-name", project]
+        compose = ["docker", "compose", "--env-file", str(env_path), "--project-name", project]
         run("build isolated Compose init", compose + ["build", "init"], env=env, timeout=900)
-        run("start isolated Compose PostgreSQL and Redis",
-            compose + ["up", "-d", "--wait", "--wait-timeout", "90", "postgres", "redis"],
+        run("start isolated four-database Compose cluster with Redis Streams",
+            compose + ["up", "-d", "--no-build", "--wait", "--wait-timeout", "120"],
             env=env, timeout=180)
-        run("provision isolated database roles and logical domain databases",
-            compose + ["run", "--rm", "--no-deps", "database-roles"], env=env, timeout=120)
-        run("apply schema and service-role migrations to isolated databases",
-            compose + ["run", "--rm", "--no-deps", "init"], env=env, timeout=120)
-        run("start isolated Compose gateway, Samples and worker",
-            compose + ["up", "-d", "--no-build", "--no-deps", "--wait", "--wait-timeout", "90",
-                       "web", "status", "samples", "worker"],
-            env=env, timeout=180)
-        yield env, f"http://127.0.0.1:{port}"
+        yield env, env_path, f"http://127.0.0.1:{port}"
     finally:
         try:
             if env_path.exists() and env_path.stat().st_size:
-                cleanup_env = env | dict(
-                    line.split("=", 1) for line in env_path.read_text().splitlines() if "=" in line
-                )
-                cleanup_env["COMPOSE_PROJECT_NAME"] = project
                 cleanup = subprocess.run(
-                    ["docker", "compose", "--project-name", project, "down", "--volumes", "--remove-orphans"],
-                    cwd=ROOT, env=cleanup_env, check=False, timeout=180,
+                    ["docker", "compose", "--env-file", str(env_path), "--project-name", project,
+                     "down", "--volumes", "--remove-orphans"],
+                    cwd=ROOT, env=env, check=False, timeout=180,
                     capture_output=True, text=True,
                 )
                 if cleanup.returncode:
@@ -288,9 +271,10 @@ def main():
     native_passed = verify_native(args.require_native)
 
     if args.full:
-        with isolated_compose() as (env, origin):
+        with isolated_compose() as (env, env_path, origin):
             run("Native nine-language IDE/API contract",
-                [PYTHON, "scripts/verify_compose.py", "--origin", origin, "--timeout", "150"],
+                [PYTHON, "scripts/verify_compose.py", "--env-file", str(env_path),
+                 "--cluster", "--origin", origin, "--timeout", "150"],
                 env=env, timeout=1800)
     else:
         print("[INFO] Native nine-language IDE/API contract is selected by --full", flush=True)

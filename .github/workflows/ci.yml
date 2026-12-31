@@ -382,22 +382,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for img in postgres:16-alpine redis:7-alpine; do
-            for src in \
-              "mirror.gcr.io/library/$img" \
-              "$img" \
-              "public.ecr.aws/docker/library/$img"; do
-              if docker pull "$src"; then
-                docker tag "$src" "$img"
-                break
-              fi
-            done
+          python3 scripts/prepare_compose.py --check
+          img=postgres:16-alpine
+          for src in "mirror.gcr.io/library/$img" "$img" "public.ecr.aws/docker/library/$img"; do
+            if docker pull "$src"; then
+              docker tag "$src" "$img"
+              break
+            fi
           done
           python3 scripts/prepare_compose.py
           docker compose build init
           docker compose up -d --no-build --wait --wait-timeout 90
       - name: Verify gateway, Samples, worker, submissions and details
-        run: python3 scripts/verify_compose.py
+        run: python3 scripts/verify_compose.py --single-db
       - name: Exercise the IDE in Chromium and WebKit
         run: |
           python3 -m pip install playwright==1.66.1

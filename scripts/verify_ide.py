@@ -52,10 +52,11 @@ def action(page, name):
     return page.locator(f'[data-action="{name}"]')
 
 
-def editor_checks(page, language, source):
+def editor_checks(page, language, source, limit_ms):
     select = page.locator("#ide-lang")
     select.select_option(language)
     expect(select).to_have_value(language)
+    expect(page.locator(".statement-meta")).to_contain_text(f"{limit_ms} ms")
     editor = page.locator("#ide-editor-mount textarea")
     focus = action(page, "toggle-ide-focus")
     for pressed in ("true", "false"):
@@ -201,10 +202,12 @@ def main():
         page.set_default_timeout(12000)
         print(f"[{args.browser}] registration and login", flush=True)
         register(page, origin)
+        problem = page.request.get("/v2/problems/" + quote(PROBLEM, safe="")).json()
+        times = problem["language_time_ms"]
         for language in languages:
             solution = dict(problem_id=PROBLEM, revision="v1", language=language, source=SOURCES[language])
             print(f"[{language}] editor", flush=True)
-            editor_checks(page, language, solution["source"])
+            editor_checks(page, language, solution["source"], times[language])
             print(f"[{language}] samples", flush=True)
             samples(page, solution, timeout)
             print(f"[{language}] submission", flush=True)

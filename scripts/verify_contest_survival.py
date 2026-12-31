@@ -223,7 +223,7 @@ def main():
                 input=statement,
             )
 
-        # 1. Initialize schema (migrations 1..11) and provision all 9 least-privilege roles.
+        # 1. Initialize schema (migrations 1..12) and provision all 9 least-privilege roles.
         init_env = os.environ | {"CODENEXUS_DATABASE_URL": admin_url}
         subprocess.run([ROOT / "target/release/codenexus-init"], cwd=ROOT, env=init_env, check=True, timeout=60)
 
@@ -235,7 +235,7 @@ def main():
             for role, pw in role_passwords.items()
         )
         ddl.append("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-        ddl.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9, 10, 11)")
+        ddl.append("DELETE FROM public.codenexus_v2_schema_migrations WHERE version IN (7, 8, 9, 10, 11, 12)")
         sql(";\n".join(ddl) + ";")
         subprocess.run([ROOT / "target/release/codenexus-init"], cwd=ROOT, env=init_env, check=True, timeout=60)
 
