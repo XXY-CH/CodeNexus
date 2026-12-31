@@ -9,11 +9,12 @@
 #   ./scripts/restore_postgres.sh --domain teaching <dump_file> [--dry-run | --yes]
 #
 # Notes:
-#   - Verifies accompanying <dump_file>.sha256 checksum if present.
+#   - --yes requires the accompanying <dump_file>.sha256 checksum.
 #   - --dry-run inspects and verifies the dump via pg_restore --list without modifying the DB.
 #   - --yes performs an atomic clean restore into the target database URI.
 
 set -euo pipefail
+umask 077
 
 DOMAIN=""
 DUMP_FILE=""
@@ -65,20 +66,37 @@ fi
 
 command -v pg_restore >/dev/null 2>&1 || { echo "ERROR: pg_restore not found in PATH." >&2; exit 1; }
 
+case "$DOMAIN" in
+  ""|core) TARGET_VAR="CODENEXUS_DATABASE_URL" ;;
+  community) TARGET_VAR="CODENEXUS_COMMUNITY_DATABASE_URL" ;;
+  learning) TARGET_VAR="CODENEXUS_LEARNING_DATABASE_URL" ;;
+  teaching) TARGET_VAR="CODENEXUS_TEACHING_DATABASE_URL" ;;
+  *) echo "ERROR: Unsupported domain '$DOMAIN'." >&2; exit 1 ;;
+esac
+if [[ "${DUMP_FILE##*/}" =~ ^codenexus-(core|community|learning|teaching)- ]] \
+   && [[ "${BASH_REMATCH[1]}" != "${DOMAIN:-core}" ]]; then
+  echo "ERROR: Archive domain does not match the requested target. Check --domain." >&2
+  exit 1
+fi
+
 SHA_FILE="${DUMP_FILE}.sha256"
 if [[ -f "$SHA_FILE" ]]; then
-  echo "[restore] Verifying SHA-256 checksum (${SHA_FILE})"
-  DUMP_DIR="$(cd "$(dirname "$DUMP_FILE")" && pwd)"
+  # Hash the selected archive itself, regardless of paths in the sidecar.
+  expected="$(awk 'NR==1 {print $1} NR>1 {exit 1}' "$SHA_FILE")"
   if command -v shasum >/dev/null 2>&1; then
-    (cd "$DUMP_DIR" && shasum -a 256 -c "$(basename "$SHA_FILE")")
-  elif command -v sha256sum >/dev/null 2>&1; then
-    (cd "$DUMP_DIR" && sha256sum -c "$(basename "$SHA_FILE")")
+    actual="$(shasum -a 256 < "$DUMP_FILE")"
   else
-    echo "ERROR: neither shasum nor sha256sum found in PATH." >&2
+    actual="$(sha256sum < "$DUMP_FILE")"
+  fi
+  if [[ "$expected" != "${actual%% *}" ]]; then
+    echo "ERROR: SHA-256 checksum mismatch for $DUMP_FILE" >&2
     exit 1
   fi
+elif [[ "$MODE" == --yes ]]; then
+  echo "ERROR: Verified restore requires $SHA_FILE" >&2
+  exit 1
 else
-  echo "[restore] WARNING: No .sha256 file found beside ${DUMP_FILE}; skipping checksum verification." >&2
+  echo "[restore] WARNING: Missing checksum. Checking archive structure only." >&2
 fi
 
 TOC_COUNT="$(pg_restore --list "$DUMP_FILE" | grep -v '^;' | wc -l | tr -d ' ')"
@@ -89,58 +107,28 @@ if [[ "$MODE" == "--dry-run" ]]; then
   exit 0
 fi
 
-TARGET_URL=""
-TARGET_VAR="CODENEXUS_DATABASE_URL"
-if [[ -z "$DOMAIN" || "$DOMAIN" == "core" ]]; then
-  TARGET_URL="${CODENEXUS_DATABASE_URL:-}"
-  TARGET_VAR="CODENEXUS_DATABASE_URL"
-elif [[ "$DOMAIN" == "community" ]]; then
-  TARGET_URL="${CODENEXUS_COMMUNITY_DATABASE_URL:-}"
-  TARGET_VAR="CODENEXUS_COMMUNITY_DATABASE_URL"
-elif [[ "$DOMAIN" == "learning" ]]; then
-  TARGET_URL="${CODENEXUS_LEARNING_DATABASE_URL:-}"
-  TARGET_VAR="CODENEXUS_LEARNING_DATABASE_URL"
-elif [[ "$DOMAIN" == "teaching" ]]; then
-  TARGET_URL="${CODENEXUS_TEACHING_DATABASE_URL:-}"
-  TARGET_VAR="CODENEXUS_TEACHING_DATABASE_URL"
-else
-  echo "ERROR: Unsupported domain '${DOMAIN}'. Must be core, community, learning, or teaching." >&2
+if [[ -z "${!TARGET_VAR:-}" ]]; then
+  echo "ERROR: $TARGET_VAR is required for --yes restore." >&2
   exit 1
 fi
 
-if [[ -z "$TARGET_URL" ]]; then
-  echo "ERROR: ${TARGET_VAR} is required for --yes restore." >&2
-  exit 1
-fi
-
-echo "[restore] Restoring ${DUMP_FILE} into ${DOMAIN:-default} database (single transaction, clean objects)..."
-CLIENT_MAJOR="$(pg_restore --version | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/' || echo 0)"
-SERVER_VER_NUM=""
-if command -v psql >/dev/null 2>&1; then
-  SERVER_VER_NUM="$(psql --dbname="$TARGET_URL" -Atc "SHOW server_version_num" 2>/dev/null || true)"
-fi
-if [[ "$CLIENT_MAJOR" =~ ^[0-9]+$ ]] && [[ "$CLIENT_MAJOR" -ge 17 ]] \
-   && [[ "$SERVER_VER_NUM" =~ ^[0-9]+$ ]] && [[ "$SERVER_VER_NUM" -lt 170000 ]]; then
-  echo "[restore] Detected pg_restore ${CLIENT_MAJOR} -> PostgreSQL server_version_num=${SERVER_VER_NUM}; filtering PG17+ transaction_timeout GUC."
-  pg_restore \
-    --clean \
-    --if-exists \
-    --no-owner \
-    --no-privileges \
-    --file=- \
-    "$DUMP_FILE" \
-    | sed '/^SET transaction_timeout =/d' \
-    | psql --single-transaction -v ON_ERROR_STOP=1 --dbname="$TARGET_URL" >/dev/null
+CLIENT="$(dirname "$0")/postgres_client.py"
+PSQL=(python3 "$CLIENT" "$TARGET_VAR" psql -X -v ON_ERROR_STOP=1)
+RESTORE_FLAGS=(--clean --if-exists --no-owner --no-privileges --exit-on-error)
+CLIENT_MAJOR="$(pg_restore --version | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/')"
+SERVER_VER_NUM="$("${PSQL[@]}" -Atc 'SHOW server_version_num')"
+echo "[restore] Restoring $DUMP_FILE into ${DOMAIN:-default} database (single transaction)..."
+if [[ "$CLIENT_MAJOR" -ge 17 && "$SERVER_VER_NUM" -lt 170000 ]]; then
+  # Finish decoding before connecting psql for writes. Otherwise an upstream
+  # failure can look like a successful EOF and commit a partial restore.
+  SQL_FILE="$(mktemp "${TMPDIR:-/tmp}/codenexus-restore.XXXXXXXX")"
+  trap 'rm -f "$SQL_FILE"' EXIT
+  # Only filter the prologue. COPY data may contain the same literal text.
+  pg_restore "${RESTORE_FLAGS[@]}" --file=- "$DUMP_FILE" \
+    | sed '1,/^SET client_encoding = /{ /^SET transaction_timeout = 0;$/d; }' > "$SQL_FILE"
+  "${PSQL[@]}" --single-transaction -f - < "$SQL_FILE" >/dev/null
 else
-  pg_restore \
-    --clean \
-    --if-exists \
-    --no-owner \
-    --no-privileges \
-    --single-transaction \
-    --exit-on-error \
-    --dbname="$TARGET_URL" \
-    "$DUMP_FILE"
+  python3 "$CLIENT" "$TARGET_VAR" pg_restore "${RESTORE_FLAGS[@]}" --single-transaction "$DUMP_FILE"
 fi
 
 echo "[restore] Restore succeeded cleanly (${DOMAIN:-default})."

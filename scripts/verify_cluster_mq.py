@@ -34,6 +34,7 @@ real sandboxed judging, and 2 concurrent gateway replicas:
 """
 
 from contextlib import ExitStack, closing
+import hashlib
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 import json
@@ -327,6 +328,21 @@ def main():
                 check=True,
                 timeout=60,
             )
+
+        for db in DOMAIN_DBS:
+            allowed = set(core_role_urls) | {"codenexus_web"} if db == "codenexus_core" else {db}
+            connected = sql(db, """
+                SELECT rolname FROM pg_roles
+                WHERE rolname LIKE 'codenexus_%'
+                  AND has_database_privilege(rolname, current_database(), 'CONNECT');
+            """)
+            assert set(connected.splitlines()) == allowed, (db, connected)
+            assert sql(db, """
+                SELECT count(*) FROM pg_proc
+                WHERE proname LIKE 'codenexus_v2_%' AND prosecdef
+                  AND (NOT COALESCE(proconfig @> ARRAY['search_path=pg_catalog, pg_temp'], false)
+                       OR has_function_privilege('codenexus_worker', oid, 'EXECUTE'));
+            """) == "0", db
 
         def base_tables(dbname):
             out = sql(
@@ -974,6 +990,13 @@ def main():
         if shutil.which("pg_dump") and shutil.which("pg_restore"):
             backup_dir = Path(tempfile.mkdtemp(prefix="codenexus-4db-backup-"))
             stack.callback(shutil.rmtree, backup_dir, True)
+            # Include a literal matching the PG17 header and enough COPY data to
+            # truncate the archive after its TOC during the recovery drill.
+            sql("codenexus_teaching", """
+                CREATE TABLE public.restore_markers (value text);
+                INSERT INTO public.restore_markers VALUES ('SET transaction_timeout = 0;');
+                INSERT INTO public.restore_markers SELECT i::text FROM generate_series(1, 50000) AS i;
+            """)
             backup_env = os.environ | {
                 "CODENEXUS_DATABASE_URL": admin_urls["codenexus_core"],
                 "CODENEXUS_COMMUNITY_DATABASE_URL": admin_urls["codenexus_community"],
@@ -987,6 +1010,7 @@ def main():
                 check=True,
                 timeout=120,
             )
+            assert all(path.stat().st_mode & 0o077 == 0 for path in backup_dir.iterdir())
             manifests = list(backup_dir.glob("MANIFEST-*.txt"))
             assert len(manifests) == 1, manifests
             for d in ("core", "community", "learning", "teaching"):
@@ -1012,6 +1036,36 @@ def main():
             restored_asgns = int(sql("codenexus_teaching_restore_check", "SELECT count(*) FROM public.codenexus_v2_assignments;"))
             restored_anns = int(sql("codenexus_teaching_restore_check", "SELECT count(*) FROM public.codenexus_v2_code_annotations;"))
             assert restored_asgns == 1 and restored_anns == 2, (restored_asgns, restored_anns)
+            # An incomplete archive can have a readable TOC. A decoding failure
+            # must leave the previous recovery point and its data intact.
+            check_db = "codenexus_teaching_restore_check"
+            assert sql(check_db, "SELECT count(*) FROM public.restore_markers;") == "50001"
+            sql(check_db, "INSERT INTO public.restore_markers VALUES ('keep');")
+            broken = backup_dir / "incomplete.dump"
+            shutil.copyfile(teaching_dump, broken)
+            restore_args = [str(ROOT / "scripts/restore_postgres.sh"), "--domain", "teaching", str(broken), "--yes"]
+            restore_env = os.environ | {"CODENEXUS_TEACHING_DATABASE_URL": restore_check_url}
+
+            def expect_rejected():
+                result = subprocess.run(restore_args, cwd=ROOT, env=restore_env, timeout=60, capture_output=True)
+                assert result.returncode != 0, "invalid backup was accepted"
+                assert sql(check_db, "SELECT count(*) FROM public.restore_markers WHERE value='keep';") == "1"
+
+            expect_rejected()  # Missing checksum
+            checksum = backup_dir / "incomplete.dump.sha256"
+            core_file = (backup_dir / "LATEST-core").read_text().strip()
+            shutil.copyfile(backup_dir / f"{core_file}.sha256", checksum)
+            expect_rejected()  # A valid checksum belonging to a different archive
+            with broken.open("r+b") as archive:
+                archive.truncate(broken.stat().st_size - 4096)
+            subprocess.run(["pg_restore", "--list", broken], stdout=subprocess.DEVNULL, check=True, timeout=30)
+            checksum.write_text(hashlib.sha256(broken.read_bytes()).hexdigest() + "  incomplete.dump")
+            expect_rejected()  # Correct checksum and readable TOC, incomplete COPY data
+            subprocess.run(
+                [ROOT / "target/release/codenexus-teaching", "--migrate"],
+                cwd=ROOT, env=restore_env, check=True, timeout=60,
+            )
+            assert sql(check_db, "SELECT has_table_privilege('codenexus_teaching', 'public.codenexus_v2_assignments', 'INSERT');") == "t"
             print("[PASS] Phase 6: independent 4-domain backup (--all-domains) & isolated Teaching restore verified", flush=True)
         else:
             raise RuntimeError("pg_dump and pg_restore are required to verify Phase 6 backup/restore")

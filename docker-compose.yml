@@ -112,9 +112,7 @@ services:
         condition: service_healthy
     environment:
       PGPASSWORD: ${CODENEXUS_DB_PASSWORD:?Missing database password}
-      DB_PASSWORD: ${CODENEXUS_DB_PASSWORD:?Missing database password}
       ROLE_ACTION: ${CODENEXUS_DB_ROLES_ACTION:-apply}
-      DB_ADMIN_PASSWORD: ${CODENEXUS_DB_ADMIN_PASSWORD:?Run scripts/prepare_compose.py}
       CORE_PASSWORD: ${CODENEXUS_CORE_DB_PASSWORD:?Run scripts/prepare_compose.py}
       WEB_PASSWORD: ${CODENEXUS_WEB_DB_PASSWORD:?Run scripts/prepare_compose.py}
       WORKER_PASSWORD: ${CODENEXUS_WORKER_DB_PASSWORD:?Run scripts/prepare_compose.py}
@@ -124,46 +122,30 @@ services:
       LEARNING_PASSWORD: ${CODENEXUS_LEARNING_DB_PASSWORD:?Run scripts/prepare_compose.py}
       TEACHING_PASSWORD: ${CODENEXUS_TEACHING_DB_PASSWORD:?Run scripts/prepare_compose.py}
       EVENTS_PASSWORD: ${CODENEXUS_EVENTS_DB_PASSWORD:?Run scripts/prepare_compose.py}
-    volumes:
-      - ./src/runtime/store/service_role_grants.sql:/service_role_grants.sql:ro
-      - ./src/runtime/store/core_runtime_roles.sql:/core_runtime_roles.sql:ro
-      - ./src/runtime/store/strict_table_ownership.sql:/strict_table_ownership.sql:ro
     entrypoint: ["sh", "-ec"]
     command:
       - |
-        ensure_admin() {
-          if PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -tAc "SELECT 1" >/dev/null 2>&1; then
-            PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -v role_name=codenexus_admin <<'SQL'
-        \getenv role_password DB_ADMIN_PASSWORD
-        SELECT format('ALTER ROLE %I WITH SUPERUSER LOGIN PASSWORD %L', :'role_name', :'role_password')
+        # The Compose owner already provisions roles and runs migrations. Retire
+        # the additional login created by older versions of this stack.
+        psql -X -h postgres -U codenexus -d codenexus -v ON_ERROR_STOP=1 <<'SQL'
+        SELECT 'ALTER ROLE codenexus_admin NOLOGIN NOSUPERUSER'
+        WHERE EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'codenexus_admin')
         \gexec
         SQL
-          else
-            PGPASSWORD="$$DB_PASSWORD" psql -h postgres -U codenexus -d codenexus -v ON_ERROR_STOP=1 -v role_name=codenexus_admin <<'SQL'
-        \getenv role_password DB_ADMIN_PASSWORD
-        SELECT format('CREATE ROLE %I WITH SUPERUSER LOGIN PASSWORD %L', :'role_name', :'role_password')
-        WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = :'role_name')
-        \gexec
-        SELECT format('ALTER ROLE %I WITH SUPERUSER LOGIN PASSWORD %L', :'role_name', :'role_password')
-        \gexec
-        SQL
-          fi
-        }
         ensure_role() {
-          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -v role_name="$$1" <<'SQL'
-        SELECT format('CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', :'role_name')
+          psql -X -h postgres -U codenexus -d codenexus -v ON_ERROR_STOP=1 -v role_name="$$1" <<'SQL'
+        SELECT format('CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', :'role_name')
         WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = :'role_name')
         \gexec
         SQL
-          ROLE_PASSWORD="$$2" PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -v role_name="$$1" <<'SQL'
+          ROLE_PASSWORD="$$2" psql -X -h postgres -U codenexus -d codenexus -v ON_ERROR_STOP=1 -v role_name="$$1" <<'SQL'
         \getenv role_password ROLE_PASSWORD
-        SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L', :'role_name', :'role_password')
+        SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', :'role_name', :'role_password')
         \gexec
         SQL
         }
-        ensure_admin
         if [ "$$ROLE_ACTION" = rollback ]; then
-          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -c "ALTER ROLE codenexus_core LOGIN; ALTER ROLE codenexus_web LOGIN; ALTER ROLE codenexus_worker LOGIN; ALTER ROLE codenexus_status LOGIN; ALTER ROLE codenexus_samples LOGIN; ALTER ROLE codenexus_community LOGIN; ALTER ROLE codenexus_learning LOGIN; ALTER ROLE codenexus_teaching LOGIN; ALTER ROLE codenexus_events LOGIN; ALTER ROLE codenexus_admin NOLOGIN NOSUPERUSER"
+          psql -X -h postgres -U codenexus -d codenexus -v ON_ERROR_STOP=1 -c "ALTER ROLE codenexus_core LOGIN; ALTER ROLE codenexus_web LOGIN; ALTER ROLE codenexus_worker LOGIN; ALTER ROLE codenexus_status LOGIN; ALTER ROLE codenexus_samples LOGIN; ALTER ROLE codenexus_community LOGIN; ALTER ROLE codenexus_learning LOGIN; ALTER ROLE codenexus_teaching LOGIN; ALTER ROLE codenexus_events LOGIN"
           exit 0
         fi
         if [ "$$ROLE_ACTION" != apply ]; then
@@ -171,12 +153,14 @@ services:
           exit 2
         fi
         ensure_domain_db() {
-          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d postgres -v ON_ERROR_STOP=1 -v db_name="$$1" <<'SQL'
+          psql -X -h postgres -U codenexus -d postgres -v ON_ERROR_STOP=1 -v db_name="$$1" <<'SQL'
         SELECT format('CREATE DATABASE %I OWNER codenexus', :'db_name')
         WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = :'db_name')
         \gexec
         SQL
-          PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d "$$1" -v ON_ERROR_STOP=1 -v role_name="$$2" <<'SQL'
+          psql -X -h postgres -U codenexus -d "$$1" -v ON_ERROR_STOP=1 -v role_name="$$2" <<'SQL'
+        SELECT format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database())
+        \gexec
         SELECT format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), :'role_name')
         \gexec
         REVOKE CREATE ON SCHEMA public FROM PUBLIC;
@@ -194,10 +178,7 @@ services:
         ensure_domain_db codenexus_community codenexus_community
         ensure_domain_db codenexus_learning codenexus_learning
         ensure_domain_db codenexus_teaching codenexus_teaching
-        PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /service_role_grants.sql
-        PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /core_runtime_roles.sql
-        PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -f /strict_table_ownership.sql
-        PGPASSWORD="$$DB_ADMIN_PASSWORD" psql -h postgres -U codenexus_admin -d codenexus -v ON_ERROR_STOP=1 -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC"
+        psql -X -h postgres -U codenexus -d codenexus -v ON_ERROR_STOP=1 -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC; REVOKE CONNECT, TEMPORARY ON DATABASE codenexus FROM PUBLIC"
     restart: "no"
 
   web:

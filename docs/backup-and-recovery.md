@@ -4,46 +4,36 @@ CodeNexus stores all accounts, rosters, problems, testdata, media assets, submis
 
 ## Automated Backup (`scripts/backup_postgres.sh`)
 
+Install Python 3, `pg_dump`, `pg_restore`, `psql` and either `shasum` or `sha256sum`. Keep `scripts/postgres_client.py` alongside the two shell scripts. Configure PostgreSQL URIs through a private environment file or a secret manager. The helper moves URI credentials into the individual client process environment. Use a dedicated OS account. For encrypted client keys, configure a libpq service profile and omit `sslpassword` from the URI.
+
+Set `CODENEXUS_DATABASE_URL` for the shared or Core database. For a cluster, also set `CODENEXUS_COMMUNITY_DATABASE_URL`, `CODENEXUS_LEARNING_DATABASE_URL` and `CODENEXUS_TEACHING_DATABASE_URL`. Keep backups on encrypted storage with owner-only access. The archives contain sensitive account records, submissions and private messages.
+
 ```bash
-chmod +x scripts/backup_postgres.sh scripts/restore_postgres.sh
+export CODENEXUS_BACKUP_DIR=/var/backups/codenexus
+export CODENEXUS_BACKUP_RETENTION_DAYS=14
 
-# Single-database mode (default / legacy compatible)
-CODENEXUS_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus" \
-CODENEXUS_BACKUP_DIR="/var/backups/codenexus" \
-CODENEXUS_BACKUP_RETENTION_DAYS=14 \
-  ./scripts/backup_postgres.sh
-
-# 4-database logical cluster mode (core, community, learning, teaching + MANIFEST)
-CODENEXUS_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_core" \
-CODENEXUS_COMMUNITY_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_community" \
-CODENEXUS_LEARNING_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_learning" \
-CODENEXUS_TEACHING_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_teaching" \
-  ./scripts/backup_postgres.sh --all-domains /var/backups/codenexus
-
-# Independent single-domain backup (without touching the other 3 logical DBs)
-CODENEXUS_TEACHING_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_teaching" \
-  ./scripts/backup_postgres.sh --domain teaching /var/backups/codenexus
+# Select the command for your deployment.
+./scripts/backup_postgres.sh
+./scripts/backup_postgres.sh --all-domains
+./scripts/backup_postgres.sh --domain teaching
 ```
 
-What it guarantees:
-- Uses `pg_dump --format=custom --compress=6 --no-owner --no-privileges` for compact, portable logical backups.
-- Writes with `umask 077` (owner-readable only) and atomic temporary-file swap.
-- Verifies every archive via `pg_restore --list` before publishing.
-- Emits `<dump>.sha256` integrity checksums and updates `LATEST`.
-- Automatically prunes dumps older than `CODENEXUS_BACKUP_RETENTION_DAYS` (default `14`).
+Each job stages custom-format dumps with owner and ACL information omitted, checks their tables of contents, and computes SHA-256 checksums before updating `LATEST` pointers. For a four-domain run, select all four files from the same `MANIFEST-*.txt`. The four snapshots are taken sequentially. Quiesce writes and drain the outboxes first when a common recovery point is required. Keep an independently protected copy of the manifest and checksums. Retention defaults to 14 days.
 
 ## Scheduling Examples
 
 ### Linux (`cron`)
 
+Use a mode-0600 shell file with exported variables for this example.
+
 ```cron
 # Daily backup at 03:15 UTC
-15 3 * * * CODENEXUS_DATABASE_URL='postgres://...' CODENEXUS_BACKUP_DIR='/var/backups/codenexus' /opt/codenexus/scripts/backup_postgres.sh >> /var/log/codenexus-backup.log 2>&1
+15 3 * * * cd /opt/codenexus && . /etc/codenexus/backup.env && ./scripts/backup_postgres.sh >> /var/log/codenexus-backup.log 2>&1
 ```
 
 ### Linux (`systemd` Timer)
 
-Create `/etc/systemd/system/codenexus-backup.service` and `.timer`:
+Create the following service and timer under `/etc/systemd/system`.
 
 ```ini
 [Unit]
@@ -73,18 +63,20 @@ Save a plist in `~/Library/LaunchAgents/org.codenexus.pgbackup.plist` targeting 
 
 ## Verification & Restore (`scripts/restore_postgres.sh`)
 
-1. **Non-destructive verification (recommended monthly recovery drill):**
-   ```bash
-   ./scripts/restore_postgres.sh /var/backups/codenexus/codenexus-20261228T031500Z.dump --dry-run
-   ```
-2. **Full transactional restore (stop affected services first):**
-   ```bash
-   # Single-DB / Core restore
-   CODENEXUS_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus" \
-     ./scripts/restore_postgres.sh /var/backups/codenexus/codenexus-20261228T031500Z.dump --yes
+1. Stop the affected writers. Select a trusted archive and verify its checksum against the protected manifest. A dry run checks archive structure and any accompanying checksum. Applying a restore requires a matching `.sha256` sidecar. For older external dumps, supply the checksum from the trusted backup record.
+2. Point the appropriate URI at an isolated recovery database and confirm the database name. `--yes` cleans and replaces matching objects in a single transaction. A named domain archive must match `--domain`. With PostgreSQL 17+ tools and an older server, provide enough private temporary space in `TMPDIR` for the decoded SQL. The script fully decodes the archive before executing SQL and removes the temporary file on exit.
 
-   # Independent single-domain restore (touches ONLY codenexus_teaching)
-   CODENEXUS_TEACHING_DATABASE_URL="postgres://codenexus:secret@127.0.0.1:5432/codenexus_teaching" \
-     ./scripts/restore_postgres.sh --domain teaching /var/backups/codenexus/codenexus-teaching-20261230T165842Z.dump --yes
+   ```bash
+   cd /var/backups/codenexus
+   dump=$(cat LATEST-teaching)
+   /opt/codenexus/scripts/restore_postgres.sh --domain teaching "$dump" --dry-run
+   /opt/codenexus/scripts/restore_postgres.sh --domain teaching "$dump" --yes
    ```
-3. Run `codenexus-init` (or `codenexus-init --core-only` + `codenexus-{community,learning,teaching} --migrate`) after restore to verify schema readiness, then restart services.
+
+3. Provision the service roles and rerun the corresponding initializer as the migration owner. A shared database uses `codenexus-init`. A dedicated Core database uses `codenexus-init --core-only`. Community, Learning and Teaching each use their own `--migrate` command. Initialization reapplies the runtime ACLs omitted from the dump. Check service logins and data counts before resuming traffic.
+
+## Deployment boundaries
+
+- `--core-only` requires a dedicated database. It refuses pre-existing domain tables, including empty ones. To split a shared site, preserve the source and migrate its data into separate databases before switching services.
+- Compose uses the database owner for provisioning and disables the legacy `codenexus_admin` login. Nine runtime accounts use scoped grants. Standalone domain databases restrict default connections and temporary objects. Explicitly grant access to separate backup or monitoring roles if needed.
+- The application uses `NoTls`. Use a loopback TLS proxy or tunnel to reach a remote database. The local Compose stack explicitly permits plaintext traffic on its private network.

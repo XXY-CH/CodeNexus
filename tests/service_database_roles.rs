@@ -33,6 +33,16 @@ fn service_roles_have_runtime_access_and_fail_independently() {
     let events_url = setting("CODENEXUS_EVENTS_DATABASE_URL");
     let mut admin = Client::connect(&admin_url, NoTls).unwrap();
 
+    // A portable restore keeps the complete migration history and loses grants.
+    admin
+        .batch_execute(
+            "REVOKE UPDATE ON public.codenexus_v2_tasks FROM codenexus_worker;
+             REVOKE INSERT ON public.codenexus_v2_community_consumed_events FROM codenexus_community;
+             GRANT SELECT ON public.codenexus_v2_accounts TO codenexus_samples;",
+        )
+        .unwrap();
+    Store::connect(&admin_url).unwrap().init().unwrap();
+
     // Every long-running core and feature service must run as a non-superuser without DDL.
     for (url, role) in [
         (&core_url, "codenexus_core"),
@@ -50,7 +60,8 @@ fn service_roles_have_runtime_access_and_fail_independently() {
             .query_one(
                 "SELECT current_user,
                         (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user),
-                        has_schema_privilege(current_user, 'public', 'CREATE')",
+                        has_schema_privilege(current_user, 'public', 'CREATE'),
+                        has_column_privilege(current_user, 'public.codenexus_v2_accounts', 'password_hash', 'SELECT')",
                 &[],
             )
             .unwrap();
@@ -59,6 +70,14 @@ fn service_roles_have_runtime_access_and_fail_independently() {
         assert!(
             !row.get::<_, bool>(2),
             "{role} must not have CREATE on public"
+        );
+        assert_eq!(
+            row.get::<_, bool>(3),
+            matches!(
+                role,
+                "codenexus_core" | "codenexus_status" | "codenexus_web"
+            ),
+            "unexpected password_hash access for {role}"
         );
         assert!(service
             .batch_execute("CREATE TABLE public.codenexus_role_ddl_probe (id integer)")
@@ -295,7 +314,7 @@ fn service_roles_have_runtime_access_and_fail_independently() {
             .query_one(
                 "SELECT current_user,
                         has_schema_privilege(current_user, 'public', 'CREATE'),
-                        has_table_privilege(current_user, 'public.codenexus_v2_accounts', 'SELECT'),
+                        has_column_privilege(current_user, 'public.codenexus_v2_accounts', 'id', 'SELECT'),
                         has_table_privilege(current_user, 'public.codenexus_v2_accounts', 'UPDATE'),
                         has_table_privilege(current_user, 'public.codenexus_v2_class_tiers', 'SELECT'),
                         has_table_privilege(current_user, 'public.codenexus_v2_problem_discussions', 'INSERT'),

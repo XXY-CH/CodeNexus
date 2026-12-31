@@ -42,6 +42,7 @@ pub fn apply(client: &mut Client) -> Result<()> {
          DECLARE obj record;
          BEGIN
              IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'codenexus_learning') THEN
+                 EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
                  EXECUTE format('GRANT CONNECT ON DATABASE %I TO codenexus_learning', current_database());
                  EXECUTE 'GRANT USAGE ON SCHEMA public TO codenexus_learning';
                  FOR obj IN

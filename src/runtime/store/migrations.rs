@@ -31,6 +31,11 @@ const BASELINE: &[&str] = &[
     include_str!("tracks.sql"),
 ];
 
+const SERVICE_GRANTS: &str = include_str!("service_role_grants.sql");
+const CORE_GRANTS: &str = include_str!("core_runtime_roles.sql");
+const OWNERSHIP_GRANTS: &str = include_str!("strict_table_ownership.sql");
+const DOMAIN_GRANTS: &str = include_str!("logical_domain_grants.sql");
+
 // Append only. The one-based position is the persisted schema version.
 const MIGRATIONS: &[(&str, &[&str])] = &[
     ("baseline", BASELINE),
@@ -42,21 +47,15 @@ const MIGRATIONS: &[(&str, &[&str])] = &[
         "learning_judgments",
         &[include_str!("learning_judgments.sql")],
     ),
-    (
-        "service_database_roles",
-        &[include_str!("service_role_grants.sql")],
-    ),
-    (
-        "core_runtime_roles",
-        &[include_str!("core_runtime_roles.sql")],
-    ),
+    ("service_database_roles", &[SERVICE_GRANTS]),
+    ("core_runtime_roles", &[CORE_GRANTS]),
     (
         "strict_table_ownership",
-        &[include_str!("strict_table_ownership.sql")],
+        &[include_str!("notification_outbox.sql"), OWNERSHIP_GRANTS],
     ),
     (
         "logical_domain_isolation",
-        &[include_str!("logical_domain_isolation.sql")],
+        &[include_str!("logical_domain_isolation.sql"), DOMAIN_GRANTS],
     ),
     ("judge_wakeup", &[include_str!("judge_wakeup.sql")]),
 ];
@@ -68,34 +67,34 @@ const SINGLE_DB_DOMAIN_SCHEMAS: &[&str] = &[
     include_str!("single_db_projection_backfill.sql"),
 ];
 
-const NON_CORE_TABLES_FOR_CORE_ONLY: &str = "
-    DROP VIEW IF EXISTS public.codenexus_v2_learning_results CASCADE;
-    DROP TABLE IF EXISTS
-        public.codenexus_v2_announcements,
-        public.codenexus_v2_content_reports,
-        public.codenexus_v2_direct_messages,
-        public.codenexus_v2_notifications,
-        public.codenexus_v2_problem_discussions,
-        public.codenexus_v2_study_group_lists,
-        public.codenexus_v2_study_group_members,
-        public.codenexus_v2_study_groups,
-        public.codenexus_v2_user_follows,
-        public.codenexus_v2_saved_problems,
-        public.codenexus_v2_personal_lists,
-        public.codenexus_v2_track_stages,
-        public.codenexus_v2_training_tracks,
-        public.codenexus_v2_wrong_book,
-        public.codenexus_v2_learning_judgments,
-        public.codenexus_v2_code_annotations,
-        public.codenexus_v2_assignment_revisions,
-        public.codenexus_v2_assignment_extensions,
-        public.codenexus_v2_grade_appeals,
-        public.codenexus_v2_assignments,
-        public.codenexus_v2_homework,
-        public.codenexus_v2_school_rosters,
-        public.codenexus_v2_class_tiers
-    CASCADE;
-";
+// A fresh Core database uses the shared baseline. Only discard objects that
+// this transaction created. Splitting an existing site requires data migration.
+const DOMAIN_VIEW: &str = "public.codenexus_v2_learning_results";
+const DOMAIN_TABLES: &[&str] = &[
+    "public.codenexus_v2_announcements",
+    "public.codenexus_v2_content_reports",
+    "public.codenexus_v2_direct_messages",
+    "public.codenexus_v2_notifications",
+    "public.codenexus_v2_problem_discussions",
+    "public.codenexus_v2_study_group_lists",
+    "public.codenexus_v2_study_group_members",
+    "public.codenexus_v2_study_groups",
+    "public.codenexus_v2_user_follows",
+    "public.codenexus_v2_saved_problems",
+    "public.codenexus_v2_personal_lists",
+    "public.codenexus_v2_track_stages",
+    "public.codenexus_v2_training_tracks",
+    "public.codenexus_v2_wrong_book",
+    "public.codenexus_v2_learning_judgments",
+    "public.codenexus_v2_code_annotations",
+    "public.codenexus_v2_assignment_revisions",
+    "public.codenexus_v2_assignment_extensions",
+    "public.codenexus_v2_grade_appeals",
+    "public.codenexus_v2_assignments",
+    "public.codenexus_v2_homework",
+    "public.codenexus_v2_school_rosters",
+    "public.codenexus_v2_class_tiers",
+];
 
 // Store::init holds the transaction-scoped advisory lock through commit.
 pub(super) fn apply(tx: &mut postgres::Transaction<'_>) -> super::Result<()> {
@@ -105,6 +104,17 @@ pub(super) fn apply(tx: &mut postgres::Transaction<'_>) -> super::Result<()> {
 /// Apply Core-only migrations for a dedicated `codenexus_core` logical database
 /// (zero Community, Learning, or Teaching owned base tables exist in this DB).
 pub(super) fn apply_core_only(tx: &mut postgres::Transaction<'_>) -> super::Result<()> {
+    let existing = tx.query_opt(
+        "SELECT name FROM unnest($1::text[]) AS objects(name)
+         WHERE to_regclass(name) IS NOT NULL LIMIT 1",
+        &[&[DOMAIN_TABLES, &[DOMAIN_VIEW]].concat()],
+    )?;
+    if let Some(row) = existing {
+        let name: &str = row.get(0);
+        return Err(format!(
+            "--core-only requires a dedicated Core database, found {name}. Use a new database and migrate domain data separately."
+        ).into());
+    }
     apply_with_mode(tx, true)
 }
 
@@ -162,6 +172,19 @@ fn apply_with_mode(tx: &mut postgres::Transaction<'_>, core_only: bool) -> super
     }
 
     let applied_new = history.len() < MIGRATIONS.len();
+    // Workers use init to check the schema. Only the migration owner can
+    // reconcile grants or change trigger definitions on an up-to-date store.
+    if !applied_new
+        && !tx
+            .query_one(
+                "SELECT pg_has_role(relowner, 'USAGE') FROM pg_catalog.pg_class
+             WHERE oid = 'public.codenexus_v2_schema_migrations'::regclass",
+                &[],
+            )?
+            .get::<_, bool>(0)
+    {
+        return Ok(());
+    }
     for (index, &(name, scripts)) in MIGRATIONS.iter().enumerate().skip(history.len()) {
         for script in scripts {
             tx.batch_execute(script)?;
@@ -172,36 +195,44 @@ fn apply_with_mode(tx: &mut postgres::Transaction<'_>, core_only: bool) -> super
             &[&version, &name],
         )?;
     }
-    if core_only {
-        let has_non_core: bool = tx
-            .query_one(
-                "SELECT to_regclass('public.codenexus_v2_notifications') IS NOT NULL",
-                &[],
-            )?
-            .get(0);
-        if applied_new || has_non_core {
-            tx.batch_execute(NON_CORE_TABLES_FOR_CORE_ONLY)?;
-        }
-    } else {
-        let is_colocated_single_db: bool = tx
-            .query_one(
-                "SELECT to_regclass('public.codenexus_v2_notifications') IS NOT NULL",
-                &[],
-            )?
-            .get(0);
-        if is_colocated_single_db
-            && (applied_new
-                || tx
-                    .query_one(
-                        "SELECT to_regclass('public.codenexus_v2_community_proj_accounts') IS NULL",
-                        &[],
-                    )?
-                    .get::<_, bool>(0))
-        {
-            for script in SINGLE_DB_DOMAIN_SCHEMAS {
-                tx.batch_execute(script)?;
-            }
+    if core_only && applied_new {
+        tx.batch_execute(&format!(
+            "DROP VIEW IF EXISTS {DOMAIN_VIEW} CASCADE;
+             DROP TABLE IF EXISTS {} CASCADE;",
+            DOMAIN_TABLES.join(", ")
+        ))?;
+    }
+    let is_colocated_single_db: bool = tx
+        .query_one(
+            "SELECT to_regclass('public.codenexus_v2_notifications') IS NOT NULL",
+            &[],
+        )?
+        .get(0);
+    if is_colocated_single_db
+        && (applied_new
+            || tx
+                .query_one(
+                    "SELECT to_regclass('public.codenexus_v2_community_proj_accounts') IS NULL",
+                    &[],
+                )?
+                .get::<_, bool>(0))
+    {
+        for script in SINGLE_DB_DOMAIN_SCHEMAS {
+            tx.batch_execute(script)?;
         }
     }
-    Ok(())
+    // Portable dumps retain migration history but omit ACLs. Reconcile the same
+    // grant scripts on restart, in one transaction, after all tables exist.
+    if !history.is_empty() {
+        for script in [SERVICE_GRANTS, CORE_GRANTS, OWNERSHIP_GRANTS, DOMAIN_GRANTS] {
+            tx.batch_execute(script)?;
+        }
+    }
+    tx.batch_execute(include_str!("runtime_access.sql"))?;
+    if is_colocated_single_db {
+        tx.batch_execute(include_str!("single_db_grants.sql"))?;
+    } else {
+        tx.batch_execute(include_str!("core_only_access.sql"))?;
+    }
+    super::secure_outbox_triggers(tx)
 }

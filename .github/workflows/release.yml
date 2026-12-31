@@ -100,7 +100,7 @@ jobs:
           cp -R dist/web "dist/${PKG}/prototype"
           cp -R mcp "dist/${PKG}/mcp"
           mkdir -p "dist/${PKG}/scripts"
-          cp scripts/backup_postgres.sh scripts/restore_postgres.sh scripts/setup_native_node.sh \
+          cp scripts/postgres_client.py scripts/backup_postgres.sh scripts/restore_postgres.sh scripts/setup_native_node.sh \
             scripts/build_native_rootfs.sh scripts/build_nsjail.sh scripts/native_supervisor.rs scripts/verify_native.py "dist/${PKG}/scripts/"
           cp Dockerfile "dist/${PKG}/"
           mkdir -p "dist/${PKG}/docs"
