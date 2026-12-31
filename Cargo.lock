@@ -373,6 +373,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tower-http 0.7.1",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "url",

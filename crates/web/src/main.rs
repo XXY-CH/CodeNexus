@@ -31,6 +31,7 @@ use percent_encoding::percent_decode_str;
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tower_http::services::ServeDir;
+use tower_service::Service;
 use url::{Host, Url};
 
 mod ai;
@@ -363,13 +364,11 @@ async fn legacy_or_static(State(state): State<WebState>, mut request: Request) -
                 .is_some_and(|(_, hash)| hash.len() >= 8)
         });
     let mut static_files = state.gateway.static_files.clone();
-    let Ok(response) = static_files.try_call(request).await else {
-        return empty(StatusCode::INTERNAL_SERVER_ERROR);
-    };
+    // ServeDir's Service implementation maps missing files to 404. In 0.7
+    // try_call exposes the underlying I/O error instead.
+    let Ok(response) = static_files.call(request).await;
     if page && response.status() == StatusCode::NOT_FOUND {
-        let Ok(response) = static_files.try_call(Request::new(Body::empty())).await else {
-            return empty(StatusCode::INTERNAL_SERVER_ERROR);
-        };
+        let Ok(response) = static_files.call(Request::new(Body::empty())).await;
         let mut response = response.map(Body::new);
         response
             .headers_mut()
