@@ -1,3 +1,4 @@
+use codenexus_core::classroom::{analyze, InsightResult};
 use codenexus_core::ide::{submit, AuthorizedProblem, JobReceipt, Language};
 use codenexus_core::identity::{hash_password, login, AccountRecord, Principal};
 use codenexus_core::judging::SubmissionContext;
@@ -341,6 +342,10 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
             .assignment_analysis(denied, &old_class, "work", Some(&provider))
             .unwrap()
             .is_none());
+        assert!(store
+            .assignment_aggregate(denied, &old_class, "work")
+            .unwrap()
+            .is_none());
     }
     assert!(provider.0.borrow().is_none());
     let extra = teaching
@@ -350,9 +355,17 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
     assert_eq!(extra.aggregate.counts.problem_count, 1);
     assert_eq!(extra.aggregate.counts.attempt_count, 0);
     assert_eq!(extra.aggregate.enrollment.unwrap().unsubmitted, 2);
-    assert_eq!(extra.aggregate.tags.len(), 2);
-    assert!(extra
-        .aggregate
+    // Teaching projects activity only. The gateway reads the revision's tags
+    // from Core and filters the aggregate before invoking an insight provider.
+    assert!(extra.aggregate.tags.is_empty());
+    let core_extra = store
+        .assignment_aggregate(&original, &old_class, "extra")
+        .unwrap()
+        .unwrap();
+    assert_eq!(core_extra.counts, extra.aggregate.counts);
+    assert_eq!(core_extra.enrollment, extra.aggregate.enrollment);
+    assert_eq!(core_extra.tags.len(), 2);
+    assert!(core_extra
         .tags
         .iter()
         .all(|row| row.counts.attempt_count == 0));
@@ -372,14 +385,20 @@ fn classroom_reads_follow_assignment_snapshots_across_schools_and_years() {
             assert!(store.finish(&claim, RunResult::SystemError).unwrap());
         }
     }
-    let analysis = teaching
+    let activity = teaching
         .assignment_analysis(&original, &old_class, "work", Some(&provider))
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        analysis.model,
-        codenexus_core::classroom::InsightResult::Available { .. }
-    ));
+    assert!(matches!(activity.model, InsightResult::NoEvidence));
+    assert!(provider.0.borrow().is_none());
+    let report = store
+        .assignment_aggregate(&original, &old_class, "work")
+        .unwrap()
+        .unwrap();
+    assert_eq!(activity.aggregate.counts, report.counts);
+    assert_eq!(activity.aggregate.enrollment, report.enrollment);
+    let analysis = analyze(report, Some(&provider));
+    assert!(matches!(analysis.model, InsightResult::Available { .. }));
     let payload = provider.0.into_inner().unwrap();
     assert_eq!(
         payload["enrollment"],
