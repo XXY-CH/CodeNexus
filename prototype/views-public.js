@@ -1868,6 +1868,29 @@ export function renderIdeLeftPaneInner(state, vm) {
   `;
 }
 
+export function renderIdeDraftStatus(state) {
+  if (state.live.cloudDraftConflict) {
+    return '<button class="draft-sync-pill draft-sync-pill--conflict" type="button" data-action="restore-cloud-draft">恢复云端草稿</button>' +
+      '<button class="draft-sync-pill" type="button" data-action="retry-save-draft">保留本地并上传</button>';
+  }
+  switch (state.live.draftSyncStatus) {
+    case "save-error":
+      return '<button class="draft-sync-pill draft-sync-pill--error" type="button" data-action="retry-save-draft">云端保存失败，点击重试</button>';
+    case "load-error":
+      return '<button class="draft-sync-pill draft-sync-pill--error" type="button" data-action="retry-load-draft">草稿加载失败，点击重试</button>';
+    case "unsynced":
+      return '<button class="draft-sync-pill" type="button" data-action="retry-save-draft">上传本地草稿</button>';
+    case "synced":
+      return '<span class="draft-sync-pill draft-sync-pill--synced" title="云端已同步">云端已同步</span>';
+    case "syncing":
+      return '<span class="draft-sync-pill">同步中…</span>';
+    case "dirty":
+      return '<span class="draft-sync-pill">本地草稿</span>';
+    default:
+      return "";
+  }
+}
+
 export function renderIdeEditorBarInner(state, vm, ctx) {
   const { viewer, problem } = vm;
   const apiLang = ctx.toApiLang(state.language);
@@ -1875,8 +1898,6 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
   const samples = Array.isArray(problem?.samples) ? problem.samples : [];
   const activeSampleId = state.live.selectedSampleId || samples[0]?.id || "";
   const langTemplates = (state.live.codeTemplates || []).filter((t) => t.language === apiLang);
-  const syncStatus = state.live.draftSyncStatus || "idle";
-  const conflict = state.live.cloudDraftConflict;
 
   return `
     <div class="editor-bar__left">
@@ -1936,26 +1957,9 @@ export function renderIdeEditorBarInner(state, vm, ctx) {
     </div>
 
     <div class="editor-bar__right">
-      ${
-        viewer.canSubmit && problem
-          ? conflict
-            ? `<button class="draft-sync-pill draft-sync-pill--conflict" type="button" data-action="restore-cloud-draft">恢复云端草稿</button>
-               <button class="draft-sync-pill" type="button" data-action="retry-save-draft">保留本地并上传</button>`
-            : syncStatus === "save-error"
-            ? `<button class="draft-sync-pill draft-sync-pill--error" type="button" data-action="retry-save-draft">云端保存失败，点击重试</button>`
-            : syncStatus === "load-error"
-            ? `<button class="draft-sync-pill draft-sync-pill--error" type="button" data-action="retry-load-draft">草稿加载失败，点击重试</button>`
-            : syncStatus === "unsynced"
-            ? `<button class="draft-sync-pill" type="button" data-action="retry-save-draft">上传本地草稿</button>`
-            : syncStatus === "synced"
-            ? `<span class="draft-sync-pill draft-sync-pill--synced" title="云端已同步">云端已同步</span>`
-            : syncStatus === "syncing"
-            ? `<span class="draft-sync-pill">同步中…</span>`
-            : syncStatus === "dirty"
-            ? `<span class="draft-sync-pill">本地草稿</span>`
-            : ""
-          : ""
-      }
+      ${viewer.canSubmit && problem
+        ? `<span id="ide-draft-status">${renderIdeDraftStatus(state)}</span>`
+        : ""}
       ${
         !viewer.canSubmit
           ? `<button class="btn btn--primary" type="button" data-nav="auth">登录</button>`

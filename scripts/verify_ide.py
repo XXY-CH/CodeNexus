@@ -69,9 +69,14 @@ def editor_checks(page, language, source):
     expect(size).to_have_text(initial)
 
     draft = dict(scope_key="public", problem_id=PROBLEM, language=language)
+    buttons = page.locator("#btn-run-sample, #btn-submit-code").element_handles()
+    assert len(buttons) == 2
     with response_for(page, "/v2/me/drafts", "PUT", **draft, source=source) as saved:
         editor.fill(source)
     assert saved.value.ok
+    expect(page.locator("#ide-draft-status .draft-sync-pill--synced")).to_be_visible()
+    assert all(button.evaluate("button => button.isConnected") for button in buttons), \
+        "Draft autosave detached the Run or Submit button"
     response = page.request.get("/v2/me/drafts?" + urlencode(draft))
     assert response.ok and [item["source"] for item in response.json()["drafts"]] == [source]
 
